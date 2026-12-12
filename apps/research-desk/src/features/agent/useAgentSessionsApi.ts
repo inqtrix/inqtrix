@@ -46,10 +46,15 @@ const AUTOSAVE_DEBOUNCE_MS = 1_500
  * exactly once, and a failed listing never marks its identity as known. */
 const settledHydrationIdentities = new Set<string>()
 
+/** What the session sync hands its users: the shell, which lists the sessions
+ * in the sidebar, and the Agent Desk, which creates them. */
+export type AgentSessionSync = ReturnType<typeof useAgentSessionsApi>
+
 export function useAgentSessionsApi({
   apiKey,
   dispatch,
   projectEpoch,
+  refreshKey = 0,
   sessionGroups,
   sessionOrder,
   selectedSessionId,
@@ -60,6 +65,11 @@ export function useAgentSessionsApi({
   apiKey: string | undefined
   dispatch: Dispatch<ResearchDeskAction>
   projectEpoch: number
+  /** A new value lists the sessions again from the server, as a fresh mount
+   * did when the hook lived in the Agent Desk; the shell counts each opening
+   * of the Agent Desk. The listing's settled state keeps its identity, so a
+   * known list is not loaded again behind a skeleton. */
+  refreshKey?: number
   sessionGroups: Record<string, AgentSessionGroupRecord>
   sessionOrder: string[]
   selectedSessionId: string | null
@@ -139,6 +149,9 @@ export function useAgentSessionsApi({
     syncedGroupsRef.current.clear()
     flushingRef.current = false
     flushPendingRef.current = false
+    // A sync that starts over (another project, the demo, a new listing)
+    // owes nothing to the last listing's failure; a new failure says so again.
+    setError(null)
     setHydrated(false)
     setSettled(settledHydrationIdentities.has(hydrationIdentityRef.current))
   }, [])
@@ -190,7 +203,7 @@ export function useAgentSessionsApi({
   useProjectSyncLifecycle({
     active: syncActive,
     hydrate,
-    identity: hydrationIdentity,
+    identity: `${hydrationIdentity}:${refreshKey}`,
     reset,
   })
 

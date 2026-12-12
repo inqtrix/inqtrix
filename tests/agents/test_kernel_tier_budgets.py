@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from inqtrix.harness.contracts.context import ExecutionContext
+
 import pytest
 
 from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.exceptions import AgentPolicyDenied
 from inqtrix.settings import AgentPlatformSettings
+from tests._process_loop import run_on_configured_loop
 
 
 def _deps(
@@ -34,24 +37,24 @@ def test_schnell_denies_the_second_knowledge_search_with_the_published_budget():
     a cap of its own a schnell run spends its turns on repeated searches. The
     tier table's knowledge budget is enforced here, like the web budget, and
     the model is told to answer from what it has."""
-    _deps("schnell").require_tool_allowed("search_project_knowledge")
+    run_on_configured_loop(_deps("schnell").require_tool_allowed("search_project_knowledge"))
     with pytest.raises(AgentPolicyDenied) as denied:
-        _deps("schnell", knowledge_searches=1).require_tool_allowed("search_project_knowledge")
+        run_on_configured_loop(_deps("schnell", knowledge_searches=1).require_tool_allowed("search_project_knowledge"))
     assert "at most 1 project-knowledge search" in str(denied.value)
     assert "answer from the results you already have" in str(denied.value)
 
 
 def test_web_budget_reads_the_same_table():
-    _deps("schnell").require_tool_allowed("web_instant")
+    run_on_configured_loop(_deps("schnell").require_tool_allowed("web_instant"))
     with pytest.raises(AgentPolicyDenied):
-        _deps("schnell", web_searches=1).require_tool_allowed("web_instant")
+        run_on_configured_loop(_deps("schnell", web_searches=1).require_tool_allowed("web_instant"))
 
 
 def test_uncapped_tiers_and_tier_less_runs_keep_searching():
     for tier in ("gruendlich", "tief", ""):
         spent = {"knowledge_searches": 5, "web_searches": 5}
-        _deps(tier, **spent).require_tool_allowed("search_project_knowledge")
-        _deps(tier, **spent).require_tool_allowed("web_instant")
+        run_on_configured_loop(_deps(tier, **spent).require_tool_allowed("search_project_knowledge"))
+        run_on_configured_loop(_deps(tier, **spent).require_tool_allowed("web_instant"))
 
 
 # -- a search cap counts searches, through the real tools ------------------- #
@@ -70,7 +73,7 @@ def _knowledge_world():
 def _invoke(tools, name: str, arguments: dict, call_id: str):
     from tests.agents.test_source_coverage import _call
 
-    return tools[name].invoke(_call(name, arguments, call_id))
+    return run_on_configured_loop(tools[name].ainvoke(_call(name, arguments, call_id)))
 
 
 def test_reading_a_document_spends_no_search_budget():
@@ -126,19 +129,26 @@ def test_a_search_that_failed_spends_no_search_budget():
     from types import SimpleNamespace
 
     from inqtrix.agents.kernel.algorithm import _checkpointed_knowledge_searches
-    from inqtrix.capabilities import CapabilityError
+    from inqtrix.harness.contracts.errors import OperationError
+
+    import dataclasses
+
+    from tests._catalog import replacing
 
     _service, _document, deps, tools = _knowledge_world()
-    registry = deps.capability_registry
-    answered = registry.invoke
-    failures = iter([CapabilityError("knowledge.store_unavailable", "The store did not respond.")])
+    search = deps.plugin_registry.operation("knowledge.search")
+    failures = iter([OperationError.domain("knowledge.store_unavailable", "The store did not respond.")])
 
-    async def once_unavailable(capability_id, payload, context):
-        if capability_id == "knowledge.search" and (failure := next(failures, None)):
+    async def once_unavailable(payload, call):
+        if failure := next(failures, None):
             raise failure
-        return await answered(capability_id, payload, context)
+        return await search.handler(payload, call)
 
-    deps.capability_registry = SimpleNamespace(invoke=once_unavailable)
+    deps.plugin_registry = replacing(deps.plugin_registry, dataclasses.replace(search, handler=once_unavailable))
+    # A generated tool calls through the catalog it was bound over: bind the tools anew.
+    from tests._catalog import kernel_tools
+
+    tools = {tool.name: tool for tool in kernel_tools(deps.plugin_registry)}
     failed = _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_1")
     assert "knowledge store did not respond" in str(failed.content)
     assert (deps.knowledge_searches, deps.tool_use_counts.get("knowledge", 0)) == (0, 0)
@@ -149,14 +159,41 @@ def test_a_search_that_failed_spends_no_search_budget():
     assert _checkpointed_knowledge_searches(snapshot) == deps.knowledge_searches == 1
 
 
+def test_a_query_the_embedding_service_did_not_answer_fails_the_search_not_the_run(monkeypatch):
+    """The query embedding is a call to the embedding service, made inside the
+    search. When that service does not answer, the search fails with its own
+    text and the run goes on: the model reads why, the one search of the tier
+    stays unspent, and the next search still runs."""
+    from inqtrix.providers.embeddings import EmbeddingProviderError
+
+    service, _document, deps, tools = _knowledge_world()
+    searched = service.search_reported
+    failures = iter([EmbeddingProviderError("Embedding call failed for model 'm': APITimeoutError")])
+
+    async def once_timed_out(**kwargs):
+        if failure := next(failures, None):
+            raise failure
+        return await searched(**kwargs)
+
+    monkeypatch.setattr(service, "search_reported", once_timed_out)
+    failed = _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_1")
+    assert "embedding service did not respond" in str(failed.content)
+    assert "knowledge.embedding_unavailable" in str(failed.content)
+    assert (deps.knowledge_searches, deps.tool_use_counts.get("knowledge", 0)) == (0, 0)
+
+    second = _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_2")
+    assert not str(second.content).startswith("Tool"), second.content
+    assert deps.knowledge_searches == 1
+
+
 def test_a_source_use_that_is_no_search_spends_no_search_budget():
     """Each cap counts the successful calls of its own search tool, not every
     use of the source the tool belongs to."""
-    _deps("schnell", knowledge=3, web=2).require_tool_allowed("search_project_knowledge")
-    _deps("schnell", knowledge=3, web=2).require_tool_allowed("web_instant")
+    run_on_configured_loop(_deps("schnell", knowledge=3, web=2).require_tool_allowed("search_project_knowledge"))
+    run_on_configured_loop(_deps("schnell", knowledge=3, web=2).require_tool_allowed("web_instant"))
 
 
-def test_a_resumed_run_still_knows_the_search_it_spent():
+def test_a_resumed_run_still_knows_the_search_it_spent(monkeypatch):
     """Each search waits for its approval, so the second one is decided in a
     later segment. That segment rebuilds its counters from the checkpoint:
     the search the run already spent still counts, and the second search is
@@ -164,7 +201,7 @@ def test_a_resumed_run_still_knows_the_search_it_spent():
     pytest.importorskip("langchain")
     from pydantic import BaseModel, Field
 
-    from inqtrix.capabilities.contracts import CapabilityContext, CapabilityDefinition, Effect
+    from tests._catalog import answering_plugin, install
     from tests.agents.test_kernel_read_tools_policy import (
         RecordingSearch,
         ScriptedToolLLM,
@@ -181,29 +218,27 @@ def test_a_resumed_run_still_knows_the_search_it_spent():
         top_k: int = 8
 
     class _Output(BaseModel):
+        query: str
         hits: list[dict] = Field(default_factory=list)
 
     searched: list[str] = []
 
-    async def _handler(payload: BaseModel, context: CapabilityContext) -> BaseModel:
+    async def _handler(payload: BaseModel, context: ExecutionContext) -> BaseModel:
         del context
         searched.append(payload.query)  # type: ignore[attr-defined]
-        return _Output()
+        # The search echoes its query, as the knowledge capability does.
+        return _Output(query=payload.query)  # type: ignore[attr-defined]
 
     llm = ScriptedToolLLM([
         _tool_turn("call_k1", "search_project_knowledge", {"query": "Frage eins"}),
         _tool_turn("call_k2", "search_project_knowledge", {"query": "Frage zwei"}),
         _text_turn("Antwort."),
     ])
+    install(monkeypatch, answering_plugin(
+        "knowledge", {"knowledge.search": _handler}, models={"knowledge.search": (_Input, _Output)},
+    ))
     client = make_client(llm, RecordingSearch())
     with client:
-        client.container.capability_registry.register(  # type: ignore[attr-defined]
-            CapabilityDefinition(
-                id="knowledge.search", summary="Search project knowledge.",
-                input_model=_Input, output_model=_Output, effect=Effect.READ,
-                idempotent=True, handler=_handler,
-            )
-        )
         response = client.post("/v1/runs", json={
             "question": "Was steht in den Unterlagen?", "mode": "agent_kernel",
             "autonomy": "balanced", "agent_overrides": {"agent_tier": "schnell"},

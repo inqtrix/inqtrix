@@ -1,5 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import type { ResearchRunSummary } from '@/features/researchRuns/types'
 import { translations } from '@/i18n/translations'
@@ -48,6 +50,10 @@ function round(): AgentClarificationRecord {
   }
 }
 
+// The desk shows every tool through the descriptors the server publishes.
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
+
 describe('answer options of a clarification', () => {
   it('shows a long option in full, wrapped, where the user picks it', () => {
     // The chosen option's wording is the user's answer: a chip held to one
@@ -65,7 +71,8 @@ describe('answer options of a clarification', () => {
     expect(chip?.[1]).toBe(longLabel)
     const classes = chip?.[0].match(/class="([^"]*)"/)?.[1].split(/\s+/) ?? []
     expect(classes).toContain('whitespace-normal')
-    expect(classes).not.toContain('h-6')
+    expect(classes).not.toContain('h-control-sm')
+    expect(classes).toContain('min-h-control-sm')
   })
 })
 
@@ -134,6 +141,44 @@ function tray(run: AgentRunRecord): string {
   )
 }
 
+describe('the name of a card that waits for a decision', () => {
+  // A screen reader announces the card by its title, the same words a
+  // sighted reader sees first; without a name it reads loose lines.
+  // The unit tests run without a DOM: the static markup is read directly.
+  function nameOf(html: string): string | null {
+    const opening = /<[a-z]+\b[^>]*>/g
+    let labelId = ''
+    for (const tag of html.match(opening) ?? []) {
+      const named = /\baria-labelledby="([^"]+)"/.exec(tag)
+      if (/\brole="group"/.test(tag) && named) {
+        labelId = named[1]
+        break
+      }
+    }
+    if (!labelId) return null
+    const escaped = labelId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const label = new RegExp(`<[a-z]+\\b[^>]*\\bid="${escaped}"[^>]*>([^<]*)<`).exec(html)
+    return label ? label[1] : null
+  }
+
+  it('is the title of an approval', () => {
+    const name = nameOf(tray({
+      ...agentRunFromSummary(summary('waiting_for_approval')),
+      approvals: [researchApproval],
+    }))
+    expect(name).toBeTruthy()
+    expect(name).toMatch(/^Freigabe/)
+  })
+
+  it('is the title of a clarification', () => {
+    const name = nameOf(tray({
+      ...agentRunFromSummary(summary('waiting_for_input')),
+      clarifications: [round()],
+    }))
+    expect(name).toBe(translations.de.agent.timeline.waitingInputTitle)
+  })
+})
+
 describe('the period a research prefers for its sources', () => {
   // Who decides reads the question and, right under it, the period.
   const underTheQuestion =
@@ -173,6 +218,82 @@ describe('the period a research prefers for its sources', () => {
       },
     })
     expect(html).toMatch(underTheQuestion)
+  })
+})
+
+describe('what a call reads', () => {
+  const longField =
+    'Welche Sonderregel gilt für den Pilotbetrieb im Werk Nord, wenn die Leitung nicht erreichbar ist? '
+      .repeat(6)
+      .trim()
+  const analysisApproval: AgentApprovalRecord = {
+    ...researchApproval,
+    payload: {
+      actions: [{
+        tool: 'analyze_document',
+        args: {
+          document_ids: ['kd_pilot'],
+          objective: 'Sonderregeln herausziehen',
+          fields: [longField],
+        },
+        targets: ['Betriebsanweisung Pilot', longField],
+      }],
+    },
+  }
+
+  // Under what the call is for, one point per document or field, each whole.
+  function expectListedUnderTheObjective(html: string) {
+    const objective = html.indexOf('Sonderregeln herausziehen')
+    const document = html.indexOf('• Betriebsanweisung Pilot')
+    const field = html.indexOf(`• ${longField}`)
+    expect(objective).toBeGreaterThan(-1)
+    expect(document).toBeGreaterThan(objective)
+    expect(field).toBeGreaterThan(document)
+  }
+
+  it('lists every target whole where the run asks for its own approval', () => {
+    const html = tray({
+      ...agentRunFromSummary(summary('waiting_for_approval')),
+      approvals: [analysisApproval],
+    })
+    expectListedUnderTheObjective(html)
+    expect(longField.length).toBeGreaterThan(500)
+  })
+
+  it('lists every target where a delegated run asks for approval', () => {
+    const parked = applyAgentRunEvent(
+      agentRunFromSummary(summary('waiting_for_children')),
+      {
+        type: 'inqtrix.agent.child.progress',
+        run_id: 'run_parent_1',
+        sequence: 1,
+        created_at: 1_700_000_101,
+        data: {
+          child_run_id: 'run_child_1',
+          run_status: 'waiting_for_approval',
+          task_id: 'call_abc',
+        },
+      },
+    )
+    const html = tray({
+      ...parked,
+      childGates: {
+        run_child_1: {
+          approvals: [analysisApproval],
+          clarifications: [],
+          stale: false,
+        },
+      },
+    })
+    expectListedUnderTheObjective(html)
+  })
+
+  it('shows no point for a call that names no target', () => {
+    const html = tray({
+      ...agentRunFromSummary(summary('waiting_for_approval')),
+      approvals: [researchApproval],
+    })
+    expect(html).not.toContain('•')
   })
 })
 

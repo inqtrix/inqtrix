@@ -58,7 +58,7 @@ export function Dropzone({
     >
       {children}
       {isDragging && (
-        <div className="pointer-events-none absolute inset-0 z-40 grid place-items-center rounded-lg border-2 border-dashed border-file bg-file-subtle/70 backdrop-blur-sm">
+        <div className="pointer-events-none absolute inset-0 z-(--layer-view) grid place-items-center rounded-lg border-2 border-dashed border-file bg-file-subtle/70 backdrop-blur-sm">
           <div className="flex items-center gap-2 rounded-md bg-background/90 px-3 py-1.5 text-sm font-semibold text-file shadow">
             <Upload className="size-4" />
             {label}

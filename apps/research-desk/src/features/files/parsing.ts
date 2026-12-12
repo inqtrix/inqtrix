@@ -1,6 +1,6 @@
 import type { FileParseStatus } from '@/features/project/types'
 import { clampText, emptyTextWarning, truncationWarning } from './parseResult'
-import { configurePdfWorker } from './pdfWorker'
+import { sharedPdfWorker } from './pdfWorker'
 
 export type ParsedFile = {
   extractedText: string
@@ -71,9 +71,8 @@ function finalizeText(rawText: string, pageCount: number | null): ParsedFile {
 
 async function parsePdf(file: File): Promise<ParsedFile> {
   const pdfjs = await import('pdfjs-dist')
-  configurePdfWorker(pdfjs)
   const data = new Uint8Array(await file.arrayBuffer())
-  const doc = await pdfjs.getDocument({ data }).promise
+  const doc = await pdfjs.getDocument({ data, worker: sharedPdfWorker(pdfjs) }).promise
   const pageCount = doc.numPages
   const parts: string[] = []
   for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {

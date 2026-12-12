@@ -112,7 +112,6 @@ from inqtrix.server.security import resolve_tls_paths
 from inqtrix.settings import (
     AgentSettings,
     KnowledgeSettings,
-    ModelSettings,
     ServerSettings,
     Settings,
     check_retired_settings,
@@ -184,7 +183,6 @@ def _build_settings() -> Settings:
         embedding_provider="azure",
     )
     return Settings(
-        models=ModelSettings(),
         agent=agent,
         server=ServerSettings(),
         knowledge=knowledge,

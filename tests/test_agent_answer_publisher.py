@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.control_ports import ArtifactRevisionConflict
+from inqtrix.harness.contracts.ports import ArtifactRevisionConflict
 from inqtrix.execution_failures import RunExecutionFailure
 from inqtrix.runs.records import RunHandle
 from inqtrix.services.agent_answer_publisher import (
@@ -17,6 +17,7 @@ from inqtrix.services.agent_answer_publisher import (
     answer_artifact_id,
 )
 from inqtrix.worker.loop import FencedRunHandle
+from inqtrix import aio
 
 
 class _EventStore:
@@ -25,7 +26,7 @@ class _EventStore:
         self.events: list[tuple[str, dict[str, Any]]] = []
         self.snapshots: list[tuple[str, str, str, int]] = []
 
-    def emit(
+    async def aemit(
         self,
         _run_id: str,
         event_type: str,
@@ -37,9 +38,7 @@ class _EventStore:
         self.events.append((event_type, dict(payload)))
         artifact_id = str(payload.get("artifact_id") or "")
         if artifact_id:
-            artifact, _revisions = asyncio.run(
-                self.control.get_artifact(_run_id, artifact_id)
-            )
+            artifact, _revisions = await self.control.get_artifact(_run_id, artifact_id)
             self.snapshots.append(
                 (
                     event_type,
@@ -69,11 +68,11 @@ def test_answer_body_is_hidden_until_final_revision_precedes_ready() -> None:
         }
     ]
 
-    AgentAnswerPublisher(control).publish(
+    aio.call_from_thread(AgentAnswerPublisher(control).publish(
         handle,
         "Belastbare Antwort [W2].",
         references=references,
-    )
+    ))
 
     event_types = [event_type for event_type, _payload in events.events]
     assert event_types[0:2] == [
@@ -110,10 +109,10 @@ def test_redelivery_clears_previous_body_before_restreaming() -> None:
     control = MemoryAgentControlStore()
     publisher = AgentAnswerPublisher(control)
     first, _events = _handle(control, "run_publication_retry")
-    publisher.publish(first, "Erste Antwort.", references=[])
+    aio.call_from_thread(publisher.publish(first, "Erste Antwort.", references=[]))
 
     retry, retry_events = _handle(control, "run_publication_retry")
-    publisher.publish(retry, "Korrigierte Antwort.", references=[])
+    aio.call_from_thread(publisher.publish(retry, "Korrigierte Antwort.", references=[]))
 
     assert retry_events.events[0][0] == "inqtrix.agent.artifact.updated"
     started = next(
@@ -144,11 +143,11 @@ def test_finalize_conflict_interrupts_stream_and_never_emits_ready() -> None:
     handle, events = _handle(control, "run_publication_conflict")
 
     with pytest.raises(RunExecutionFailure) as failure:
-        AgentAnswerPublisher(control).publish(
+        aio.call_from_thread(AgentAnswerPublisher(control).publish(
             handle,
             "Diese Antwort darf nicht vorzeitig sichtbar sein.",
             references=[],
-        )
+        ))
 
     assert failure.value.error_type == "answer_publication_conflict"
     assert events.events[-1][0] == "inqtrix.answer.interrupted"
@@ -186,7 +185,7 @@ def test_fenced_worker_attempt_reaches_both_artifact_transactions() -> None:
         attempt=7,
     )
 
-    AgentAnswerPublisher(control).publish(handle, "Antwort.", references=[])
+    aio.call_from_thread(AgentAnswerPublisher(control).publish(handle, "Antwort.", references=[]))
 
     assert control.attempts == [7, 7]
 
@@ -194,17 +193,15 @@ def test_fenced_worker_attempt_reaches_both_artifact_transactions() -> None:
 def test_publication_fence_with_pending_cancel_is_a_cancellation() -> None:
     """A fence that fires because the user's cancel superseded the attempt
     must terminalize as cancelled, not as a technical failure."""
-    from inqtrix.agents.control_ports import (
-        ArtifactNotFound,
-        ArtifactPublicationFenced,
-    )
+    from inqtrix.harness.contracts.ports import ArtifactPublicationFenced
+    from inqtrix.harness.contracts.ports import ArtifactNotFound
     from inqtrix.exceptions import AgentCancelled
 
     class _FencingStore:
         def __init__(self) -> None:
             self.events: list[tuple[str, dict[str, Any]]] = []
 
-        def emit(
+        async def aemit(
             self,
             _run_id: str,
             event_type: str,
@@ -226,23 +223,21 @@ def test_publication_fence_with_pending_cancel_is_a_cancellation() -> None:
     handle.cancel_event.set()
 
     with pytest.raises(AgentCancelled):
-        AgentAnswerPublisher(store).publish(  # type: ignore[arg-type]
+        aio.call_from_thread(AgentAnswerPublisher(store).publish(  # type: ignore[arg-type]
             handle,
             "Nie publizierte Antwort.",
             references=[],
-        )
+        ))
     assert store.events[-1][0] == "inqtrix.answer.interrupted"
 
 
 def test_publication_fence_without_cancel_stays_a_typed_failure() -> None:
     """Without a pending cancel the fence keeps its honest failure type."""
-    from inqtrix.agents.control_ports import (
-        ArtifactNotFound,
-        ArtifactPublicationFenced,
-    )
+    from inqtrix.harness.contracts.ports import ArtifactPublicationFenced
+    from inqtrix.harness.contracts.ports import ArtifactNotFound
 
     class _FencingStore:
-        def emit(
+        async def aemit(
             self,
             _run_id: str,
             _event_type: str,
@@ -263,11 +258,11 @@ def test_publication_fence_without_cancel_stays_a_typed_failure() -> None:
     handle = RunHandle(store, "run_plain_fence", threading.Event())  # type: ignore[arg-type]
 
     with pytest.raises(RunExecutionFailure) as excinfo:
-        AgentAnswerPublisher(store).publish(  # type: ignore[arg-type]
+        aio.call_from_thread(AgentAnswerPublisher(store).publish(  # type: ignore[arg-type]
             handle,
             "Nie publizierte Antwort.",
             references=[],
-        )
+        ))
     assert excinfo.value.error_type == "answer_publication_fenced"
 
 
@@ -275,14 +270,12 @@ def test_fence_with_committed_cancel_flag_cancels_before_poller_notices() -> Non
     """The store's own fence status carries the committed cancel flag; the
     classification must not depend on the 2s cancel poller having set the
     local event yet."""
-    from inqtrix.agents.control_ports import (
-        ArtifactNotFound,
-        ArtifactPublicationFenced,
-    )
+    from inqtrix.harness.contracts.ports import ArtifactPublicationFenced
+    from inqtrix.harness.contracts.ports import ArtifactNotFound
     from inqtrix.exceptions import AgentCancelled
 
     class _FencingStore:
-        def emit(
+        async def aemit(
             self,
             _run_id: str,
             _event_type: str,
@@ -306,11 +299,11 @@ def test_fence_with_committed_cancel_flag_cancels_before_poller_notices() -> Non
     assert not handle.cancel_event.is_set()
 
     with pytest.raises(AgentCancelled):
-        AgentAnswerPublisher(store).publish(  # type: ignore[arg-type]
+        aio.call_from_thread(AgentAnswerPublisher(store).publish(  # type: ignore[arg-type]
             handle,
             "Nie publizierte Antwort.",
             references=[],
-        )
+        ))
 
 
 @pytest.mark.parametrize(
@@ -325,11 +318,12 @@ def test_the_answer_row_is_named_by_the_rule_the_run_answers_by(
 ) -> None:
     """The row's name is the one piece of reader text this transport owns.
 
-    It is not resolved by ``detect_ui_language``, which is the
-    PROVISIONAL rule a run starts with and replaces; every boundary that
-    names something for a reader uses ``resolve_answer_language``.
-    Two rules for one question is how a run ends up with an "Answer" row
-    beside an "Antwort" memo.
+    It is resolved by the rule the kernel decides its run's language with
+    (``resolve_answer_language`` over the same question and interface
+    language), not by ``detect_ui_language``, the PROVISIONAL rule a run
+    starts with and that the streams of research and chat still use. Two
+    rules for one question is how a run ends up with an "Answer" row beside
+    an "Antwort" memo.
 
     This pins the two languages, not the resolver change: measured
     across the shapes that occur, the two rules render the SAME title
@@ -346,7 +340,7 @@ def test_the_answer_row_is_named_by_the_rule_the_run_answers_by(
     handle, _events = _handle(control, run_id="run_answer_language")
     publisher = AgentAnswerPublisher(control)
 
-    publisher.publish(handle, "Die Antwort.", references=[], question=question)
+    aio.call_from_thread(publisher.publish(handle, "Die Antwort.", references=[], question=question))
 
     artifact, _revisions = asyncio.run(
         control.get_artifact(
@@ -354,3 +348,17 @@ def test_the_answer_row_is_named_by_the_rule_the_run_answers_by(
         )
     )
     assert artifact.title == expected
+
+
+def test_the_answer_row_speaks_the_interface_language_where_the_question_leaves_it_open() -> None:
+    """A question without a signal is decided by the run's interface
+    language, and the row names itself the way the run answers."""
+    control = MemoryAgentControlStore()
+    handle, _events = _handle(control, run_id="run_answer_ui")
+    aio.call_from_thread(AgentAnswerPublisher(control).publish(
+        handle, "Die Antwort.", references=[], question="Fasse Kapitel 3 zusammen.", ui_language="de",
+    ))
+    artifact, _revisions = asyncio.run(
+        control.get_artifact("run_answer_ui", answer_artifact_id("run_answer_ui"))
+    )
+    assert artifact.title == "Antwort"

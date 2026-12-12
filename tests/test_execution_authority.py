@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+from tests._workflows import workflow_of
+
+import asyncio
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
-from inqtrix.core.results import RunRequest
-from inqtrix.execution_authority import (
-    AuthorizationRevoked,
-    guard_provider_context,
-    pinned_knowledge_collection_ids,
-)
+from inqtrix.harness.contracts.segments import CancelSignal, SegmentBinding
+from inqtrix.harness.contracts.results import RunRequest, RunResult
+from inqtrix.execution_authority import guard_provider_context, pinned_knowledge_collection_ids
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import ANSWER_DELTA_MAX_BYTES, RunHandle
 from inqtrix.services.run_service import execute_run_request
@@ -27,6 +28,8 @@ from inqtrix.providers.base import (
     StructuredLLMResponse,
 )
 from inqtrix.search_result import GroundedSearchResult
+from inqtrix import aio
+from tests._run_bodies import on_lane
 
 
 class _RecordingLLM(LLMProvider):
@@ -210,16 +213,10 @@ class _StubAlgorithm:
     def __init__(self, answer: str) -> None:
         self._answer = answer
 
-    def capabilities(self) -> dict[str, Any]:
-        return {"terminal_node": "answer"}
 
     def run(self, request: Any, *, runtime: Any, context: Any) -> Any:
         context.event_sink("inqtrix.progress.message", {"message": "working"})
-        return SimpleNamespace(
-            raw={"answer": self._answer, "usage": {}, "result_state": {}},
-            cancelled=False,
-            cancel_reason=None,
-        )
+        return RunResult(answer=self._answer, raw={"answer": self._answer, "usage": {}, "result_state": {}})
 
 
 def _running_run() -> tuple[RunStore, str, RunHandle]:
@@ -240,7 +237,7 @@ def _running_run() -> tuple[RunStore, str, RunHandle]:
         workflow_contract=1,
         question="q",
         stack_name="default",
-        work=lambda handle: release.wait(5),
+        work=on_lane(lambda handle: release.wait(5)),
     )
     run_id = str(summary["run_id"])
     deadline = time.monotonic() + 2
@@ -251,7 +248,22 @@ def _running_run() -> tuple[RunStore, str, RunHandle]:
     else:  # pragma: no cover - the store failed to dispatch
         pytest.fail("run did not reach running")
     _RELEASES.append(release)
-    return store, run_id, RunHandle(store, run_id, threading.Event())
+    return store, run_id, RunHandle(store, run_id, CancelSignal())
+
+
+def _segment_checking(check: Callable[[], None]) -> SegmentBinding:
+    """The segment a dispatch starts, whose awaited probe runs *check*."""
+
+    async def authority() -> None:
+        check()
+
+    return SegmentBinding(
+        segment_id="segment-1",
+        attempt=1,
+        fence_attempt=None,
+        authority=authority,
+        note_loaded_skills=lambda revisions: None,
+    )
 
 
 _RELEASES: list[threading.Event] = []
@@ -271,9 +283,12 @@ def _execute_with_counting_check(answer: str) -> tuple[int, list[dict[str, Any]]
     store, run_id, handle = _running_run()
     checks: list[int] = []
 
-    execute_run_request(
+    def check() -> None:
+        checks.append(1)
+
+    aio.call_from_thread(execute_run_request(
         handle,
-        algorithm=_StubAlgorithm(answer),
+        workflow=workflow_of(_StubAlgorithm(answer)),
         run_request=RunRequest(mode="research", question="q"),
         resolved=SimpleNamespace(
             providers=_stub_providers(),
@@ -286,8 +301,9 @@ def _execute_with_counting_check(answer: str) -> tuple[int, list[dict[str, Any]]
             )
         ),
         principal=None,
-        authority_check=lambda: checks.append(1),
-    )
+        authority_check=check,
+        segment=_segment_checking(check),
+    ))
     return len(checks), store.subscribe(run_id).replay
 
 
@@ -356,9 +372,9 @@ def test_revocation_before_publication_emits_no_answer_delta() -> None:
         raise AuthorizationRevoked("actor is gone")
 
     with pytest.raises(AuthorizationRevoked):
-        execute_run_request(
+        aio.call_from_thread(execute_run_request(
             handle,
-            algorithm=_StubAlgorithm("secret answer"),
+            workflow=workflow_of(_StubAlgorithm("secret answer")),
             run_request=RunRequest(mode="research", question="q"),
             resolved=SimpleNamespace(
                 providers=_stub_providers(),
@@ -372,7 +388,8 @@ def test_revocation_before_publication_emits_no_answer_delta() -> None:
             ),
             principal=None,
             authority_check=_revoked,
-        )
+            segment=_segment_checking(_revoked),
+        ))
     events = store.subscribe(run_id).replay
     assert not [
         e for e in events if e["type"] == "inqtrix.output_text.delta"
@@ -391,22 +408,115 @@ def test_revocation_after_publication_never_completes_the_run() -> None:
         if len(calls) >= 3:
             raise AuthorizationRevoked("actor revoked mid-run")
 
-    with pytest.raises(AuthorizationRevoked):
-        execute_run_request(
-            handle,
-            algorithm=_StubAlgorithm("one two three"),
-            run_request=RunRequest(mode="research", question="q"),
-            resolved=SimpleNamespace(
-                providers=_stub_providers(),
-                strategies=SimpleNamespace(),
-                agent_settings=SimpleNamespace(),
-            ),
-            runtime=SimpleNamespace(
-                settings=SimpleNamespace(
-                    quota=SimpleNamespace(max_tokens_per_run=0)
-                )
-            ),
-            principal=None,
-            authority_check=_revoke_on_second,
-        )
-    assert store.get(run_id)["status"] != "completed"
+    # The frame writes the end itself: the revocation fails the run.
+    aio.call_from_thread(execute_run_request(
+        handle,
+        workflow=workflow_of(_StubAlgorithm("one two three")),
+        run_request=RunRequest(mode="research", question="q"),
+        resolved=SimpleNamespace(
+            providers=_stub_providers(),
+            strategies=SimpleNamespace(),
+            agent_settings=SimpleNamespace(),
+        ),
+        runtime=SimpleNamespace(
+            settings=SimpleNamespace(
+                quota=SimpleNamespace(max_tokens_per_run=0)
+            )
+        ),
+        principal=None,
+        authority_check=_revoke_on_second,
+        segment=_segment_checking(_revoke_on_second),
+    ))
+    run = store.get(run_id)
+    assert (run["status"], run["error"]["type"]) == ("failed", AuthorizationRevoked.code)
+
+
+class _AsyncRecordingLLM(_RecordingLLM):
+    """Provider stub with async twins of its own, as the built-in adapters have."""
+
+    async def acomplete(self, prompt: str, **kwargs: Any) -> str:
+        self.calls.append(f"async llm:{prompt}")
+        return "answer"
+
+    async def acomplete_with_metadata(self, prompt: str, **kwargs: Any) -> LLMResponse:
+        self.calls.append(f"async metadata:{prompt}")
+        return LLMResponse(content="answer")
+
+    async def acomplete_structured(self, prompt: str, **kwargs: Any) -> StructuredLLMResponse:
+        self.calls.append(f"async structured:{prompt}")
+        return StructuredLLMResponse(parsed={"ok": True})
+
+    async def achat(self, messages: list[dict[str, Any]], **kwargs: Any) -> ChatTurn:
+        self.calls.append("async chat")
+        return ChatTurn(text="answer")
+
+
+@pytest.mark.parametrize(
+    ("invoke", "provider_call"),
+    [
+        (lambda llm: llm.acomplete("plain"), "async llm:plain"),
+        (lambda llm: llm.acomplete_with_metadata("metered"), "async metadata:metered"),
+        (lambda llm: llm.acomplete_structured("json", schema={}, schema_name="test"), "async structured:json"),
+        (lambda llm: llm.achat([]), "async chat"),
+    ],
+)
+def test_an_awaited_call_stays_on_the_providers_async_path_between_the_awaited_probes(
+    invoke: Any,
+    provider_call: str,
+) -> None:
+    """An awaited call must not go back to a provider thread to run the sync method there."""
+    calls: list[str] = []
+
+    async def probe() -> None:
+        calls.append("probe")
+
+    guarded = guard_provider_context(
+        ProviderContext(llm=_AsyncRecordingLLM(calls), search=_RecordingSearch(calls)),
+        lambda: calls.append("check"),
+        acheck=probe,
+    )
+
+    asyncio.run(invoke(guarded.llm))
+
+    assert calls == ["probe", provider_call, "probe"]
+
+
+class _AwaitingAlgorithm:
+    """Awaits one model call of the run's provider, as the kernel's gateway does."""
+
+    def run(self, request: Any, *, runtime: Any, context: Any) -> Any:
+        asyncio.run(context.providers.llm.achat([]))
+        return RunResult(answer="answer", raw={"answer": "answer", "usage": {}, "result_state": {}})
+
+
+def test_the_run_service_guards_an_awaited_call_with_the_segments_awaited_probe() -> None:
+    """The segment's awaited probe guards the call, not the sync probe on a provider thread."""
+    _store, _run_id, handle = _running_run()
+    calls: list[str] = []
+
+    async def probe() -> None:
+        calls.append("probe")
+
+    aio.call_from_thread(execute_run_request(
+        handle,
+        workflow=workflow_of(_AwaitingAlgorithm()),
+        run_request=RunRequest(mode="research", question="q"),
+        resolved=SimpleNamespace(
+            providers=ProviderContext(llm=_AsyncRecordingLLM(calls), search=_RecordingSearch(calls)),
+            strategies=SimpleNamespace(),
+            agent_settings=SimpleNamespace(),
+        ),
+        runtime=SimpleNamespace(settings=SimpleNamespace(quota=SimpleNamespace(max_tokens_per_run=0))),
+        principal=None,
+        authority_check=lambda: calls.append("check"),
+        segment=SegmentBinding(
+            segment_id="segment-1",
+            attempt=1,
+            fence_attempt=None,
+            authority=probe,
+            note_loaded_skills=lambda revisions: None,
+        ),
+    ))
+
+    at = calls.index("async chat")
+    assert calls[at - 1 : at + 2] == ["probe", "async chat", "probe"]

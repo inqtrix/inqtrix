@@ -9,58 +9,20 @@ import {
   completedReportOptions,
   mentionableReportOptions,
   dedupeChatContextRefs,
-  displayRelativeAge,
-  fileAssetReferenceCount,
-  fileAssetReferenceCounts,
   isResearchDeskRun,
   projectAgentTargetEditorDocuments,
-  projectAllKnowledgeItems,
   projectChatRules,
-  projectKnowledgeItems,
-  projectKnowledgeSessionSections,
-  projectKnowledgeSessions,
   referenceDocsFromRefs,
   researchRunToJob,
 } from './selectors'
 import type {
-  ChatMessageAttachmentRecord,
   ChatRuleRecord,
-  ChatThreadRecord,
   EditorDocumentRecord,
   FileAssetRecord,
   FileGroupRecord,
-  KnowledgeSessionGroupRecord,
-  KnowledgeSessionRecord,
-  KnowledgeThreadItemRecord,
   ProjectState,
   ResearchRunRecord,
-  VectorIndexRecord,
 } from './types'
-
-describe('displayRelativeAge', () => {
-  const now = new Date('2026-06-26T12:00:00.000Z')
-
-  it('formats compact German age labels', () => {
-    expect(displayRelativeAge('2026-06-26T11:59:20.000Z', 'de', now)).toBe('Gerade eben')
-    expect(displayRelativeAge('2026-06-26T11:54:00.000Z', 'de', now)).toBe('6 Min.')
-    expect(displayRelativeAge('2026-06-26T10:00:00.000Z', 'de', now)).toBe('2 Std.')
-    expect(displayRelativeAge('2026-06-23T12:00:00.000Z', 'de', now)).toBe('3 Tage')
-    expect(displayRelativeAge('2026-06-05T12:00:00.000Z', 'de', now)).toBe('3 W')
-  })
-
-  it('formats compact English age labels', () => {
-    expect(displayRelativeAge('2026-06-26T11:59:20.000Z', 'en', now)).toBe('Just now')
-    expect(displayRelativeAge('2026-06-26T11:54:00.000Z', 'en', now)).toBe('6 min')
-    expect(displayRelativeAge('2026-06-26T10:00:00.000Z', 'en', now)).toBe('2 h')
-    expect(displayRelativeAge('2026-06-23T12:00:00.000Z', 'en', now)).toBe('3 d')
-    expect(displayRelativeAge('2026-06-05T12:00:00.000Z', 'en', now)).toBe('3 w')
-  })
-
-  it('returns an empty label for invalid dates', () => {
-    expect(displayRelativeAge('not-a-date', 'de', now)).toBe('')
-    expect(displayRelativeAge('2026-06-26T12:00:00.000Z', 'en', new Date('invalid'))).toBe('')
-  })
-})
 
 describe('projectAgentTargetEditorDocuments', () => {
   it('keeps local recovery copies visible in project state but out of agent targeting', () => {
@@ -149,53 +111,6 @@ function makeRule(id: string, label: string, overrides: Partial<ChatRuleRecord> 
     id,
     label,
     title: `${label} prompt`,
-    updatedAt: '2026-01-01T00:00:00.000Z',
-    ...overrides,
-  }
-}
-
-function makeKnowledgeItem(
-  id: string,
-  sessionId: string,
-  overrides: Partial<KnowledgeThreadItemRecord> = {},
-): KnowledgeThreadItemRecord {
-  return {
-    collectionTitles: [],
-    createdAt: '2026-01-01T00:00:00.000Z',
-    id,
-    progress: { steps: [] },
-    question: id,
-    requestedProfile: null,
-    runId: null,
-    sessionId,
-    status: 'completed',
-    ...overrides,
-  }
-}
-
-function makeKnowledgeSession(
-  id: string,
-  title: string,
-  overrides: Partial<KnowledgeSessionRecord> = {},
-): KnowledgeSessionRecord {
-  return {
-    createdAt: '2026-01-01T00:00:00.000Z',
-    id,
-    title,
-    updatedAt: '2026-01-01T00:00:00.000Z',
-    ...overrides,
-  }
-}
-
-function makeKnowledgeSessionGroup(
-  id: string,
-  title: string,
-  overrides: Partial<KnowledgeSessionGroupRecord> = {},
-): KnowledgeSessionGroupRecord {
-  return {
-    createdAt: '2026-01-01T00:00:00.000Z',
-    id,
-    title,
     updatedAt: '2026-01-01T00:00:00.000Z',
     ...overrides,
   }
@@ -485,95 +400,6 @@ describe('projectChatRules', () => {
   })
 })
 
-describe('knowledge selectors', () => {
-  it('filters thread items to the selected knowledge session', () => {
-    const base = createEmptyProjectState()
-    const defaultSessionId = base.selectedKnowledgeSessionId as string
-    const state: ProjectState = {
-      ...base,
-      knowledgeItemOrder: ['ki-1', 'ki-2'],
-      knowledgeItems: {
-        'ki-1': makeKnowledgeItem('ki-1', defaultSessionId),
-        'ki-2': makeKnowledgeItem('ki-2', 'ks-2'),
-      },
-      knowledgeSessionOrder: [defaultSessionId, 'ks-2'],
-      knowledgeSessions: {
-        ...base.knowledgeSessions,
-        'ks-2': {
-          createdAt: '2026-01-01T00:00:00.000Z',
-          id: 'ks-2',
-          title: 'Second',
-          updatedAt: '2026-01-01T00:00:00.000Z',
-        },
-      },
-      selectedKnowledgeSessionId: 'ks-2',
-    }
-
-    expect(projectKnowledgeItems(state).map((item) => item.id)).toEqual(['ki-2'])
-    expect(projectAllKnowledgeItems(state).map((item) => item.id)).toEqual(['ki-1', 'ki-2'])
-    expect(projectKnowledgeSessions(state).map((session) => session.id)).toEqual([defaultSessionId, 'ks-2'])
-  })
-
-  it('groups knowledge sessions into folder sections and keeps invalid memberships ungrouped', () => {
-    const base = createEmptyProjectState()
-    const defaultSessionId = base.selectedKnowledgeSessionId as string
-    const state: ProjectState = {
-      ...base,
-      knowledgeSessionGroupMemberships: {
-        'ks-2': 'kg-1',
-        'ks-3': 'missing-group',
-      },
-      knowledgeSessionGroupOrder: ['kg-1'],
-      knowledgeSessionGroups: {
-        'kg-1': makeKnowledgeSessionGroup('kg-1', 'Client work'),
-      },
-      knowledgeSessionOrder: [defaultSessionId, 'ks-2', 'ks-3'],
-      knowledgeSessions: {
-        ...base.knowledgeSessions,
-        'ks-2': makeKnowledgeSession('ks-2', 'Inside folder'),
-        'ks-3': makeKnowledgeSession('ks-3', 'Loose session'),
-      },
-    }
-
-    const sections = projectKnowledgeSessionSections(state)
-
-    expect(sections).toHaveLength(2)
-    expect(sections[0]).toMatchObject({ groupId: 'kg-1', kind: 'group' })
-    expect(sections[0].sessions.map((session) => session.id)).toEqual(['ks-2'])
-    expect(sections[1]).toMatchObject({ groupId: null, kind: 'ungrouped' })
-    expect(sections[1].sessions.map((session) => session.id)).toEqual([defaultSessionId, 'ks-3'])
-  })
-
-  it('sorts folders alphabetically and rows by activity in recent mode, untouched in manual', () => {
-    const base = createEmptyProjectState()
-    const state: ProjectState = {
-      ...base,
-      knowledgeSessionGroupMemberships: {},
-      knowledgeSessionGroupOrder: ['kg-z', 'kg-a'],
-      knowledgeSessionGroups: {
-        'kg-a': makeKnowledgeSessionGroup('kg-a', 'Alpha'),
-        'kg-z': makeKnowledgeSessionGroup('kg-z', 'Zeta'),
-      },
-      knowledgeSessionOrder: ['ks-old', 'ks-new'],
-      knowledgeSessions: {
-        'ks-new': makeKnowledgeSession('ks-new', 'Newer', { updatedAt: '2026-08-29T10:00:00.000Z' }),
-        'ks-old': makeKnowledgeSession('ks-old', 'Older', { updatedAt: '2026-08-01T10:00:00.000Z' }),
-      },
-    }
-
-    const recent = projectKnowledgeSessionSections(state)
-    expect(recent.map((section) => section.groupId)).toEqual(['kg-a', 'kg-z', null])
-    expect(recent[2].sessions.map((session) => session.id)).toEqual(['ks-new', 'ks-old'])
-
-    const manual = projectKnowledgeSessionSections({
-      ...state,
-      ui: { ...state.ui, explorerSort: { ...state.ui.explorerSort, knowledge: 'manual' } },
-    })
-    expect(manual.map((section) => section.groupId)).toEqual(['kg-z', 'kg-a', null])
-    expect(manual[2].sessions.map((session) => session.id)).toEqual(['ks-old', 'ks-new'])
-  })
-})
-
 describe('chatRuleOptions', () => {
   it('filters autocomplete options by surface visibility and autocomplete status', () => {
     const state = stateWithRules([
@@ -595,6 +421,25 @@ describe('chatRuleOptions', () => {
     expect(chatRuleOptions(state, 'chat').map((rule) => rule.label)).toEqual(['chat-only'])
     expect(chatRuleOptions(state, 'editor').map((rule) => rule.label)).toEqual(['editor-only'])
     expect(chatRuleOptions(state).map((rule) => rule.category)).toEqual(['instruction', 'function', 'context'])
+  })
+
+  it('offers the Agent Desk what was switched on for it and what was made for the chat', () => {
+    // The Agent Desk took the chat's place: a rule made for the chat counts
+    // there, a rule for the Editor alone or one taken out of the suggestions
+    // does not.
+    const state = stateWithRules([
+      makeRule('r1', 'for-the-agent', { visibility: { agent: true, chat: false, editor: false } }),
+      makeRule('r2', 'for-the-chat', { visibility: { agent: false, chat: true, editor: false } }),
+      makeRule('r3', 'for-the-editor', { visibility: { agent: false, chat: false, editor: true } }),
+      makeRule('r4', 'unlisted', {
+        includeInAutocomplete: false,
+        visibility: { agent: true, chat: true, editor: true },
+      }),
+      makeRule('r5', 'as-it-comes'),
+    ])
+    expect(chatRuleOptions(state, 'agent').map((rule) => rule.label)).toEqual([
+      'for-the-agent', 'for-the-chat', 'as-it-comes',
+    ])
   })
 
   it('carries the server identity next to the local id', () => {
@@ -641,106 +486,6 @@ describe('referenceDocsFromRefs', () => {
       { content: 'alpha content', label: 'alpha', pageCount: 3, sizeBytes: 12 },
       { content: 'report body', label: 'my-report', pageCount: null, sizeBytes: undefined },
     ])
-  })
-})
-
-describe('fileAssetReferenceCounts', () => {
-  const TS = '2026-01-01T00:00:00.000Z'
-
-  function makeIndex(id: string, fileIds: string[]): VectorIndexRecord {
-    return {
-      createdAt: TS,
-      dims: 4,
-      handle: id,
-      id,
-      members: fileIds.map((fileId) => ({ fileId, state: 'embedded' as const })),
-      model: 'text-embedding-3-small',
-      status: 'ready',
-      title: id,
-      updatedAt: TS,
-    }
-  }
-
-  function fileAttachment(fileId: string): ChatMessageAttachmentRecord {
-    return {
-      attachedAt: TS, contentMarkdown: '', fileId, kind: 'file-asset',
-      label: fileId, pageCount: null, sizeBytes: 12, title: fileId,
-    }
-  }
-
-  function groupAttachment(groupId: string): ChatMessageAttachmentRecord {
-    return {
-      attachedAt: TS, contentMarkdown: '', fileId: `${groupId}-first`,
-      groupId, groupLabel: groupId, kind: 'file-group', label: groupId,
-      pageCount: null, sizeBytes: 12, title: groupId,
-    }
-  }
-
-  function makeThread(id: string, attachments: ChatMessageAttachmentRecord[][]): ChatThreadRecord {
-    return {
-      createdAt: TS,
-      id,
-      messages: attachments.map((messageAttachments, n) => ({
-        attachments: messageAttachments,
-        contentMarkdown: `m${n}`,
-        createdAt: TS,
-        id: `${id}-m${n}`,
-        role: 'user',
-      })),
-      preview: '',
-      source: 'imported',
-      title: id,
-      updatedAt: TS,
-    }
-  }
-
-  function fixtureState(): ProjectState {
-    return {
-      ...stateWith([
-        makeAsset('a1', 'a1', { groupId: 'g1' }),
-        makeAsset('a2', 'a2', { groupId: 'g1' }),
-        makeAsset('a3', 'a3'),
-      ]),
-      chatThreads: {
-        // t1: a1 directly AND its group in one thread -> a1 counts once.
-        t1: makeThread('t1', [[fileAttachment('a1'), groupAttachment('g1')]]),
-        t2: makeThread('t2', [[groupAttachment('g1')]]),
-        // t3: the same file in two messages -> the thread counts once.
-        t3: makeThread('t3', [[fileAttachment('a3')], [fileAttachment('a3')]]),
-      },
-      vectorIndexOrder: ['i1', 'i2'],
-      vectorIndexes: {
-        // Duplicate member entries never double-count an index.
-        i1: makeIndex('i1', ['a1', 'a1', 'a3']),
-        i2: makeIndex('i2', ['a2']),
-      },
-    }
-  }
-
-  it('matches the per-id reference count for every asset', () => {
-    const state = fixtureState()
-    const counts = fileAssetReferenceCounts(state)
-    for (const id of state.fileAssetOrder) {
-      expect(counts.get(id) ?? 0).toBe(fileAssetReferenceCount(state, id))
-    }
-  })
-
-  it('counts indexes once per file and threads once per asset (direct, group, or both)', () => {
-    const counts = fileAssetReferenceCounts(fixtureState())
-    expect(counts.get('a1')).toBe(3) // i1 + t1 (direct+group merged) + t2
-    expect(counts.get('a2')).toBe(3) // i2 + t1 (via group) + t2
-    expect(counts.get('a3')).toBe(2) // i1 (deduped member) + t3 (two messages)
-  })
-
-  it('yields zero for unreferenced assets, matching the per-id count', () => {
-    const state = fixtureState()
-    const lonely: ProjectState = {
-      ...state,
-      fileAssetOrder: [...state.fileAssetOrder, 'a4'],
-      fileAssets: { ...state.fileAssets, a4: makeAsset('a4', 'a4') },
-    }
-    expect(fileAssetReferenceCounts(lonely).get('a4') ?? 0).toBe(0)
-    expect(fileAssetReferenceCount(lonely, 'a4')).toBe(0)
   })
 })
 

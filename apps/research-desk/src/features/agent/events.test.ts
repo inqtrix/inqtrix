@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import { applyAgentRunEvent, RETIRED_AGENT_EVENT_TYPES } from './events'
 import { agentRunFromSummary } from './model'
@@ -34,7 +36,19 @@ function event(
   return { type, run_id: 'run_agent_1', sequence, created_at: 1_700_000_100 + sequence, data }
 }
 
+// The desk shows every tool through the descriptors the server publishes.
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
+
 describe('applyAgentRunEvent', () => {
+  it('marks a run whose person took the partial state at the limit', () => {
+    const base = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
+    const partial = applyAgentRunEvent(base, event(1, 'inqtrix.agent.limit.decided', { choice: 'partial', state: 'decided' }))
+    expect(partial.partialResult).toBe(true)
+    const cancelled = applyAgentRunEvent(base, event(1, 'inqtrix.agent.limit.decided', { choice: 'cancel', state: 'decided' }))
+    expect(cancelled.partialResult).not.toBe(true)
+  })
+
   it('keeps the reason a cancelled run ended with', () => {
     const ended = applyAgentRunEvent(
       agentRunFromSummary(summary({ mode: 'agent_kernel' })),
@@ -429,13 +443,13 @@ describe('applyAgentRunEvent', () => {
     // Live line: operation + literal query, running.
     expect(record.activity).toMatchObject({
       detail: 'WM 2026 Spielplan',
-      operation: 'web_instant',
+      operationCode: 'web_instant',
       status: 'running',
     })
     const running = record.stepLog.filter((item) => item.kind === 'activity')
     expect(running).toHaveLength(1)
     expect(running[0]).toMatchObject({
-      activityOperation: 'web_instant',
+      activityOperationCode: 'web_instant',
       detail: 'WM 2026 Spielplan',
       status: 'running',
     })
@@ -473,7 +487,7 @@ describe('applyAgentRunEvent', () => {
     ])
   })
 
-  it('settles kernel tool rows of tools outside the operation vocabulary', () => {
+  it('settles a tool row by its call id and keeps the document it read', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
     record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
       tool: 'read_canvas',
@@ -489,7 +503,29 @@ describe('applyAgentRunEvent', () => {
     const rows = record.stepLog.filter((item) => item.kind === 'activity')
     expect(rows).toHaveLength(1)
     // The settled row still knows which document it read.
-    expect(rows[0]).toMatchObject({ artifactId: 'art_1', label: 'read_canvas', status: 'failed' })
+    expect(rows[0]).toMatchObject({ artifactId: 'art_1', activityOperationCode: 'read_canvas', status: 'failed' })
+  })
+
+  it('settles the calls a stopped run had open as stopped, never as done', () => {
+    let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
+    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
+      tool: 'web_instant', tool_call_id: 'call_read', args_preview: '',
+    }))
+    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.tool.started', {
+      tool: 'read_canvas', tool_call_id: 'call_write', args_preview: '',
+    }))
+    // The end of the stopped run ends both: one cut off, one that may have taken effect.
+    record = applyAgentRunEvent(record, event(3, 'inqtrix.agent.tool.finished', {
+      tool: 'web_instant', tool_call_id: 'call_read', status: 'cancelled',
+    }))
+    record = applyAgentRunEvent(record, event(4, 'inqtrix.agent.tool.finished', {
+      tool: 'read_canvas', tool_call_id: 'call_write', status: 'outcome_unknown',
+    }))
+    const rows = record.stepLog.filter((item) => item.kind === 'activity')
+    expect(rows.map((row) => [row.activityOperationCode, row.status])).toEqual([
+      ['web_instant', 'cancelled'],
+      ['read_canvas', 'cancelled'],
+    ])
   })
 
   it('shows no preview for a legacy JSON args_preview without a query, never its id', () => {
@@ -511,7 +547,7 @@ describe('applyAgentRunEvent', () => {
     }))
     expect(record.activity).toMatchObject({
       detail: 'Compliance-Last Anbieter',
-      operation: 'knowledge_search',
+      operationCode: 'search_project_knowledge',
     })
   })
 
@@ -537,11 +573,9 @@ describe('applyAgentRunEvent', () => {
     expect(rows[0]).toMatchObject({
       detail: 'Marktlage',
       status: 'completed',
-      activityOperation: 'web_instant',
       activityOperationCode: 'web_instant',
     })
     expect(record.activity).toMatchObject({
-      operation: 'web_instant',
       operationCode: 'web_instant',
       status: 'completed',
     })
@@ -657,7 +691,7 @@ describe('applyAgentRunEvent', () => {
     }))
     record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.activity', {
       kind: 'searching',
-      operation: 'knowledge_search',
+      operation: 'knowledge.search',
       task_id: 'k1',
       current: 2,
       total: 4,
@@ -665,7 +699,7 @@ describe('applyAgentRunEvent', () => {
     expect(record.stepLog.filter((entry) => entry.kind === 'activity')).toHaveLength(1)
     expect(record.stepLog.find((entry) => entry.kind === 'activity')).toMatchObject({
       activityCount: 2,
-      activityOperation: 'knowledge_search',
+      activityOperationCode: 'knowledge.search',
       current: 2,
       total: 4,
       taskId: 'k1',
@@ -956,7 +990,7 @@ describe('applyAgentRunEvent', () => {
       status: 'started',
     }))
     expect(record.activity).toMatchObject({
-      operation: undefined,
+      label: undefined,
       operationCode: 'vendor.custom.lookup',
     })
   })

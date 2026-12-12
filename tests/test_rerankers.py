@@ -414,6 +414,8 @@ def test_cohere_provider_without_credentials_fails_loudly():
     settings = Settings(
         knowledge=KnowledgeSettings(
             enabled=True,
+            embedding_base_url="http://127.0.0.1:9/v1",
+            embedding_api_key="k",
             reranker_provider="cohere",
             reranker_base_url="",
         )
@@ -435,6 +437,20 @@ def test_azure_embedding_provider_without_endpoint_fails_loudly():
         )
     )
     with pytest.raises(RuntimeError, match="Azure endpoint"):
+        build_knowledge_context(settings)
+
+
+@pytest.mark.parametrize("missing", ["embedding_base_url", "embedding_api_key"])
+def test_openai_compatible_embeddings_without_endpoint_or_key_fail_loudly(missing):
+    """Nothing to fall back on: an empty endpoint would leave the SDK its public default."""
+    from inqtrix.server.container import build_knowledge_context
+    from inqtrix.settings import KnowledgeSettings, Settings
+
+    endpoint = {"embedding_base_url": "http://127.0.0.1:9/v1", "embedding_api_key": "k", missing: ""}
+    settings = Settings(
+        knowledge=KnowledgeSettings(enabled=True, embedding_provider="openai_compatible", **endpoint)
+    )
+    with pytest.raises(RuntimeError, match=f"openai_compatible requires INQTRIX_{missing.upper()} "):
         build_knowledge_context(settings)
 
 
@@ -562,6 +578,8 @@ def test_container_llm_reranker_requires_an_llm():
 
     settings = Settings()
     settings.knowledge.enabled = True
+    settings.knowledge.embedding_base_url = "http://127.0.0.1:9/v1"
+    settings.knowledge.embedding_api_key = "k"
     settings.knowledge.reranker_provider = "llm"
     with pytest.raises(RuntimeError, match="LLM provider"):
         build_knowledge_context(settings, llm=None)

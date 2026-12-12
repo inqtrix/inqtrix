@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { type LucideIcon } from '@/components/icons'
 import { Kbd } from '@/components/ui/kbd'
+import { OptionMenuHeader } from '@/components/ui/option-menu'
 import { cn } from '@/lib/utils'
 
 export type CommandMenuItem = {
@@ -60,13 +61,10 @@ export function CommandMenu({
 
   return (
     <div
-      className="w-max min-w-[15rem] max-w-sm overflow-hidden rounded-xl border border-border bg-popover shadow-lg animate-in fade-in zoom-in-95 motion-reduce:animate-none"
+      className="w-max min-w-[15rem] max-w-sm overflow-hidden inqtrix-menu-surface inqtrix-pop"
       data-editor-command-menu
     >
-      <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
-        <span className="text-[11px] font-medium text-muted-foreground">{title}</span>
-        <span className="ml-auto shrink-0 text-[10px] tabular-nums text-muted-foreground/50">{items.length}</span>
-      </div>
+      <OptionMenuHeader count={items.length} title={title} />
 
       {items.length === 0 ? (
         <div className="px-2.5 py-3 text-[11px] text-muted-foreground/70">{emptyLabel}</div>

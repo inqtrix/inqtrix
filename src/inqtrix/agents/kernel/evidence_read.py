@@ -7,28 +7,32 @@ distinct. The same projection serves tool reads and final review.
 
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 from inqtrix.agents.critic_phase import (
     DIAGNOSTIC_BASIS_PREFIX,
     SOURCE_BASIS_PREFIX,
 )
-from inqtrix.agents.document_analysis import (
+from inqtrix.agents.evidence_context import (
+    project_evidence_context,
+    reference_origins,
+)
+from inqtrix.harness.contracts.evidence import EVIDENCE_READ_WINDOW_CHARS, RetainedEvidence
+from inqtrix.harness.contracts.operations import render_tool_names
+from inqtrix.i18n import t
+from inqtrix.knowledge.reading import (
     document_complete,
     document_reader_names,
     has_reading,
     reading_blockers,
     reading_predicates,
 )
-from inqtrix.agents.evidence_context import (
-    project_evidence_context,
-    reference_origins,
-)
-from inqtrix.i18n import t
 from inqtrix.knowledge.retrieval_warnings import (
     search_notice_lines,
     stored_search_notices,
@@ -39,13 +43,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-EVIDENCE_READ_WINDOW_CHARS = 20_000
-"""Material characters per explicit evidence read, independent of bulk offload.
-
-The reply publishes the actual range and continuation. Offsets count Unicode
-code points, not bytes or estimated tokens; every continuation checks the
-rendered document's fingerprint after the caller reauthorizes its origins.
-"""
+ORIGIN_UNAVAILABLE_REASON = "Origin no longer readable or not completed."
+"""Why a selection names an origin whose retained evidence it could not read."""
 
 
 def evidence_read_document(context: dict[str, Any]) -> str:
@@ -149,7 +148,7 @@ def evidence_read_window(
 
 
 
-def retained_search_ledger(
+async def aretained_search_ledger(
     deps: KernelDeps, run_id: str, result: dict[str, Any],
 ) -> dict[str, Any]:
     """Read material after the caller has authorized this run's result.
@@ -158,69 +157,110 @@ def retained_search_ledger(
     their evidence artifact, which is also the Canvas provenance source.
     Missing material stays empty; storage failures reach the caller.
     """
-    from inqtrix.agents.control_ports import ArtifactNotFound
-    from inqtrix.agents.kernel.deps import run_coro
+    from inqtrix.harness.contracts.ports import ArtifactNotFound
 
     ledger = result.get("web_search_ledger")
     if isinstance(ledger, dict):
         return ledger
     try:
-        record, _ = run_coro(deps.control.get_artifact(
+        record, _ = await deps.control.get_artifact(
             run_id, f"art_{run_id[-12:]}_evidence",
-        ))
+        )
     except ArtifactNotFound:
         return {}
     ledger = record.payload.get("web_search_ledger")
     return ledger if isinstance(ledger, dict) else {}
 
 
-def load_retained_sources(
-    deps: KernelDeps, source_run_ids: list[str]
-) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]]]:
-    """Authorize each retained origin before importing its completed result.
+def origins_to_read(deps: KernelDeps, run_ids: Iterable[str]) -> list[str]:
+    """The origins whose retained evidence a read loads, each once, in the order named.
+
+    Neither this run's own ledger nor the one its handover released
+    needs a completed result: the released run is the parent this
+    role works for, parked on the role while it reads. Demanding its
+    finished result would shut the role out of the very evidence it
+    was handed - its visibility was checked when it was hydrated.
+    """
+    held = (deps.run_id, deps.released_evidence_run_id)
+    return [run_id for run_id in dict.fromkeys(run_ids) if not (run_id and run_id in held)]
+
+
+async def aload_retained_origins(
+    deps: KernelDeps, source_run_ids: Sequence[str]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Authorize each retained origin, then read its completed result and search ledger.
 
     Origins are supplied by trusted reference/ledger records. Missing origins
     are returned explicitly so callers also exclude stale local projections.
     The current run's own ledger needs no terminal result to be readable, and
     neither does the ledger a role's handover released: that run is the
     parent the role works for, parked on it while it reads.
+
+    It reads only and touches nothing the segment holds, so it may run on the
+    loop: what it read joins the run afterwards (:func:`hand_over_ledgers`).
+
+    Returns:
+        Each readable origin's ``summary``, ``result`` and ``ledger`` by run id,
+        and the origins that are no longer readable, in the order named.
     """
     loaded: dict[str, dict[str, Any]] = {}
-    unavailable: list[dict[str, str]] = []
+    unavailable: list[str] = []
     store = getattr(deps.run_service, "run_store", None)
-    for run_id in dict.fromkeys(source_run_ids):
-        # Neither this run's own ledger nor the one its handover released
-        # needs a completed result: the released run is the parent this
-        # role works for, parked on the role while it reads. Demanding its
-        # finished result would shut the role out of the very evidence it
-        # was handed - its visibility was checked when it was hydrated.
-        if run_id and run_id in (deps.run_id, deps.released_evidence_run_id):
-            continue
+    for run_id in origins_to_read(deps, source_run_ids):
         try:
             if store is None:
                 raise LookupError("retained result reader unavailable")
-            summary = store.get(run_id, visible_to=deps.visible_to)
-            result = store.result(run_id, visible_to=deps.visible_to)
+            summary = await store.aget(run_id, visible_to=deps.visible_to)
+            result = await store.aresult(run_id, visible_to=deps.visible_to)
             if not isinstance(summary, dict) or not isinstance(result, dict):
                 raise LookupError("invalid retained result")
             if summary.get("status") != "completed":
                 raise LookupError("origin has no completed result")
-            ledger = retained_search_ledger(deps, run_id, result)
+            ledger = await aretained_search_ledger(deps, run_id, result)
         except Exception as exc:  # noqa: BLE001 — a visible partial read
             log.warning(
                 "Evidence provenance unavailable (error_type=%s).",
                 type(exc).__name__,
             )
-            unavailable.append({
-                "source_run_id": run_id,
-                "status": "unavailable",
-                "reason": "Origin no longer readable or not completed.",
-            })
+            unavailable.append(run_id)
             continue
-        if ledger:
-            deps.register_web_search_ledger(ledger)
-        loaded[run_id] = {"summary": summary, "result": result}
+        loaded[run_id] = {"summary": summary, "result": result, "ledger": ledger}
     return loaded, unavailable
+
+
+def unavailable_origins(run_ids: Iterable[str]) -> list[dict[str, str]]:
+    """The gaps a selection shows for origins whose retained evidence was not readable."""
+    return [
+        {"source_run_id": run_id, "status": "unavailable", "reason": ORIGIN_UNAVAILABLE_REASON}
+        for run_id in run_ids
+    ]
+
+
+async def hand_over_ledgers(deps: KernelDeps, ledgers: Mapping[str, Mapping[str, Any]]) -> None:
+    """Let the search ledgers the origins retained join the run's ledger, in the order they were read.
+
+    The write of a read: the kernel makes it after the read and before
+    anything of it is rendered.
+    """
+    for ledger in ledgers.values():
+        if ledger:
+            await deps.register_web_search_ledger(dict(ledger))
+
+
+async def load_retained_sources(
+    deps: KernelDeps, source_run_ids: list[str]
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]]]:
+    """Authorize each retained origin before importing its completed result.
+
+    The read (:func:`aload_retained_origins`), then the hand-over of the
+    ledgers it read (:func:`hand_over_ledgers`).
+    """
+    loaded, unavailable = await aload_retained_origins(deps, source_run_ids)
+    await hand_over_ledgers(deps, {run_id: data["ledger"] for run_id, data in loaded.items()})
+    return (
+        {run_id: {"summary": data["summary"], "result": data["result"]} for run_id, data in loaded.items()},
+        unavailable_origins(unavailable),
+    )
 
 
 
@@ -409,7 +449,7 @@ of the trusted review rubric, never of the fenced diagnostic."""
 
 ANALYSIS_RECORD_METHOD = (
     "What the server read in one document analysis this run ran itself (the tool "
-    "analyze_document); server facts only. task.objective and task.criteria are "
+    "{tool:documents.analyze}); server facts only. task.objective and task.criteria are "
     "the objective and the fields the run named; every section of each document "
     "was asked for them. documents lists the documents the call named; "
     "documents_found counts them, documents_not_selected and already_read stay "
@@ -453,8 +493,8 @@ def document_analysis_diagnostic(
     their fence delimiters defused. ``language`` gives the record its reader
     title and names the document of every blocker, so a review that quotes a
     limit can say WHICH document it belongs to without printing an id.
-    ``None`` when the record is no reading (:func:`~inqtrix.agents.
-    document_analysis.has_reading`); a record that found only documents an
+    ``None`` when the record is no reading (:func:`~inqtrix.knowledge.
+    reading.has_reading`); a record that found only documents an
     earlier round already read is one.
     """
     from inqtrix.agents.kernel.deps import KernelDeps
@@ -563,12 +603,12 @@ def build_review_evidence(
     ``language`` is the answer language of the run under review: every
     diagnostic carries the title a reader sees when the verdict names it.
     """
-    from inqtrix.agents.control_ports import PlanNotFound
+    from inqtrix.harness.contracts.ports import PlanNotFound
     from inqtrix.agents.kernel.deps import run_coro
     from inqtrix.untrusted_content import neutralize_fence_delimiters
 
     words = {"language": language}
-    loaded, unavailable = load_retained_sources(deps, reference_origins(references))
+    loaded, unavailable = run_coro(load_retained_sources(deps, reference_origins(references)))
     context = project_review_sources(
         references, deps.web_search_ledger, unavailable=unavailable,
     )
@@ -662,7 +702,7 @@ def run_reading_diagnostics(
     the run understood. *titles* names a source by its id; an untitled
     source is named by its id.
     """
-    from inqtrix.agents.kernel.work_profiles import RELEASED_SOURCE_KINDS
+    from inqtrix.agents.work_profiles import RELEASED_SOURCE_KINDS
     from inqtrix.untrusted_content import neutralize_fence_delimiters
 
     words = {"language": language}
@@ -693,12 +733,67 @@ def run_reading_diagnostics(
     return diagnostics
 
 
+CALL_RECORD_SCOPES = frozenset({"run_approval", "run_tool_use"})
+"""The scopes of the review diagnostics that record what a run did: its calls and the user's
+decisions on them. Such a record is no source a statement could rest on."""
+
+
+def run_tool_use_diagnostic(run_id: str, messages: Iterable[Any], *, language: str) -> dict[str, Any]:
+    """Which tools this run called and how often, as one review diagnostic.
+
+    Counted from the run's tool messages as its checkpoint holds them, success only like the
+    run's source counters: a call that failed or that the user refused ran no tool. A run that
+    called none gets the record too, so a requirement on the procedure, such as an answer
+    without web search, is checkable.
+    """
+    from inqtrix.agents.kernel.transcript import failed_tool_message
+
+    calls = Counter(
+        str(getattr(message, "name", "") or "")
+        for message in messages
+        if getattr(message, "type", "") == "tool" and not failed_tool_message(message)
+    )
+    return {
+        "basis_id": f"{DIAGNOSTIC_BASIS_PREFIX}{run_id}:tool_use",
+        "title": t({"language": language}, "review_diagnostic_run_tool_use"),
+        "source_run_id": run_id, "scope": "run_tool_use",
+        "values": {"tool_calls": dict(sorted(calls.items()))},
+    }
+
+
+def run_approval_diagnostics(run_id: str, approvals: Iterable[Any], *, language: str) -> list[dict[str, Any]]:
+    """What the user decided on this run's tool calls, as review diagnostics.
+
+    One per decided approval of tool calls (``ApprovalRecord`` of kind ``tool``): the calls the
+    run asked to make and whether the user approved, edited or refused them. A refused call never
+    ran; the review reads it as the user's decision, not as something it left unchecked.
+    """
+    words = {"language": language}
+    diagnostics: list[dict[str, Any]] = []
+    for record in approvals:
+        if record.kind != "tool" or record.status == "pending":
+            continue
+        tools = [
+            str(action["tool"])
+            for action in (record.payload or {}).get("actions") or []
+            if isinstance(action, dict) and action.get("tool")
+        ]
+        diagnostics.append({
+            "basis_id": f"{DIAGNOSTIC_BASIS_PREFIX}{run_id}:approval:{record.approval_id}",
+            "title": t(words, "review_diagnostic_run_approval", title=", ".join(tools) or record.approval_id),
+            "source_run_id": run_id, "scope": "run_approval",
+            "values": {"decision": record.status, "tools": tools},
+        })
+    return diagnostics
+
+
 def run_analysis_diagnostics(
     run_id: str,
     records: Iterable[Mapping[str, Any]],
     *,
     references: Iterable[Mapping[str, Any]],
     language: str,
+    tool_names: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     """The reading record of each document analysis this run ran, as review diagnostics.
 
@@ -725,7 +820,7 @@ def run_analysis_diagnostics(
             evidence=[ref for ref in ledger if str(ref.get("reference_id") or "") in named],
             language=language,
             title_key="review_diagnostic_run_analysis",
-            method=ANALYSIS_RECORD_METHOD,
+            method=render_tool_names(ANALYSIS_RECORD_METHOD, tool_names),
         )
         if reading is not None:
             diagnostics.append(reading)
@@ -746,6 +841,7 @@ def own_review_diagnostics(
         ),
         *run_analysis_diagnostics(
             deps.run_id, deps.document_analyses, references=references, language=language,
+            tool_names=deps.tool_names,
         ),
     ]
 
@@ -759,7 +855,7 @@ def review_released_sources(deps: KernelDeps, *, titles: dict[str, str]) -> list
     version, title}``; *titles* names a source by its id.
     """
     from inqtrix.agents.document_table import analysed_documents
-    from inqtrix.agents.kernel.work_profiles import RELEASED_SOURCE_KINDS
+    from inqtrix.agents.work_profiles import RELEASED_SOURCE_KINDS
 
     released: dict[tuple[str, str, str], dict[str, str]] = {}
 
@@ -819,53 +915,113 @@ def narrow_review_evidence(
     }
 
 
-def read_registered_evidence(
+def _selected_search(deps: KernelDeps, query_id: str) -> dict[str, Any]:
+    """A copy of the stored search *query_id* as the run holds it now."""
+    with deps._evidence_lock:
+        selected = deepcopy((deps.web_search_ledger.get("searches") or {}).get(query_id))
+    if not isinstance(selected, dict):
+        raise ValueError("Unknown query_id; read the evidence index first.")
+    return selected
+
+
+def selection_origins(
     deps: KernelDeps, *, reference_id: str = "", query_id: str = ""
-) -> dict[str, Any]:
-    """Index retained evidence or resolve one registered selection."""
+) -> list[str]:
+    """The other runs a selection's evidence comes from, resolved against the run's own ledger.
+
+    The kernel resolves it before the evidence store reads what those runs
+    retained (:func:`origins_to_read`).
+
+    Raises:
+        ValueError: The selection names both ids, or an id the run does not hold.
+    """
     if reference_id and query_id:
         raise ValueError("Choose reference_id OR query_id, not both.")
     if reference_id:
-        references = deps.resolve_reference_ids([reference_id])
-        _, unavailable = load_retained_sources(deps, reference_origins(references))
-        return project_evidence_context(
-            references, deps.web_search_ledger, unavailable=unavailable,
-        )
-    with deps._evidence_lock:
-        searches = deepcopy(deps.web_search_ledger.get("searches") or {})
-        references = deepcopy(list(deps.evidence_refs.values()))
+        return origins_to_read(deps, reference_origins(deps.resolve_reference_ids([reference_id])))
     if query_id:
-        if query_id not in searches:
-            raise ValueError("Unknown query_id; read the evidence index first.")
-        selected = searches[query_id]
-        _, unavailable = load_retained_sources(
-            deps, [selected["source_run_id"]] if selected.get("source_run_id") else [],
+        selected = _selected_search(deps, query_id)
+        return origins_to_read(deps, [selected["source_run_id"]] if selected.get("source_run_id") else [])
+    return []
+
+
+async def _hand_over_selection(
+    deps: KernelDeps,
+    *,
+    query_id: str,
+    ledgers: Mapping[str, Mapping[str, Any]],
+    unavailable: Sequence[str],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """The writes of a read, made before anything of it is rendered.
+
+    The ledgers the origins retained join the run's ledger. A stored search
+    answer from a readable origin hands its sources to the run as well.
+
+    Returns:
+        The selected search as the run held it before the hand-over, and the
+        sources it handed over; ``None`` and none for every other selection.
+    """
+    selected = _selected_search(deps, query_id) if query_id else None
+    await hand_over_ledgers(deps, ledgers)
+    if selected is None or unavailable:
+        return selected, []
+    # Only the explicitly selected search can introduce additional known
+    # references. Reading does not assign claim verification or answer use.
+    refs = [
+        {
+            "url": item.get("url"),
+            "title": item.get("title"),
+            "provider_snippet": item.get("snippet"),
+            "grounded_support": item.get("grounded_support"),
+        }
+        for item in (selected.get("citations") or [])
+        if isinstance(item, dict) and item.get("url")
+    ]
+    # Re-reading a stored search hands its references to the run; it
+    # does not search again, so they are not what this run gathered.
+    return selected, await deps.register_web_search_ledger(
+        {"searches": {query_id: selected}}, refs, gathered=False,
+    )
+
+
+async def read_registered_evidence(
+    deps: KernelDeps,
+    *,
+    reference_id: str = "",
+    query_id: str = "",
+    ledgers: Mapping[str, Mapping[str, Any]],
+    unavailable: Sequence[str],
+) -> dict[str, Any]:
+    """Index retained evidence or resolve one registered selection, after the store read its origins.
+
+    The kernel calls it with what the evidence store read of the selection's
+    origins (*ledgers*, *unavailable*).
+    The writes come first, so that every label the text shows exists; the
+    selection is then read from what the run holds and nothing more is written.
+    """
+    if reference_id and query_id:
+        raise ValueError("Choose reference_id OR query_id, not both.")
+    selected, registered = await _hand_over_selection(
+        deps, query_id=query_id, ledgers=ledgers, unavailable=unavailable,
+    )
+    gaps = unavailable_origins(unavailable)
+    if reference_id:
+        references = deps.resolve_reference_ids([reference_id])
+        return project_evidence_context(
+            references, deps.web_search_ledger, unavailable=gaps,
         )
-        if unavailable:
-            return {"sources": [], "searches": {}, "unavailable_origins": unavailable}
-        # Only the explicitly selected search can introduce additional known
-        # references. Reading does not assign claim verification or answer use.
-        refs = [
-            {
-                "url": item.get("url"),
-                "title": item.get("title"),
-                "provider_snippet": item.get("snippet"),
-                "grounded_support": item.get("grounded_support"),
-            }
-            for item in (selected.get("citations") or [])
-            if isinstance(item, dict) and item.get("url")
-        ]
-        # Re-reading a stored search hands its references to the run; it
-        # does not search again, so they are not what this run gathered.
-        registered = deps.register_web_search_ledger(
-            {"searches": {query_id: selected}}, refs, gathered=False,
-        )
+    if selected is not None:
+        if gaps:
+            return {"sources": [], "searches": {}, "unavailable_origins": gaps}
         context = project_evidence_context(
             registered, {"searches": {query_id: selected}},
         )
         # A source-less provider response is still readable, but not citable.
         context["searches"] = {query_id: selected}
         return context
+    with deps._evidence_lock:
+        searches = deepcopy(deps.web_search_ledger.get("searches") or {})
+        references = deepcopy(list(deps.evidence_refs.values()))
     return {
         "references": [
             {key: ref.get(key) for key in (
@@ -879,3 +1035,22 @@ def read_registered_evidence(
             for key, row in searches.items() if isinstance(row, dict)
         ],
     }
+
+
+@dataclass(frozen=True)
+class KernelEvidencePort:
+    """What other runs retained, read for the kernel segment of *deps* (an ``EvidenceStorePort``).
+
+    It only reads: it takes no lock of the segment and writes nothing to it.
+    The kernel hands what it read to the run afterwards
+    (:func:`read_registered_evidence`).
+    """
+
+    deps: Any
+
+    async def read_view(self, ctx: Any, *, run_ids: Sequence[str]) -> RetainedEvidence:
+        loaded, unavailable = await aload_retained_origins(self.deps, run_ids)
+        return RetainedEvidence(
+            ledgers={run_id: data["ledger"] for run_id, data in loaded.items()},
+            unavailable=tuple(unavailable),
+        )

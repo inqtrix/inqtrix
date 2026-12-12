@@ -8,6 +8,7 @@ short-lived event buffers for browser UIs.
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 import logging
 import threading
@@ -31,14 +32,15 @@ from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.auth.shares import ShareFacts
 from inqtrix.constants import RUN_INCOGNITO_RETENTION_SECONDS
 from inqtrix.exceptions import RunAccessDenied, RunCleanupFailed, RunNotFound
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
+from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT
 from inqtrix.observability.context import bind_log_context
 from inqtrix.observability.incognito import incognito_request
 from inqtrix.observability.otel import run_execute_span
 from inqtrix.observability.propagation import inject_traceparent
 from inqtrix.execution_failures import terminate_native_run
 from inqtrix.pagination import keyset_page
-from inqtrix.runs.ports import CheckpointCleanup, RunStoreMetrics
+from inqtrix.runs.ports import InProcessCheckpointCleanup, RunStoreMetrics
 from inqtrix.runs.records import (
     IMPORTED_RUN_CONTRACT,
     RunActive,
@@ -158,9 +160,10 @@ class RunStore:
         self._restrict_share_workspaces = False
         self._authority: MemoryAuthorityCoordinator | None = None
         self._session_retention: Callable[..., bool] | None = None
-        self._checkpoint_cleanup: CheckpointCleanup | None = None
+        self._checkpoint_cleanup: InProcessCheckpointCleanup | None = None
+        self._segments: set[asyncio.Task[None]] = set()
 
-    def bind_checkpoint_cleanup(self, cleanup: CheckpointCleanup) -> None:
+    def bind_checkpoint_cleanup(self, cleanup: InProcessCheckpointCleanup) -> None:
         """Bind execution-cache cleanup before deleting its authorized run anchor.
 
         This store keeps no claim count, so every deletion is treated as one
@@ -173,11 +176,13 @@ class RunStore:
         self._session_retention = predicate
 
     async def aclose(self) -> None:
-        """Ask every running body to stop: a lane's thread keeps the process alive until it ends."""
+        """Ask every running body to stop, and wait until each has ended."""
         with self._lock:
             for record in self._records.values():
                 if record.status == RunStatus.RUNNING:
                     record.cancel_event.set()
+        while self._segments:
+            await asyncio.wait(set(self._segments))
 
     def sweep(self) -> None:
         """Run the cleanup pass every access runs, without waiting for one."""
@@ -614,6 +619,16 @@ class RunStore:
                 for event in record.events
                 if int(event.get("sequence") or 0) > int(after)
             ]
+
+    def attempt_markers(self, run_id: str) -> list[dict[str, Any]]:
+        """The attempt markers of the run's calls that are not idempotent, oldest first.
+
+        Read from the record's own list, not the events deque: that replay ring is bounded and a
+        long run evicts the markers a resumed segment counts.
+        """
+        with self._lock:
+            record = self._records.get(run_id)
+            return [dict(marker) for marker in record.attempt_markers] if record is not None else []
 
     def trace_id(self, run_id: str) -> str | None:
         """Latest execution segment's trace id (admin surface).
@@ -1262,8 +1277,8 @@ class RunStore:
         payload: dict[str, Any] | None = None,
         *,
         fence_attempt: int | None = None,
-    ) -> None:
-        """Emit one event to the run buffer and live subscribers.
+    ) -> bool:
+        """Emit one event to the run buffer and live subscribers; ``False`` where it was dropped.
 
         Terminal runs accept no further events: the log's ends-terminal
         invariant is what tells SSE streams (live and replayed) to stop.
@@ -1286,9 +1301,10 @@ class RunStore:
                     run_id,
                     record.status.value,
                 )
-                return
+                return False
             with self._execution_authority_context_locked(record):
                 self._emit_locked(record, event_type, payload or {})
+            return True
 
     def complete(
         self,
@@ -1427,7 +1443,7 @@ class RunStore:
         *,
         status: RunStatus | str,
         fence_attempt: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Park a RUNNING run in a waiting status (agent interrupt).
 
         The executing closure returns after calling this; the run keeps
@@ -1471,7 +1487,7 @@ class RunStore:
                         "snapshot": record.snapshot,
                     },
                 )
-                return
+                return False
             with self._execution_authority_context_locked(record):
                 now = time.time()
                 self._close_active_interval_locked(record, now)
@@ -1490,6 +1506,7 @@ class RunStore:
                     # now; park_in_flight is set, so a hit defers the
                     # re-dispatch to the unwinding worker.
                     self._wake_parent_if_children_done_locked(run_id)
+            return True
 
     def resume_run(
         self,
@@ -1706,7 +1723,7 @@ class RunStore:
             )
             return [self._summary_locked(record) for record in records]
 
-    def _run_worker(
+    async def _run_worker(
         self,
         run_id: str,
         work: RunWork,
@@ -1714,15 +1731,19 @@ class RunStore:
         request_payload: dict[str, Any] | None = None,
         tenant_id: str | None = None,
         actor_user_id: "uuid.UUID | None" = None,
+        segment_id: str | None = None,
+        segment_attempt: int = 0,
     ) -> None:
-        handle = RunHandle(self, run_id, cancel_event)
+        handle = RunHandle(
+            self, run_id, cancel_event, segment_id=segment_id, segment_attempt=segment_attempt
+        )
         crashed = False
         # The in-process pendant to the queue worker's binding: every log
-        # line of this run thread carries the run_id (JSON mode), and the
-        # run root span parents itself in the submitter's trace context
-        # (the dispatcher hands the payload over — this thread must not
-        # touch the store lock before ``work`` starts). The lane gave this
-        # body a context of its own, so neither binding outlives it.
+        # line of this run carries the run_id (JSON mode), and the run root
+        # span parents itself in the submitter's trace context (the
+        # dispatcher hands the payload over — this body must not touch the
+        # store lock before ``work`` starts). The task runs in a context of
+        # its own, so neither binding outlives it.
         # Setup INSIDE the try: a telemetry failure must never skip the
         # finally below, which is the ONLY place _running_count is
         # decremented and _dispatch_locked runs — a leaked slot would
@@ -1733,7 +1754,7 @@ class RunStore:
             # boundaries (worker loop, durable no-queue): run + tenant +
             # subject pseudonym. The values RIDE ALONG from the
             # dispatcher for the same reason request_payload does — this
-            # thread must not touch the store lock before ``work``
+            # body must not touch the store lock before ``work``
             # starts (callers observe side effects racing submit-return).
             span_tenant = str(tenant_id or "default")
             telemetry_stack.enter_context(
@@ -1755,7 +1776,7 @@ class RunStore:
                     "usr", actor_user_id
                 )
             bind_log_context(**context_fields)
-            work(handle)
+            await work(handle)
             with self._lock:
                 record = self._records.get(run_id)
                 if (
@@ -1788,7 +1809,7 @@ class RunStore:
         except Exception as exc:  # noqa: BLE001 - run workers must terminate cleanly
             crashed = True
             log.exception("Native run %s failed", run_id)
-            terminate_native_run(handle, exc)
+            await terminate_native_run(handle, exc)
         finally:
             telemetry_stack.close()
             # The park handoff completes HERE: a resume that arrived
@@ -1863,7 +1884,7 @@ class RunStore:
             # holds the lock here — the body must not re-acquire it before
             # ``work`` starts (callers observe side effects of ``work`` racing
             # submit-return).
-            aio.start_legacy_segment(
+            aio.start_task(
                 partial(
                     self._run_worker,
                     run_id,
@@ -1872,7 +1893,11 @@ class RunStore:
                     dict(record.request_payload),
                     record.created_by_tenant_id,
                     record.created_by_user_id,
-                )
+                    segment_id=record.current_segment_id,
+                    segment_attempt=record.segment_count,
+                ),
+                self._segments,
+                name=f"inqtrix-run-{run_id}",
             )
 
     def _retention_seconds(self, record: RunRecord) -> int:
@@ -2295,6 +2320,9 @@ class RunStore:
         event_type: str,
         clean_payload: dict[str, Any],
     ) -> None:
+        if event_type == TOOL_ATTEMPT_EVENT:
+            # Durable capture outside the bounded replay ring, like the trace id.
+            record.attempt_markers.append(dict(clean_payload))
         if event_type == RUN_TRACE_EVENT:
             # Durable capture outside the bounded replay ring (see
             # RunRecord.trace_id); recency wins across retries.
@@ -2321,6 +2349,7 @@ class RunStore:
     ashare_facts = inline_on_loop(share_facts)
     aevents_snapshot = inline_on_loop(events_snapshot)
     atrace_id = inline_on_loop(trace_id)
+    aattempt_markers = inline_on_loop(attempt_markers)
     aexecution_request_body = inline_on_loop(execution_request_body)
     asource_request_body = inline_on_loop(source_request_body)
     asource_run_catalogue = inline_on_loop(source_run_catalogue)

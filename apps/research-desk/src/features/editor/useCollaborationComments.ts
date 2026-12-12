@@ -29,6 +29,7 @@ import {
   type EditorCollaborationCommentThread,
   type InqtrixRequestError,
 } from '@/api/inqtrixClient'
+import { translations } from '@/i18n/translations'
 
 const COMMENT_PAGE_SIZE = 50
 const COMMENT_PAGE_LIMIT = 20
@@ -482,7 +483,7 @@ export function useCollaborationComments({
     quote: string
   }) => {
     if (!documentId || generation === null) {
-      throw new Error(commentErrorCopy[locale].unavailable)
+      throw new Error(translations[locale].collaborationComments.unavailable)
     }
     const threadId = createSecureUuid()
     return withPending(threadId, async () => {
@@ -527,10 +528,10 @@ export function useCollaborationComments({
     mentionUserIds: string[] = [],
   ) => {
     if (!documentId || generation === null) {
-      throw new Error(commentErrorCopy[locale].unavailable)
+      throw new Error(translations[locale].collaborationComments.unavailable)
     }
     const thread = threadsRef.current.find((item) => item.id === threadId)
-    if (!thread) throw new Error(commentErrorCopy[locale].threadUnavailable)
+    if (!thread) throw new Error(translations[locale].collaborationComments.threadUnavailable)
     await withPending(threadId, async () => {
       const command = {
         body_markdown: bodyMarkdown,
@@ -575,10 +576,10 @@ export function useCollaborationComments({
     mentionUserIds: string[] = [],
   ) => {
     if (!documentId || generation === null) {
-      throw new Error(commentErrorCopy[locale].unavailable)
+      throw new Error(translations[locale].collaborationComments.unavailable)
     }
     const thread = threadsRef.current.find((item) => item.id === threadId)
-    if (!thread) throw new Error(commentErrorCopy[locale].threadUnavailable)
+    if (!thread) throw new Error(translations[locale].collaborationComments.threadUnavailable)
     await withPending(messageId, async () => {
       const command = {
         body_markdown: bodyMarkdown,
@@ -612,10 +613,10 @@ export function useCollaborationComments({
     messageId: string,
   ) => {
     if (!documentId || generation === null) {
-      throw new Error(commentErrorCopy[locale].unavailable)
+      throw new Error(translations[locale].collaborationComments.unavailable)
     }
     const thread = threadsRef.current.find((item) => item.id === threadId)
-    if (!thread) throw new Error(commentErrorCopy[locale].threadUnavailable)
+    if (!thread) throw new Error(translations[locale].collaborationComments.threadUnavailable)
     await withPending(messageId, async () => {
       const command = {
         command_id: createSecureUuid(),
@@ -647,10 +648,10 @@ export function useCollaborationComments({
     status: 'open' | 'resolved',
   ) => {
     if (!documentId || generation === null) {
-      throw new Error(commentErrorCopy[locale].unavailable)
+      throw new Error(translations[locale].collaborationComments.unavailable)
     }
     const thread = threadsRef.current.find((item) => item.id === threadId)
-    if (!thread) throw new Error(commentErrorCopy[locale].threadUnavailable)
+    if (!thread) throw new Error(translations[locale].collaborationComments.threadUnavailable)
     await withPending(threadId, async () => {
       const command = {
         command_id: createSecureUuid(),
@@ -681,10 +682,10 @@ export function useCollaborationComments({
    * existed. The server admits only the author. */
   const deleteThread = useCallback(async (threadId: string) => {
     if (!documentId || generation === null) {
-      throw new Error(commentErrorCopy[locale].unavailable)
+      throw new Error(translations[locale].collaborationComments.unavailable)
     }
     const thread = threadsRef.current.find((item) => item.id === threadId)
-    if (!thread) throw new Error(commentErrorCopy[locale].threadUnavailable)
+    if (!thread) throw new Error(translations[locale].collaborationComments.threadUnavailable)
     await withPending(threadId, async () => {
       const mutation = await retryLostResponse(() => (
         deleteEditorCollaborationCommentThread(
@@ -777,25 +778,8 @@ function requestStatus(error: unknown): number | undefined {
     : undefined
 }
 
-const commentErrorCopy = {
-  de: {
-    conflict: 'Diese Diskussion wurde zwischenzeitlich geändert und neu geladen.',
-    forbidden: 'Sie dürfen diesen Kommentar nicht ändern.',
-    generic: 'Die Team-Kommentare konnten nicht aktualisiert werden.',
-    threadUnavailable: 'Diese Diskussion ist nicht mehr verfügbar.',
-    unavailable: 'Team-Kommentare sind momentan nicht verfügbar.',
-  },
-  en: {
-    conflict: 'This discussion changed elsewhere and was refreshed.',
-    forbidden: 'You do not have permission to change this comment.',
-    generic: 'Shared comments could not be updated.',
-    threadUnavailable: 'The comment thread is no longer available.',
-    unavailable: 'Shared comments are currently unavailable.',
-  },
-} as const
-
 function commentErrorMessage(error: unknown, locale: 'de' | 'en'): string {
-  const labels = commentErrorCopy[locale]
+  const labels = translations[locale].collaborationComments
   if (!(error instanceof Error)) return labels.generic
   const status = requestStatus(error)
   if (status === 403) return labels.forbidden

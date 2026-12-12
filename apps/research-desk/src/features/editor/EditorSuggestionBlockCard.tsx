@@ -1,9 +1,9 @@
 import { useEffect, useState, type MouseEvent, type ReactNode } from 'react'
 import { Check, LoaderCircle, MessageSquareText, PencilLine, SendHorizontal, X } from '@/components/icons'
 import Markdown, { type Components } from 'react-markdown'
-import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
+import { REHYPE_KATEX } from '@/components/markdown/katexPlugin'
 
 type SuggestionBlockLabels = {
   accept: string
@@ -256,7 +256,7 @@ function SuggestionMarkdownPreview({ markdown }: { markdown: string }) {
     <div className="suggestion-block-proposed suggestion-markdown" data-suggestion-markdown-root="true">
       <Markdown
         components={SUGGESTION_MARKDOWN_COMPONENTS}
-        rehypePlugins={[rehypeKatex]}
+        rehypePlugins={[REHYPE_KATEX]}
         remarkPlugins={[remarkGfm, remarkMath]}
         skipHtml
       >

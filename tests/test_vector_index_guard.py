@@ -3,12 +3,11 @@
 ``INQTRIX_VECTOR_BACKEND=memory`` keeps the knowledge vectors inside each
 process. Behind a Valkey queue the workers index documents the API process
 never sees, and across declared replicas each one finds only what it indexed
-itself; searches miss the rest without an error, so the composition refuses
-both at startup and names the remedy. Beside Postgres the documents outlive
-the vectors, which are gone after every restart, so a single process starts
-with a loud WARNING. One process without Postgres is the quiet
-zero-infrastructure trial; Qdrant and a disabled knowledge engine are never
-refused or warned about.
+itself; searches miss the rest without an error. Beside Postgres the documents
+outlive the vectors, which are gone after every restart. The composition
+refuses all three at startup and names the remedy. One process without
+Postgres is the quiet zero-infrastructure trial; Qdrant and a disabled
+knowledge engine are never refused or warned about.
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ from typing import Any
 import pytest
 
 from inqtrix.knowledge.stores.memory import MemoryKnowledgeStore
-from inqtrix.knowledge.stores.postgres_store import PostgresKnowledgeStore
 from inqtrix.server.container import build_knowledge_context
 from inqtrix.settings import (
     KnowledgeSettings,
@@ -34,9 +32,10 @@ _COMPOSER = "inqtrix.server.container"
 # The guard's and the warning's own prose: a reword must be caught here.
 _REFUSAL = "keeps the knowledge vectors inside each process and cannot be shared"
 _REMEDY = "Set INQTRIX_VECTOR_BACKEND=qdrant"
-_VOLATILE = (
-    "CONFIG: INQTRIX_VECTOR_BACKEND=memory keeps the knowledge vectors in this "
-    "process while documents and chunks live in Postgres."
+_BESIDE_POSTGRES = (
+    "With INQTRIX_KNOWLEDGE_ENABLED=true and INQTRIX_STORAGE_BACKEND=postgres, "
+    "INQTRIX_VECTOR_BACKEND=memory keeps the knowledge vectors in this process "
+    "while Postgres keeps the documents and chunks"
 )
 
 
@@ -109,23 +108,20 @@ def test_the_in_memory_index_across_replicas_refuses_to_start(storage: str) -> N
     assert _REMEDY in message
 
 
-def test_the_in_memory_index_beside_postgres_warns_once_at_startup(caplog) -> None:
+def test_the_in_memory_index_beside_postgres_refuses_to_start() -> None:
+    # The documents and chunks outlive the vectors; after a restart every
+    # search would miss what was indexed before it, without an error.
     settings = _settings(storage="postgres")
 
-    with caplog.at_level(logging.WARNING, logger="inqtrix"):
-        context = build_knowledge_context(settings, engine=_engine(settings))
+    with pytest.raises(RuntimeError) as refused:
+        build_knowledge_context(settings, engine=_engine(settings))
 
-    assert context is not None
-    assert isinstance(context.store, PostgresKnowledgeStore)
-    (warning,) = _composer_warnings(caplog)
-    assert warning.levelno == logging.WARNING
-    message = warning.getMessage()
-    assert message.startswith(_VOLATILE)
-    assert "The index is volatile and has no size limit" in message
-    assert "it is empty after every restart" in message
-    assert "until its collection is rebuilt" in message
-    assert "Use it for trials only" in message
-    assert "set INQTRIX_VECTOR_BACKEND=qdrant" in message
+    message = str(refused.value)
+    assert message.startswith(_BESIDE_POSTGRES)
+    assert "after every restart the index is empty" in message
+    assert "until each collection is rebuilt" in message
+    assert _REMEDY in message
+    assert "the in-memory index serves one process without Postgres" in message
 
 
 def test_one_process_without_postgres_is_a_quiet_trial(caplog) -> None:

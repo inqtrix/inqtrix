@@ -20,13 +20,13 @@ import pytest
 from inqtrix import aio
 from inqtrix.knowledge import embedding_batches
 from inqtrix.knowledge.stores import memory as memory_knowledge
-from inqtrix.knowledge.stores import vector_index
 from inqtrix.runs.indexing_memory import IndexingJobStore
 from inqtrix.services import knowledge_service as knowledge_module
 from inqtrix.services.indexing_service import IndexingService
 from inqtrix.settings import KnowledgeSettings
 from tests._process_loop import run_on_configured_loop
 from tests.test_knowledge_engine import StubEmbeddings, make_knowledge_context, make_service
+from tests import _memory_vector_index as memory_vector_index
 from tests.test_vector_index import _cv, _legacy_scope
 
 _HANG_SECONDS = 10.0
@@ -237,14 +237,14 @@ def test_an_exact_search_ranks_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_a_memory_vector_search_ranks_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[str] = []
-    real_cosine = vector_index._cosine
+    real_cosine = memory_vector_index._cosine
 
     def watched(a: Any, b: Any) -> float:
         seen.append(threading.current_thread().name)
         return real_cosine(a, b)
 
-    monkeypatch.setattr(vector_index, "_cosine", watched)
-    index = vector_index.MemoryVectorIndex()
+    monkeypatch.setattr(memory_vector_index, "_cosine", watched)
+    index = memory_vector_index.MemoryVectorIndex()
 
     async def scenario() -> Any:
         await index.upsert(

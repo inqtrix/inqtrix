@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
-import { enableDemoMode, installBackendFreeDiscoveryRoutes } from './demoApp'
+import { enableDemoMode, installBackendFreeDiscoveryRoutes, openView } from './demoApp'
 
 // The Agent Desk composer in the real app (demo mode, no backend). The desk
 // unmounts a workspace on every view switch, so whatever the agent draft
@@ -19,16 +19,13 @@ test.beforeEach(async ({ page }) => {
   await installBackendFreeDiscoveryRoutes(page)
 })
 
-async function showWorkspace(page: Page, name: string) {
-  const navigation = page.getByRole('button', { exact: true, name })
-  await navigation.click()
-  await expect(navigation).toHaveAttribute('aria-pressed', 'true')
-}
-
 async function openAgentDesk(page: Page): Promise<Locator> {
   await page.goto('/', { waitUntil: 'domcontentloaded' })
   await enableDemoMode(page)
-  await showWorkspace(page, 'Agent Desk')
+  await openView(page, 'Agent Desk')
+  // Turned on behind the open desk, the demo opens one of its sessions;
+  // these tests start from a new one.
+  await page.locator('[data-frame-areas]:visible').getByRole('button', { exact: true, name: 'Neue Sitzung' }).click()
   const composer = page.getByRole('textbox', { name: COMPOSER })
   await expect(composer).toBeVisible()
   return composer
@@ -89,8 +86,8 @@ test('a view switch keeps the agent draft with its capsules, attachments and run
   expect(before.reports).toBe(1)
   const sentence = await composer.textContent()
 
-  await showWorkspace(page, 'Prompt Library')
-  await showWorkspace(page, 'Agent Desk')
+  await openView(page, 'Vorlagen')
+  await openView(page, 'Agent Desk')
 
   const restored = page.getByRole('textbox', { name: COMPOSER })
   await expect(restored).toBeVisible()
@@ -99,19 +96,38 @@ test('a view switch keeps the agent draft with its capsules, attachments and run
   await expect(web).toHaveAttribute('aria-pressed', 'false')
 })
 
+test('a skill another user saved says so in the slash menu and on its capsule, and the capsule sends its name', async ({ page }) => {
+  const note = 'Zuletzt von anderen gespeichert'
+  const composer = await openAgentDesk(page)
+  await composer.click()
+  // The owner's own version carries no note.
+  await page.keyboard.type('/sprechz')
+  await expect(page.getByRole('button', { name: /\/sprechzettel/ }).first()).toBeVisible()
+  await expect(page.getByRole('button', { name: /\/sprechzettel/ }).first()).not.toContainText(note)
+  await page.keyboard.press('Enter')
+  await page.keyboard.type(' und ')
+  await page.keyboard.type('/email')
+  await expect(page.getByRole('button', { name: /\/email-stil/ }).first()).toContainText(`${note} · Empfänger und Anliegen`)
+  await page.keyboard.press('Enter')
+
+  const capsules = composer.locator('[data-command-pill-kind="skill"]')
+  await expect(capsules).toHaveCount(2)
+  const mail = composer.locator('[data-command-pill-label="email-stil"]')
+  await expect(mail).toContainText(note)
+  await expect(composer.locator('[data-command-pill-label="sprechzettel"]')).not.toContainText(note)
+})
+
 test('opening the prompt library from the composer keeps the attached rule', async ({ page }) => {
   const composer = await openAgentDesk(page)
   await composer.click()
   await page.keyboard.type('Bitte nach ')
   await pick(page, '@rules:brief', /Executive Briefing/)
-  // Every approved rule is attached: the empty row is the way to the library.
-  await page.keyboard.type('@rules:')
-  await expect(page.getByRole('button', { name: /Alle freigegebenen Regeln sind angehängt/ })).toBeVisible()
-  await page.keyboard.press('Enter')
-  await expect(page.getByRole('button', { exact: true, name: 'Prompt Library' }))
-    .toHaveAttribute('aria-pressed', 'true')
+  // More rules stay on offer, so no empty row leads to the library: "+" does.
+  await page.getByRole('button', { name: 'Kontext oder Bearbeitungsziel hinzufügen' }).click()
+  await page.getByRole('menuitem', { name: /^Vorlagen öffnen/ }).click()
+  await expect(page.locator('[data-frame]')).toHaveAttribute('data-view', 'prompt-library')
 
-  await showWorkspace(page, 'Agent Desk')
+  await openView(page, 'Agent Desk')
   const restored = page.getByRole('textbox', { name: COMPOSER })
   await expect(restored).toBeVisible()
   expect((await draftAttachments(page, restored)).pills).toEqual(['rule:Executive Briefing'])
@@ -204,7 +220,6 @@ test('the editing target stays for the next task', async ({ page }) => {
 test('"+" leads to the prompt library, as in the chat', async ({ page }) => {
   await openAgentDesk(page)
   await page.getByRole('button', { name: 'Kontext oder Bearbeitungsziel hinzufügen' }).click()
-  await page.getByRole('menuitem', { name: /^Prompt Library öffnen/ }).click()
-  await expect(page.getByRole('button', { exact: true, name: 'Prompt Library' }))
-    .toHaveAttribute('aria-pressed', 'true')
+  await page.getByRole('menuitem', { name: /^Vorlagen öffnen/ }).click()
+  await expect(page.locator('[data-frame]')).toHaveAttribute('data-view', 'prompt-library')
 })

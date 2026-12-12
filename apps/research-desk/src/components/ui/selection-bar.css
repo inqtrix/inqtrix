@@ -1,0 +1,104 @@
+@layer components {
+  /* What can be done with checked rows: a bar on the ink of the text, which
+     rises at the foot of its place, in the middle, 40 px high. Its place is
+     the element with `inqtrix-selection-place`. */
+  .inqtrix-selection-place {
+    position: relative;
+  }
+
+  .inqtrix-selection-bar {
+    position: absolute;
+    z-index: var(--layer-raised);
+    inset-inline-start: 50%;
+    bottom: 1.25rem;
+    display: flex;
+    max-width: calc(100% - 2rem);
+    height: 2.5rem;
+    align-items: center;
+    gap: 2px;
+    padding-inline: 14px 6px;
+    border-radius: var(--radius-xl);
+    background: var(--foreground);
+    box-shadow: var(--shadow-window);
+    color: var(--background);
+    translate: -50% 0;
+    animation: inqtrix-selection-enter var(--motion-panel) both;
+  }
+
+  .inqtrix-selection-bar[data-state="closed"] {
+    animation: inqtrix-selection-leave var(--motion-control) both;
+  }
+
+  .inqtrix-selection-bar > [data-selection-count] {
+    margin-inline-end: 8px;
+    white-space: nowrap;
+  }
+
+  .inqtrix-selection-action {
+    display: inline-flex;
+    height: var(--size-control);
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    padding-inline: 10px;
+    border-radius: var(--radius);
+    color: color-mix(in oklab, var(--background) 82%, transparent);
+    white-space: nowrap;
+    transition:
+      background-color var(--motion-control),
+      color var(--motion-control);
+  }
+
+  .inqtrix-selection-action > svg {
+    width: 1rem;
+    height: 1rem;
+  }
+
+  .inqtrix-selection-action:hover {
+    background: color-mix(in oklab, var(--background) 14%, transparent);
+    color: var(--background);
+  }
+
+  .inqtrix-selection-action:focus-visible {
+    outline: var(--focus-width) solid var(--background);
+    outline-offset: var(--focus-offset-inset);
+  }
+
+  .inqtrix-selection-action:disabled {
+    opacity: 0.45;
+    pointer-events: none;
+  }
+
+  /* Where the place is too narrow for the words of the actions, each stands
+     as its sign alone; its word stays for those who hear the page. */
+  @container place (width < 34rem) {
+    .inqtrix-selection-action > [data-selection-word] {
+      @apply sr-only;
+    }
+  }
+
+  @keyframes inqtrix-selection-enter {
+    from {
+      opacity: 0;
+      translate: -50% 8px;
+    }
+  }
+
+  @keyframes inqtrix-selection-leave {
+    to {
+      opacity: 0;
+      translate: -50% 8px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-selection-bar,
+    .inqtrix-selection-bar[data-state="closed"] {
+      animation-name: inqtrix-sheet-fade;
+    }
+
+    .inqtrix-selection-bar[data-state="closed"] {
+      animation-name: inqtrix-sheet-fade-back;
+    }
+  }
+}

@@ -20,8 +20,8 @@ import typing
 import pytest
 
 from inqtrix.agents.kernel.algorithm import configured_kernel_limits
-from inqtrix.agents.kernel.work_profiles import role_source_count
-from inqtrix.core.results import HandoverOutput, ReleasedSource, WorkHandover
+from inqtrix.agents.work_profiles import role_source_count
+from inqtrix.harness.contracts.results import HandoverOutput, ReleasedSource, WorkHandover
 from inqtrix.settings import (
     AGENT_PLATFORM_LIMIT_PURPOSE,
     LIMIT_CAPACITY,
@@ -354,8 +354,8 @@ def test_a_canvas_this_run_wrote_and_read_back_is_priced_once():
     list instead would take away the permission the role needs to re-read
     it - the list is the permission, not the price.
     """
-    from inqtrix.agents.kernel.work_profiles import role_source_count
-    from inqtrix.core.results import HandoverOutput, ReleasedSource, WorkHandover
+    from inqtrix.agents.work_profiles import role_source_count
+    from inqtrix.harness.contracts.results import HandoverOutput, ReleasedSource, WorkHandover
 
     memo = HandoverOutput(kind="canvas", artifact_id="art_memo", revision=2)
     both = WorkHandover(

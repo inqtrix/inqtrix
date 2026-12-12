@@ -21,7 +21,8 @@ from langchain_core.messages import ToolMessage
 import inqtrix.research.web_research as web_research_module
 from inqtrix.agents.kernel.algorithm import _checkpointed_tool_use_counts
 from inqtrix.agents.kernel.deps import RESEARCH_WINDOWS
-from inqtrix.agents.kernel.tools import SOURCE_TOOL_FAILURE_PREFIXES, _child_recency
+from inqtrix.agents.kernel.projections.children import _child_recency
+from inqtrix.harness.contracts.errors import SOURCE_TOOL_FAILURE_PREFIXES
 from tests.agents.test_kernel_child_runs import (
     ScriptedToolLLM,
     _text_turn,

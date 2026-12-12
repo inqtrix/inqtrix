@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from inqtrix.prompt_language import (
     GERMAN_ORTHOGRAPHY,
     HEADINGS,
@@ -97,13 +99,16 @@ def test_an_unclear_question_falls_back_to_the_interface_language_softly() -> No
 
 def test_without_an_interface_language_a_lead_of_one_still_decides() -> None:
     """A desk that sends no interface language keeps the weak signal, so a
-    short German question stays German; where the interface language is
-    known, it outranks a lead of one."""
+    short German question stays German, under the tie-break directive and
+    never a fixed one; where the interface language is known, it outranks a
+    lead of one."""
     weak = resolve_answer_language("Lies bitte den archivierten Text.")
     outranked = resolve_answer_language("Lies bitte den archivierten Text.", ui_language="en")
     assert ((weak.code, weak.source), (outranked.code, outranked.source)) == (
-        ("de", "detected"), ("en", "ui"),
+        ("de", "weak"), ("en", "ui"),
     )
+    assert weak.directive.startswith("Antworte in der Sprache der Frage")
+    assert "IMMER" not in weak.directive
 
 
 def test_a_clear_question_keeps_its_language_whatever_the_interface_shows() -> None:
@@ -201,3 +206,42 @@ def test_writing_style_block_states_the_house_style() -> None:
     ):
         assert phrase in block, phrase
     assert block.isascii()
+
+
+def _decision(question: str, ui: str | None = None) -> tuple[str | None, str, bool]:
+    """Code, source and whether the directive fixes that code's language
+    (the neutral directive asks for the question's language, so it fixes none)."""
+    resolved = resolve_answer_language(question, ui_language=ui)
+    fixed = resolved.code is not None and resolved.directive == directive_for(resolved.code)
+    return resolved.code, resolved.source, fixed
+
+
+@pytest.mark.parametrize(("question", "without", "with_german"), [
+    # A word both languages use often counts for both and decides nothing.
+    ("Was steht in Kapitel 3?", (None, "unresolved", False), ("de", "ui", False)),
+    ("Fasse Kapitel 3 zusammen.", (None, "unresolved", False), ("de", "ui", False)),
+    ("Was ist in Abschnitt 2 geregelt?", ("de", "weak", False), ("de", "ui", False)),
+    ("Fasse deine erste Antwort in dieser Sitzung in einem Satz zusammen.",
+     ("de", "detected", True), ("de", "detected", True)),
+    ("Erstelle eine Tabelle der Kosten.", ("de", "detected", True), ("de", "detected", True)),
+    ("Wie hoch ist der Leitzins?", ("de", "detected", True), ("de", "detected", True)),
+    ("Was sagt das Dokument zu Kapitel 3?", ("de", "detected", True), ("de", "detected", True)),
+])
+def test_a_short_question_gets_a_fixed_directive_only_on_a_clear_signal(question, without, with_german) -> None:
+    """The probe of the German session that was told to answer in English:
+    a fixed directive follows only a lead of two, the interface language
+    decides in doubt, and a lead of one gets the tie-break directive."""
+    assert (_decision(question), _decision(question, "de")) == (without, with_german)
+
+
+@pytest.mark.parametrize(("question", "ui", "expected"), [
+    ("What does the report say about revenue?", "de", ("en", "detected", True)),
+    ("Summarize chapter 3.", "de", ("de", "ui", False)),
+    (UNCLEAR_QUESTION, None, ("en", "weak", False)),
+    # The price of "in" in both tables: a short English question with an
+    # English lead of one is decided by a German interface, softly.
+    ("Find errors in the log.", "de", ("de", "ui", False)),
+    ("Find errors in the log.", None, ("en", "weak", False)),
+])
+def test_doubt_is_decided_softly_and_a_clear_question_keeps_its_language(question, ui, expected) -> None:
+    assert _decision(question, ui) == expected

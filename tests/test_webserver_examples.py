@@ -36,7 +36,6 @@ from tests._webserver_helpers import (
 
 
 _STACKS = [
-    "litellm_perplexity",
     "anthropic_perplexity",
     "bedrock_perplexity",
     "azure_openai_perplexity",
@@ -177,15 +176,14 @@ def test_multi_stack_build_app_returns_fastapi(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(app, FastAPI)
 
 
-def test_multi_stack_discovery_lists_all_five_stacks(monkeypatch: pytest.MonkeyPatch):
+def test_multi_stack_discovery_lists_all_four_stacks(monkeypatch: pytest.MonkeyPatch):
     with make_test_client("multi_stack", monkeypatch) as client:
         response = client.get("/v1/stacks")
     assert response.status_code == 200
     payload = response.json()
     names = {s["name"] for s in payload["stacks"]}
     expected = {
-        "litellm_perplexity",
-        "anthropic_perplexity",
+            "anthropic_perplexity",
         "bedrock_perplexity",
         "azure_openai_perplexity",
         "azure_foundry_web_search",

@@ -32,6 +32,8 @@ import time
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Iterator, Mapping
 
+from inqtrix.exceptions import AgentCancelled
+
 if TYPE_CHECKING:  # pragma: no cover — typing only
     from opentelemetry.sdk.trace import TracerProvider
 
@@ -309,11 +311,20 @@ def projected_exceptions(span: Any) -> Iterator[None]:
     Takes the place of the SDK's own recording, which writes the
     exception's text into the event and the status: the same exceptions
     (``Exception``, not a ``GeneratorExit`` or other ``BaseException``),
-    recorded by :func:`record_projected_exception`. The exception itself
-    propagates unchanged.
+    recorded by :func:`record_projected_exception`. A stop of the run the
+    step saw itself (:class:`~inqtrix.exceptions.AgentCancelled`) is no
+    error: the span carries ``inqtrix.outcome`` ``cancelled``, as a provider
+    generation the stop cut off does. The exception itself propagates
+    unchanged.
     """
     try:
         yield
+    except AgentCancelled:
+        if span.is_recording():
+            from inqtrix.observability import semconv
+
+            span.set_attribute(semconv.INQTRIX_OUTCOME, semconv.OUTCOME_CANCELLED)
+        raise
     except Exception as exc:
         if span.is_recording():
             record_projected_exception(span, exc)
@@ -372,6 +383,27 @@ def enrich_current_span(attributes: Mapping[str, Any]) -> None:
         if value is None or value == "":
             continue
         span.set_attribute(key, value)
+
+
+def record_current_span_content(values: Mapping[str, Any]) -> None:
+    """Write content values to the active span under the content policy (no-op-safe).
+
+    Nothing is written where the policy captures no content, in the scope of an
+    incognito run included, and nothing for an empty value.
+    """
+    if _otel_trace is None:
+        return
+    span = _otel_trace.get_current_span()
+    if not span.is_recording():
+        return
+    from inqtrix.observability.content import active_content_policy, record_content
+
+    policy = active_content_policy()
+    if not policy.capture_content:
+        return
+    for key, value in values.items():
+        if value:
+            record_content(span, key, value, policy)
 
 
 def span_is_recording() -> bool:
@@ -651,9 +683,9 @@ def _chat_turn_status(result: Any) -> str:
     cancelled result, a provider failure a result with a terminal failure.
     Both end the turn as failed, as they end a run.
     """
-    failure = getattr(result, "terminal_failure", None)
-    if failure is not None:
-        return f"status=failed, failure_code={failure.type}"
+    failure_code = getattr(result, "failure_code", "")
+    if failure_code:
+        return f"status=failed, failure_code={failure_code}"
     if getattr(result, "cancelled", False):
         if getattr(result, "cancel_reason", "") == "token_budget_exceeded":
             return "status=failed, failure_code=token_budget_exceeded"

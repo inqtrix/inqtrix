@@ -26,7 +26,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from inqtrix.i18n import t
-from inqtrix.untrusted_content import neutralize_fence_delimiters
+from inqtrix.untrusted_content import INVISIBLE_GAP, neutralize_fence_delimiters
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -68,24 +68,17 @@ _LABEL_BRACKETS = str.maketrans({"[": "(", "]": ")", "\uff3b": "(", "\uff3d": ")
 """Every bracket a label may close a marker with — ASCII and fullwidth
 (U+FF3B, U+FF3D) — folded to a parenthesis."""
 
-_GAP = r"[\s\u00ad\u200b-\u200d\u2060\ufeff]"
-"""What may stand in a gap of a frame marker: whitespace, the soft hyphen
-(U+00AD) and the invisible format characters zero-width space, non-joiner
-and joiner (U+200B to U+200D), word joiner (U+2060) and byte order mark
-(U+FEFF). A reader does not see them, so ``End`` and ``rule`` joined by a
-zero-width joiner look like ``End rule``."""
-
 _FRAME_MARKER_OPENING = re.compile(
-    rf"[\[\uff3b](?={_GAP}*(?:rule{_GAP}*:|end{_GAP}+rule{_GAP}*:"
-    rf"|free{_GAP}+requirement{_GAP}*[\]\uff3d]"
-    rf"|skill{_GAP}*{_QUOTE}|end{_GAP}+of{_GAP}+skill{_GAP}*{_QUOTE}))",
+    rf"[\[\uff3b](?={INVISIBLE_GAP}*(?:rule{INVISIBLE_GAP}*:|end{INVISIBLE_GAP}+rule{INVISIBLE_GAP}*:"
+    rf"|free{INVISIBLE_GAP}+requirement{INVISIBLE_GAP}*[\]\uff3d]"
+    rf"|skill{INVISIBLE_GAP}*{_QUOTE}|end{INVISIBLE_GAP}+of{INVISIBLE_GAP}+skill{INVISIBLE_GAP}*{_QUOTE}))",
     re.IGNORECASE,
 )
 """The opening bracket of the frame-marker spellings the neutraliser
 recognises: ``[Rule:``, ``[End rule:``, ``[Free requirement]``, ``[Skill '``
 and ``[End of skill '`` in any letter case, opened by an ASCII or a
 fullwidth bracket (U+FF3B; the free requirement may also close with
-U+FF3D), with any character of :data:`_GAP` after the bracket, between
+U+FF3D), with any character of :data:`~inqtrix.untrusted_content.INVISIBLE_GAP` after the bracket, between
 the words and before the colon or quote, and with any quote of
 :data:`_QUOTE` around a skill label.
 
@@ -136,16 +129,32 @@ SHARED_SOURCE_KIND = "shared by another user"
 kind, never the person. Skill and rule frames both name it."""
 
 
-def rule_requirement_marker(label: str, *, shared: bool = False) -> str:
+OWN_RULE_SOURCES = {
+    "other_user": "own rule, last edited by another user",
+    "unknown": "own rule, last editor not recorded",
+}
+"""What the frame of an own rule says when its owner did not save its
+current version (:func:`~inqtrix.content.prompt_templates.last_editor`):
+the writer as a kind, never the person. A co-editor with an edit grant may
+rewrite the text, and the frame must not pass it off as the owner's own."""
+
+
+def rule_requirement_marker(
+    label: str, *, shared: bool = False, editor: str | None = None
+) -> str:
     """Origin marker of one attached library rule.
 
-    A rule another user shared names its source after the label. The
-    marker stays a ``[Rule:`` spelling, so a body cannot forge it past the
-    neutraliser; an own rule keeps the marker every stored run was composed
-    with, so those still split.
+    A rule another user shared names its source after the label; an own
+    rule whose *editor* kind is in :data:`OWN_RULE_SOURCES` names who saved
+    its current version. The marker stays a ``[Rule:`` spelling, so a body
+    cannot forge it past the neutraliser; an own rule in its owner's version
+    keeps the marker every stored run was composed with, so those still
+    split.
     """
     if shared:
         return f"[Rule: {label} ({SHARED_SOURCE_KIND})]"
+    if editor in OWN_RULE_SOURCES:
+        return f"[Rule: {label} ({OWN_RULE_SOURCES[editor]})]"
     return f"[Rule: {label}]"
 
 
@@ -154,18 +163,21 @@ def rule_requirement_closer(label: str) -> str:
     return f"[End rule: {label}]"
 
 
-def rule_requirement_block(label: str, content: str, *, shared: bool = False) -> str:
+def rule_requirement_block(
+    label: str, content: str, *, shared: bool = False, editor: str | None = None
+) -> str:
     """The framed block one attached rule contributes (``""`` without a body).
 
     Label and body pass the frame neutraliser, so the block's own opener
     and closer are the only markers in it. *shared* marks a rule another
-    user shared (:func:`rule_requirement_marker`).
+    user shared, *editor* names who saved an own rule's current version
+    (:func:`rule_requirement_marker`).
     """
     body = neutralize_frame_body(content.strip())
     if not body:
         return ""
     name = neutralize_frame_label(label)
-    opener = rule_requirement_marker(name, shared=shared)
+    opener = rule_requirement_marker(name, shared=shared, editor=editor)
     return f"{opener}\n{body}\n{rule_requirement_closer(name)}"
 
 
@@ -232,16 +244,19 @@ def split_composed_requirement(
             made it.
         rules: The stored parts of the rules it was composed from, in
             attachment order: each one's label and, for a rule another
-            user shared, ``shared`` (a part stored before that was kept
-            reads as an own rule, the marker it was composed with).
+            user shared, ``shared``, for an own rule its owner did not
+            save last, ``editor`` (a part stored before either was kept
+            reads as an own rule in its owner's version, the marker it
+            was composed with).
     """
     rest = composed
     blocks: list[str] = []
     for rule in rules:
         label = str(rule.get("label") or "")
         shared = bool(rule.get("shared"))
+        editor = rule.get("editor")
         folded = neutralize_frame_label(label)
-        opener = f"{rule_requirement_marker(folded, shared=shared)}\n"
+        opener = f"{rule_requirement_marker(folded, shared=shared, editor=editor)}\n"
         closer = f"\n{rule_requirement_closer(folded)}"
         if not rest.startswith(opener):
             return None
@@ -249,7 +264,7 @@ def split_composed_requirement(
         if end < 0:
             return None
         block = rest[: end + len(closer)]
-        if rule_requirement_block(label, block[len(opener):end], shared=shared) != block:
+        if rule_requirement_block(label, block[len(opener):end], shared=shared, editor=editor) != block:
             return None
         blocks.append(block)
         rest = rest[end + len(closer):]
@@ -297,7 +312,9 @@ def reviews_rule_by_rule(
 def _rule_marker(part: "Mapping[str, Any]") -> str:
     """The marker *part*'s block opens with in the composed requirement."""
     return rule_requirement_marker(
-        neutralize_frame_label(str(part["label"])), shared=bool(part.get("shared"))
+        neutralize_frame_label(str(part["label"])),
+        shared=bool(part.get("shared")),
+        editor=part.get("editor"),
     )
 
 
@@ -364,7 +381,9 @@ def rule_marker_names(
 
 def rule_part(part: "Mapping[str, Any]") -> dict[str, Any]:
     """The stored part of one attached rule: id, label, revision and —
-    only when one was actually kept — the title its pill showed.
+    only when one was actually kept — the title its pill showed, plus
+    ``shared`` for a rule another user shared or ``editor`` for an own
+    rule its owner did not save last (:data:`OWN_RULE_SOURCES`).
 
     The one place that shapes a part. A part stored before titles were
     kept stays without one: a reader falls back to the label, and no
@@ -382,6 +401,10 @@ def rule_part(part: "Mapping[str, Any]") -> dict[str, Any]:
         # Only a rule another user shared carries the flag, so an own
         # rule's part keeps the shape every stored part has.
         shaped["shared"] = True
+    elif part.get("editor") in OWN_RULE_SOURCES:
+        # Only an own rule its owner did not save last carries the kind,
+        # for the same reason.
+        shaped["editor"] = str(part["editor"])
     return shaped
 
 
@@ -393,8 +416,8 @@ def requirement_parts(
     composed: str, rules: "Sequence[Mapping[str, Any]]"
 ) -> dict[str, Any] | None:
     """What a composed requirement was made of: ``{"free_text", "rules":
-    [{template_id, label, title, revision, shared}]}`` (``title`` and
-    ``shared`` only when set), the form a stored plan-gate decision of a
+    [{template_id, label, title, revision, shared, editor}]}`` (``title``,
+    ``shared`` and ``editor`` only when set), the form a stored plan-gate decision of a
     mission run holds as ``report_requirement``.
 
     *rules* are the stored parts; the typed text is read back from

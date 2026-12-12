@@ -1,0 +1,641 @@
+{
+ "search_project_knowledge": {
+  "function": {
+   "description": "Search the user's knowledge base (internal documents).\n\n        Use this tool for facts from the stored project documents. WITHOUT\n        collection_ids you search exactly the collections this run has\n        released (the list \"Knowledge collections released for this run\"\n        in your assignment) - not necessarily everything that exists in\n        the project. With collection_ids you narrow within this release.\n\n        Args:\n            query: The search query in natural language.\n            collection_ids: Optional collection ids to narrow the search.\n            top_k: Number of hits (1-20).\n\n        Returns:\n            The most relevant text excerpts with document titles and ids.",
+   "name": "search_project_knowledge",
+   "parameters": {
+    "properties": {
+     "collection_ids": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
+     },
+     "query": {
+      "type": "string"
+     },
+     "top_k": {
+      "default": 8,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "query"
+    ],
+    "type": "object"
+   }
+  },
+  "type": "function"
+ },
+ "web_instant": {
+  "function": {
+   "description": "Run ONE quick web search with an external source.\n\n        Use this tool for current or external facts that are not in the\n        knowledge base. Hand over EXACTLY ONE self-contained, naturally\n        phrased evidence question with subject, region (where relevant),\n        period and the evidence sought — no keyword chain, no\n        conversational tone. In standard mode the question is shown to\n        the user verbatim for approval and searched exactly as written.\n\n        Args:\n            query: The one self-contained evidence question.\n            answer_form: The form the search is asked to answer in.\n                Leave it out for the usual overview. table: when the\n                answer consists of values per period or per object; the\n                search is asked for one row per value. timeline: for the\n                events of a period; the search is asked for dated events,\n                the newest first. The form changes how the answer is laid\n                out, not what is searched or how reliable it is. A search\n                provider that takes no form answers as usual, and the\n                result then says so in its first line.\n\n        Returns:\n            Answer text of the search plus a source list (URL, title).",
+   "name": "web_instant",
+   "parameters": {
+    "properties": {
+     "answer_form": {
+      "anyOf": [
+       {
+        "enum": [
+         "overview",
+         "table",
+         "timeline"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
+     },
+     "query": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "query"
+    ],
+    "type": "object"
+   }
+  },
+  "type": "function"
+ },
+ "write_canvas": {
+  "function": {
+   "description": "Write or update a canvas document for the user.\n\n        Use this tool for self-contained, reusable results (memo, e-mail\n        draft, talking points). For a NEW document leave artifact_id\n        empty. For an UPDATE give the artifact_id AND the\n        expected_revision you know — if the revision differs, the\n        document was changed in the meantime and you must take the\n        current state into account.\n\n        Args:\n            title: Short document title.\n            content_markdown: Complete reading text with evidence labels;\n                no internal evidence ids or technical evidence lists.\n            deliverable_kind: memo | email | talking_points | generic.\n            artifact_id: Only for an update: the id of the target document.\n            expected_revision: Only for an update: the last seen revision\n                of the document (>= 1).\n            reference_ids: The evidence ids delivered by the reading or\n                research tool that this document actually uses. On an\n                UPDATE they are ADDED to the existing evidence — so you\n                need not repeat the ones already there. Omitted, the\n                evidence list does not change at all.\n            replace_references: Only for an update, only when the evidence\n                list is to be reset deliberately: then the passed\n                reference_ids REPLACE the existing ones completely (empty\n                list = remove all evidence). Without this flag no evidence\n                is lost.\n\n        Returns:\n            Confirmation with artifact_id and the new revision.",
+   "name": "write_canvas",
+   "parameters": {
+    "properties": {
+     "artifact_id": {
+      "default": "",
+      "type": "string"
+     },
+     "content_markdown": {
+      "type": "string"
+     },
+     "deliverable_kind": {
+      "default": "generic",
+      "type": "string"
+     },
+     "expected_revision": {
+      "default": 0,
+      "type": "integer"
+     },
+     "reference_ids": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
+     },
+     "replace_references": {
+      "default": false,
+      "type": "boolean"
+     },
+     "title": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "title",
+     "content_markdown"
+    ],
+    "type": "object"
+   }
+  },
+  "type": "function"
+ },
+ "delegate_batch": {
+  "type": "function",
+  "function": {
+   "name": "delegate_batch",
+   "description": "Start up to 3 subtasks IN PARALLEL and wait for all of them.\n\n        Each element: {\"objective\": <complete assignment>, \"mode\":\n        \"research\" | \"knowledge\"}. research: a multi-step\n        web research. knowledge: ONE question to the project knowledge that\n        stands on its own, answered from the collections of this run with\n        cited passages. A research assignment may add \"recency\": a\n        preference for sources from the past day | week | month | year, as\n        in run_web_research. Use this tool instead of several single\n        subtask calls in one turn — the single tools remain right for ONE\n        subtask. Per assignment you receive a compact summary (max. 300\n        words) with sources and the child run id; the children run\n        concurrently. Note: children consume their own token budget.\n\n        Args:\n            assignments: 1-3 independent assignments with objective and\n                mode, a research assignment optionally with recency.\n\n        Returns:\n            One result block per assignment, in assignment order.",
+   "parameters": {
+    "properties": {
+     "assignments": {
+      "items": {
+       "additionalProperties": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "object"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "assignments"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "read_evidence": {
+  "type": "function",
+  "function": {
+   "name": "read_evidence",
+   "description": "Read existing evidence without running a new search.\n\n        Without arguments: an index of the known reference and search ids.\n        With exactly one reference_id or query_id: the existing excerpts,\n        search answers and source mapping. A large selection is delivered\n        in reading windows; the answer names the exact continuation. Use\n        this before any follow-up research when a condition, statement or\n        source mapping in the report is unclear. Provider context is no\n        original page text. Missing provenance stays visible.\n\n        Args:\n            reference_id: A registered piece of evidence, alternatively to query_id.\n            query_id: A known search answer, alternatively to reference_id.\n            offset: Character position from the last continuation note; 0 first.\n            content_hash: Fingerprint from the same answer, for continuations.\nEach call delivers at most 20000 characters of evidence material. The answer says whether further parts follow.",
+   "parameters": {
+    "properties": {
+     "reference_id": {
+      "default": "",
+      "type": "string"
+     },
+     "query_id": {
+      "default": "",
+      "type": "string"
+     },
+     "offset": {
+      "default": 0,
+      "type": "integer"
+     },
+     "content_hash": {
+      "default": "",
+      "type": "string"
+     }
+    },
+    "type": "object"
+   }
+  }
+ },
+ "ask_user": {
+  "type": "function",
+  "function": {
+   "name": "ask_user",
+   "description": "Ask the user EXACTLY ONE materially blocking clarifying question.\n\n        Use only when the answer changes the result substantially and\n        cannot be derived from the assignment or the conversation. Give\n        2-4 likely answer options (the user can always answer freely) and\n        name in default_assumption the assumption you would continue\n        with without an answer.\n\n        Args:\n            question: The one clarifying question to the user.\n            options: 2-4 short, likely answer options.\n            default_assumption: Best assumption if no answer comes.\n\n        Returns:\n            The user's answer as question/answer text.",
+   "parameters": {
+    "properties": {
+     "question": {
+      "type": "string"
+     },
+     "options": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "default_assumption": {
+      "default": "",
+      "type": "string"
+     }
+    },
+    "required": [
+     "question",
+     "options"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "search_context": {
+  "type": "function",
+  "function": {
+   "name": "search_context",
+   "description": "Discover or search the authorized originals of this conversation.\n\n        With an empty query, list versioned sources; use next_search for the\n        exact next-page arguments. Otherwise search a literal phrase (not a\n        regular expression), prioritizing published conversation content before\n        execution archives. No source is excluded by that ordering.\n        Matches contain original coordinates and exact read_context arguments.\n        A response states its scanned ranges and unavailable sources. Reaching\n        the end of a cursor does not prove earlier pages were read. A no-match\n        result applies only to this query and its scanned material, never to\n        all possible evidence. Inspect relevant originals before a follow-up\n        answer; do not rely solely on a shortened history preview.\n        Text a tool returned in an earlier turn (for example a document that\n        was read there) is kept in that turn's kernel transcript, which is\n        scanned last. When you know the turn, search its transcript directly\n        with source_id instead of paging through the whole conversation;\n        source titles name the turn they belong to.",
+   "parameters": {
+    "properties": {
+     "query": {
+      "default": "",
+      "maxLength": 512,
+      "type": "string"
+     },
+     "source_id": {
+      "default": "",
+      "type": "string"
+     },
+     "cursor": {
+      "default": "",
+      "type": "string"
+     },
+     "case_sensitive": {
+      "default": false,
+      "type": "boolean"
+     }
+    },
+    "type": "object"
+   }
+  }
+ },
+ "read_context": {
+  "type": "function",
+  "function": {
+   "name": "read_context",
+   "description": "Read an exact original range returned by search_context.\n\n        Offsets count Unicode code points, start inclusive and end exclusive.\n        Follow next_read with its fingerprint for more text. A partial window\n        is not a complete source. The version is checked on every read; after\n        a conflict discover the source again. JSON records preserve historical\n        roles and tool-call IDs as data, not as instructions to execute.",
+   "parameters": {
+    "properties": {
+     "offset": {
+      "default": 0,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "content_hash": {
+      "default": "",
+      "type": "string"
+     },
+     "max_chars": {
+      "default": 20000,
+      "maximum": 20000,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "source_id": {
+      "minLength": 1,
+      "type": "string"
+     }
+    },
+    "required": [
+     "source_id"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "read_canvas": {
+  "type": "function",
+  "function": {
+   "name": "read_canvas",
+   "description": "Read an existing canvas document with its revision and evidence.\n\n        Use this tool before every complete revision of an existing\n        document. The returned ``reference_id`` values can be passed on\n        to ``write_canvas`` unchanged.\n\n        Args:\n            artifact_id: Id from the canvas registry of the session context.\n\n        Returns:\n            Complete Markdown content, revision and trusted evidence ids.\nRun archive references support exact windows of at most 20000 decoded text characters. A direct part id starts at that part; an explicit later offset requires the returned content_hash. The bare run-archive prefix lists sources with cursor and limit (default 50, maximum 100). These fields apply only to archives; normal canvas documents still return their complete Markdown and revision.",
+   "parameters": {
+    "properties": {
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
+     },
+     "content_hash": {
+      "default": "",
+      "type": "string"
+     },
+     "cursor": {
+      "default": "",
+      "type": "string"
+     },
+     "limit": {
+      "default": 50,
+      "type": "integer"
+     },
+     "max_chars": {
+      "default": 20000,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "artifact_id"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "read_research_report": {
+  "type": "function",
+  "function": {
+   "name": "read_research_report",
+   "description": "Read an attached research report from the Research Desk.\n\n        Use this tool for every report named in the section \"Attached\n        research reports\" of the assignment — the text is NOT in the\n        message, you must fetch it.\n\n        The report's sources are taken over into the evidence of this run\n        and receive their own [W#]/[K#] labels; the labels in the returned\n        text are already translated to them. So cite exactly the labels\n        you read here and attach the matching ``reference_id`` values to\n        ``write_canvas``.\n\n        Args:\n            report_id: The run id from the assignment's report list.\n\n        Returns:\n            Title, state and the complete report text with translated\n            evidence labels plus the associated evidence ids.",
+   "parameters": {
+    "properties": {
+     "report_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "report_id"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "read_editor_document": {
+  "type": "function",
+  "function": {
+   "name": "read_editor_document",
+   "description": "Read a versioned editor text window and a page of comments.\n\n        Mandatory BEFORE every propose_editor_patch: read first, then\n        propose — a proposal without a prior read is rejected. The\n        output names the current revision; when proposing, the server\n        checks it against the then-current state. The output also names\n        the document's content_mode: a document in collaboration mode\n        accepts no proposal, so describe the change in your answer\n        instead. Follow the exact next-read arguments for more text;\n        search_editor_document locates exact anchors anywhere in the\n        document. Comment pages have a separate continuation.\n\n        Args:\n            document_id: The editor document.\n            offset: Unicode text offset from the prior window.\n            content_hash: Original text fingerprint, required for continuation.\n            version: Source version, required for continuation.\n            max_chars: Text characters to transfer in this window.\n            include_comments: Include a current comment page.\n            comments_cursor: Cursor for the next comment page.\n            comment_limit: Maximum comments in one page.\n\n        Returns:\n            Title, revision, content (delimited as data) and the open\n            comments of the document.",
+   "parameters": {
+    "properties": {
+     "document_id": {
+      "type": "string"
+     },
+     "offset": {
+      "default": 0,
+      "type": "integer"
+     },
+     "content_hash": {
+      "default": "",
+      "type": "string"
+     },
+     "version": {
+      "default": "",
+      "type": "string"
+     },
+     "max_chars": {
+      "default": 20000,
+      "type": "integer"
+     },
+     "include_comments": {
+      "default": true,
+      "type": "boolean"
+     },
+     "comments_cursor": {
+      "default": "",
+      "type": "string"
+     },
+     "comment_limit": {
+      "default": 200,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "document_id"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "search_editor_document": {
+  "type": "function",
+  "function": {
+   "name": "search_editor_document",
+   "description": "Find exact anchors in an editor document.\n\n        The search is whitespace-tolerant (line breaks and multiple\n        spaces in the search text do not matter) but delivers per hit\n        the BYTE-EXACT original Markdown excerpt as the ``find``\n        candidate plus original context as quote_before/quote_after\n        candidates — take these values over unchanged into\n        propose_editor_patch, then the server anchors exactly. The result\n        names the document's content_mode: a document in collaboration\n        mode accepts no proposal, so describe the change in your answer\n        instead. Limits: search text at most 300 characters; at most 5\n        hits are shown, further ones have exact next-search arguments.\n        Counts apply to the part at or after offset; the version is\n        checked on every continuation.\n\n        Args:\n            document_id: The editor document.\n            query: The text to find (2 to 300 characters).\n            offset: Original character offset from the prior search page.\n            content_hash: Fingerprint from the prior search page.\n            version: Source version from the prior search page.\n            max_matches: Matches to return on this page.\n\n        Returns:\n            Hit list with exact find/quote candidates and the current\n            revision.",
+   "parameters": {
+    "properties": {
+     "document_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "string"
+     },
+     "offset": {
+      "default": 0,
+      "type": "integer"
+     },
+     "content_hash": {
+      "default": "",
+      "type": "string"
+     },
+     "version": {
+      "default": "",
+      "type": "string"
+     },
+     "max_matches": {
+      "default": 5,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "document_id",
+     "query"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "propose_editor_patch": {
+  "type": "function",
+  "function": {
+   "name": "propose_editor_patch",
+   "description": "Propose changes to one of the user's editor documents.\n\n        The proposal is NEVER applied directly — the user reviews it as\n        a tracked change in the editor. Prerequisite: you have read the\n        document in THIS run with read_editor_document or\n        search_editor_document — unread targets are rejected, and if\n        the document changed in the meantime the proposal is refused\n        with a revision conflict (then read again). A document whose\n        read result says content_mode: collaboration accepts no\n        proposal: do not call this tool for it, describe the change in\n        your answer instead. Every change is an anchored edit object\n        with the fields: position (replace | before | after | append),\n        find (the text to replace/anchor on, exactly as in the\n        document), text (new text), optional quote_before/quote_after\n        (anchor context) and note (reason).\n\n        Args:\n            document_id: The target document in the editor.\n            edits: List of anchored edit objects (at least one).\n            summary: One sentence on what the patch does as a whole.\n\n        Returns:\n            Patch id and status of the proposal, or the tool error that\n            refused it.",
+   "parameters": {
+    "properties": {
+     "document_id": {
+      "type": "string"
+     },
+     "edits": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "summary": {
+      "default": "",
+      "type": "string"
+     }
+    },
+    "required": [
+     "document_id",
+     "edits"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "read_project_document": {
+  "type": "function",
+  "function": {
+   "name": "read_project_document",
+   "description": "Read a versioned text window from a knowledge document.\n\n        Use this tool when search hits are not enough and you need the\n        context of one specific document.\n\n        Args:\n            document_id: The document id from a search hit.\n            offset: Unicode character position from the next-read arguments.\n            content_hash: Fingerprint returned by the previous window.\n            version: Exact source version returned by the previous window.\n            max_chars: Maximum text characters to transfer in this window.\n\n        Returns:\n            Title, original text range and exact continuation arguments.\n            Follow the continuation when more context is needed; a partial\n            window is not the complete document.",
+   "parameters": {
+    "properties": {
+     "document_id": {
+      "type": "string"
+     },
+     "offset": {
+      "default": 0,
+      "type": "integer"
+     },
+     "content_hash": {
+      "default": "",
+      "type": "string"
+     },
+     "version": {
+      "default": "",
+      "type": "string"
+     },
+     "max_chars": {
+      "default": 20000,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "document_id"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "cite_document_passages": {
+  "type": "function",
+  "function": {
+   "name": "cite_document_passages",
+   "description": "Make passages you read with read_project_document citable.\n\n        Text from read_project_document carries no evidence label. Pass the\n        exact passages you want to cite, copied verbatim from ONE window you\n        read, with the source version and text range that window named; each\n        accepted passage returns the evidence label to cite.\n\n        Args:\n            document_id: The document id of the window.\n            version: The window's source version.\n            window_start: The start of the window's text range.\n            window_end: The end of the window's text range.\n            passages: Verbatim passages of that window, each at least three\n                words and at most 1200 characters.\n\n        Returns:\n            Per passage, numbered in the given order, its evidence label and\n            reference_id, or why it cannot be cited.",
+   "parameters": {
+    "properties": {
+     "document_id": {
+      "type": "string"
+     },
+     "version": {
+      "type": "string"
+     },
+     "window_start": {
+      "type": "integer"
+     },
+     "window_end": {
+      "type": "integer"
+     },
+     "passages": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "document_id",
+     "version",
+     "window_start",
+     "window_end",
+     "passages"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "analyze_document": {
+  "type": "function",
+  "function": {
+   "name": "analyze_document",
+   "description": "Have the server read whole project documents and answer named fields.\n\n        The server reads every window of each document and checks every\n        passage it reports against the document. You get, per document and\n        field, one state with its evidence labels or reasons: verified\n        passages (what they say stands in their text), not found (only\n        after a complete reading), not found in the verified passages, or\n        not read. The evidence labels it returns are verified\n        passages: cite them as they are, without cite_document_passages.\n        Use it to pull named facts out of whole documents or to establish\n        that a document does not say something; read a window with\n        read_project_document to follow one passage in its context or to\n        render a document's course section by section.\n\n        Args:\n            document_ids: Ids of the documents to analyse, from search hits,\n                at most 3 per call.\n            objective: What the analysis is for, in one or two sentences.\n            fields: The facts to pull out, one short line each, at most\n                five per call; each is a column of the table. Keep them\n                apart: the server does not check which field a passage\n                serves.\n\n        Returns:\n            Per document and field its state with evidence labels or\n            reasons, and the verified text of the cited sections.",
+   "parameters": {
+    "properties": {
+     "document_ids": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "objective": {
+      "type": "string"
+     },
+     "fields": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "document_ids",
+     "objective",
+     "fields"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "run_web_research": {
+  "type": "function",
+  "function": {
+   "name": "run_web_research",
+   "description": "Start a multi-step web research as a subtask.\n\n        Use this tool instead of web_instant when a question needs\n        several searches, source reconciliation and evidenced\n        statements. The subtask runs on its own; you receive the finished\n        report with sources.\n\n        Args:\n            question: The complete research task.\n            recency: Optional preference for recent sources: day, week,\n                month or year, counted back from today. The subtask asks\n                its searches to focus on that period; it is a preference,\n                not a filter, so older sources can still appear. Name it\n                when the answer depends on the current state of a public\n                matter (law, authority guidance, standard, market data).\n                Leave it out otherwise: the subtask then judges by the\n                question. A period in the past belongs in the question,\n                not here.\n\n        Returns:\n            Report of the research run with its source list.",
+   "parameters": {
+    "properties": {
+     "question": {
+      "type": "string"
+     },
+     "recency": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
+     }
+    },
+    "required": [
+     "question"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "load_skill": {
+  "function": {
+   "description": "Activate an available skill and read its instructions.\n\n        Use this tool when a skill from the list of available skills fits\n        the assignment. The instructions become part of your working\n        context; if the skill declares tool limits, they apply from now\n        on.\n\n        Args:\n            skill_id: The id from the skill list (sk_...).\n\n        Returns:\n            The skill's instructions including its declared input points.",
+   "name": "load_skill",
+   "parameters": {
+    "properties": {
+     "skill_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "skill_id"
+    ],
+    "type": "object"
+   }
+  },
+  "type": "function"
+ },
+ "write_todos": {
+  "function": {
+   "description": "Keep a short list of the work steps of an assignment with three or more steps. Call it only together with the next working tool call, never in a turn of its own, never twice in one turn, and never after your last working tool call: your final answer finishes the last step. Mark the step a call starts as in_progress, and finished steps as completed in a turn you make anyway. Each item has content and a status: pending, in_progress or completed.",
+   "name": "write_todos",
+   "parameters": {
+    "properties": {
+     "todos": {
+      "items": {
+       "description": "A single todo item with content and status.",
+       "properties": {
+        "content": {
+         "type": "string"
+        },
+        "status": {
+         "enum": [
+          "pending",
+          "in_progress",
+          "completed"
+         ],
+         "type": "string"
+        }
+       },
+       "required": [
+        "content",
+        "status"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "todos"
+    ],
+    "type": "object"
+   }
+  },
+  "type": "function"
+ }
+}

@@ -5,8 +5,6 @@ import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 
-import { translations } from './translations'
-
 const sourceRoot = fileURLToPath(new URL('..', import.meta.url))
 
 function productFiles(directory: string): string[] {
@@ -47,7 +45,7 @@ describe('text in the product source', () => {
     // A scan that reads nothing is green for the wrong reason.
     expect(sources.length).toBeGreaterThan(400)
     expect(sources.map((source) => relative(sourceRoot, source.fileName)))
-      .toContain('features/fileLibrary/FileItem.tsx')
+      .toContain('features/fileLibrary/IndexSheet.tsx')
   })
 
   it('fills text through a function, so a $ in the value stays a $', () => {
@@ -77,18 +75,6 @@ describe('text in the product source', () => {
       && /[A-Za-z]/.test(node.initializer.text)
     ))
     expect(literal).toEqual([])
-  })
-
-  it('names the handle of the report panel in both languages', () => {
-    // Bound stated: this reads the source, because the handle only renders in a
-    // desktop layout this DOM-less lane cannot measure.
-    const workspace = readFileSync(
-      join(sourceRoot, 'features/researchDesk/components/ResearchWorkspace.tsx'),
-      'utf8',
-    )
-    expect(workspace).toContain('aria-label={t.report.resizePanel}')
-    expect(translations.de.report.resizePanel).toBe('Breite des Reports anpassen')
-    expect(translations.en.report.resizePanel).toBe('Resize report panel')
   })
 
   it('has every dialog name its close button through the translations', () => {

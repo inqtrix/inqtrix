@@ -48,7 +48,8 @@ export function MarkdownBlockFrame({
     const boundary = nearestHorizontalClipBoundary(frame)
     const measure = () => {
       const frameRect = frame.getBoundingClientRect()
-      const actionPanelWidth = actionPanelRef.current?.getBoundingClientRect().width ?? 42
+      // Before the rail is drawn: an icon button (26 px), its padding and border.
+      const actionPanelWidth = actionPanelRef.current?.getBoundingClientRect().width ?? 36
       const boundaryRight = boundary
         ? boundary.getBoundingClientRect().right
         : document.documentElement.clientWidth
@@ -109,7 +110,7 @@ export function MarkdownBlockFrame({
                       aria-disabled={action.disabled || undefined}
                       aria-label={label}
                       className={cn(
-                        'size-8 bg-background/80 text-muted-foreground hover:bg-surface hover:text-foreground',
+                        'bg-background/80 text-muted-foreground hover:bg-surface hover:text-foreground',
                         action.status === 'success' && 'text-success hover:text-success',
                         action.status === 'error' && 'text-destructive hover:text-destructive',
                         action.disabled && 'cursor-not-allowed opacity-50 hover:bg-background/80 hover:text-muted-foreground',

@@ -132,7 +132,7 @@ export function BlockHandle({ editor, labels }: { editor: Editor; labels: BlockH
         <DropdownMenuTrigger asChild>
           <button
             aria-label={labels.ariaLabel}
-            className="grid size-6 cursor-grab place-items-center rounded text-muted-foreground/55 transition-colors hover:bg-accent hover:text-foreground active:cursor-grabbing"
+            className="grid size-control-sm cursor-grab place-items-center rounded text-muted-foreground/55 transition-colors hover:bg-accent hover:text-foreground active:cursor-grabbing"
             type="button"
           >
             <GripVertical className="size-4" />

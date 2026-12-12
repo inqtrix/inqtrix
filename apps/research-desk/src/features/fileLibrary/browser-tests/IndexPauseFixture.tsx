@@ -5,6 +5,7 @@ import { useReducer } from 'react'
 import { createRoot } from 'react-dom/client'
 
 import { AppProviders } from '@/app/AppProviders'
+import { projectFileLibrarySections } from '@/features/project/selectors'
 import type { FileAssetRecord } from '@/features/project/types'
 import type { KnowledgeCollectionInfo } from '@/features/researchRuns/types'
 import {
@@ -13,8 +14,9 @@ import {
   type ResearchDeskState,
 } from '@/features/researchDesk/state'
 import { FileLibraryWorkspace } from '../FileLibraryWorkspace'
+import { useDemoIndexRuns } from '../useDemoIndexRuns'
 
-function asset(id: string, title: string): FileAssetRecord {
+function asset(id: string, title: string, sectionId = 'file-section-temp'): FileAssetRecord {
   return {
     createdAt: '2026-10-01T00:00:00.000Z',
     extractedText: `${title} text`,
@@ -27,7 +29,7 @@ function asset(id: string, title: string): FileAssetRecord {
     pageCount: 3,
     parseStatus: 'parsed',
     parseWarning: null,
-    sectionId: 'file-section-temp',
+    sectionId,
     serverFileId: `srv-${id}`,
     sizeBytes: 1_000,
     textTruncated: false,
@@ -40,10 +42,11 @@ const query = new URLSearchParams(window.location.search)
 /** Members a page load finds already indexed (`?embedded=file-a,file-b`). */
 const embeddedOnLoad = new Set((query.get('embedded') ?? '').split(',').filter(Boolean))
 
-/** A collection shared with the user (`?shared=1`), opened from the rail. */
+/** A collection shared with the user to look at (`?shared=1`) or to change
+ * (`?shared=edit`), opened from its card. */
 const sharedCollections: KnowledgeCollectionInfo[] = query.get('shared')
   ? [{
-      access: { mode: 'shared', permission: 'view' },
+      access: { mode: 'shared', permission: query.get('shared') === 'edit' ? 'edit' : 'view' },
       created_at: 1_760_000_000,
       document_count: 1,
       embedding_dim: 3072,
@@ -53,13 +56,37 @@ const sharedCollections: KnowledgeCollectionInfo[] = query.get('shared')
     }]
   : []
 
+/** The collection the server keeps for the index (`?own=1`), as the server
+ * lists it to the person the index belongs to. */
+const ownCollections: KnowledgeCollectionInfo[] = query.get('own')
+  ? [{
+      access: { mode: 'owner' },
+      created_at: 1_760_000_000,
+      document_count: 1,
+      embedding_dim: 3072,
+      embedding_model: 'text-embedding-3-large',
+      id: 'kc_fix',
+      name: 'Verträge',
+    }]
+  : []
+
+/** One list for the page's life, as the desk keeps it. */
+const serverCollections = [...sharedCollections, ...ownCollections]
+
 /** A vector index ("Verträge") whose server collection exists, with three
  * server files not yet in it: "Index 3" runs the incremental client pool
  * against the routed indexing API. a and b carry their server document ids so
  * a reload can map paused jobs back onto their rows. */
 function seededState(): ResearchDeskState {
-  let state = researchDeskReducer(initializeResearchDeskState(), {
-    assets: [asset('file-a', 'a.pdf'), asset('file-b', 'b.pdf'), asset('file-c', 'c.pdf')],
+  const initial = initializeResearchDeskState()
+  // The three files lie in no collection the page lists, unless they are
+  // placed in the first collection of the library (`?placed=1`): only
+  // then a choice of files offers them.
+  const place = query.get('placed')
+    ? projectFileLibrarySections(initial).find((section) => section.kind === 'custom')?.id
+    : undefined
+  let state = researchDeskReducer(initial, {
+    assets: [asset('file-a', 'a.pdf', place), asset('file-b', 'b.pdf', place), asset('file-c', 'c.pdf', place)],
     type: 'ingestFileAssets',
   })
   state = researchDeskReducer(state, {
@@ -108,8 +135,12 @@ const knowledgeUnavailableReason =
 
 function IndexPauseFixture() {
   const [state, dispatch] = useReducer(researchDeskReducer, undefined, seededState)
+  // The desk runs the simulator for the whole app; this page stands without
+  // the desk, so it runs it the same way.
+  useDemoIndexRuns({ dispatch, enabled: knowledgeSync === null, jobs: state.indexingJobs })
   return (
     <FileLibraryWorkspace
+      openOn="knowledge"
       assetDeletionApiOptions={null}
       deletionScopeKey="fixture"
       dispatch={dispatch}
@@ -120,7 +151,7 @@ function IndexPauseFixture() {
       fileApiOptions={null}
       knowledgeSync={knowledgeSync}
       knowledgeUnavailableReason={knowledgeUnavailableReason}
-      serverCollections={sharedCollections}
+      serverCollections={serverCollections}
       state={state}
     />
   )

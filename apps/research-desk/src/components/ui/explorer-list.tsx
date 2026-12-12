@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { ChevronDown, ChevronRight, LoaderCircle, Search, X } from '@/components/icons'
+import { ChevronRight, LoaderCircle } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
@@ -26,17 +26,49 @@ export function isPastExplorerDragThreshold(
   return Math.hypot(event.clientX - startX, event.clientY - startY) >= EXPLORER_DRAG_THRESHOLD_PX
 }
 
+/** The icon buttons beside a list's title (sorting, a new folder): the quiet
+ * icon button as the button draws it, which must not shrink beside a long title. */
+export const EXPLORER_LIST_ACTION_CLASS_NAME = 'shrink-0'
+
+/** The head of a list in the sidebar: what the list holds, and at its end
+ * what one does to all of it (sorting, a new folder). Every list starts
+ * with it; the list's search field follows it, then the rows. */
+export function ExplorerListHead({
+  actions,
+  children,
+  ...rest
+}: Omit<React.ComponentProps<'div'>, 'className'> & {
+  actions?: React.ReactNode
+  children: React.ReactNode
+}) {
+  return (
+    <div className="flex h-control-sm shrink-0 items-center px-2" data-explorer-head {...rest}>
+      <p className="min-w-0 flex-1 truncate px-1 t-caption text-muted-foreground">{children}</p>
+      {actions}
+    </div>
+  )
+}
+
+/** A group's small title within a list ("Pinned", "My documents"), with the
+ * group's own actions at its end. */
 export function ExplorerSectionLabel({
+  actions,
   children,
   className,
 }: {
+  actions?: React.ReactNode
   children: React.ReactNode
   className?: string
 }) {
   return (
-    <p className={cn('px-1.5 pb-1 pt-3 t-label text-muted-foreground', className)}>
-      {children}
-    </p>
+    <div className={cn('flex min-h-6 items-center gap-1 px-1 pt-3 first:pt-0', className)}>
+      <p className="min-w-0 flex-1 truncate t-caption text-muted-foreground">{children}</p>
+      {actions ? (
+        <div className="flex shrink-0 items-center gap-0.5" data-explorer-action>
+          {actions}
+        </div>
+      ) : null}
+    </div>
   )
 }
 
@@ -52,56 +84,6 @@ export function ExplorerRunningIndicator({
       aria-label={label}
       className={cn('icon-sm animate-spin text-brand', className)}
     />
-  )
-}
-
-export function ExplorerSearchField({
-  clearLabel,
-  label,
-  onChange,
-  onClear,
-  placeholder,
-  value,
-}: {
-  clearLabel: string
-  label: string
-  onChange: (value: string) => void
-  onClear: () => void
-  placeholder: string
-  value: string
-}) {
-  return (
-    <div className="border-b border-border px-2 py-1.5">
-      <div className="flex items-center gap-1.5 rounded-md bg-background/80 px-2 py-1">
-        <Search className="icon-sm shrink-0 text-muted-foreground" />
-        <input
-          aria-label={label}
-          className="t-label min-w-0 flex-1 border-0 bg-transparent text-foreground outline-none placeholder:text-muted-foreground"
-          autoComplete="off"
-          onChange={(event) => onChange(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape' && value) {
-              event.preventDefault()
-              onClear()
-            }
-          }}
-          placeholder={placeholder}
-          role="searchbox"
-          type="text"
-          value={value}
-        />
-        {value ? (
-          <button
-            aria-label={clearLabel}
-            className="grid size-5 shrink-0 place-items-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={onClear}
-            type="button"
-          >
-            <X className="icon-sm" />
-          </button>
-        ) : null}
-      </div>
-    </div>
   )
 }
 
@@ -127,10 +109,10 @@ export function ExplorerRevealControls({
   const canShowLess = visibleCount > step
 
   return (
-    <div className="inqtrix-explorer-reveal flex min-h-7 items-center gap-4 px-1.5 pl-6">
+    <div className="inqtrix-explorer-reveal flex min-h-7 items-center gap-4 px-1.5 pl-11">
       {canShowMore && (
         <button
-          className="text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="text-xs text-muted-foreground transition-colors hover:text-foreground inqtrix-focus-inset"
           onMouseDown={(event) => event.preventDefault()}
           onClick={onShowMore}
           type="button"
@@ -140,7 +122,7 @@ export function ExplorerRevealControls({
       )}
       {canShowLess && (
         <button
-          className="text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="text-xs text-muted-foreground transition-colors hover:text-foreground inqtrix-focus-inset"
           onMouseDown={(event) => event.preventDefault()}
           onClick={onShowLess}
           type="button"
@@ -152,28 +134,46 @@ export function ExplorerRevealControls({
   )
 }
 
+/**
+ * A list's rows stand on columns of 16 px that begin on the axis of the
+ * sidebar's icons: a folder's arrow in the first column of its level, its
+ * icon in the second, its name 8 px after that. Each level moves everything
+ * one column on. A row starts 4 px inside the list, as the sidebar's rows do.
+ */
+function levelStart(level: number): React.CSSProperties {
+  return { paddingInlineStart: `${0.25 + (level - 1)}rem` }
+}
+
 export function ExplorerFolderRow({
   actions,
   children,
   className,
   dragHandle,
+  level = 1,
+  onContextMenu,
   onPointerDown,
 }: {
   actions?: React.ReactNode
   children: React.ReactNode
   className?: string
   dragHandle?: React.ReactNode
+  /** How deep the folder stands: 1 at the top of the list. */
+  level?: number
+  /** A right click on the folder's row, for a menu at the pointer. */
+  onContextMenu?: React.MouseEventHandler<HTMLDivElement>
   onPointerDown?: React.PointerEventHandler<HTMLDivElement>
 }) {
   return (
     <div
       className={cn(
-        'group/explorer-folder flex min-h-8 items-center gap-1 rounded-md px-1.5 transition-colors',
-        'hover:bg-surface focus-within:bg-surface',
+        'group/explorer-folder flex min-h-control-sm items-center gap-1 rounded-md pr-1 transition-colors',
+        'hover:bg-accent focus-within:bg-accent',
         onPointerDown && 'cursor-grab active:cursor-grabbing',
         className,
       )}
+      onContextMenu={onContextMenu}
       onPointerDown={onPointerDown}
+      style={levelStart(level)}
     >
       {dragHandle}
       <div className="min-w-0 flex-1">{children}</div>
@@ -206,24 +206,28 @@ export function ExplorerFolderToggle({
   onToggle: () => void
   title: React.ReactNode
 }) {
-  const Chevron = expanded ? ChevronDown : ChevronRight
   return (
     <button
       aria-expanded={expanded}
+      data-explorer-folder-toggle
       aria-label={label}
-      className="flex min-h-8 w-full min-w-0 items-center gap-1.5 rounded-md text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className="flex min-h-control-sm w-full min-w-0 items-center rounded-md text-left inqtrix-focus-inset"
       onDoubleClick={onDoubleClick}
       onClick={onToggle}
       type="button"
     >
-      <span className="shrink-0 text-muted-foreground">{icon}</span>
-      <span className="min-w-0 truncate t-list text-foreground">{title}</span>
-      <Chevron
-        aria-hidden="true"
-        className="icon-xs shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/explorer-folder:opacity-100 group-focus-within/explorer-folder:opacity-100"
-      />
+      {/* The arrow always shows and turns as the folder opens: it is what
+          tells a folder from a document at a glance. */}
+      <span className="grid icon-md shrink-0 place-items-center text-muted-foreground" data-explorer-arrow>
+        <ChevronRight
+          aria-hidden="true"
+          className={cn('icon-xs [transition:rotate_var(--motion-control)]', expanded && 'rotate-90')}
+        />
+      </span>
+      <span className="grid icon-md shrink-0 place-items-center text-muted-foreground" data-explorer-icon>{icon}</span>
+      <span className="ml-2 min-w-0 truncate t-list-regular text-foreground" data-explorer-name>{title}</span>
       {count !== undefined ? (
-        <span className="ml-auto shrink-0 t-hint font-semibold tabular-nums text-muted-foreground">
+        <span className="ml-auto shrink-0 t-hint tabular-nums text-muted-foreground">
           {count}
         </span>
       ) : null}
@@ -231,31 +235,95 @@ export function ExplorerFolderToggle({
   )
 }
 
+/** The leading columns of a row without an arrow: the arrow's column stays
+ * empty, so the icon stands under the icons of the folders of its level and
+ * the names line up. */
+export function ExplorerRowIcon({ children }: { children: React.ReactNode }) {
+  return (
+    <span className="flex shrink-0 items-center text-muted-foreground" data-explorer-leading>
+      <span aria-hidden="true" className="icon-md" />
+      <span className="grid icon-md place-items-center" data-explorer-icon>{children}</span>
+    </span>
+  )
+}
+
+/** What stands in an open folder: its rows, along a hairline that runs
+ * beneath the folder's arrow and shows how far the folder reaches. */
+export function ExplorerBranch({
+  children,
+  className,
+  level = 1,
+}: {
+  children: React.ReactNode
+  className?: string
+  /** The level of the folder whose rows these are. */
+  level?: number
+}) {
+  return (
+    <div
+      className={cn('relative space-y-0.5 before:absolute before:inset-y-0 before:left-[var(--branch-line)] before:w-px before:bg-border', className)}
+      data-explorer-branch
+      style={{ '--branch-line': `calc(${0.25 + (level - 1) + 0.5}rem - 1px)` } as React.CSSProperties}
+    >
+      {children}
+    </div>
+  )
+}
+
+/** Rolls the nearest list that scrolls until the row stands within it.
+ * Only that list moves: the page and what stands beside the list (an open
+ * document, say) keep their place, as they would not with `scrollIntoView`. */
+function rollIntoList(row: HTMLElement) {
+  let list = row.parentElement
+  while (list && !(list.scrollHeight > list.clientHeight && /auto|scroll/.test(getComputedStyle(list).overflowY))) {
+    list = list.parentElement
+  }
+  if (!list) return
+  const rowBox = row.getBoundingClientRect()
+  const listBox = list.getBoundingClientRect()
+  if (rowBox.top < listBox.top) list.scrollTop -= listBox.top - rowBox.top
+  else if (rowBox.bottom > listBox.bottom) list.scrollTop += rowBox.bottom - listBox.bottom
+}
+
 export function ExplorerItemRow({
   active = false,
   children,
   className,
   dragging = false,
+  level,
   nested = false,
+  style,
   ...props
 }: React.HTMLAttributes<HTMLDivElement> & {
   active?: boolean
   dragging?: boolean
+  /** How deep the row stands on the list's columns; a row that states its
+   * level draws its own leading columns (arrow, icon). */
+  level?: number
+  /** A row without an icon inside a folder: it starts under the folder's name. */
   nested?: boolean
 }) {
+  const rowRef = React.useRef<HTMLDivElement>(null)
+  // The chosen row comes into sight, also when it was opened from elsewhere,
+  // such as the search; a row in sight stays put.
+  React.useEffect(() => {
+    if (active && rowRef.current) rollIntoList(rowRef.current)
+  }, [active])
   return (
     <div
+      ref={rowRef}
       className={cn(
-        'group/explorer-item relative flex min-h-8 min-w-0 items-center rounded-md border border-transparent',
-        'px-1.5 transition-colors',
-        nested && 'pl-6',
+        'group/explorer-item relative flex min-h-control-sm min-w-0 items-center rounded-md',
+        'px-1 transition-colors',
+        nested && level === undefined && 'pl-11',
         props.onPointerDown && 'cursor-grab active:cursor-grabbing',
         active
-          ? 'border-brand/20 bg-brand-subtle text-brand'
-          : 'text-foreground hover:bg-surface focus-within:bg-surface',
-        dragging && 'border-brand/40 bg-brand-subtle/80 opacity-70',
+          ? 'bg-accent font-medium text-foreground'
+          : 'text-foreground hover:bg-accent focus-within:bg-accent',
+        dragging && 'bg-accent opacity-70',
         className,
       )}
+      style={level === undefined ? style : { ...levelStart(level), ...style }}
       {...props}
     >
       {children}
@@ -275,14 +343,21 @@ export type ExplorerHistoryAction = {
 }
 
 /** Trailing hover actions, laid out from the right edge inward: the last
- * action sits at `right-1` and each earlier one steps 1.5rem further left.
- * A row may carry at most as many actions as there are offsets — an action
- * beyond them would lose its offset and fall to the row's leading edge. */
-const EXPLORER_HISTORY_ACTION_OFFSETS = ['right-1', 'right-7', 'right-13']
+ * action sits at `right-1` and each earlier one steps one icon button
+ * (`--size-control-sm`) further left. A row may carry at most as many
+ * actions as there are offsets — an action beyond them would lose its offset
+ * and fall to the row's leading edge. */
+const EXPLORER_HISTORY_ACTION_OFFSETS = [
+  'right-1',
+  'right-[calc(0.25rem_+_var(--size-control-sm))]',
+  'right-[calc(0.25rem_+_2_*_var(--size-control-sm))]',
+]
 
-/** Backdrop strip width by action count: the icon span plus a fade-out
- * runway so the truncated title never collides with revealed icons. */
-const EXPLORER_HISTORY_ACTION_BACKDROP_WIDTHS = ['w-12', 'w-[4.75rem]', 'w-24']
+/** Where a title fades out beneath the revealed actions, by action count:
+ * gone under the icons, back at full strength a short runway before them. */
+const EXPLORER_HISTORY_TITLE_FADES = [1, 2, 3].map((count) => (
+  `linear-gradient(to left, transparent calc(${count} * var(--size-control-sm)), black calc(${count} * var(--size-control-sm) + 1.5rem))`
+))
 
 /** The second press of a double click: `detail` counts the presses at one spot.
  * A list closes up under the pointer once its first press removed the row, so
@@ -309,7 +384,7 @@ function ExplorerHistoryActionButton({
         <Button
           aria-label={action.ariaLabel ?? action.label}
           className={cn(
-            'pointer-events-none absolute top-1/2 size-6 -translate-y-1/2 text-foreground/55 opacity-0 transition',
+            'pointer-events-none absolute top-1/2 size-control-sm -translate-y-1/2 text-foreground/55 opacity-0 transition',
             'focus-visible:pointer-events-auto focus-visible:opacity-100',
             'group-hover/explorer-item:pointer-events-auto group-hover/explorer-item:opacity-100',
             offset,
@@ -354,6 +429,8 @@ export function ExplorerHistoryRow({
   dragging = false,
   disabled = false,
   indicator,
+  leading,
+  level,
   nested = false,
   onPointerDown,
   onSelect,
@@ -369,6 +446,11 @@ export function ExplorerHistoryRow({
   disabled?: boolean
   /** Status slot between title and age — running spinner / gate dot. */
   indicator?: React.ReactNode
+  /** The row's leading columns (`ExplorerRowIcon`); they stay while the
+   * title is renamed. */
+  leading?: React.ReactNode
+  /** How deep the row stands on the list's columns. */
+  level?: number
   nested?: boolean
   onPointerDown?: React.PointerEventHandler<HTMLDivElement>
   onSelect: () => void
@@ -382,8 +464,9 @@ export function ExplorerHistoryRow({
   const cells = (
     <>
       <span className="flex min-w-0 items-center gap-2">
+        {leading}
         {renameEditor ?? (
-          <span className="block min-w-0 flex-1 truncate t-list-regular text-foreground">
+          <span className="block min-w-0 flex-1 truncate t-list-regular text-foreground" data-explorer-name>
             {title}
           </span>
         )}
@@ -399,6 +482,7 @@ export function ExplorerHistoryRow({
     <ExplorerItemRow
       active={active}
       dragging={dragging}
+      level={level}
       nested={nested}
       onPointerDown={onPointerDown}
       className={disabled ? 'opacity-70' : undefined}
@@ -414,32 +498,27 @@ export function ExplorerHistoryRow({
         <button
           aria-pressed={active}
           disabled={disabled}
-          className="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className={cn(
+            'grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 text-left inqtrix-focus-inset',
+            // The revealed actions lie over the end of the title. The title
+            // fades out beneath them instead of hiding behind a strip in the
+            // row's colour: the row's surface is a veil, so a strip would
+            // neither cover the text nor match the ground. It fades when
+            // the actions show: under the pointer, and while the keyboard
+            // is on one of them.
+            actions.length > 0 && 'group-hover/explorer-item:[mask-image:var(--explorer-title-fade)] group-has-[[data-explorer-action]:focus-visible]/explorer-item:[mask-image:var(--explorer-title-fade)]',
+          )}
+          data-explorer-cells
           onClick={onSelect}
           onDoubleClick={onStartRename}
+          style={actions.length > 0
+            ? { '--explorer-title-fade': EXPLORER_HISTORY_TITLE_FADES[actions.length - 1] } as React.CSSProperties
+            : undefined}
           title={renameLabel}
           type="button"
         >
           {cells}
         </button>
-      )}
-      {/* One area backdrop behind the revealed actions (not per icon):
-          the buttons overlay the truncated title, so without it the
-          icons and text collide. The gradient fades left and matches
-          the row's own hover/active background for a seamless strip. */}
-      {actions.length > 0 && (
-        <span
-          aria-hidden="true"
-          className={cn(
-            'pointer-events-none absolute inset-y-0 right-0 rounded-r-md opacity-0 transition-opacity',
-            'bg-gradient-to-l via-65% to-transparent',
-            active
-              ? 'from-brand-subtle via-brand-subtle'
-              : 'from-surface via-surface',
-            'group-hover/explorer-item:opacity-100 group-focus-within/explorer-item:opacity-100',
-            EXPLORER_HISTORY_ACTION_BACKDROP_WIDTHS[actions.length - 1],
-          )}
-        />
       )}
       {actions.map((action, index) => (
         <ExplorerHistoryActionButton
@@ -474,7 +553,7 @@ export function ExplorerHistoryTitleInput({
     <input
       aria-label={label}
       autoFocus={autoFocus}
-      className="min-w-0 flex-1 rounded-sm border-0 bg-background/85 px-1.5 py-0.5 t-list-regular text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className="min-w-0 flex-1 rounded-sm border-0 bg-background/85 px-1.5 py-0.5 t-list-regular text-foreground inqtrix-focus-inset"
       onBlur={onCommit}
       onChange={(event) => onChange(event.target.value)}
       onKeyDown={(event) => {

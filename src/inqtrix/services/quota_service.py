@@ -304,21 +304,27 @@ class QuotaService:
                 type(exc).__name__,
             )
 
-    def record_blocking(
+    async def record_subject(
         self, subject: QuotaSubject | None, dimension: QuotaDimension, amount: int
     ) -> None:
-        """Synchronous bridge for the run-execution thread.
+        """Book *amount* against *subject* on the process loop; the run segment's booking.
 
-        A research run finishes off the event loop, on a thread that waits
-        for the write on the process loop. No-op for an exempt subject.
-
-        Recording is a non-fatal side-effect (see :meth:`_record_subject`):
-        a store failure is logged, never raised, so a completed run is
-        never lost to a bookkeeping error.
+        No-op for an exempt subject or a zero amount. Recording is a
+        non-fatal side-effect (see :meth:`_record_subject`): a store failure
+        is logged, never raised, so a completed run is never lost to a
+        bookkeeping error.
         """
         if subject is None or amount == 0:
             return
-        aio.call_from_thread(self._record_subject(subject, dimension, amount))
+        await self._record_subject(subject, dimension, amount)
+
+    def record_blocking(
+        self, subject: QuotaSubject | None, dimension: QuotaDimension, amount: int
+    ) -> None:
+        """:meth:`record_subject` from a thread that waits for the write on the process loop."""
+        if subject is None or amount == 0:
+            return
+        aio.call_from_thread(self.record_subject(subject, dimension, amount))
 
     def record_blocking_once(
         self,

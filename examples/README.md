@@ -70,7 +70,6 @@ Provider stacks run one research question in-process through explicit Baukasten 
 
 | Script | LLM | Search |
 |--------|-----|--------|
-| [`provider_stacks/litellm_perplexity.py`](provider_stacks/litellm_perplexity.py) | LiteLLM | Perplexity |
 | [`provider_stacks/anthropic_perplexity.py`](provider_stacks/anthropic_perplexity.py) | Anthropic | Perplexity |
 | [`provider_stacks/anthropic_perplexity_chat.py`](provider_stacks/anthropic_perplexity_chat.py) | Anthropic | Perplexity |
 | [`provider_stacks/bedrock_perplexity.py`](provider_stacks/bedrock_perplexity.py) | Bedrock | Perplexity |
@@ -101,7 +100,6 @@ Use these when you want to copy the constructor-first pattern into your own scri
 
 | Script / doc | Shows |
 |--------|-------|
-| [`webserver_stacks/litellm_perplexity.py`](webserver_stacks/litellm_perplexity.py) | LiteLLM + Perplexity behind the HTTP server. |
 | [`webserver_stacks/anthropic_perplexity.py`](webserver_stacks/anthropic_perplexity.py) | Anthropic + Perplexity behind the HTTP server. |
 | [`webserver_stacks/bedrock_perplexity.py`](webserver_stacks/bedrock_perplexity.py) | Bedrock + Perplexity behind the HTTP server. |
 | [`webserver_stacks/azure_openai_perplexity.py`](webserver_stacks/azure_openai_perplexity.py) | Azure OpenAI + Perplexity behind the HTTP server. |

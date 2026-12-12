@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 
 import { LocaleProvider } from '@/i18n/LocaleProvider'
-import { ShareDialog } from './ShareDialog'
+import { ShareDialogPanel as ShareDialog } from './ShareDialog'
 
 function dialogMarkup(overrides: {
   initialTab?: 'access' | 'activity' | 'overview'

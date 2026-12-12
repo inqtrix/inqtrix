@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests._workflows import workflow_of
+
 import subprocess
 import sys
 import time
@@ -10,8 +12,8 @@ from typing import Callable
 
 import pytest
 
-from inqtrix.agents.scheduler import project_child_run_outcome
-from inqtrix.core.results import AgentResult
+from inqtrix.harness.contracts.workflows import ChildOutcome
+from inqtrix.harness.contracts.results import RunResult
 from inqtrix.exceptions import (
     AgentCancelled,
     AgentPolicyDenied,
@@ -21,11 +23,12 @@ from inqtrix.exceptions import (
     AgentTimeout,
     AzureOpenAIAPIError,
 )
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.execution_failures import classify_execution_failure
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.services.run_service import RunService
 from inqtrix.settings import AgentSettings
+from tests._run_bodies import on_lane
 
 
 @pytest.mark.parametrize(
@@ -121,27 +124,23 @@ class _Registry:
     def __init__(self, algorithm: object) -> None:
         self._algorithm = algorithm
 
-    def get(self, _mode: str) -> object:
-        return self._algorithm
+    def workflow(self, mode: str) -> object:
+        return workflow_of(self._algorithm, mode)
 
 
 class _RaisingAlgorithm:
-    contract_version = 1
-
     def __init__(self, exc: Exception) -> None:
         self._exc = exc
 
-    def run(self, _request, *, runtime, context) -> AgentResult:
+    def run(self, _request, *, runtime, context) -> RunResult:
         del runtime, context
         raise self._exc
 
 
 class _ReturnedFailureAlgorithm:
-    contract_version = 1
-
-    def run(self, _request, *, runtime, context) -> AgentResult:
+    def run(self, _request, *, runtime, context) -> RunResult:
         del runtime, context
-        return AgentResult(
+        return RunResult(
             answer="Bitte spaeter erneut versuchen.",
             raw={
                 "answer": "Bitte spaeter erneut versuchen.",
@@ -187,7 +186,7 @@ def _submit_child(algorithm: object) -> tuple[RunService, dict]:
         workflow_contract=1,
         question="Parent agent",
         stack_name="default",
-        work=lambda handle: handle.wait("waiting_for_input"),
+        work=on_lane(lambda handle: handle.wait("waiting_for_input")),
         kind="agent",
     )
     deadline = time.monotonic() + 2
@@ -292,9 +291,7 @@ def test_native_child_terminal_type_reaches_the_parent_as_its_failure_code(
     else:
         assert child["error"] is None
 
-    outcome = project_child_run_outcome(service.run_store, child["run_id"])
-    assert outcome is not None
-    assert outcome.failure_code == error_type
+    assert ChildOutcome.from_row(child["run_id"], child).stop_reason == error_type
 
 
 def test_returned_graph_rate_limit_marker_cannot_complete_native_child() -> None:
@@ -302,6 +299,4 @@ def test_returned_graph_rate_limit_marker_cannot_complete_native_child() -> None
 
     assert child["status"] == "failed"
     assert child["error"]["type"] == "rate_limited"
-    outcome = project_child_run_outcome(service.run_store, child["run_id"])
-    assert outcome is not None
-    assert outcome.failure_code == "rate_limited"
+    assert ChildOutcome.from_row(child["run_id"], child).stop_reason == "rate_limited"

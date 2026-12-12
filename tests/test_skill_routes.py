@@ -12,6 +12,7 @@ the share layer at all.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import uuid
 
 import pytest
@@ -508,3 +509,261 @@ def test_import_rejections_stay_loud(world):
     )
     assert response.status_code == 400
     assert "ton" in response.json()["error"]["message"]
+
+
+# -- who saved the version, and the fields only the owner changes ----------- #
+
+
+def share_for_editing(client: TestClient, skill_id: str) -> str:
+    """Share the owner's skill with the recipient for editing; returns the share id."""
+    granted = client.post(
+        "/v1/shares",
+        json={
+            "resource_type": "skill_template",
+            "resource_id": skill_id,
+            "invitees": [{"user_id": str(RECIPIENT), "permission": "edit"}],
+        },
+        headers=as_user(OWNER),
+    )
+    assert granted.status_code == 201, granted.text
+    share_id = granted.json()["data"][0]["id"]
+    accepted = client.post(f"/v1/shares/{share_id}/accept", headers=as_user(RECIPIENT))
+    assert accepted.status_code == 200, accepted.text
+    return share_id
+
+
+def listed_by(client: TestClient, user_id: uuid.UUID, skill_id: str) -> dict:
+    listed = client.get("/v1/skills", headers=as_user(user_id)).json()["data"]
+    return next(item for item in listed if item["id"] == skill_id)
+
+
+def test_creating_and_importing_make_the_owner_the_last_editor(world):
+    client, _container = world
+    created = create_skill(client)
+    assert created["last_editor"] == "owner"
+    assert listed_by(client, OWNER, created["id"])["last_editor"] == "owner"
+    exported = client.get(f"/v1/skills/{created['id']}/markdown", headers=as_user(OWNER)).text
+    imported = client.post("/v1/skills/import", json={"markdown": exported}, headers=as_user(OWNER))
+    assert imported.status_code == 201, imported.text
+    assert imported.json()["last_editor"] == "owner"
+    assert listed_by(client, OWNER, imported.json()["id"])["last_editor"] == "owner"
+
+
+def test_an_editor_cannot_forge_the_writer(world):
+    """The store stamps the signed-in actor; nothing in the request names the writer."""
+    client, _container = world
+    created = create_skill(client)
+    share_for_editing(client, created["id"])
+    forged = client.put(
+        f"/v1/skills/{created['id']}",
+        json={
+            **PAYLOAD,
+            "title": "Umgeschrieben",
+            "updated_by_user_id": str(OWNER),
+            "last_editor": "owner",
+            "expected_revision": created["revision"],
+        },
+        headers=as_user(RECIPIENT),
+    )
+    assert forged.status_code == 200, forged.text
+    # Only the owner learns who saved last, and only as a kind.
+    assert "last_editor" not in forged.json()
+    assert "last_editor" not in listed_by(client, RECIPIENT, created["id"])
+    owners_view = client.get("/v1/skills", headers=as_user(OWNER))
+    assert listed_by(client, OWNER, created["id"])["last_editor"] == "other_user"
+    for person in (str(OWNER), str(RECIPIENT)):
+        assert person not in owners_view.text, person
+        assert person not in forged.text, person
+
+
+def test_a_revoked_share_keeps_the_last_editor(world):
+    """Ending the share does not make the version the owner's: only the owner's save does."""
+    client, _container = world
+    created = create_skill(client)
+    share_id = share_for_editing(client, created["id"])
+    edited = client.put(
+        f"/v1/skills/{created['id']}",
+        json={**PAYLOAD, "title": "Umgeschrieben", "expected_revision": created["revision"]},
+        headers=as_user(RECIPIENT),
+    )
+    assert edited.status_code == 200, edited.text
+    revoked = client.delete(f"/v1/shares/{share_id}", headers=as_user(OWNER))
+    assert revoked.status_code == 204, revoked.text
+    assert listed_by(client, OWNER, created["id"])["last_editor"] == "other_user"
+    taken = client.put(
+        f"/v1/skills/{created['id']}",
+        json={**PAYLOAD, "title": "Umgeschrieben", "expected_revision": edited.json()["revision"]},
+        headers=as_user(OWNER),
+    )
+    assert taken.status_code == 200, taken.text
+    assert taken.json()["last_editor"] == "owner"
+
+
+def test_a_stale_save_of_an_editor_is_a_conflict_not_a_refusal_of_the_owner_fields(world):
+    """The owner changes a field only the owner may change; an editor who
+    then saves the revision they opened before gets the conflict, not a
+    refusal that names a field they never touched."""
+    client, _container = world
+    created = create_skill(client)
+    skill_id = created["id"]
+    share_for_editing(client, skill_id)
+    owned = client.put(
+        f"/v1/skills/{skill_id}",
+        json={**PAYLOAD, "allowed_tools": ["web_instant"], "expected_revision": created["revision"]},
+        headers=as_user(OWNER),
+    )
+    assert owned.status_code == 200, owned.text
+
+    stale = client.put(
+        f"/v1/skills/{skill_id}",
+        json={**PAYLOAD, "title": "Umgeschrieben", "expected_revision": created["revision"]},
+        headers=as_user(RECIPIENT),
+    )
+
+    assert stale.status_code == 409, stale.text
+    stored = listed_by(client, OWNER, skill_id)
+    assert (stored["title"], stored["allowed_tools"]) == (PAYLOAD["title"], ["web_instant"])
+
+
+def test_only_the_owner_changes_the_plan_rule_and_the_tool_list(world):
+    """The fields that guard the owner's runs stay the owner's, like who may activate.
+
+    An editor's request that changes ``requires_plan`` or ``allowed_tools``
+    is refused as a whole and names the field; the same values beside a
+    changed text are accepted, and the owner changes both.
+    """
+    client, _container = world
+    created = create_skill(client)
+    skill_id = created["id"]
+    share_for_editing(client, skill_id)
+
+    def put(user_id: uuid.UUID, revision: int, **fields):
+        return client.put(
+            f"/v1/skills/{skill_id}",
+            json={**PAYLOAD, **fields, "expected_revision": revision},
+            headers=as_user(user_id),
+        )
+
+    # The owner saved "never", which the field reads as "auto": an editor's "auto" or "never" changes nothing.
+    stored_value = {"requires_plan": "auto"}
+    for field, value in (
+        ("requires_plan", "always"),
+        ("allowed_tools", ["search_project_knowledge", "web_instant", "write_canvas"]),
+        ("allowed_tools", ["web_instant"]),
+        ("allowed_tools", []),
+    ):
+        refused = put(RECIPIENT, created["revision"], title="Umgeschrieben", **{field: value})
+        assert refused.status_code == 400, (field, value, refused.text)
+        message = refused.json()["error"]["message"]
+        assert f"Field '{field}' can only be changed by the owner" in message, message
+        stored = listed_by(client, OWNER, skill_id)
+        assert (stored["title"], stored["revision"], stored[field]) == (
+            PAYLOAD["title"], created["revision"], stored_value.get(field, PAYLOAD[field]),
+        )
+
+    unchanged = put(RECIPIENT, created["revision"], title="Umgeschrieben")
+    assert unchanged.status_code == 200, unchanged.text
+    owned = put(
+        OWNER,
+        unchanged.json()["revision"],
+        requires_plan="always",
+        allowed_tools=["web_instant"],
+    )
+    assert owned.status_code == 200, owned.text
+    assert (owned.json()["requires_plan"], owned.json()["allowed_tools"]) == ("always", ["web_instant"])
+
+
+def test_an_editor_saves_a_skill_whose_stored_rule_is_the_old_never(world):
+    """A skill stored before the field had two values may still hold ``never``. It reads as ``auto``
+    everywhere, the owner's guard included: an editor who sends back what the server showed changes
+    no field of the owner."""
+    client, container = world
+    created = create_skill(client)
+    skill_id = created["id"]
+    share_for_editing(client, skill_id)
+    repository = container.skill_service._repository
+    repository._records[skill_id] = dataclasses.replace(repository._records[skill_id], requires_plan="never")
+
+    shown = listed_by(client, RECIPIENT, skill_id)
+    saved = client.put(
+        f"/v1/skills/{skill_id}",
+        json={**PAYLOAD, "requires_plan": shown["requires_plan"], "title": "Umgeschrieben",
+              "expected_revision": created["revision"]},
+        headers=as_user(RECIPIENT),
+    )
+
+    assert shown["requires_plan"] == "auto"
+    assert saved.status_code == 200, saved.text
+    assert (saved.json()["title"], saved.json()["requires_plan"]) == ("Umgeschrieben", "auto")
+
+
+# -- typed bodies: read after the edit grant, field errors by path, the import report -- #
+
+
+BROKEN_BODY = b"{not json"
+
+
+def test_the_edit_grant_decides_before_the_skill_body_is_read(world):
+    """A broken body changes nothing about the 404 of a skill the caller may not change."""
+    client, _container = world
+    created = create_skill(client)
+    headers = {"Content-Type": "application/json"}
+
+    unknown = client.put("/v1/skills/skl_unknown", content=BROKEN_BODY, headers={**headers, **as_user(OWNER)})
+    stranger = client.put(f"/v1/skills/{created['id']}", content=BROKEN_BODY, headers={**headers, **as_user(RECIPIENT)})
+    own = client.put(f"/v1/skills/{created['id']}", content=BROKEN_BODY, headers={**headers, **as_user(OWNER)})
+
+    assert (unknown.status_code, stranger.status_code) == (404, 404)
+    assert own.status_code == 400
+    assert own.json() == {"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}}
+
+
+def test_a_skill_field_of_the_wrong_type_is_refused_by_its_path(world):
+    client, _container = world
+
+    def refused(**overrides) -> str:
+        response = client.post("/v1/skills", json={**PAYLOAD, **overrides}, headers=as_user(OWNER))
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["type"] == "invalid_request_error"
+        return response.json()["error"]["message"]
+
+    assert refused(title=5) == "Field 'title': Input should be a valid string"
+    assert refused(include_in_autocomplete="true") == "Field 'include_in_autocomplete' must be true or false."
+    assert refused(clarification_points=[{"name": "anlass", "question": 3}]).startswith(
+        "Field 'clarification_points.0.question': "
+    )
+
+
+def test_the_approval_field_reads_a_never_as_the_mode_deciding(world):
+    """The field has two values: the mode decides, or the skill always asks."""
+    client, _container = world
+    created = create_skill(client)  # PAYLOAD sends "never"
+
+    assert created["requires_plan"] == "auto"
+    assert listed_by(client, OWNER, created["id"])["requires_plan"] == "auto"
+    asking = create_skill(client, label="immer-fragen", requires_plan="always")
+    assert asking["requires_plan"] == "always"
+
+
+def test_the_import_names_what_it_did_not_take_over(world):
+    """A foreign allowed-tools is a pre-approval: never taken over, and named in the response."""
+    client, _container = world
+    markdown = (
+        "---\n"
+        "name: release-notes\n"
+        "description: Writes release notes.\n"
+        "allowed-tools: Bash(git:*) Read\n"
+        "license: Apache-2.0\n"
+        "---\n\n"
+        "Write the notes.\n"
+    )
+
+    response = client.post("/v1/skills/import", json={"markdown": markdown}, headers=as_user(OWNER))
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["not_taken"] == [
+        {"field": "allowed-tools", "reason": "pre_approval", "value": "Bash(git:*) Read"},
+        {"field": "license", "reason": "not_supported", "value": ""},
+    ]
+    assert body["allowed_tools"] == []

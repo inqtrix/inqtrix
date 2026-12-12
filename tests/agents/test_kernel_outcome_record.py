@@ -22,7 +22,7 @@ from inqtrix.harness.contracts.events import (
 pytest.importorskip("langchain")
 
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.control_ports import ArtifactRevisionConflict
+from inqtrix.harness.contracts.ports import ArtifactRevisionConflict
 from inqtrix.agents.kernel import algorithm as kernel_algorithm
 from inqtrix.agents.kernel import review_pass
 from inqtrix.exceptions import AgentCancelled
@@ -228,11 +228,11 @@ def _archive_fails_after_a_revision(monkeypatch) -> tuple[Any, Any]:
 def _checkpoint_delete_fails(monkeypatch) -> tuple[Any, Any]:
     client = make_client(StructuredScriptedLLM([_text_turn("Die Lage ist ruhig.")], [_verdict()]))
 
-    def delete_down(run_id: str) -> None:
+    async def delete_down(run_id: str) -> None:
         raise RuntimeError("checkpoint store down")
 
-    saver = client.container.registry.get("agent_kernel")._checkpointer
-    monkeypatch.setattr(saver, "delete_thread", delete_down)
+    handle = client.container.registry.workflow("agent_kernel").runner._checkpointer
+    monkeypatch.setattr(handle, "adelete_thread_strict", delete_down)
     return client, lambda: _finished(client, {"agent_tier": "gruendlich"})
 
 

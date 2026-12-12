@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { translations } from '../../i18n/translations'
-import { kernelToolLabel } from './activityPresentation'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { operationName, registerOperationDescriptors } from './presentation/operationDescriptors'
 import { CHILD_PROGRESS_PROJECTED_KEYS } from './childProgress'
 import { reviewChangedLines } from './answerDraft'
 import { demoDeepLane, demoRunSummary } from './demo'
@@ -10,6 +11,9 @@ import { agentRunFromSummary } from './model'
 import type { ResearchRunEvent } from '@/features/researchRuns/types'
 
 const t = translations.de
+
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
 
 function lane() {
   let seq = 0
@@ -101,8 +105,8 @@ describe('demo deep lane parity', () => {
     expect(record.children['RA-demo-parity-review'].taskId).toBe('role-review')
     const row = record.stepLog.find((item) => item.activityKey === 'tool:role-review')
     expect(row?.status).toBe('completed')
-    expect(kernelToolLabel(String(row?.activityOperationCode), t)).toBe('Prüfrolle (Unterauftrag)')
-    expect(kernelToolLabel('review_role', translations.en)).toBe('Review role (delegated)')
+    expect(operationName(String(row?.activityOperationCode), t)).toBe('Prüfrolle (Unterauftrag)')
+    expect(operationName('review_role', translations.en)).toBe('Review role (delegated)')
     const phases = record.stepLog.filter((item) => item.kind === 'phase').map((item) => item.phase)
     expect(phases).toEqual(['execution', 'done'])
   })
@@ -110,7 +114,7 @@ describe('demo deep lane parity', () => {
 
 describe('section role row', () => {
   it('is labelled in both languages', () => {
-    expect(kernelToolLabel('section_role', translations.de)).toBe('Abschnitt mit Nachlesen (Unterauftrag)')
-    expect(kernelToolLabel('section_role', translations.en)).toBe('Section with source reading (delegated)')
+    expect(operationName('section_role', translations.de)).toBe('Abschnitt mit Nachlesen (Unterauftrag)')
+    expect(operationName('section_role', translations.en)).toBe('Section with source reading (delegated)')
   })
 })

@@ -30,6 +30,7 @@ pytestmark = pytest.mark.postgres
 
 APP_ROLE = "inqtrix_app"
 COLLECTION_ID = "col-lost"
+OWN_COLLECTION_ID = "col-lost-own"
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -103,12 +104,34 @@ async def store():
     await store.aclose()
 
 
+async def _seed_collection(collection_id: str) -> None:
+    engine = build_engine(TEST_DATABASE_URL)
+    try:
+        factory = build_session_factory(engine)
+        async with factory() as session:
+            async with session.begin():
+                await session.execute(
+                    text(
+                        "INSERT INTO knowledge_collections "
+                        "(id, tenant_id, name, embedding_model, "
+                        "embedding_dim, created_at) VALUES "
+                        "(:id, 'default', 'Lost fixture', "
+                        "'text-embedding-3-large', 8, :created_at) "
+                        "ON CONFLICT (id) DO NOTHING"
+                    ),
+                    {"id": collection_id, "created_at": time.time()},
+                )
+    finally:
+        await engine.dispose()
+
+
 async def _seed_job(
     job_id: str,
     *,
     status: str,
     age_seconds: float,
     cancel_requested: bool = False,
+    collection_id: str = COLLECTION_ID,
 ) -> None:
     engine = build_engine(TEST_DATABASE_URL)
     try:
@@ -120,7 +143,7 @@ async def _seed_job(
                     insert(indexing_jobs).values(
                         job_id=job_id,
                         tenant_id="default",
-                        collection_id=COLLECTION_ID,
+                        collection_id=collection_id,
                         collection_name="Lost fixture",
                         embedding_model="text-embedding-3-large",
                         generation_id=f"gen_{job_id}",
@@ -146,6 +169,7 @@ async def _job_row(job_id: str):
                             indexing_jobs.c.status,
                             indexing_jobs.c.error,
                             indexing_jobs.c.cancel_requested,
+                            indexing_jobs.c.created_at,
                         ).where(indexing_jobs.c.job_id == job_id)
                     )
                 )
@@ -239,3 +263,52 @@ async def test_paused_rows_are_never_fence_candidates(store, zero_grace):
     await store.aget(job_id)
     row = await _job_row(job_id)
     assert row["status"] == "paused_dependency"
+
+
+@pytest.mark.asyncio
+async def test_the_restart_sweep_never_ends_a_job_this_process_created():
+    """Only jobs created before the store was built belong to the earlier
+    process, however late the sweep runs: a first pass that failed is tried
+    again later, when this process has jobs of its own."""
+    earlier = f"job_earlier_{uuid.uuid4().hex}"
+    own = f"job_own_{uuid.uuid4().hex}"
+    # One active job per collection: this process's own job indexes another one.
+    await _seed_collection(OWN_COLLECTION_ID)
+    await _seed_job(earlier, status="running", age_seconds=30)
+    store = _build_store()
+    try:
+        await _seed_job(own, status="queued", age_seconds=0, collection_id=OWN_COLLECTION_ID)
+
+        await store.astart()
+
+        assert (await _job_row(earlier))["status"] == "failed"
+        assert (await _job_row(own))["status"] == "queued"
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_job_created_while_the_clock_lags_the_store_still_counts_as_its_own():
+    """The stamp of a new job never lies before the store's construction,
+    whatever the wall clock does."""
+    store = _build_store()
+    try:
+        await store.astart()
+        # Equivalent to a wall clock that jumped back after the build.
+        store._own_rows_since = time.time() + 30
+
+        def _work(handle):
+            handle.begin(1)
+            handle.complete()
+
+        summary = await store.asubmit(
+            collection_id=COLLECTION_ID,
+            collection_name="Lost fixture",
+            embedding_model="text-embedding-3-large",
+            work=_work,
+        )
+
+        assert (await _job_row(summary["job_id"]))["created_at"] >= store._own_rows_since
+    finally:
+        await store.aclose()
+

@@ -688,7 +688,7 @@ test('without the immediate save, an agent patch is not applied while the projec
 
   const refusals = page.getByTestId('review-changes').locator('[data-suggestion-error]')
   await expect(refusals).toHaveCount(3)
-  await expect(refusals.first()).toHaveText('Speichern Sie das Dokument, bevor Sie den Vorschlag übernehmen.')
+  await expect(refusals.first()).toHaveText('Speichere das Dokument, bevor du den Vorschlag übernimmst.')
   expect(server.writes).toEqual([])
   await expect(page.getByTestId('suggestion-statuses')).toHaveText(OPEN_PARTS)
   await expect(page.getByTestId('review-surface').locator('.ProseMirror')).toContainText('Projektplan 2026')

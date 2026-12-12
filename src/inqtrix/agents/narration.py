@@ -15,14 +15,15 @@ from __future__ import annotations
 
 import re
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from inqtrix.harness.contracts.events import NARRATION_EVENT
+from inqtrix.text import shorten_visibly
 
 
-def emit_narration(
-    emit: Callable[[str, dict[str, Any]], None],
+async def emit_narration(
+    emit: Callable[[str, dict[str, Any]], Awaitable[None]],
     *,
     narration_id: str,
     kind: str,
@@ -31,7 +32,7 @@ def emit_narration(
     guard: Callable[[str], str],
     final: bool = True,
 ) -> None:
-    """THE one transcript line, silently skipping empties.
+    """THE one transcript line, silently skipping empties; awaited on the process loop.
 
     One emitter because the transcript is one reader surface. If each emit
     site built the payload itself, "does a narration line pass the writer
@@ -55,7 +56,7 @@ def emit_narration(
     """
     if not text.strip():
         return
-    emit(
+    await emit(
         NARRATION_EVENT,
         {
             "narration_id": narration_id,
@@ -74,7 +75,8 @@ def first_sentences(text: str, limit: int = _TEXT_LIMIT) -> str:
     """Compact prose head: whole sentences up to *limit* characters.
 
     Falls back to a word-boundary cut when the first sentence alone
-    exceeds the limit — a narration line must never end mid-word.
+    exceeds the limit — a narration line must never end mid-word or
+    inside a number (:func:`~inqtrix.text.shorten_visibly`).
     """
     normalized = " ".join(str(text or "").split())
     if len(normalized) <= limit:
@@ -85,10 +87,7 @@ def first_sentences(text: str, limit: int = _TEXT_LIMIT) -> str:
     )
     if sentence_end >= limit // 3:
         return head[: sentence_end + 1]
-    boundary = head.rfind(" ")
-    if boundary < limit // 2:
-        boundary = limit - 4
-    return head[:boundary].rstrip() + " ..."
+    return shorten_visibly(normalized, limit, marker=" ...")
 
 
 def task_narration(title: str, summary: str) -> str:

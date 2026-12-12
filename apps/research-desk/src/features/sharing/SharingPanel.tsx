@@ -15,7 +15,8 @@ import {
 import { InitialsAvatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
-import { SettingsSection, StatusBadge } from '@/features/settings/parts'
+import { State } from '@/components/ui/state'
+import { SettingsSection } from '@/components/ui/settings-list'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { countLabel } from '@/i18n/plural'
 import type { TranslationDictionary } from '@/i18n/translations'
@@ -23,6 +24,8 @@ import { ShareDialog } from './ShareDialog'
 import { sharePermissionLabel } from './shareModel'
 import type { InboxShare, OutgoingShare, SharePermissionValue } from './types'
 import type { SharingInboxHandle } from './useSharingInbox'
+import { fill } from '@/i18n/fill'
+import { translations } from '@/i18n/translations'
 
 type SharingPanelProps = {
   /** Demo resolves the inbox + dialog from seeded data (no backend). */
@@ -63,7 +66,7 @@ function kindLabel(
     case 'skill_template':
       return t.skills.title
     case 'editor_document':
-      return locale === 'de' ? 'Editor-Dokument' : 'Editor document'
+      return translations[locale].sharingManagement.editorDocument
     default:
       return t.sharingManagement.kindOther
   }
@@ -100,7 +103,7 @@ function Row({
   trailing: ReactNode
 }) {
   return (
-    <div className="flex items-center gap-3 rounded-md px-3 py-2.5 transition-colors hover:bg-surface/45">
+    <div className="flex items-center gap-3 py-2.5" data-share-row>
       <div className="shrink-0">{leading}</div>
       <div className="min-w-0 flex-1">
         <p className="truncate t-list text-foreground">{title}</p>
@@ -178,14 +181,10 @@ export function SharingPanel({
                 />
               }
               title={share.resource_title}
-              subtitle={`${kindLabel(t, locale, share.resource_type)} · ${t.sharingManagement.sharedBy.replace('{name}', () => grantorName(share))} · ${permissionLabel(t, locale, share.permission)}`}
+              subtitle={`${kindLabel(t, locale, share.resource_type)} · ${fill(t.sharingManagement.sharedBy, { name: grantorName(share) })} · ${permissionLabel(t, locale, share.permission)}`}
               trailing={
                 <>
-                  <StatusBadge
-                    density="table"
-                    label={t.sharingManagement.pendingBadge}
-                    tone="warning"
-                  />
+                  <State className="mr-1.5" data-share-state="pending" tone="attention">{t.sharingManagement.pendingBadge}</State>
                   <Button onClick={() => void sharing.accept(share.id)} size="sm">
                     <Check />
                     {t.sharingManagement.accept}
@@ -225,14 +224,10 @@ export function SharingPanel({
                 />
               }
               title={share.resource_title}
-              subtitle={`${kindLabel(t, locale, share.resource_type)} · ${t.sharingManagement.sharedBy.replace('{name}', () => grantorName(share))} · ${permissionLabel(t, locale, share.permission)}`}
+              subtitle={`${kindLabel(t, locale, share.resource_type)} · ${fill(t.sharingManagement.sharedBy, { name: grantorName(share) })} · ${permissionLabel(t, locale, share.permission)}`}
               trailing={
                 <>
-                  <StatusBadge
-                    density="table"
-                    label={t.sharingManagement.activeBadge}
-                    tone="success"
-                  />
+                  <State className="mr-1.5" data-share-state="active" tone="done">{t.sharingManagement.activeBadge}</State>
                   <Button
                     onClick={() => onOpen(share)}
                     size="sm"
@@ -242,7 +237,7 @@ export function SharingPanel({
                     {t.sharingManagement.open}
                   </Button>
                   <Button
-                    aria-label={t.sharingManagement.leave}
+                    aria-label={t.common.remove}
                     className="text-muted-foreground hover:text-destructive"
                     onClick={() => setConfirm({ mode: 'leave', share })}
                     size="sm"
@@ -279,14 +274,9 @@ export function SharingPanel({
                 trailing={
                   <>
                     {item.pending_count > 0 ? (
-                      <StatusBadge
-                        density="table"
-                        label={t.sharingManagement.pendingCount.replace(
-                          '{count}',
-                          String(item.pending_count),
-                        )}
-                        tone="neutral"
-                      />
+                      <State className="mr-1.5" data-share-state="pending-count">
+                        {fill(t.sharingManagement.pendingCount, { count: String(item.pending_count) })}
+                      </State>
                     ) : null}
                     <Button
                       onClick={() => setManage(item)}
@@ -313,7 +303,7 @@ export function SharingPanel({
         footer={
           <>
             <Button onClick={() => setConfirm(null)} variant="ghost">
-              {t.sharingManagement.cancel}
+              {t.common.cancel}
             </Button>
             <Button onClick={confirmDrop} variant="destructive">
               {t.sharingManagement.confirm}

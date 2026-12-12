@@ -36,34 +36,10 @@ export const toneChip: Record<MentionTone, string> = {
   warning: 'bg-warning-subtle/70 text-warning',
 }
 
-/** 2px left accent for the selected list row. */
-export const toneAccentBorderLeft: Record<MentionTone, string> = {
-  brand: 'border-l-brand',
-  success: 'border-l-success',
-  file: 'border-l-file',
-  warning: 'border-l-warning',
-}
-
-/** Bordered subtle surface for an active selectable card. */
-export const toneActiveCard: Record<MentionTone, string> = {
-  brand: 'border-brand/40 bg-brand-subtle/40',
-  success: 'border-success/40 bg-success-subtle/40',
-  file: 'border-file/40 bg-file-subtle/40',
-  warning: 'border-warning/40 bg-warning-subtle/40',
-}
-
 /** Outlined subtle badge (category tag). */
 export const toneBadge: Record<MentionTone, string> = {
   brand: 'border-brand/25 bg-brand-subtle text-brand',
   success: 'border-success/25 bg-success-subtle text-success',
   file: 'border-file/25 bg-file-subtle text-file',
   warning: 'border-warning/25 bg-warning-subtle text-warning',
-}
-
-/** Filled icon tile for the usage callout. */
-export const toneIconTile: Record<MentionTone, string> = {
-  brand: 'bg-brand-subtle text-brand',
-  success: 'bg-success-subtle text-success',
-  file: 'bg-file-subtle text-file',
-  warning: 'bg-warning-subtle text-warning',
 }

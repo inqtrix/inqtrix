@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Sequence
 from typing import Iterator
 
 STOPWORDS: set[str] = {
@@ -233,3 +234,36 @@ def shorten_visibly(text: object, limit: int, *, marker: str) -> str:
         cut = max(cut, _out_of_number(room, numbers))
     kept = normalized[:cut].rstrip()
     return f"{kept}{marker}" if kept else marker.lstrip()
+
+
+def numbered_lines(items: Sequence[str]) -> str:
+    """*items* as ``1. a`` lines, numbered as the review numbers criteria
+    (``''`` for none): the one spelling of a numbered list the document
+    analysis and a review handover share."""
+    return "\n".join(f"{index}. {item}" for index, item in enumerate(items, start=1))
+
+
+def merge_ranges(ranges: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sorted union of half-open ranges; overlapping and adjacent ranges fuse."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted((int(a), int(b)) for a, b in ranges):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def unread_ranges(read: Iterable[tuple[int, int]], total: int) -> list[tuple[int, int]]:
+    """The complement of the merged *read* ranges within ``[0, total)``."""
+    gaps: list[tuple[int, int]] = []
+    cursor = 0
+    for start, end in merge_ranges(read):
+        if start > cursor:
+            gaps.append((cursor, min(start, total)))
+        cursor = max(cursor, end)
+    if cursor < total:
+        gaps.append((cursor, total))
+    return [gap for gap in gaps if gap[1] > gap[0]]

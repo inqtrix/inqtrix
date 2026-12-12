@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from tests._workflows import workflow_of
+
+from inqtrix.research.web_research import research_workflow
+
 import asyncio
 import threading
 import time
@@ -12,10 +16,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 import inqtrix.research.web_research as web_research_module
-from inqtrix.core.results import RunRequest
+from inqtrix.harness.contracts.results import RunRequest
 from inqtrix.exceptions import AgentCancelled
 from inqtrix.providers.base import ProviderContext
-from inqtrix.research.web_research import WebResearchAlgorithm
 from inqtrix.search_result import GroundedSearchResult
 from inqtrix.server.app import create_app
 from inqtrix.server.streaming import stream_response
@@ -266,7 +269,7 @@ async def test_stream_response_passes_cancel_event_to_run_web_graph(monkeypatch)
         chunk
         async for chunk in stream_response(
             "Frage",
-            algorithm=WebResearchAlgorithm(),
+            workflow=research_workflow(),
             runtime=None,
             run_request=RunRequest(mode="research", question="Frage", history=""),
             providers=None, strategies=None, settings=AgentSettings(),
@@ -332,7 +335,7 @@ async def test_stream_response_sets_cancel_event_on_disconnect(monkeypatch):
     chunks: list[str] = []
     async for chunk in stream_response(
         "Frage",
-        algorithm=WebResearchAlgorithm(),
+        workflow=research_workflow(),
         runtime=None,
         run_request=RunRequest(mode="research", question="Frage", history=""),
         providers=None, strategies=None, settings=AgentSettings(),
@@ -420,7 +423,7 @@ async def test_stream_response_cleans_up_watcher_on_normal_completion(monkeypatc
     chunks: list[str] = []
     async for chunk in stream_response(
         "Frage",
-        algorithm=WebResearchAlgorithm(),
+        workflow=research_workflow(),
         runtime=None,
         run_request=RunRequest(mode="research", question="Frage", history=""),
         providers=None, strategies=None, settings=AgentSettings(),
@@ -535,7 +538,7 @@ def _chat_service_for(algorithm):
 
     from inqtrix.services.chat_service import ChatService
 
-    registry = SimpleNamespace(get=lambda _mode: algorithm)
+    registry = SimpleNamespace(workflow=lambda mode: workflow_of(algorithm, mode))
     return ChatService(registry=registry, runtime=None)
 
 
@@ -645,12 +648,12 @@ async def test_non_streaming_token_budget_stop_is_typed_with_usage():
 
 @pytest.mark.asyncio
 async def test_non_streaming_cancelled_graph_result_maps_to_499_with_usage():
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
 
     class _GraphCancelledAlgorithm:
         def run(self, _request, *, runtime, context):
             del runtime, context
-            return AgentResult(
+            return RunResult(
                 answer="",
                 raw={
                     "answer": "",

@@ -24,11 +24,13 @@ from inqtrix.agents.report_requirement import (
     rule_part,
     rule_requirement_block,
 )
+from inqtrix.content.prompt_templates import last_editor
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from inqtrix.auth.context import UserContext
+    from inqtrix.content.writers import LastEditor
 
 
 class ReportRequirementError(Exception):
@@ -55,6 +57,10 @@ class ResolvedRule(NamedTuple):
     body: str
     shared: bool = False
     """Whether another user shared it with the caller (its access mode)."""
+    editor: "LastEditor | None" = None
+    """Who saved an own rule's current version, as a kind
+    (:func:`~inqtrix.content.prompt_templates.last_editor`); ``None`` for a
+    rule another user shared and for an ownerless one."""
 
 
 def distinct_rule_ids(template_ids: "Sequence[str]") -> list[str]:
@@ -115,6 +121,7 @@ async def resolve_report_rules(
             revision=int(by_id[item].revision),
             body=str(by_id[item].content_markdown),
             shared=item in shared_ids,
+            editor=None if item in shared_ids else last_editor(by_id[item]),
         )
         for item in wanted
     ]
@@ -152,7 +159,7 @@ async def resolve_report_requirement(
     resolved = {
         rule.template_id: (
             rule_part(rule._asdict()),
-            rule_requirement_block(rule.label, rule.body, shared=rule.shared),
+            rule_requirement_block(rule.label, rule.body, shared=rule.shared, editor=rule.editor),
         )
         for rule in await resolve_report_rules(
             wanted, prompt_templates=prompt_templates, visible_to=visible_to,

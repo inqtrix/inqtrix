@@ -67,6 +67,9 @@ account_preferences = Table(
     # ``''`` means no pick yet; the server derives nothing from either value.
     Column("last_research_profile", Text, nullable=False, server_default=text("''")),
     Column("last_agent_tier", Text, nullable=False, server_default=text("''")),
+    # The provider stack the user chose, where the installation lists several;
+    # ``''`` takes the default stack, and so does a name no longer served.
+    Column("model_provider", Text, nullable=False, server_default=text("''")),
     Column("updated_at", Float, nullable=False),
 )
 """One user's account-level UI preferences, following

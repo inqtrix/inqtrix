@@ -43,6 +43,7 @@ from inqtrix.settings import Settings, StorageSettings
 from inqtrix.user_events import MemoryUserEventStore
 
 from tests.contract._app import StubLLM, StubSearch, minimal_agent_result
+from tests._run_bodies import on_lane
 
 USER_ID_HEADER = "X-Test-User-Id"
 # Shared route-test import retained while the consuming prompt/skill fixtures
@@ -284,7 +285,7 @@ def test_view_cancel_denies_before_mutating_running_run():
         workflow_contract=1,
         question="Testfrage?",
         stack_name="default",
-        work=blocking_work,
+        work=on_lane(blocking_work),
         created_by_user_id=OWNER,
         created_by_tenant_id="default",
     )["run_id"]
@@ -825,10 +826,10 @@ def test_http_children_follow_parent_view_share(monkeypatch):
             workflow_contract=1,
             question="Agentenauftrag",
             stack_name="default",
-            work=lambda handle: (
+            work=on_lane(lambda handle: (
                 release_parent.wait(timeout=2.0),
                 handle.complete({"answer": "fertig"}),
-            ),
+            )),
             kind="agent",
             created_by_user_id=OWNER,
             created_by_tenant_id="default",

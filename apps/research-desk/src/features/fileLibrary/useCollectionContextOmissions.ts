@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 
 import { contextOmittedByDocumentId } from './contextOmitted'
 import type { KnowledgeSyncOptions } from './knowledgeSync'
-import { fetchServerCollectionDocuments } from './ServerCollectionPanel'
+import { fetchServerCollectionDocuments } from './useServerCollection'
 
 const NONE: ReadonlyMap<string, number> = new Map()
 

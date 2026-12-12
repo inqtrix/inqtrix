@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from 'react'
 import { setRequestErrorLocale } from '@/api/requestErrorText'
+import { isLocale } from './locales'
 import { translations, type Locale, type TranslationDictionary } from './translations'
 
 type LocaleContextValue = {
@@ -144,5 +145,5 @@ export function localeFromStorage(key: string | null, value: string | null): Loc
 }
 
 function localeOf(value: string | null): Locale | null {
-  return value === 'en' || value === 'de' ? value : null
+  return isLocale(value) ? value : null
 }

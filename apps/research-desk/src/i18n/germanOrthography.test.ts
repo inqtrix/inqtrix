@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest'
 
 import { parseChatRule, parseChatThread, parseResearchRun } from '@/features/project/markdown'
 
-import { sourceCopy } from './shippedCopy'
+import { localeFiles, sourceCopy } from './shippedCopy'
 
 // Reviewed German misspellings in shipped copy. Exact words deliberately avoid
 // guessing from ae/oe/ue/ss: Quelle, neue, Koeffizienten and English remain valid.
@@ -107,10 +107,7 @@ function markdownText(markdown: string): string {
 }
 
 const sourceFiles = [
-  'i18n/translations.ts',
-  'features/editor/editorCopy.ts',
-  'features/editor/CollaborationNoticeBars.tsx',
-  'features/editor/GuestEditorPage.tsx',
+  ...localeFiles(path.resolve(import.meta.dirname, '..')),
   'features/editor/inspector/model.ts',
   'features/agent/demo.ts',
   'features/knowledge/demo.ts',
@@ -146,10 +143,30 @@ function demoCopy(file: string): string {
   throw new Error(`Unclassified demo copy: ${file}`)
 }
 
+/** A capital "Sie" or "Ihr…" inside a sentence is the formal address; at a
+ * sentence's start it may stand for a thing ("Sie bleibt gespeichert"). The
+ * copy of a template is its fragments by line, so where an interpolation
+ * stood a sentence may start as well. */
+const FORMAL_ADDRESS = /(?<![.!?:–—]\s|^|^\s)\b(Sie|Ihnen|Ihr|Ihre|Ihren|Ihrem|Ihrer|Ihres)\b/gm
+
+function formalAddress(text: string): string[] {
+  return [...text.matchAll(FORMAL_ADDRESS)].map((match) => text.slice(Math.max(0, match.index - 30), match.index + 20))
+}
+
 describe('German orthography in shipped copy', () => {
   it.each(sourceFiles)('uses real umlauts in %s', (file) => {
     const source = readFileSync(path.resolve(import.meta.dirname, '..', file), 'utf8')
     expect(spellingErrors(sourceCopy(source, file))).toEqual([])
+  })
+
+  it.each(sourceFiles)('addresses the reader as du in %s', (file) => {
+    const source = readFileSync(path.resolve(import.meta.dirname, '..', file), 'utf8')
+    expect(formalAddress(sourceCopy(source, file))).toEqual([])
+  })
+
+  it('tells the formal address from a sentence about a thing', () => {
+    expect(formalAddress('Bitte geben Sie den Token ein. Melde dich mit Ihrem Passwort an.')).toHaveLength(2)
+    expect(formalAddress('Sprache der Oberfläche. Sie bleibt gespeichert.\nSie läuft wieder an.')).toEqual([])
   })
 
   it.each(demoFiles)('uses real umlauts in demo prose and visible metadata: %s', (file) => {

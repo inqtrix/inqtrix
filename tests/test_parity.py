@@ -343,10 +343,9 @@ class TestLlmCompareAnalysis:
         import inqtrix.settings as settings_module
 
         llm = _StubAnalysisLLM()
-        settings = SimpleNamespace(
-            agent=SimpleNamespace(reasoning_timeout=777),
-            models=SimpleNamespace(reasoning_model="configured-model"),
-        )
+        # The default model is the one the provider was built with.
+        llm.models = SimpleNamespace(reasoning_model="configured-model")
+        settings = SimpleNamespace(agent=SimpleNamespace(reasoning_timeout=777))
         monkeypatch.setattr(settings_module, "Settings", lambda: settings)
         monkeypatch.setattr(
             providers_module,
@@ -366,3 +365,21 @@ class TestLlmCompareAnalysis:
         )
 
         assert llm.calls[0]["timeout"] == 777.0
+        assert llm.calls[0]["model"] == "configured-model"
+
+
+def test_a_parity_run_records_the_models_of_the_default_stack():
+    """The run's model names come from the one source, ``GET /v1/stacks``: the
+    default stack's, not another listed provider's."""
+    from inqtrix.parity._io import default_stack_models
+
+    stacks = {
+        "default": "azure",
+        "stacks": [
+            {"name": "anthropic", "models": {"reasoning_model": "claude-opus-4-8"}},
+            {"name": "azure", "models": {"reasoning_model": "gpt-6.1-terra", "search_model": "fast-search"}},
+        ],
+    }
+
+    assert default_stack_models(stacks) == {"reasoning_model": "gpt-6.1-terra", "search_model": "fast-search"}
+    assert default_stack_models({"default": "bedrock", "stacks": stacks["stacks"]}) == {}

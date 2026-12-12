@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { activityDisplayText, kernelToolLabel } from './activityPresentation'
+import { activityDisplayText } from './activityPresentation'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { operationName, registerOperationDescriptors } from './presentation/operationDescriptors'
 import { applyAgentRunEvent } from './events'
 import { agentRunFromSummary } from './model'
 import { noticeDisplayText, noticeTone } from './timeline/AgentTimeline'
@@ -44,6 +46,9 @@ function event(
     data,
   }
 }
+
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
 
 describe('kernel transparency events', () => {
   it('replaces the task list wholesale from todo.updated', () => {
@@ -225,13 +230,13 @@ describe('kernel transparency events', () => {
   })
 
   it('labels kernel wire tool ids and keeps unknown ids verbatim', () => {
-    expect(kernelToolLabel('web_instant', translations.de)).toBe(
+    expect(operationName('web_instant', translations.de)).toBe(
       'Instant-Websuche',
     )
-    expect(kernelToolLabel('delegate_batch', translations.de)).toBe(
+    expect(operationName('delegate_batch', translations.de)).toBe(
       'Delegation mehrerer Unteraufträge',
     )
-    expect(kernelToolLabel('some_future_tool', translations.de)).toBe(
+    expect(operationName('some_future_tool', translations.de)).toBe(
       'some_future_tool',
     )
     // The transcript's tool rows go through the same map: a delegation
@@ -240,7 +245,7 @@ describe('kernel transparency events', () => {
     expect(activityDisplayText({
       detail: '{"question": "EU-Batterieverordnung"}',
       kind: 'searching',
-      label: 'run_web_research',
+      operationCode: 'run_web_research',
     }, translations.de).startsWith('Web-Recherche (Unterauftrag)')).toBe(true)
   })
 

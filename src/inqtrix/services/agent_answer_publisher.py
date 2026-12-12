@@ -20,12 +20,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from inqtrix import aio
-from inqtrix.agents.control_ports import (
+from inqtrix.harness.contracts.events import artifact_event_payload
+from inqtrix.harness.contracts.ports import (
     ArtifactNotFound,
     ArtifactPublicationFenced,
     ArtifactRevisionConflict,
-    artifact_event_payload,
 )
 from inqtrix.exceptions import AgentCancelled
 from inqtrix.execution_failures import RunExecutionFailure
@@ -39,7 +38,8 @@ from inqtrix.harness.contracts.events import (
 )
 
 if TYPE_CHECKING:
-    from inqtrix.agents.control_ports import AgentControlStore, ArtifactRecord
+    from inqtrix.agents.control_ports import AgentControlStore
+    from inqtrix.harness.contracts.ports import ArtifactRecord
     from inqtrix.runs.records import RunHandle
 
 
@@ -49,13 +49,14 @@ class AgentAnswerPublisher:
     def __init__(self, store: "AgentControlStore") -> None:
         self._store = store
 
-    def publish(
+    async def publish(
         self,
         handle: "RunHandle",
         answer: str,
         *,
         references: list[dict[str, Any]],
         question: str = "",
+        ui_language: str = "",
     ) -> None:
         """Persist and stream one final answer without pre-stream visibility.
 
@@ -70,32 +71,34 @@ class AgentAnswerPublisher:
         # has the complete task context.  This shared transport boundary must
         # never reinterpret or discard an already completed answer.
         #
-        # The question is read for ONE thing: the language the row is named
-        # in.  A fixed German title would reach every reader of an English
-        # run, and the answer's own name has a translation pair.  The
-        # question is what this boundary has; the algorithm's resolved
-        # answer language never travels with the answer.
+        # The question and the interface language are read for ONE thing:
+        # the language the row is named in.  A fixed German title would
+        # reach every reader of an English run, and the answer's own name
+        # has a translation pair.  They are what this boundary has; the
+        # algorithm's resolved answer language never travels with the
+        # answer.
         #
-        # Resolved by the SAME rule every other boundary uses
-        # (``server/streaming.py``, the kernel's answer), not by
-        # ``detect_ui_language``, which is the PROVISIONAL rule a run
-        # starts with and ``classify()`` replaces.  Measured: the two
-        # render the same title for every input, because an unresolved
-        # language falls back to English exactly as the provisional rule
-        # does - so this is a consistency change, not a repair, and
-        # saying otherwise would be claiming a fix nobody made.
+        # Resolved by the rule the kernel decides its run's language with
+        # (``resolve_answer_language`` over the same question and interface
+        # language), so an agent run's row speaks the language of the run.
+        # The streams of the research and chat routes still name their
+        # error lines by the provisional rule (``detect_ui_language`` in
+        # ``server/streaming.py``), which ``classify()`` replaces.
         #
-        # What is NOT fixed here: the classifier's decision still does not
-        # travel with the answer, so a German run whose question carries
-        # no signal names this row "Answer" while its memo row, named from
-        # the resolved state, says "Antwort".  Carrying the language on
-        # the export payload is a change to the wire and a cut of its own.
+        # What is NOT fixed here: the research classifier's decision does
+        # not travel with the answer, so a research run whose question
+        # carries no signal can name this row "Answer" while its memo row,
+        # named from the resolved state, says "Antwort".  Carrying the
+        # language on the export payload is a change to the wire and a cut
+        # of its own.
         title = t(
-            {"language": resolve_answer_language(question).code},
+            {"language": resolve_answer_language(
+                question, ui_language=ui_language or None
+            ).code},
             "memo_title_answer",
         )
         try:
-            staged = self._stage(
+            staged = await self._stage(
                 handle,
                 artifact_id=artifact_id,
                 publication_id=publication_id,
@@ -105,7 +108,7 @@ class AgentAnswerPublisher:
             # No start event has been emitted yet, so make the failed
             # publication attempt visible explicitly instead of silently
             # completing with a result but no answer artifact.
-            handle.emit(
+            await handle.aemit(
                 ANSWER_INTERRUPTED_EVENT,
                 {
                     "artifact_id": artifact_id,
@@ -117,29 +120,27 @@ class AgentAnswerPublisher:
             )
             raise self._typed_conflict(handle, exc) from exc
 
-        self._emit_artifact_signal(handle, staged)
+        await self._emit_artifact_signal(handle, staged)
 
-        def _finalize() -> None:
-            finalized = aio.call_from_thread(
-                self._store.upsert_artifact(
-                    run_id=handle.run_id,
-                    kind="answer",
-                    session_id=None,
-                    title=title,
-                    status="ready",
-                    content_markdown=answer,
-                    payload={"publication_id": publication_id},
-                    refs=refs,
-                    updated_by="agent",
-                    artifact_id=artifact_id,
-                    expected_revision=staged.revision,
-                    expected_run_attempt=handle.publication_fence_attempt,
-                )
+        async def _finalize() -> None:
+            finalized = await self._store.upsert_artifact(
+                run_id=handle.run_id,
+                kind="answer",
+                session_id=None,
+                title=title,
+                status="ready",
+                content_markdown=answer,
+                payload={"publication_id": publication_id},
+                refs=refs,
+                updated_by="agent",
+                artifact_id=artifact_id,
+                expected_revision=staged.revision,
+                expected_run_attempt=handle.publication_fence_attempt,
             )
-            self._emit_artifact_signal(handle, finalized)
+            await self._emit_artifact_signal(handle, finalized)
 
         try:
-            handle.emit_answer(
+            await handle.emit_answer(
                 answer,
                 reference_labels=[
                     label
@@ -153,7 +154,7 @@ class AgentAnswerPublisher:
             # exact byte offset and the ``finalizing`` stage.
             raise self._typed_conflict(handle, exc) from exc
 
-    def _stage(
+    async def _stage(
         self,
         handle: "RunHandle",
         *,
@@ -162,27 +163,23 @@ class AgentAnswerPublisher:
         title: str,
     ) -> "ArtifactRecord":
         try:
-            current, _revisions = aio.call_from_thread(
-                self._store.get_artifact(handle.run_id, artifact_id)
-            )
+            current, _revisions = await self._store.get_artifact(handle.run_id, artifact_id)
             expected_revision = current.revision
         except ArtifactNotFound:
             expected_revision = 0
-        return aio.call_from_thread(
-            self._store.upsert_artifact(
-                run_id=handle.run_id,
-                kind="answer",
-                session_id=None,
-                title=title,
-                status="writing",
-                content_markdown="",
-                payload={"publication_id": publication_id},
-                refs=[],
-                updated_by="agent",
-                artifact_id=artifact_id,
-                expected_revision=expected_revision,
-                expected_run_attempt=handle.publication_fence_attempt,
-            )
+        return await self._store.upsert_artifact(
+            run_id=handle.run_id,
+            kind="answer",
+            session_id=None,
+            title=title,
+            status="writing",
+            content_markdown="",
+            payload={"publication_id": publication_id},
+            refs=[],
+            updated_by="agent",
+            artifact_id=artifact_id,
+            expected_revision=expected_revision,
+            expected_run_attempt=handle.publication_fence_attempt,
         )
 
     @staticmethod
@@ -197,10 +194,10 @@ class AgentAnswerPublisher:
         return [dict(reference) for reference in references]
 
     @staticmethod
-    def _emit_artifact_signal(
+    async def _emit_artifact_signal(
         handle: "RunHandle", artifact: "ArtifactRecord"
     ) -> None:
-        handle.emit(
+        await handle.aemit(
             (
                 ARTIFACT_CREATED_EVENT
                 if artifact.revision == 1

@@ -1,37 +1,14 @@
 {
   "copied_code": [
     {
-      "license": "ISC AND MIT",
-      "license_file": "apps/research-desk/src/components/icons/LICENSE-lucide.md",
-      "name": "Lucide icon data",
-      "origin": "SVG path data of the icons built with createIcon, and the shape of the icon component of lucide-react. 63 of the icons are those of lucide-react v0.554.0 that also lie in apps/research-desk/src/assets/icons/lucide; the version of the others is not recorded.",
-      "paths": [
-        "apps/research-desk/src/components/icons/createIcon.tsx",
-        "apps/research-desk/src/components/icons/index.tsx"
-      ],
-      "source": "https://github.com/lucide-icons/lucide"
-    },
-    {
-      "license": "ISC AND MIT",
-      "license_file": "apps/research-desk/src/assets/icons/lucide/LICENSE.md",
-      "name": "Lucide icon files",
-      "origin": "SVG files of lucide-react v0.554.0.",
-      "paths": [
-        "apps/research-desk/src/assets/icons/lucide"
-      ],
-      "source": "https://github.com/lucide-icons/lucide"
-    },
-    {
       "license": "MIT",
       "license_file": "apps/research-desk/src/components/ui/LICENSE-shadcn-ui.md",
       "name": "shadcn/ui",
       "origin": "Components of the new-york style of the Tailwind CSS 3 registry (apps/www/registry/new-york/ui), partly changed in this project. The commit of the original copy is not recorded; compared against 84bd724d97005f98b54d064aed5883b79aac1fd3, the last commit that holds this registry.",
       "paths": [
-        "apps/research-desk/src/components/ui/badge.tsx",
         "apps/research-desk/src/components/ui/button.tsx",
         "apps/research-desk/src/components/ui/dropdown-menu.tsx",
         "apps/research-desk/src/components/ui/input.tsx",
-        "apps/research-desk/src/components/ui/progress.tsx",
         "apps/research-desk/src/components/ui/resizable.tsx",
         "apps/research-desk/src/components/ui/scroll-area.tsx",
         "apps/research-desk/src/components/ui/select.tsx",
@@ -170,6 +147,14 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
+      "license": "BSD License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "cobble",
+      "version": "0.1.4"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
       "license": "Apache-2.0 OR BSD-3-Clause",
       "metadata_source": "python package metadata: License-Expression",
       "name": "cryptography",
@@ -194,10 +179,18 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
+      "license": "MIT License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "et-xmlfile",
+      "version": "2.0.0"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
       "license": "MIT",
       "metadata_source": "python package metadata: License-Expression",
       "name": "fastapi",
-      "version": "0.135.2"
+      "version": "0.165.0"
     },
     {
       "dependency_surface": "python",
@@ -218,6 +211,14 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
+      "license": "Apache Software License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "googleapis-common-protos",
+      "version": "1.75.0"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
       "license": "MIT AND PSF-2.0",
       "metadata_source": "python package metadata: License-Expression",
       "name": "greenlet",
@@ -226,10 +227,34 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
+      "license": "Apache-2.0",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "grpcio",
+      "version": "1.81.1"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
       "license": "MIT License",
       "metadata_source": "python package metadata: classifiers",
       "name": "h11",
       "version": "0.16.0"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "MIT",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "h2",
+      "version": "4.4.1"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "MIT",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "hpack",
+      "version": "4.2.0"
     },
     {
       "dependency_surface": "python",
@@ -250,6 +275,14 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
+      "license": "MIT",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "httptools",
+      "version": "0.7.1"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
       "license": "BSD License",
       "metadata_source": "python package metadata: classifiers",
       "name": "httpx",
@@ -266,6 +299,14 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
+      "license": "MIT License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "hyperframe",
+      "version": "6.1.0"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
       "license": "BSD-3-Clause",
       "metadata_source": "python package metadata: License-Expression",
       "name": "idna",
@@ -274,10 +315,10 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
-      "license": "MIT License",
-      "metadata_source": "python package metadata: classifiers",
+      "license": "MIT",
+      "metadata_source": "python package metadata: License-Expression",
       "name": "jiter",
-      "version": "0.13.0"
+      "version": "0.19.0"
     },
     {
       "dependency_surface": "python",
@@ -316,8 +357,16 @@
       "ecosystem": "python",
       "license": "MIT License",
       "metadata_source": "python package metadata: classifiers",
+      "name": "langchain",
+      "version": "1.5.2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "MIT License",
+      "metadata_source": "python package metadata: classifiers",
       "name": "langchain-core",
-      "version": "1.6.3"
+      "version": "1.8.5"
     },
     {
       "dependency_surface": "python",
@@ -325,7 +374,7 @@
       "license": "MIT License",
       "metadata_source": "python package metadata: classifiers",
       "name": "langchain-protocol",
-      "version": "0.0.18"
+      "version": "0.0.22"
     },
     {
       "dependency_surface": "python",
@@ -333,7 +382,7 @@
       "license": "MIT",
       "metadata_source": "python package metadata: License-Expression",
       "name": "langgraph",
-      "version": "1.2.20"
+      "version": "1.2.24"
     },
     {
       "dependency_surface": "python",
@@ -341,7 +390,15 @@
       "license": "MIT",
       "metadata_source": "python package metadata: License-Expression",
       "name": "langgraph-checkpoint",
-      "version": "4.3.1"
+      "version": "4.3.2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "MIT",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "langgraph-checkpoint-postgres",
+      "version": "3.2.1"
     },
     {
       "dependency_surface": "python",
@@ -349,7 +406,7 @@
       "license": "MIT",
       "metadata_source": "python package metadata: License-Expression",
       "name": "langgraph-prebuilt",
-      "version": "1.1.1"
+      "version": "1.1.3"
     },
     {
       "dependency_surface": "python",
@@ -357,15 +414,23 @@
       "license": "MIT",
       "metadata_source": "python package metadata: License-Expression",
       "name": "langgraph-sdk",
-      "version": "0.4.10"
+      "version": "0.4.14"
     },
     {
       "dependency_surface": "python",
       "ecosystem": "python",
       "license": "MIT",
-      "metadata_source": "python package metadata: License",
+      "metadata_source": "python package metadata: License-Expression",
       "name": "langsmith",
-      "version": "0.12.4"
+      "version": "0.16.8"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "BSD-3-Clause",
+      "metadata_source": "python package metadata: License",
+      "name": "lxml",
+      "version": "6.1.1"
     },
     {
       "dependency_surface": "python",
@@ -373,7 +438,7 @@
       "license": "Apache Software License",
       "metadata_source": "python package metadata: classifiers",
       "name": "magika",
-      "version": "0.6.2"
+      "version": "1.0.3"
     },
     {
       "dependency_surface": "python",
@@ -382,6 +447,14 @@
       "metadata_source": "python package metadata: License-Expression",
       "name": "mako",
       "version": "1.4.3"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "BSD License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "mammoth",
+      "version": "1.13.0"
     },
     {
       "dependency_surface": "python",
@@ -405,7 +478,7 @@
       "license": "MIT",
       "metadata_source": "python package metadata: License-Expression",
       "name": "markitdown",
-      "version": "0.1.6"
+      "version": "0.1.9"
     },
     {
       "dependency_surface": "python",
@@ -442,10 +515,82 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
-      "license": "Apache Software License",
-      "metadata_source": "python package metadata: classifiers",
+      "license": "Apache-2.0",
+      "metadata_source": "python package metadata: License-Expression",
       "name": "openai",
-      "version": "2.32.0"
+      "version": "3.60.0"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "MIT License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "openpyxl",
+      "version": "3.1.5"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "Apache-2.0",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "opentelemetry-api",
+      "version": "1.45.2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "Apache-2.0",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "opentelemetry-exporter-http-transport",
+      "version": "0.66b2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "Apache-2.0",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "opentelemetry-exporter-otlp-common",
+      "version": "0.66b2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "Apache-2.0",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "opentelemetry-exporter-otlp-proto-common",
+      "version": "1.45.2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "Apache-2.0",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "opentelemetry-exporter-otlp-proto-http",
+      "version": "1.45.2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "Apache-2.0",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "opentelemetry-proto",
+      "version": "1.45.2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "Apache-2.0",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "opentelemetry-sdk",
+      "version": "1.45.2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "Apache-2.0",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "opentelemetry-semantic-conventions",
+      "version": "0.66b2"
     },
     {
       "dependency_surface": "python",
@@ -474,6 +619,30 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
+      "license": "BSD License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "pandas",
+      "version": "3.0.2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "MIT",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "pdfminer-six",
+      "version": "20251230"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "MIT License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "pdfplumber",
+      "version": "0.11.9"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
       "license": "Apache Software License",
       "metadata_source": "python package metadata: classifiers",
       "name": "perplexityai",
@@ -482,10 +651,58 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
+      "license": "MIT-CMU",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "pillow",
+      "version": "13.0.0"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "BSD-3-Clause",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "portalocker",
+      "version": "3.2.0"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "Apache-2.0 AND BSD-2-Clause",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "prometheus-client",
+      "version": "0.25.0"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
       "license": "3-Clause BSD License",
       "metadata_source": "python package metadata: License",
       "name": "protobuf",
       "version": "7.34.1"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "LGPL-3.0-only",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "psycopg",
+      "version": "3.3.9"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "LGPL-3.0-only",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "psycopg-binary",
+      "version": "3.3.9"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "LGPL-3.0-only",
+      "metadata_source": "python package metadata: License-Expression",
+      "name": "psycopg-pool",
+      "version": "3.3.3"
     },
     {
       "dependency_surface": "python",
@@ -530,6 +747,14 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
+      "license": "BSD-3-Clause, Apache-2.0, dependency licenses",
+      "metadata_source": "python package metadata: License",
+      "name": "pypdfium2",
+      "version": "5.9.0"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
       "license": "Apache Software License / BSD License",
       "metadata_source": "python package metadata: classifiers",
       "name": "python-dateutil",
@@ -556,8 +781,24 @@
       "ecosystem": "python",
       "license": "MIT License",
       "metadata_source": "python package metadata: classifiers",
+      "name": "python-pptx",
+      "version": "1.0.2"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "MIT License",
+      "metadata_source": "python package metadata: classifiers",
       "name": "pyyaml",
       "version": "6.0.3"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "Apache Software License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "qdrant-client",
+      "version": "1.20.0"
     },
     {
       "dependency_surface": "python",
@@ -629,7 +870,7 @@
       "license": "MIT",
       "metadata_source": "python package metadata: License",
       "name": "sqlalchemy",
-      "version": "2.0.57"
+      "version": "2.0.58"
     },
     {
       "dependency_surface": "python",
@@ -654,14 +895,6 @@
       "metadata_source": "python package metadata: License-Expression",
       "name": "tldextract",
       "version": "5.3.2"
-    },
-    {
-      "dependency_surface": "python",
-      "ecosystem": "python",
-      "license": "MPL-2.0 AND MIT",
-      "metadata_source": "python package metadata: License",
-      "name": "tqdm",
-      "version": "4.67.3"
     },
     {
       "dependency_surface": "python",
@@ -714,10 +947,42 @@
     {
       "dependency_surface": "python",
       "ecosystem": "python",
+      "license": "Apache Software License / MIT License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "uvloop",
+      "version": "0.22.1"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "MIT License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "valkey",
+      "version": "6.1.1"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "MIT License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "watchfiles",
+      "version": "1.1.1"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
       "license": "BSD License",
       "metadata_source": "python package metadata: classifiers",
       "name": "websockets",
       "version": "15.0.1"
+    },
+    {
+      "dependency_surface": "python",
+      "ecosystem": "python",
+      "license": "BSD License",
+      "metadata_source": "python package metadata: classifiers",
+      "name": "xlsxwriter",
+      "version": "3.2.9"
     },
     {
       "dependency_surface": "python",
@@ -746,22 +1011,6 @@
     {
       "dependency_surface": "python-dev",
       "ecosystem": "python",
-      "license": "Apache Software License",
-      "metadata_source": "python package metadata: classifiers",
-      "name": "googleapis-common-protos",
-      "version": "1.75.0"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "Apache-2.0",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "grpcio",
-      "version": "1.81.1"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
       "license": "MIT",
       "metadata_source": "python package metadata: License-Expression",
       "name": "iniconfig",
@@ -772,120 +1021,8 @@
       "ecosystem": "python",
       "license": "MIT License",
       "metadata_source": "python package metadata: classifiers",
-      "name": "langchain",
-      "version": "1.4.0"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "MIT",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "langgraph-checkpoint-postgres",
-      "version": "3.2.0"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "Apache-2.0",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "opentelemetry-api",
-      "version": "1.45.2"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "Apache-2.0",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "opentelemetry-exporter-http-transport",
-      "version": "0.66b2"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "Apache-2.0",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "opentelemetry-exporter-otlp-common",
-      "version": "0.66b2"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "Apache-2.0",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "opentelemetry-exporter-otlp-proto-common",
-      "version": "1.45.2"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "Apache-2.0",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "opentelemetry-exporter-otlp-proto-http",
-      "version": "1.45.2"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "Apache-2.0",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "opentelemetry-proto",
-      "version": "1.45.2"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "Apache-2.0",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "opentelemetry-sdk",
-      "version": "1.45.2"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "Apache-2.0",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "opentelemetry-semantic-conventions",
-      "version": "0.66b2"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "MIT License",
-      "metadata_source": "python package metadata: classifiers",
       "name": "pluggy",
       "version": "1.6.0"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "BSD-3-Clause",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "portalocker",
-      "version": "3.2.0"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "Apache-2.0 AND BSD-2-Clause",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "prometheus-client",
-      "version": "0.25.0"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "LGPL-3.0-only",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "psycopg",
-      "version": "3.3.8"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "LGPL-3.0-only",
-      "metadata_source": "python package metadata: License-Expression",
-      "name": "psycopg-pool",
-      "version": "3.3.3"
     },
     {
       "dependency_surface": "python-dev",
@@ -914,14 +1051,6 @@
     {
       "dependency_surface": "python-dev",
       "ecosystem": "python",
-      "license": "Apache Software License",
-      "metadata_source": "python package metadata: classifiers",
-      "name": "qdrant-client",
-      "version": "1.20.0"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
       "license": "MIT",
       "metadata_source": "python package metadata: License-Expression",
       "name": "redis",
@@ -942,14 +1071,6 @@
       "metadata_source": "python package metadata: classifiers",
       "name": "sortedcontainers",
       "version": "2.4.0"
-    },
-    {
-      "dependency_surface": "python-dev",
-      "ecosystem": "python",
-      "license": "MIT License",
-      "metadata_source": "python package metadata: classifiers",
-      "name": "valkey",
-      "version": "6.1.1"
     },
     {
       "dependency_surface": "python-dev",
@@ -1350,6 +1471,14 @@
       "metadata_source": "package-lock.json metadata",
       "name": "@napi-rs/canvas-win32-x64-msvc",
       "version": "0.1.100"
+    },
+    {
+      "dependency_surface": "react-prod",
+      "ecosystem": "react",
+      "license": "MIT",
+      "metadata_source": "package-lock.json metadata",
+      "name": "@phosphor-icons/react",
+      "version": "2.1.10"
     },
     {
       "dependency_surface": "react-prod",
@@ -3482,14 +3611,6 @@
     {
       "dependency_surface": "react-prod",
       "ecosystem": "react",
-      "license": "ISC",
-      "metadata_source": "package-lock.json metadata",
-      "name": "lucide-react",
-      "version": "1.17.0"
-    },
-    {
-      "dependency_surface": "react-prod",
-      "ecosystem": "react",
       "license": "MIT",
       "metadata_source": "package-lock.json metadata",
       "name": "make-cancellable-promise",
@@ -4542,14 +4663,6 @@
       "metadata_source": "package-lock.json metadata",
       "name": "tslib",
       "version": "2.8.1"
-    },
-    {
-      "dependency_surface": "react-prod",
-      "ecosystem": "react",
-      "license": "MIT",
-      "metadata_source": "package-lock.json metadata",
-      "name": "tw-animate-css",
-      "version": "1.4.0"
     },
     {
       "dependency_surface": "react-prod",

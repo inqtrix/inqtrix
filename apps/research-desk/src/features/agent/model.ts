@@ -443,7 +443,8 @@ export type AgentActivityRecord = {
   detail: string
   label?: string
   status?: string
-  operation?: import('./activityPresentation').AgentOperation
+  /** The tool or operation the line is about, as its event named it; the
+   * interface shows it through its descriptor (`presentation/operationDescriptors`). */
   operationCode?: string
   current?: number
   total?: number
@@ -505,7 +506,7 @@ export type AgentStepEntry = {
    * a reader can check for themselves. Reader-facing only: the server
    * strips the offsets and internal ids that drive the edits. */
   findings?: readonly AgentReviewFinding[]
-  activityOperation?: import('./activityPresentation').AgentOperation
+  /** The tool or operation of an activity row, as its event named it. */
   activityOperationCode?: string
   activityKey?: string
   activityCount?: number
@@ -598,12 +599,9 @@ export function canEditAgentRun(
 export type AgentRunRecord = {
   runId: string
   sessionId?: string
-  kind: 'agent' | 'agent_child' | 'standard'
-  /** Run-tree links copied from the server summary. Nothing reads them: a
-   * child run never becomes a record (`isAgentRunSummary`), so a session
-   * holds no tree to follow. */
-  parentRunId?: string
-  rootRunId?: string
+  /** A child run never becomes a record (`isAgentRunSummary`), so a
+   * record knows the kinds of root runs only. */
+  kind: 'agent' | 'standard'
   question: string
   /** The question above is a clipped prefix; the full text is one
    * single-run read away. Drives the transcript bubble's "show more". */
@@ -648,6 +646,9 @@ export type AgentRunRecord = {
   errorCode?: string
   /** Why a cancelled run ended, as its cancel event names it. */
   cancelReason?: string
+  /** The person took the partial state when the run reached its limit: the
+   * run completes with what it gathered, the work does not. */
+  partialResult?: boolean
   snapshot?: ResearchRunSnapshot
   /** Highest event sequence applied (drives `?after=` replay filtering). */
   lastSequence: number
@@ -719,6 +720,10 @@ export type AgentSessionRecord = import('@/features/sessionTitle/model').Session
    * policy — no schema change. Absent means nothing was picked here and the
    * account preference seeds the composer. */
   modelSelection?: AgentSessionModelSelection
+  /** What the session is: a Deep Research, whose report stands under "Deep
+   * Research" and never among the conversations. Absent for a conversation.
+   * Rides `items_json` beside the source policy — no schema change. */
+  kind?: 'deep-research'
   /** Client-only: true once a server response for this session carried
    * `items_json`. A record built from a run summary exists before any such
    * response, so until the listing or the detail fetch lands, "no pick
@@ -986,9 +991,7 @@ export function agentRunFromSummary(
     // '' and null both mean "sessionless" on the wire — normalize to
     // undefined so merges can never stomp a known session with emptiness.
     sessionId: agentSessionIdFromSummary(summary),
-    kind: summary.kind ?? 'standard',
-    parentRunId: summary.parent_run_id,
-    rootRunId: summary.root_run_id,
+    kind: summary.kind === 'agent' ? 'agent' : 'standard',
     question: summary.question,
     questionClipped: summary.question_clipped === true ? true : undefined,
     autonomy: autonomyFromOverrides(summary.agent_overrides),
@@ -1049,8 +1052,6 @@ export function mergeAgentRunSummary(
   return {
     ...current,
     sessionId: next.sessionId || current.sessionId,
-    parentRunId: next.parentRunId ?? current.parentRunId,
-    rootRunId: next.rootRunId ?? current.rootRunId,
     status: behindTheStream ? current.status : next.status,
     phase,
     station: agentPhaseStation(phase) ?? current.station,

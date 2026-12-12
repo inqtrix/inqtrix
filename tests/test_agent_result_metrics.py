@@ -10,17 +10,22 @@ an agent run really does measure those.
 
 from __future__ import annotations
 
+from tests._workflows import workflow_of
+
 import threading
 import time
 from types import SimpleNamespace
 
-from inqtrix.core.results import RunRequest
+from inqtrix.harness.contracts.results import RunRequest, RunResult
+from inqtrix.harness.contracts.segments import CancelSignal
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import RunHandle
 from inqtrix.services.run_service import (
     _prune_uncollected_agent_metrics,
     execute_run_request,
 )
+from inqtrix import aio
+from tests._run_bodies import on_lane
 
 RESEARCH_SHAPED = {
     "metrics": {
@@ -90,15 +95,9 @@ def test_a_payload_without_metrics_is_left_alone():
 class _StubAgentAlgorithm:
     """Minimal agent algorithm: one answer, no research state."""
 
-    def capabilities(self) -> dict:
-        return {"terminal_node": "answer"}
 
     def run(self, request, *, runtime, context):  # noqa: ANN001, ANN201
-        return SimpleNamespace(
-            raw={"answer": "fertig", "usage": {}, "result_state": {}},
-            cancelled=False,
-            cancel_reason=None,
-        )
+        return RunResult(answer="fertig", raw={"answer": "fertig", "usage": {}, "result_state": {}})
 
 
 class _CapturingPublisher:
@@ -107,7 +106,7 @@ class _CapturingPublisher:
     def __init__(self) -> None:
         self.published: list[str] = []
 
-    def publish(self, handle, answer, *, references, question):  # noqa: ANN001
+    async def publish(self, handle, answer, *, references, question, ui_language=""):  # noqa: ANN001
         self.published.append(answer)
 
 
@@ -123,7 +122,7 @@ def _agent_run_payload() -> dict:
     summary = store.submit(
         mode="research",
         workflow_contract=1,
-        question="q", stack_name="default", work=lambda handle: release.wait(5)
+        question="q", stack_name="default", work=on_lane(lambda handle: release.wait(5))
     )
     run_id = str(summary["run_id"])
     deadline = time.monotonic() + 2
@@ -131,11 +130,11 @@ def _agent_run_payload() -> dict:
         if store.get(run_id)["status"] == "running":
             break
         time.sleep(0.01)
-    handle = RunHandle(store, run_id, threading.Event())
+    handle = RunHandle(store, run_id, CancelSignal())
     try:
-        execute_run_request(
+        aio.call_from_thread(execute_run_request(
             handle,
-            algorithm=_StubAgentAlgorithm(),
+            workflow=workflow_of(_StubAgentAlgorithm(), "agent_kernel"),
             run_request=RunRequest(mode="agent_kernel", question="q"),
             resolved=SimpleNamespace(
                 providers=SimpleNamespace(llm=None, search=None),
@@ -149,7 +148,7 @@ def _agent_run_payload() -> dict:
             ),
             principal=None,
             answer_publisher=_CapturingPublisher(),
-        )
+        ))
     finally:
         release.set()
     return store._records[run_id].result or {}

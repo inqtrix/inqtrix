@@ -802,7 +802,6 @@ def test_azure_s3_stack_renders_freeform_env_values():
         "valkey.enabled=true",
         "worker.enabled=true",
         "config.INQTRIX_AUTH_MODE=local",
-        "config.INQTRIX_LOCAL_REGISTRATION=closed",
         "config.INQTRIX_LLM_PROVIDER=azure",
         "config.AZURE_OPENAI_ENDPOINT=https://example.openai.azure.com/",
         "config.INQTRIX_SEARCH_PROVIDER=azure_foundry",
@@ -1123,7 +1122,7 @@ def test_chart_version_tracks_chart_contract_changes() -> None:
     below is for.
     """
     chart = yaml.safe_load((_CHART / "Chart.yaml").read_text(encoding="utf-8"))
-    assert chart["version"] == "0.5.9"
+    assert chart["version"] == "0.5.13"
 
 
 def test_observability_tracing_env_renders_for_api_and_worker() -> None:
@@ -1308,7 +1307,7 @@ def test_secret_change_triggers_pod_rollout():
         api = next(d for d in _by_kind(docs, "Deployment") if d["metadata"]["name"].endswith("-api"))
         return api["spec"]["template"]["metadata"]["annotations"]["checksum/secret"]
 
-    assert api_checksum() != api_checksum("secret.data.LITELLM_API_KEY=rotated-key")
+    assert api_checksum() != api_checksum("secret.data.ANTHROPIC_API_KEY=rotated-key")
 
 
 def test_bundled_minio_renders_and_autowires_s3():
@@ -1653,6 +1652,23 @@ def _api_deployment(docs: list[dict]) -> dict:
     ][0]
 
 
+def test_without_a_worker_the_api_stops_before_its_successor_starts():
+    """A single API pod ends every open run of the previous pod at its start,
+    so a rollout must never run two of them at once; with a worker the API
+    keeps its rolling update."""
+    single = _api_deployment(_docs(_template("postgres.enabled=true", "qdrant.enabled=true")))
+    with_worker = _api_deployment(_docs(_template(
+        "postgres.enabled=true",
+        "qdrant.enabled=true",
+        "valkey.enabled=true",
+        "worker.enabled=true",
+        "s3.enabled=true",
+    )))
+
+    assert single["spec"]["strategy"] == {"type": "Recreate"}
+    assert "strategy" not in with_worker["spec"]
+
+
 def test_metrics_disabled_by_default():
     """No INQTRIX_METRICS_ENABLED and no scrape annotations by default."""
     docs = _docs(_template(_EXTERNAL))
@@ -1950,7 +1966,7 @@ def test_invalid_connection_ceiling_fails_the_render(value):
 #h.update(p.read_bytes()),h.update(b'\0')) for p in sorted(x for x in c.rglob('*') \
 #if x.is_file())];print(h.hexdigest())"
 _CHART_CONTRACT_DIGEST = (
-    "2fefd8d59a4a232240cd0b9d1591312020fa6f1ee0c8fef327c2427691f2ab8c"
+    "dc81d16664245a8ddf48ba5626602eee3a970ee5d839927f683460512be559af"
 )
 
 

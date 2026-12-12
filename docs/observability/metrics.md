@@ -19,6 +19,10 @@ Inqtrix can expose a Prometheus scrape endpoint for the API process. It is
 If the flag is set but the extra is missing, the server logs a WARNING and
 leaves `/metrics` unmounted rather than failing to start.
 
+The multi-stack server (`create_multi_stack_app`) mounts the same endpoint
+behind the same flag and the same Bearer rule. Its series count for the whole
+process: the model-call metrics, for example, do not tell the stacks apart.
+
 ## Access
 
 When `INQTRIX_SERVER_API_KEY` is set, `/metrics` requires that same Bearer
@@ -86,7 +90,7 @@ use (add a model card) or override traffic worth investigating.
 
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
-| `inqtrix_llm_requests_total` | counter | `provider`, `model`, `operation`, `outcome` | Every LLM call. `operation` is `chat`, `text_completion` (also covers structured calls), or `embeddings`; `outcome` is one of `success`, `incomplete` (a billed response the provider stopped early, for example by its content filter or output limit), `timeout`, `cancelled`, `error`; any other value is counted as `error`, with one WARNING per process. The per-user usage ledger books an `incomplete` call as `success`, because its tokens were billed. |
+| `inqtrix_llm_requests_total` | counter | `provider`, `model`, `operation`, `outcome` | Every LLM call. `operation` is `chat`, `text_completion` (also covers structured calls), or `embeddings`; `outcome` is one of `success`, `incomplete` (a billed response the provider stopped early, for example by its content filter or output limit), `timeout`, `cancelled` (a call the run's stop cut off), `error`; any other value is counted as `error`, with one WARNING per process. The per-user usage ledger books an `incomplete` call as `success`, because its tokens were billed, and a `cancelled` call with zero tokens, because the provider returned no usage. |
 | `inqtrix_llm_request_duration_seconds` | histogram | `provider`, `model`, `operation` | LLM call latency (buckets up to 600 s — the configured per-call ceiling). |
 | `inqtrix_llm_tokens_total` | counter | `model`, `feature`, `token_type` | Prompt/completion tokens per feature — the aggregate twin of the per-user usage ledger. |
 | `inqtrix_search_requests_total` / `inqtrix_search_request_duration_seconds` | counter / histogram | `provider`, `engine`, (`outcome`) | Web-search provider calls. |

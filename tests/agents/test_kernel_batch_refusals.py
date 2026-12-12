@@ -19,8 +19,9 @@ pytest.importorskip("langchain")
 from langchain_core.messages import ToolMessage
 
 from inqtrix.agents.kernel.algorithm import _checkpointed_tool_use_counts
-from inqtrix.agents.kernel.tools import SOURCE_TOOL_FAILURE_PREFIXES
+from inqtrix.harness.contracts.errors import SOURCE_TOOL_FAILURE_PREFIXES
 from tests.agents.test_kernel_child_recency import _run
+from tests._process_loop import run_on_configured_loop
 
 _RESEARCH = {"objective": "Aktuelle Urteile zur Förderung.", "mode": "research"}
 
@@ -50,3 +51,29 @@ def test_a_refused_batch_is_a_failed_tool_step(monkeypatch, assignments: list[di
     assert (run["settled"], _checkpointed_tool_use_counts(after_a_park)) == (
         ["error"], {"web": 0, "knowledge": 0},
     )
+
+
+def test_a_batch_slot_whose_child_never_started_is_no_use_of_its_source() -> None:
+    """The batch counts each source it reached; a slot whose child did not start reached none, and the
+    message names no source, so a resumed run counts none either."""
+    from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.projections.children import SOURCE_USES, delegate_text
+    from inqtrix.harness.builtins import DelegateOutput, DelegateSlot
+    from inqtrix.settings import AgentPlatformSettings
+
+    deps = KernelDeps(
+        run_id="run_batch", session_id="sess_batch", control=MemoryAgentControlStore(),
+        platform=AgentPlatformSettings(), llm=None, model=None, reasoning_effort=None, timeout=1,
+    )
+    set_kernel_deps(deps)
+    try:
+        text, named = run_on_configured_loop(delegate_text(DelegateOutput(slots=[
+            DelegateSlot(workflow_id="research", not_started="Subtask not scheduled: the run queue is currently full."),
+            DelegateSlot(workflow_id="knowledge", not_started="Subtask not scheduled: the run queue is currently full."),
+        ])))
+    finally:
+        set_kernel_deps(None)
+
+    assert text.count("Take the gap into account in the answer.") == 2
+    assert (deps.tool_use_counts.get("web", 0), deps.tool_use_counts.get("knowledge", 0), named[SOURCE_USES]) == (0, 0, [])

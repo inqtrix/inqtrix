@@ -42,6 +42,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 from langgraph.types import Command, interrupt
 from pydantic import Field
+from tests._process_loop import run_on_configured_loop
+from tests.agents._agent_helpers import awaited
 
 _LIMIT_SECONDS = 20.0
 _ACTOR: ContextVar[str] = ContextVar("probe_actor", default="none")
@@ -535,12 +537,15 @@ def test_a_kernel_thread_takes_input_only_while_it_is_empty() -> None:
 
     from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
 
-    algorithm = SimpleNamespace(_resume_value=lambda run_id, existing: {"decisions": []})
+    algorithm = SimpleNamespace(
+        _resume_value=lambda run_id, existing: awaited({"kind": "children"}),
+        _offered_skills=lambda deps: awaited([]),
+    )
     started = SimpleNamespace(values={"messages": [HumanMessage(content="Frage")]}, tasks=())
     parked = SimpleNamespace(
         values=started.values, tasks=(SimpleNamespace(interrupts=("frage",)),)
     )
 
-    assert KernelAgentAlgorithm._graph_input(algorithm, None, "run", started, None) is None
-    resumed = KernelAgentAlgorithm._graph_input(algorithm, None, "run", parked, None)
-    assert isinstance(resumed, Command) and resumed.resume == {"decisions": []}
+    assert run_on_configured_loop(KernelAgentAlgorithm._graph_input(algorithm, None, "run", started, None)) is None
+    resumed = run_on_configured_loop(KernelAgentAlgorithm._graph_input(algorithm, None, "run", parked, None))
+    assert isinstance(resumed, Command) and resumed.resume == {"kind": "children"}

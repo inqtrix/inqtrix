@@ -234,6 +234,14 @@ carries the mode and the contract, or it parks there. No restart is needed. A
 run that is still queued fails after two hours in the queue (`queued_timeout`).
 Restore the configuration or the version, or cancel the runs.
 
+Switching a mode off on purpose (for example `INQTRIX_AGENT_KERNEL_ENABLED=false`,
+or knowledge without its service) is therefore a step with a drain: switch it
+off on the API first, so no new run of the mode starts; cancel its open runs
+with the admin cancel above, which covers every open run of a mode the API does
+not register; and switch the workers once `run-bindings?mode=<mode>` lists
+none. A run left open stops the run claims of every worker that takes it, one
+after another, until it is cancelled.
+
 ### Upgrading the bundled Qdrant
 
 A Qdrant **minor** version bump is not a plain image swap. Two upstream rules

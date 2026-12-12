@@ -38,6 +38,8 @@ import {
 import { assertVerificationRunId } from '../fixtures/run-scope.mjs'
 import { grantAndAccept } from '../fixtures/shares.mjs'
 import { httpsErrorsIgnored } from '../fixtures/https-errors.mjs'
+import { documentSwitchLine } from '../fixtures/document-switch.mjs'
+import { leasePeakLine } from '../fixtures/lease-peak.mjs'
 
 const runId = requiredEnvironment('INQTRIX_VERIFICATION_RUN_ID')
 const reportDirectory = requiredEnvironment('INQTRIX_VERIFICATION_REPORT_DIR')
@@ -243,6 +245,8 @@ try {
 } catch (error) {
   outcomeError = error
 } finally {
+  progress(leasePeakLine(process.env.INQTRIX_VERIFICATION_REPORT_DIR))
+  progress(documentSwitchLine(process.env.INQTRIX_VERIFICATION_REPORT_DIR))
   if (controlServer) {
     await controlServer.close().catch((error) => cleanupErrors.push(error))
   }
@@ -432,6 +436,10 @@ async function runPlaywright(cli, grep, environment) {
       'playwright.config.ts',
       '--grep',
       grep,
+      // Repeat runs of one browser project (e2e/README.md); unset runs all.
+      ...(process.env.INQTRIX_E2E_PLAYWRIGHT_PROJECT
+        ? ['--project', process.env.INQTRIX_E2E_PLAYWRIGHT_PROJECT]
+        : []),
     ],
     {
       cwd: process.cwd(),

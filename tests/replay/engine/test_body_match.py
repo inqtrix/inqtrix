@@ -12,7 +12,7 @@ import pytest
 import requests
 from vcr.errors import CannotOverwriteExistingCassetteException
 
-from inqtrix.providers.litellm import LiteLLM
+from inqtrix.providers.azure import AzureOpenAILLM
 from tests.replay.engine.body_matcher import normalized_body
 
 pytestmark = pytest.mark.replay
@@ -21,11 +21,11 @@ _URL = "http://localhost:4000/canary"
 _PROMPT = "Was ist Inqtrix?"
 
 
-def _provider() -> LiteLLM:
+def _provider() -> AzureOpenAILLM:
     # Its SDK clients never retry a miss as a connection error (max_retries=0).
-    return LiteLLM(
+    return AzureOpenAILLM(
         api_key="test-key",
-        base_url="http://localhost:4000/v1",
+        base_url="http://localhost:4000/openai/v1/",
         default_model="gpt-4o",
     )
 

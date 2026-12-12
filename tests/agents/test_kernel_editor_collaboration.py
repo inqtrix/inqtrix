@@ -17,6 +17,8 @@ double stands in for ``editor.patch.propose``.
 
 from __future__ import annotations
 
+from inqtrix.harness.contracts.context import ExecutionContext
+
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -30,19 +32,9 @@ from fastapi.testclient import TestClient
 from inqtrix.agents.context_sources import MATERIAL_DEPENDENCIES
 from inqtrix.agents.control_memory import MemoryAgentControlStore
 from inqtrix.agents.kernel.deps import KernelDeps, kernel_deps, set_kernel_deps
-from inqtrix.agents.kernel.policy import interrupt_config_for
-from inqtrix.agents.kernel.tools import build_kernel_tools
-from inqtrix.capabilities.catalog.editor import (
-    PatchProposeInput,
-    PatchProposeOutput,
-    build_editor_capabilities,
-)
-from inqtrix.capabilities.contracts import (
-    CapabilityContext,
-    CapabilityDefinition,
-    Effect,
-)
-from inqtrix.capabilities.registry import CapabilityRegistry
+from tests._catalog import bound_kernel_tools, gate_table
+from inqtrix.plugins.editor.operations import PatchProposeInput, PatchProposeOutput, build_document_handlers
+from inqtrix.harness import PluginRegistry
 from inqtrix.project.editor_ports import DocumentNotFound, EditorDocument
 from inqtrix.providers.base import ChatTurn, ToolCallRequest
 from inqtrix.settings import AgentPlatformSettings
@@ -54,6 +46,12 @@ from tests.agents.test_kernel_read_tools_policy import (
     _tool_turn,
     make_client,
 )
+from inqtrix.agents.kernel.segment_host import KernelSegmentHost
+from tests._catalog import answering, answering_plugin, catalog, replace_plugin
+from tests._segments import SegmentsHost
+from tests._catalog import declared_tool_names
+
+HOST = SegmentsHost()
 
 NOTICE = (
     "Documents in collaboration mode do not accept agent proposals; "
@@ -132,11 +130,11 @@ class _ModeDocuments:
             raise DocumentNotFound(document_id) from None
 
 
-def _counting_proposals(calls: list[dict[str, Any]]) -> CapabilityDefinition:
-    """``editor.patch.propose`` that only counts: every call is a proposal."""
+def _counting_proposals(calls: list[dict[str, Any]]) -> Any:
+    """The handler of ``editor.patch.propose`` that only counts: every call is a proposal."""
 
     async def _handler(
-        payload: PatchProposeInput, context: CapabilityContext
+        payload: PatchProposeInput, context: ExecutionContext
     ) -> PatchProposeOutput:
         del context
         calls.append(payload.model_dump())
@@ -148,28 +146,23 @@ def _counting_proposals(calls: list[dict[str, Any]]) -> CapabilityDefinition:
             revision_before=payload.expected_revision or 1,
         )
 
-    return CapabilityDefinition(
-        id="editor.patch.propose",
-        summary="Count proposals.",
-        input_model=PatchProposeInput,
-        output_model=PatchProposeOutput,
-        effect=Effect.WRITE,
-        idempotent=False,
-        handler=_handler,
-    )
+    return _handler
 
 
-def _install_doubles(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> list[dict[str, Any]]:
-    """Bind the run's editor readers to the document double, count proposals."""
-    registry = client.container.capability_registry  # type: ignore[attr-defined]
-    for definition in build_editor_capabilities(_ModeDocuments()):  # type: ignore[arg-type]
-        monkeypatch.setitem(registry._items, definition.id, definition)
+def _editor_doubles(host: Any, proposals: list[dict[str, Any]]) -> dict[str, Any]:
+    """The editor's readers over the document double, and proposals that only count."""
+    readers = build_document_handlers(_ModeDocuments(), host)  # type: ignore[arg-type]
+    return {**readers, "editor.patch.propose": _counting_proposals(proposals)}
+
+
+def _install_doubles(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Bind the run's editor readers to the document double, count proposals.
+
+    Installed before the client is built: the container starts its catalog once.
+    """
     proposals: list[dict[str, Any]] = []
-    monkeypatch.setitem(
-        registry._items, "editor.patch.propose", _counting_proposals(proposals)
-    )
+    # The run's own kernel segments answer through the kernel's host.
+    replace_plugin(monkeypatch, answering_plugin("editor", _editor_doubles(KernelSegmentHost(), proposals)))
     return proposals
 
 
@@ -278,7 +271,7 @@ def _gate_call(args: Any) -> SimpleNamespace:
 def test_patch_gate_predicate_skips_only_a_read_collaboration_document(
     autonomy: str,
 ) -> None:
-    config = interrupt_config_for(autonomy)["propose_editor_patch"]
+    config = gate_table(autonomy)["propose_editor_patch"]
     assert config["allowed_decisions"] == ["approve", "edit", "reject"]
     # The skipped call has no effect, so no user-triggerable path is
     # ungated: the gate stays classified as always gated.
@@ -310,7 +303,7 @@ def test_patch_gate_predicate_skips_only_a_read_collaboration_document(
 # -- what a read tells the model, and what it records ------------------------- #
 
 
-def _tool_deps(registry: CapabilityRegistry) -> KernelDeps:
+def _tool_deps(registry: PluginRegistry) -> KernelDeps:
     deps = KernelDeps(
         run_id="run_editor_modes",
         session_id="session_editor_modes",
@@ -320,8 +313,9 @@ def _tool_deps(registry: CapabilityRegistry) -> KernelDeps:
         model=None,
         reasoning_effort=None,
         timeout=1,
-        capability_registry=registry,
-        capability_context=CapabilityContext(principal=None),
+        plugin_registry=registry,
+        execution=HOST.open(principal=None),
+        tool_names=declared_tool_names(),
     )
     set_kernel_deps(deps)
     return deps
@@ -337,10 +331,9 @@ def _head(content: str) -> str:
 
 
 def test_both_readers_name_the_mode_outside_the_data_and_record_it() -> None:
-    registry = CapabilityRegistry()
-    registry.register_all(build_editor_capabilities(_ModeDocuments()))  # type: ignore[arg-type]
+    registry = catalog(host=HOST, editor_documents=_ModeDocuments())
     deps = _tool_deps(registry)
-    tools = {tool.name: tool for tool in build_kernel_tools()}
+    tools = {tool.name: tool for tool in bound_kernel_tools()}
 
     read = tools["read_editor_document"].invoke(
         _call("read_editor_document", {"document_id": "ed_collab"}, "call_read")
@@ -385,12 +378,9 @@ def test_both_readers_name_the_mode_outside_the_data_and_record_it() -> None:
 
 
 def test_the_tool_body_refuses_a_read_collaboration_document_without_a_proposal() -> None:
-    registry = CapabilityRegistry()
-    registry.register_all(build_editor_capabilities(_ModeDocuments()))  # type: ignore[arg-type]
     proposals: list[dict[str, Any]] = []
-    registry.register(_counting_proposals(proposals))
-    _tool_deps(registry)
-    tools = {tool.name: tool for tool in build_kernel_tools()}
+    _tool_deps(answering(_editor_doubles(HOST, proposals), host=HOST))
+    tools = {tool.name: tool for tool in bound_kernel_tools()}
 
     tools["read_editor_document"].invoke(
         _call("read_editor_document", {"document_id": "ed_collab"}, "call_read")
@@ -526,8 +516,8 @@ def test_a_proposal_to_a_read_collaboration_document_asks_nothing_and_proposes_n
             _text_turn("Die Änderung steht in der Antwort."),
         ]
     )
+    proposals = _install_doubles(monkeypatch)
     client = make_client(llm, RecordingSearch())
-    proposals = _install_doubles(client, monkeypatch)
     with client:
         run_id = _submit(client, autonomy=autonomy, document_id="ed_collab")
         if autonomy == "strict":
@@ -569,8 +559,8 @@ def test_a_resumed_segment_judges_the_proposal_like_the_segment_that_read(
         ]
     )
     search = RecordingSearch()
+    proposals = _install_doubles(monkeypatch)
     client = make_client(llm, search)
-    proposals = _install_doubles(client, monkeypatch)
     with client:
         run_id = _submit(client, autonomy="balanced")
         web_card = _pending(client, run_id)
@@ -604,8 +594,8 @@ def test_a_mixed_turn_parks_one_card_with_exactly_the_web_search(
         ]
     )
     search = RecordingSearch()
+    proposals = _install_doubles(monkeypatch)
     client = make_client(llm, search)
-    proposals = _install_doubles(client, monkeypatch)
     with client:
         run_id = _submit(client, autonomy="balanced")
         card = _pending(client, run_id)
@@ -624,26 +614,31 @@ def test_a_mixed_turn_parks_one_card_with_exactly_the_web_search(
 def test_a_read_and_a_proposal_in_one_turn_keep_the_card_and_never_propose(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from inqtrix.agents.kernel import tools as kernel_tools
+    from inqtrix.agents.kernel import tool_host
+    from inqtrix.agents.kernel.projections import children, common
 
-    allowed = kernel_tools._require_allowed
     waited: list[bool] = []
 
-    def _after_the_read(tool_name: str) -> str | None:
-        # The tools of one turn run side by side. The proposal waits for the
-        # read of its own turn: in that order a missing mode check would reach
-        # the capability, so the order is the one worth pinning.
-        if tool_name == "propose_editor_patch":
-            deadline = time.monotonic() + 5.0
-            while "ed_collab" not in kernel_deps().editor_read_receipts:
-                if time.monotonic() > deadline:
-                    waited.append(False)
-                    return allowed(tool_name)
-                time.sleep(0.01)
-            waited.append(True)
-        return allowed(tool_name)
+    def _after_the_read(check):
+        def checked(tool_name: str, **options: Any) -> str | None:
+            # The tools of one turn run side by side. The proposal waits for the
+            # read of its own turn: in that order a missing mode check would reach
+            # the capability, so the order is the one worth pinning.
+            if tool_name == "propose_editor_patch":
+                deadline = time.monotonic() + 5.0
+                while "ed_collab" not in kernel_deps().editor_read_receipts:
+                    if time.monotonic() > deadline:
+                        waited.append(False)
+                        return check(tool_name, **options)
+                    time.sleep(0.01)
+                waited.append(True)
+            return check(tool_name, **options)
 
-    monkeypatch.setattr(kernel_tools, "_require_allowed", _after_the_read)
+        return checked
+
+    monkeypatch.setattr(children, "_require_allowed", _after_the_read(common._require_allowed))
+    # A generated tool asks its host first, which holds its own name for the check before the call path.
+    monkeypatch.setattr(tool_host, "_require_call_allowed", _after_the_read(common._require_call_allowed))
     llm = ScriptedToolLLM(
         [
             _turn(
@@ -657,8 +652,8 @@ def test_a_read_and_a_proposal_in_one_turn_keep_the_card_and_never_propose(
             _text_turn("Die Änderung steht in der Antwort."),
         ]
     )
+    proposals = _install_doubles(monkeypatch)
     client = make_client(llm, RecordingSearch())
-    proposals = _install_doubles(client, monkeypatch)
     with client:
         run_id = _submit(client, autonomy="balanced")
         # Before the read ran, the mode is unknown: the card stays.
@@ -685,8 +680,8 @@ def test_an_edit_that_moves_the_proposal_onto_a_collaboration_document_is_refuse
             _text_turn("Erledigt."),
         ]
     )
+    proposals = _install_doubles(monkeypatch)
     client = make_client(llm, RecordingSearch())
-    proposals = _install_doubles(client, monkeypatch)
     with client:
         run_id = _submit(client, autonomy="autonomous")
         card = _pending(client, run_id)
@@ -713,7 +708,11 @@ def test_an_edit_that_moves_the_proposal_onto_a_collaboration_document_is_refuse
         summary = _settle(client, run_id)
         assert summary["status"] == "completed", summary
         assert proposals == []
-        assert _reply(llm, "call_propose") == REFUSAL
+        # The approval layer tells the model that a person replaced the call before
+        # the refusal of the replaced call itself.
+        reply = _reply(llm, "call_propose")
+        assert "a human reviewer replaced this tool call" in reply
+        assert reply.endswith(REFUSAL)
 
 
 def test_a_markdown_document_keeps_its_card_and_gets_its_private_patch() -> None:
@@ -741,6 +740,14 @@ def test_a_markdown_document_keeps_its_card_and_gets_its_private_patch() -> None
         run_id = _submit(client, autonomy="autonomous", document_id="ed_doc")
         card = _pending(client, run_id)
         assert _actions(card) == ["propose_editor_patch"]
+        # No grant for the run frees the editor write. The service reads the tools gated in every
+        # mode from the catalog the composition root binds; without that binding the grant passed.
+        for_the_run = client.post(
+            f"/v1/runs/{run_id}/approvals/{card['approval_id']}",
+            json={"decision": "approve", "approval_scope": "run"},
+        )
+        assert (for_the_run.status_code, "for each call" in for_the_run.text) == (400, True), for_the_run.text
+        assert _pending(client, run_id)["approval_id"] == card["approval_id"]
         _decide(client, run_id, card, {"decision": "approve"})
         summary = _settle(client, run_id)
         assert summary["status"] == "completed", summary

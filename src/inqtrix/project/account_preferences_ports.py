@@ -46,6 +46,11 @@ class AccountPreferences:
             ``''`` (no pick yet), ``schnell``, ``gruendlich`` or ``tief``.
             The composer starts with it while the server publishes it. The
             server derives nothing from either value.
+        model_provider: The provider stack the user chose, where the installation
+            lists several LLM providers — ``''`` (no choice, the default stack).
+            The browser sends it with each run and falls back to the default for
+            a name the installation no longer serves; the server derives
+            nothing else from it.
         updated_at: Unix timestamp of the last save.
         tenant_id: The tenant scope (RLS).
     """
@@ -62,6 +67,7 @@ class AccountPreferences:
     agent_model_tier: str = ""
     last_research_profile: str = ""
     last_agent_tier: str = ""
+    model_provider: str = ""
     tenant_id: str = "default"
 
 
@@ -90,6 +96,7 @@ class AccountPreferencesStore(Protocol):
         agent_model_tier: str = "",
         last_research_profile: str = "",
         last_agent_tier: str = "",
+        model_provider: str = "",
     ) -> AccountPreferences:
         """Insert or replace the user's preferences row (whole-row upsert)."""
         ...

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from inqtrix.settings import AgentSettings, ServerSettings
+from inqtrix.settings import AgentSettings, QueueSettings, ServerSettings
 
 
 def test_agent_depth_is_normalized_once_at_settings_boundary() -> None:
@@ -89,3 +89,11 @@ def test_every_constant_is_the_single_definition_point_for_its_setting() -> None
         "a settings default no longer matches its constant -- change the "
         "constant, not the Field() literal:\n  " + "\n  ".join(mismatches)
     )
+
+
+def test_a_worker_reclaims_a_run_only_after_six_missed_heartbeats() -> None:
+    """Heartbeats share the worker's event loop; a claim idle below six of them hands a healthy run to another
+    worker after a short stall."""
+    assert QueueSettings(worker_heartbeat_seconds=15, worker_claim_idle_seconds=90).worker_claim_idle_seconds == 90
+    with pytest.raises(ValidationError, match="at least six times INQTRIX_WORKER_HEARTBEAT_SECONDS"):
+        QueueSettings(worker_heartbeat_seconds=15, worker_claim_idle_seconds=89)

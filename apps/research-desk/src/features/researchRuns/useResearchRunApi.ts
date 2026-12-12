@@ -36,27 +36,20 @@ const RUN_PAGE_LIMIT = 100
 export type LiveRunCallbacks = {
   onEvent: (event: ResearchRunEvent) => void
   /** Catch-up delivery: replayed/missed events arrive as ONE batch (one
-   * commit, rows render in place) instead of N live-looking onEvent calls.
-   * Optional so per-run consumers without history handling keep the
-   * per-event path. */
-  onHistory?: (events: ResearchRunEvent[]) => void
+   * commit, rows render in place) instead of N live-looking onEvent calls. */
+  onHistory: (events: ResearchRunEvent[]) => void
   /** `finishedAt` is the run's finish on the server, when known. */
   onResult: (result: ResearchRunResult, finishedAt?: string) => void
-  /** Loading a finished run's result failed. The run itself completed, so a
-   * consumer that keeps completed runs records the failure without changing
-   * the run. Optional: a consumer whose only surface is the result (the
-   * per-run incognito ask) has nothing to keep and gets `onRunError`. */
-  onResultError?: (runId: string, message: string) => void
+  /** Loading a finished run's result failed. The run itself completed, so the
+   * failure is recorded without changing the run. */
+  onResultError: (runId: string, message: string) => void
   onRunError: (runId: string, message: string) => void
-  /** The run answered 404/401 on the event channel: no longer available
-   * to this session (deliberately non-disclosing -- revoked, deleted,
-   * expired and foreign all look identical). Optional: without it the
-   * channel still ends cleanly; the record just keeps its last state. */
-  onRunUnavailable?: (runId: string) => void
+  /** The run answered 404 on the event channel: no longer available to this
+   * session (deliberately non-disclosing -- revoked, deleted, expired and
+   * foreign all look identical). */
+  onRunUnavailable: (runId: string) => void
   onSummary: (summary: ResearchRunSummary, options?: { select?: boolean }) => void
 }
-
-type PerRunCallbacks = Partial<LiveRunCallbacks>
 
 type UseResearchRunApiOptions = LiveRunCallbacks & {
   apiKey?: string
@@ -125,11 +118,8 @@ export function useResearchRunApi({
   // Result requests on their way: a refresh pulse during a slow load asked
   // for the same result again.
   const resultLoadsRef = useRef(new Map<string, Promise<void>>())
-  // Finished agent runs wait here until their session is open, finished
-  // knowledge asks until their question is in view.
+  // Finished agent runs wait here until their session is open.
   const replayQueueRef = useRef<DemandQueue>({ demanded: new Set(), pending: new Map() })
-  const resultQueueRef = useRef<DemandQueue>({ demanded: new Set(), pending: new Map() })
-  const perRunCallbacksRef = useRef(new Map<string, PerRunCallbacks>())
   const streamScopeRef = useRef<{
     apiKey: string | undefined
     workspaceId: string
@@ -156,21 +146,14 @@ export function useResearchRunApi({
     }
   }, [onEvent, onHistory, onResult, onResultError, onRunError, onRunUnavailable, onSummary])
 
-  const loadResultOnce = useCallback(async (runId: string, finishedAt?: string) => {
-    const callbacks = () => perRunCallbacksRef.current.get(runId) ?? callbacksRef.current
-    try {
-      await loadTerminalResult({
-        fetchResult: (id) => fetchResearchRunResult(id, { apiKey, workspaceId }),
-        finishedAt,
-        loaded: loadedResultRunIdsRef.current,
-        onError: (id, message) => { routeResultError(callbacks(), id, message) },
-        onResult: (result, finished) => { callbacks().onResult?.(result, finished) },
-        runId,
-      })
-    } finally {
-      perRunCallbacksRef.current.delete(runId)
-    }
-  }, [apiKey, workspaceId])
+  const loadResultOnce = useCallback((runId: string, finishedAt?: string) => loadTerminalResult({
+    fetchResult: (id) => fetchResearchRunResult(id, { apiKey, workspaceId }),
+    finishedAt,
+    loaded: loadedResultRunIdsRef.current,
+    onError: (id, message) => { callbacksRef.current.onResultError(id, message) },
+    onResult: (result, finished) => { callbacksRef.current.onResult(result, finished) },
+    runId,
+  }), [apiKey, workspaceId])
 
   const loadResult = useCallback((runId: string, finishedAt?: string) => shareResultLoad(
     resultLoadsRef.current,
@@ -190,44 +173,18 @@ export function useResearchRunApi({
           afterSequence,
           { apiKey, workspaceId },
         ),
-        onEvent: (event) => {
-          const callbacks = perRunCallbacksRef.current.get(summary.run_id)
-            ?? callbacksRef.current
-          callbacks.onEvent?.(event)
-        },
-        onHistory: (events) => {
-          const callbacks = perRunCallbacksRef.current.get(summary.run_id)
-            ?? callbacksRef.current
-          if (callbacks.onHistory) callbacks.onHistory(events)
-          else for (const event of events) callbacks.onEvent?.(event)
-        },
+        onEvent: (event) => { callbacksRef.current.onEvent(event) },
+        onHistory: (events) => { callbacksRef.current.onHistory(events) },
       })
     } catch (error) {
-      const callbacks = perRunCallbacksRef.current.get(summary.run_id)
-        ?? callbacksRef.current
-      callbacks.onRunError?.(summary.run_id, messageFromError(error))
-    } finally {
-      // The answer of an agent run is its answer artifact; its result payload
-      // is not read anywhere.
-      perRunCallbacksRef.current.delete(summary.run_id)
+      callbacksRef.current.onRunError(summary.run_id, messageFromError(error))
     }
   }, [apiKey, workspaceId])
-
-  const requestRunResults = useCallback((runIds: readonly string[]) => {
-    for (const summary of demandQueued(resultQueueRef.current, runIds)) {
-      void loadResult(summary.run_id, isoFromSeconds(summary.finished_at))
-    }
-  }, [loadResult])
 
   const replayRunHistory = useCallback((runIds: readonly string[]) => {
     for (const summary of demandQueued(replayQueueRef.current, runIds)) {
       void replayTerminalEvents(summary)
     }
-  }, [replayTerminalEvents])
-
-  const loadRunSteps = useCallback(async (runId: string): Promise<void> => {
-    const [summary] = demandQueued(replayQueueRef.current, [runId])
-    if (summary) await replayTerminalEvents(summary)
   }, [replayTerminalEvents])
 
   const startStream = useCallback((summary: ResearchRunSummary) => {
@@ -236,23 +193,13 @@ export function useResearchRunApi({
     if (summary.kind === 'agent_child') return
     if (streamsRef.current.has(summary.run_id)) return
     if (terminalStatus(summary.status)) {
-      const action = terminalRunAction(
-        summary,
-        loadedResultRunIdsRef.current,
-        perRunCallbacksRef.current.has(summary.run_id),
-      )
+      const action = terminalRunAction(summary, loadedResultRunIdsRef.current)
       if (action === 'replay_events') {
         if (queueUntilDemanded(replayQueueRef.current, summary)) {
           void replayTerminalEvents(summary)
         }
       } else if (action === 'load_result') {
         void loadResult(summary.run_id, isoFromSeconds(summary.finished_at))
-      } else if (action === 'defer_result') {
-        if (queueUntilDemanded(resultQueueRef.current, summary)) {
-          void loadResult(summary.run_id, isoFromSeconds(summary.finished_at))
-        }
-      } else {
-        perRunCallbacksRef.current.delete(summary.run_id)
       }
       // The steps of a finished run that is no agent run load when its step
       // log is opened: a reload brings the result, not the log.
@@ -289,14 +236,9 @@ export function useResearchRunApi({
       },
       onEvent: (event) => {
         noteParkedTransition(parkedRunsRef.current, event)
-        const callbacks = perRunCallbacksRef.current.get(event.run_id) ?? callbacksRef.current
-        callbacks.onEvent?.(event)
+        callbacksRef.current.onEvent(event)
         if (event.type === 'inqtrix.run.completed' && runResultIsUsed(summary)) {
           void loadResult(event.run_id, isoFromSeconds(event.created_at))
-        } else if (event.type === 'inqtrix.run.completed') {
-          perRunCallbacksRef.current.delete(event.run_id)
-        } else if (event.type === 'inqtrix.run.failed' || event.type === 'inqtrix.run.cancelled') {
-          perRunCallbacksRef.current.delete(event.run_id)
         }
       },
       onHistory: (events) => {
@@ -307,48 +249,29 @@ export function useResearchRunApi({
         for (const event of events) {
           noteParkedTransition(parkedRunsRef.current, event)
         }
-        const callbacks = perRunCallbacksRef.current.get(summary.run_id)
-          ?? callbacksRef.current
-        if (callbacks.onHistory) callbacks.onHistory(events)
-        else for (const event of events) callbacks.onEvent?.(event)
+        callbacksRef.current.onHistory(events)
         for (const event of events) {
           if (event.type === 'inqtrix.run.completed' && runResultIsUsed(summary)) {
             void loadResult(event.run_id, isoFromSeconds(event.created_at))
-          } else if (event.type === 'inqtrix.run.completed') {
-            perRunCallbacksRef.current.delete(event.run_id)
-          } else if (event.type === 'inqtrix.run.failed' || event.type === 'inqtrix.run.cancelled') {
-            perRunCallbacksRef.current.delete(event.run_id)
           }
         }
       },
       onUnavailable: (status) => {
-        const callbacks = perRunCallbacksRef.current.get(summary.run_id)
-          ?? callbacksRef.current
-        if (status === 401 || !callbacks.onRunUnavailable) {
+        if (status === 401) {
           // 401 is an AUTH problem, never a calm lock: cookie mode
           // reloads globally before this fires, but apikey mode has no
           // reload -- a rotated key must surface loudly, not as
-          // "no longer available". Consumers without the new callback
-          // (per-run incognito surfaces) keep their pre-existing loud
-          // path for the 404 too.
-          callbacks.onRunError?.(
-            summary.run_id,
-            status === 401
-              ? 'Anmeldung abgelaufen oder Zugriffsschlüssel ungültig.'
-              : 'Dieser Lauf ist nicht mehr verfügbar.',
-          )
+          // "no longer available".
+          callbacksRef.current.onRunError(summary.run_id, 'Anmeldung abgelaufen oder Zugriffsschlüssel ungültig.')
         } else {
           // Calm terminal state, not an error: the server's 404 is
           // deliberately non-disclosing.
-          callbacks.onRunUnavailable(summary.run_id)
+          callbacksRef.current.onRunUnavailable(summary.run_id)
         }
-        perRunCallbacksRef.current.delete(summary.run_id)
       },
     }).catch((error) => {
       if (controller.signal.aborted) return
-      const callbacks = perRunCallbacksRef.current.get(summary.run_id) ?? callbacksRef.current
-      callbacks.onRunError?.(summary.run_id, messageFromError(error))
-      perRunCallbacksRef.current.delete(summary.run_id)
+      callbacksRef.current.onRunError(summary.run_id, messageFromError(error))
     }).finally(() => {
       streamsRef.current.delete(summary.run_id)
       setPollingRunIds((current) =>
@@ -360,47 +283,14 @@ export function useResearchRunApi({
 
   const submitRun = useCallback(async (
     request: CreateResearchRunRequest,
-    options?: {
-      /** Select the new run in the research workspace (default true);
-       * knowledge asks pass false — their surface is the Wissen thread. */
-      select?: boolean
-      /** Invoked with the accepted summary BEFORE the event stream
-       * starts, so callers can register run-id-keyed state without
-       * racing the first SSE event. */
-      onCreated?: (summary: ResearchRunSummary) => void
-      /** Per-run callback override for ephemeral surfaces such as incognito
-       * Knowledge asks. Omitted callbacks are intentionally not filled from the
-       * global store callbacks, so those runs stay out of persisted state. */
-      callbacks?: PerRunCallbacks
-      /** Preserve the typed rejection for a caller-owned visible recovery
-       * flow. The hook still records lastError and returns null. */
-      onRejected?: (error: unknown) => void
-      /** Default true. Set false only when the caller visibly handles a 401. */
-      reloadOnUnauthorized?: boolean
-      /** Prevent the accepted summary from entering the global run store. */
-      suppressSummary?: boolean
-    },
   ): Promise<ResearchRunSummary | null> => {
     try {
       setLastError(null)
-      const summary = await createResearchRun(request, {
-        apiKey,
-        reloadOnUnauthorized: options?.reloadOnUnauthorized,
-        workspaceId,
-      })
-      if (options?.callbacks) {
-        perRunCallbacksRef.current.set(summary.run_id, options.callbacks)
-      }
-      if (!options?.suppressSummary) {
-        callbacksRef.current.onSummary(summary, { select: options?.select ?? true })
-      } else {
-        options?.callbacks?.onSummary?.(summary, { select: options?.select ?? true })
-      }
-      options?.onCreated?.(summary)
+      const summary = await createResearchRun(request, { apiKey, workspaceId })
+      callbacksRef.current.onSummary(summary, { select: true })
       startStream(summary)
       return summary
     } catch (error) {
-      options?.onRejected?.(error)
       const message = messageFromError(error)
       setLastError(message)
       console.warn('Inqtrix run creation failed.', error)
@@ -431,7 +321,6 @@ export function useResearchRunApi({
       controller.abort()
       streamsRef.current.delete(runId)
     }
-    perRunCallbacksRef.current.delete(runId)
     try {
       setLastError(null)
       await deleteResearchRun(runId, { apiKey, workspaceId })
@@ -507,11 +396,9 @@ export function useResearchRunApi({
         controller.abort()
       }
       streamsRef.current.clear()
-      perRunCallbacksRef.current.clear()
       replayedTerminalRunIdsRef.current.clear()
       loadedResultRunIdsRef.current.clear()
       replayQueueRef.current = { demanded: new Set(), pending: new Map() }
-      resultQueueRef.current = { demanded: new Set(), pending: new Map() }
       resultLoadsRef.current.clear()
       streamScopeRef.current = null
       setRunsHydrated(false)
@@ -531,11 +418,9 @@ export function useResearchRunApi({
     if (scopeChanged) {
       for (const controller of streamsRef.current.values()) controller.abort()
       streamsRef.current.clear()
-      perRunCallbacksRef.current.clear()
       replayedTerminalRunIdsRef.current.clear()
       loadedResultRunIdsRef.current.clear()
       replayQueueRef.current = { demanded: new Set(), pending: new Map() }
-      resultQueueRef.current = { demanded: new Set(), pending: new Map() }
       resultLoadsRef.current.clear()
       setRunsHydrated(false)
     }
@@ -563,7 +448,6 @@ export function useResearchRunApi({
           if (visibleIds.has(runId)) continue
           controller.abort()
           streamsRef.current.delete(runId)
-          perRunCallbacksRef.current.delete(runId)
         }
         for (const summary of summaries) startStream(summary)
         setLastError(null)
@@ -592,11 +476,9 @@ export function useResearchRunApi({
         controller.abort()
       }
       streamsRef.current.clear()
-      perRunCallbacksRef.current.clear()
       replayedTerminalRunIdsRef.current.clear()
       loadedResultRunIdsRef.current.clear()
       replayQueueRef.current = { demanded: new Set(), pending: new Map() }
-      resultQueueRef.current = { demanded: new Set(), pending: new Map() }
       resultLoadsRef.current.clear()
     }
   }, [])
@@ -609,12 +491,6 @@ export function useResearchRunApi({
     /** Replay the event history of these finished agent runs (the runs of the
      * open session); runs listed later replay as soon as they arrive. */
     replayRunHistory,
-    /** Load the results of these finished runs (the knowledge questions in
-     * view); runs listed later load as soon as they arrive. */
-    requestRunResults,
-    /** Load the stored steps of one finished run whose log is opened;
-     * resolves once they are delivered (none for a run not listed). */
-    loadRunSteps,
     /** Load a finished run's result again after a failed attempt. */
     retryResult: loadResult,
     runsHydrated,
@@ -628,9 +504,6 @@ function terminalStatus(status: ResearchRunSummary['status']) {
     || status === 'cancelled'
 }
 
-/** Terminal root-agent summaries need their durable event story replayed after
- * hydration. Child runs stay parent-projected; standard runs need only their
- * result payload. */
 /** Whether losing admission should also drop the last error.
  *
  * Leaving the server for the demo drops every other piece of that session's
@@ -653,6 +526,9 @@ export function clearsLastErrorOnAdmissionLoss({
   return !enabled
 }
 
+/** Terminal root-agent summaries need their durable event story replayed after
+ * hydration. Child runs stay parent-projected; standard runs need only their
+ * result payload. */
 export function shouldReplayTerminalAgentEvents(
   summary: Pick<ResearchRunSummary, 'kind' | 'mode' | 'status'>,
 ): boolean {
@@ -662,20 +538,15 @@ export function shouldReplayTerminalAgentEvents(
 }
 
 /** What a listed finished run needs from this view: an agent run replays its
- * events, a completed run loads its result unless this view already holds it
- * and nobody waits on it, and any other run needs nothing. */
+ * events, a completed run whose result a view reads loads it unless this view
+ * already holds it, and any other run needs nothing. */
 export function terminalRunAction(
   summary: Pick<ResearchRunSummary, 'kind' | 'mode' | 'run_id' | 'status'>,
   loaded: ReadonlySet<string>,
-  waitedOn: boolean,
-): 'replay_events' | 'load_result' | 'defer_result' | 'none' {
+): 'replay_events' | 'load_result' | 'none' {
   if (shouldReplayTerminalAgentEvents(summary)) return 'replay_events'
-  if (summary.status !== 'completed') return 'none'
-  if (waitedOn) return 'load_result'
-  if (loaded.has(summary.run_id)) return 'none'
-  // A knowledge result attaches to its question: it loads once the question
-  // is in view, not for every finished ask at start.
-  return summary.mode === 'knowledge' ? 'defer_result' : 'load_result'
+  if (summary.status !== 'completed' || !runResultIsUsed(summary)) return 'none'
+  return loaded.has(summary.run_id) ? 'none' : 'load_result'
 }
 
 /** Fetch one finished run's result and hand it on with the run's finish. The
@@ -705,25 +576,16 @@ export async function loadTerminalResult({
   }
 }
 
-/** A failed result load is not a failed run: it goes to `onResultError` when
- * the consumer keeps completed runs, otherwise to `onRunError`. */
-export function routeResultError(
-  callbacks: Partial<LiveRunCallbacks>,
-  runId: string,
-  message: string,
-): void {
-  if (callbacks.onResultError) callbacks.onResultError(runId, message)
-  else callbacks.onRunError?.(runId, message)
-}
-
 /** Whether a view reads a finished run's result. An agent run keeps its
- * answer as an artifact; its result payload was fetched and thrown away. */
+ * answer as an artifact, and nothing reads the result of a knowledge ask;
+ * fetching either would only throw the payload away. */
 export function runResultIsUsed(
   summary: Pick<ResearchRunSummary, 'kind' | 'mode'>,
 ): boolean {
   return summary.kind !== 'agent_child'
     && summary.mode !== 'workspace_agent'
     && summary.mode !== 'agent_kernel'
+    && summary.mode !== 'knowledge'
 }
 
 /** One request per result while it is on its way. */
@@ -742,9 +604,8 @@ export function shareResultLoad(
 }
 
 /** Work on finished runs that waits until a view asks for it (an agent run's
- * history replay, a knowledge answer's result): listed runs wait in
- * `pending`, runs a view asked for are `demanded` and go ahead as soon as
- * they are listed. */
+ * history replay): listed runs wait in `pending`, runs a view asked for are
+ * `demanded` and go ahead as soon as they are listed. */
 export type DemandQueue = {
   demanded: Set<string>
   pending: Map<string, ResearchRunSummary>

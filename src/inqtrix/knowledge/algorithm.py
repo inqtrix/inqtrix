@@ -28,8 +28,10 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from inqtrix import aio
+from inqtrix.legacy_lane import LegacyLaneRunner
 from inqtrix.i18n import t
-from inqtrix.core.results import AgentResult, RunRequest
+from inqtrix.harness.contracts.results import RunResult, RunRequest
+from inqtrix.harness.contracts.workflows import WorkflowDefinition
 from inqtrix.exceptions import AgentCancelled
 from inqtrix.execution_failures import RunExecutionFailure
 from inqtrix.providers.base import INCOMPLETE_FINISH_REASONS, provider_cancel_scope
@@ -68,7 +70,7 @@ from inqtrix.knowledge.stores.ports import (
     RetrievalCandidateBatch,
 )
 from inqtrix.model_routing import resolve_effort, resolve_model
-from inqtrix.agents.markdown import normalize_agent_markdown
+from inqtrix.markdown_text import normalize_agent_markdown
 from inqtrix.observability.context import bind_purpose
 from inqtrix.prompt_language import resolve_answer_language
 from inqtrix.prompts import build_knowledge_answer_prompt
@@ -255,7 +257,7 @@ def _render_evidence_block(
     return untrusted_fence("\n\n".join(entries), "knowledge-evidence"), used
 
 
-class KnowledgeAlgorithm:
+class KnowledgeAlgorithm(LegacyLaneRunner):
     """Retrieve-and-answer over the deployment's knowledge collections.
 
     Args:
@@ -293,10 +295,6 @@ class KnowledgeAlgorithm:
     threads and workers — per-request state never lives on ``self``.
     """
 
-    id = "knowledge"
-    display_name = "Knowledge Retrieval"
-    contract_version = 1
-
     def __init__(
         self,
         *,
@@ -331,24 +329,6 @@ class KnowledgeAlgorithm:
                 f"?chunk={chunk_index}"
             )
         return f"inqtrix://documents/{document_id}#chunk-{chunk_index}"
-
-    def capabilities(self) -> dict:
-        """Manifest entry for the capability endpoint and clients.
-
-        ``supports_chat_completions`` makes this algorithm streamable on
-        ``/v1/chat/completions`` (streaming dispatches through the registry).
-        It emits structured events for the native ``/v1/runs`` surface; the
-        chat SSE surface streams the answer without granular progress lines
-        (no ``event_sink`` there).
-        """
-        return {
-            "requires": ["llm", "embeddings", "knowledge_store"],
-            "streams_events": True,
-            "supports_chat_completions": True,
-            "terminal_node": "knowledge",
-            "produces": ["answer", "references"],
-            "supports": ["collection_filters"],
-        }
 
     def _run_gate(
         self,
@@ -501,13 +481,13 @@ class KnowledgeAlgorithm:
             "marker": result.marker,
         }
 
-    def run(
+    def run_sync(
         self,
         request: RunRequest,
         *,
         runtime: "RuntimeContext",
         context: "RunContext",
-    ) -> AgentResult:
+    ) -> RunResult:
         """Execute retrieval + cited answer synthesis for one question.
 
         Binds the run's cancel probe for every provider call on this
@@ -530,7 +510,7 @@ class KnowledgeAlgorithm:
         *,
         runtime: "RuntimeContext",
         context: "RunContext",
-    ) -> AgentResult:
+    ) -> RunResult:
         knowledge = self._knowledge
         emit = context.event_sink or (lambda _event, _payload: None)
         started = time.monotonic()
@@ -705,9 +685,14 @@ class KnowledgeAlgorithm:
             ]
         ] = set()
 
+        # The searches of the knowledge base this run executed, one per
+        # retrieval its trace shows; its snapshot names them.
+        searches = 0
+
         def _retrieve(
             query: str, k: int = top_k
         ) -> RetrievalCandidateBatch:
+            nonlocal searches
             # Covers the initial, every sub-query, and every gate-rewrite
             # retrieval with one checkpoint.
             _check_cancel()
@@ -733,11 +718,9 @@ class KnowledgeAlgorithm:
                         cancel_probe=cancel_probe,
                     )
                 )
+                searches += 1
                 if retrieve_span is not None:
-                    retrieve_span.set_attribute(
-                        "inqtrix.candidate_count",
-                        len(getattr(batch, "candidates", []) or []),
-                    )
+                    retrieve_span.set_attribute("inqtrix.candidate_count", len(batch))
                     retrieve_span.set_attribute(
                         "inqtrix.degradation_count",
                         len(getattr(batch, "degradations", []) or []),
@@ -1276,7 +1259,7 @@ class KnowledgeAlgorithm:
                 # safe diagnostic together with the established terminal
                 # failure marker preserves usage/audit data while every
                 # native/chat/Agent adapter can reject the result through
-                # the ONE AgentResult terminal-failure contract.
+                # the ONE RunResult terminal-failure contract.
                 answer = message
                 terminal_failure = {
                     "type": failure_code.value,
@@ -1400,6 +1383,7 @@ class KnowledgeAlgorithm:
                 "answer": answer,
                 "round": 1,
                 "queries": queries_run,
+                "knowledge_queries": searches,
                 "knowledge_gate": gate_state,
                 "knowledge_grounding": grounding_state,
                 "all_citations": [reference["url"] for reference in references],
@@ -1440,8 +1424,19 @@ class KnowledgeAlgorithm:
             }
         if terminal_failure is not None:
             raw["result_state"]["_terminal_failure"] = terminal_failure
-        return AgentResult(
+        return RunResult(
             answer=answer,
-            result_type="knowledge_result",
             raw=raw,
         )
+
+
+def knowledge_workflow(runner: KnowledgeAlgorithm) -> WorkflowDefinition:
+    """Retrieval over knowledge collections as a declared workflow; the chat routes may run it."""
+    return WorkflowDefinition(
+        workflow_id="knowledge",
+        contract_version=1,
+        display_name="Knowledge Retrieval",
+        supports_chat_completions=True,
+        terminal_node="knowledge",
+        runner=runner,
+    )

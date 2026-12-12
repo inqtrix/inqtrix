@@ -39,35 +39,41 @@ Visibility takes precedence over cleverness.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import threading
 import time
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Generic, TypeVar
 
+from pydantic import ValidationError
+
 from inqtrix import aio
 from inqtrix.harness.contracts.binding import RunBindingNewer, WorkflowUnavailable
+from inqtrix.harness.contracts.segments import CancelSignal
 from inqtrix.storage.migration_contract import SchemaHeadMismatch
 from inqtrix.auth.log_redaction import stable_pseudonym
 from inqtrix.auth.principal import Principal
-from inqtrix.core.results import RunRequest
-from inqtrix.execution_authority import AuthorizationRevoked
-from inqtrix.execution_failures import terminate_native_run
+from inqtrix.harness.contracts.results import RunRequest
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
+from inqtrix.services.execution_context import SegmentAuthority, segment_binding
+from inqtrix.execution_failures import RunExecutionFailure, terminate_native_run
+from inqtrix.services.agent_context import StackResolutionError
 from inqtrix.observability.context import (
     bind_log_context,
 )
 from inqtrix.observability.otel import run_execute_span
 from inqtrix.quota.models import QuotaSubject
 from inqtrix.runs.records import RunHandle
-from inqtrix.services.run_service import execute_run_request
+from inqtrix.services.run_service import drain_segment_rest, execute_run_request
 from inqtrix.harness.contracts.events import ACTIVITY_EVENT
 
 if TYPE_CHECKING:
-    from inqtrix.core.algorithms import AlgorithmRegistry
+    from inqtrix.harness.contracts.workflows import WorkflowRegistry
     from inqtrix.core.context import RuntimeContext
     from inqtrix.runs.postgres_store import ClaimedRun, PostgresRunStore
     from inqtrix.runs.valkey_queue import QueuedJob, ValkeyRunQueue
@@ -120,7 +126,7 @@ class _ActiveJob:
     """Book-keeping for one in-flight execution."""
 
     job: Any
-    cancel_event: threading.Event
+    cancel_event: CancelSignal
     segment: asyncio.Task[None] | None = None
     """Keeps the slot until the segment's thread has ended."""
     successor: Any | None = None
@@ -203,6 +209,12 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
         """
         raise NotImplementedError
 
+    async def _execute_segment(
+        self, job: TJob, claimed: TClaimed, cancel_event: threading.Event
+    ) -> bool:
+        """:meth:`_execute` on the transition lane; the run worker awaits its body on the loop."""
+        return await aio.run_legacy_segment(partial(self._execute, job, claimed, cancel_event))
+
     async def _stale_dispatch(self) -> list[tuple[str, str]]:
         """``(entity_id, tenant_id)`` rows stuck queued (reconcile feed)."""
         raise NotImplementedError
@@ -257,8 +269,9 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if not self._active:
+                rested = await self._drain_segment_rest(deadline)
                 self._terminated.set()
-                return True
+                return rested
             await asyncio.sleep(0.5)
         remaining = list(self._active)
         if remaining:
@@ -271,6 +284,18 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
             )
         self._terminated.set()
         return not remaining
+
+    async def _drain_segment_rest(self, deadline: float) -> bool:
+        """Wait for the end of segments that outlived their frame: their threads' closing."""
+        try:
+            await asyncio.wait_for(drain_segment_rest(), max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            log.warning(
+                "Worker %s: drain timed out while the end of a finished segment still ran.",
+                self._store.worker_id,
+            )
+            return False
+        return True
 
     async def run_forever(self) -> None:
         """Main loop; returns after :meth:`request_stop`."""
@@ -708,15 +733,20 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
         # the previous attempt's runtime into "queue wait".
         if self._observes_queue_wait and job.delivery_count <= 1:
             _observe_queue_wait(job.message_id)
-        entry = _ActiveJob(job=job, cancel_event=threading.Event())
+        entry = _ActiveJob(job=job, cancel_event=CancelSignal())
         self._active[entity_id] = entry
         self._start_segment(job, claimed, entry)
 
     def _start_segment(self, job: TJob, claimed: TClaimed, entry: _ActiveJob) -> None:
-        """Start one execution; its task holds the slot until the thread has ended."""
+        """Start one execution; its task holds the slot until the body has ended.
+
+        The task gets a fresh context: a successor must not inherit what the
+        segment before it bound.
+        """
         entry.segment = asyncio.create_task(
             self._run_segment(job, claimed, entry.cancel_event),
             name=f"inqtrix-segment-{self._entity_id(job)}",
+            context=contextvars.Context(),
         )
 
     async def _run_segment(
@@ -724,9 +754,7 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
     ) -> None:
         acked = False
         try:
-            acked = await aio.run_legacy_segment(
-                partial(self._execute, job, claimed, cancel_event)
-            )
+            acked = await self._execute_segment(job, claimed, cancel_event)
         except Exception:  # noqa: BLE001 - nothing else observes this task
             log.exception(
                 "Worker %s: segment for job %s ended with an error; redelivery remains "
@@ -763,7 +791,7 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
             return
         placeholder = _ActiveJob(
             job=successor,
-            cancel_event=threading.Event(),
+            cancel_event=CancelSignal(),
             handoff_in_progress=True,
         )
         self._active[entity_id] = placeholder
@@ -910,6 +938,65 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
                     active.cancel_event.set()
 
 
+def stored_run_request(payload: Mapping[str, Any], resolved: Any) -> RunRequest:
+    """Rebuild a run's request from what the run stored when it was accepted.
+
+    Raises:
+        RunExecutionFailure: ``workflow_contract_changed`` when the stored request no longer validates
+            against this release's request contract; the run then ends cancelled with that reason,
+            never as a failure of the server. A body the resolver refuses still fails the run.
+    """
+    body = payload.get("body", {}) or {}
+    try:
+        return RunRequest(
+            mode=resolved.mode,
+            question=payload["question"],
+            history=payload.get("history", ""),
+            messages=payload.get("messages", []),
+            agent_overrides=resolved.agent_overrides,
+            knowledge_filters=resolved.knowledge_filters,
+            ui_language=str(body.get("ui_language", "") or ""),
+            time_zone=str(body.get("time_zone", "") or ""),
+            autonomy=str(body.get("autonomy", "") or ""),
+            session_id=str(body.get("session_id", "") or ""),
+            document_id=str(body.get("document_id", "") or ""),
+            response_form=str(body.get("response_form", "") or ""),
+            skill_ids=tuple(
+                str(item) for item in (body.get("skill_ids") or [])
+            ),
+            skill_revisions={
+                str(key): int(value)
+                for key, value in (
+                    body.get("skill_revisions") or {}
+                ).items()
+            },
+            tool_directives=tuple(
+                str(item)
+                for item in (body.get("tool_directives") or [])
+            ),
+            source_policy=body.get("source_policy") or {},
+            web_recency=body.get("web_recency") or None,
+            canvas_context=body.get("canvas_context") or None,
+            report_requirement=str(
+                body.get("report_requirement", "") or ""
+            ),
+            report_rules=tuple(
+                dict(item)
+                for item in (body.get("report_rules") or [])
+            ),
+            attached_reports=tuple(
+                dict(item)
+                for item in (body.get("attached_reports") or [])
+            ),
+            work_profile=str(body.get("work_profile", "") or ""),
+            handover=body.get("handover") or None,
+        )
+    except ValidationError as exc:
+        raise RunExecutionFailure(
+            "workflow_contract_changed", "The stored request of this run no longer matches its workflow."
+        ) from exc
+
+
 class FencedRunHandle(RunHandle):
     """Run handle whose terminal writes carry the claim fence.
 
@@ -922,15 +1009,17 @@ class FencedRunHandle(RunHandle):
         self,
         store: "PostgresRunStore",
         run_id: str,
-        cancel_event: threading.Event,
+        cancel_event: CancelSignal,
         attempt: int,
+        *,
+        segment_id: str | None = None,
     ) -> None:
-        super().__init__(store, run_id, cancel_event)
+        super().__init__(
+            store, run_id, cancel_event, segment_id=segment_id, segment_attempt=attempt
+        )
         self._fence_attempt = attempt
-        self.terminal_landed = False
-        """Whether this attempt's terminal write actually landed —
-        ``False`` means a superseding attempt fenced it out and the
-        dispatch message must NOT be acked by this attempt."""
+        # ``terminal_landed`` False also means the dispatch message must
+        # NOT be acked by this attempt.
         self.terminal_outcome: str | None = None
         """Which terminal actually landed (completed|failed|cancelled) —
         the honest outcome label for the run_duration segment metric."""
@@ -944,18 +1033,27 @@ class FencedRunHandle(RunHandle):
             fence_attempt=self._fence_attempt,
         )
 
+    async def aemit(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
+        """:meth:`emit` for the segment on the process loop, fenced the same way."""
+        await self._store.aemit(
+            self.run_id,
+            event_type,
+            payload or {},
+            fence_attempt=self._fence_attempt,
+        )
+
     @property
     def publication_fence_attempt(self) -> int:
         """Claim attempt that must own both answer-artifact writes."""
         return self._fence_attempt
 
-    def complete(
+    async def complete(
         self,
         result: dict[str, Any],
         snapshot: dict[str, Any] | None = None,
     ) -> None:
         """Mark the run completed, fenced to this claim attempt."""
-        self.terminal_landed = self._store.complete(
+        self.terminal_landed = await self._store.acomplete(
             self.run_id,
             result,
             snapshot=snapshot,
@@ -964,9 +1062,9 @@ class FencedRunHandle(RunHandle):
         if self.terminal_landed:
             self.terminal_outcome = "completed"
 
-    def fail(self, message: str, *, error_type: str = "server_error") -> None:
+    async def fail(self, message: str, *, error_type: str = "server_error") -> None:
         """Mark the run failed, fenced to this claim attempt."""
-        self.terminal_landed = self._store.fail(
+        self.terminal_landed = await self._store.afail(
             self.run_id,
             message,
             error_type=error_type,
@@ -975,15 +1073,15 @@ class FencedRunHandle(RunHandle):
         if self.terminal_landed:
             self.terminal_outcome = "failed"
 
-    def cancel(self, reason: str = "cancelled") -> None:
+    async def cancel(self, reason: str = "cancelled") -> None:
         """Mark the run cancelled, fenced to this claim attempt."""
-        self.terminal_landed = self._store.mark_cancelled(
+        self.terminal_landed = await self._store.amark_cancelled(
             self.run_id, reason=reason, fence_attempt=self._fence_attempt
         )
         if self.terminal_landed:
             self.terminal_outcome = "cancelled"
 
-    def wait(self, status: Any) -> None:
+    async def wait(self, status: Any) -> None:
         """Park the run, fenced to this claim attempt.
 
         The fence keeps a reclaimed zombie from parking a run the live
@@ -992,10 +1090,17 @@ class FencedRunHandle(RunHandle):
         a FRESH message and any worker continues from the persisted
         payload + checkpoint.
         """
-        self._store.mark_waiting(
+        parked = await self._store.amark_waiting(
             self.run_id, status=status, fence_attempt=self._fence_attempt
         )
+        if not parked:
+            # A stop stood: the store cancelled the run instead of parking it.
+            from inqtrix.exceptions import AgentCancelled
+
+            self.terminal_landed = True
+            raise AgentCancelled("Run cancelled.")
         self.parked = True
+        self.waiting_for = str(getattr(status, "value", status))
 
 
 class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
@@ -1007,7 +1112,7 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
         resolver: Agent context resolver — the worker re-resolves the
             persisted request body exactly like the HTTP path, so
             stacks/overrides/mode behave identically.
-        registry: Algorithm registry shared with the API surface.
+        registry: Workflow registry shared with the API surface.
         runtime: App-level runtime context.
         concurrency: Parallel executions in this process.
         max_attempts: Delivery budget before dead-lettering.
@@ -1024,7 +1129,7 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
         store: "PostgresRunStore",
         queue: "ValkeyRunQueue",
         resolver: "AgentContextResolver",
-        registry: "AlgorithmRegistry",
+        registry: "WorkflowRegistry",
         runtime: "RuntimeContext",
         concurrency: int,
         max_attempts: int,
@@ -1101,20 +1206,25 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
         """Recognize a queued resume/wake behind an unwinding segment."""
         return await self._dispatch_status(job.run_id, job.tenant_id) == "queued"
 
-    def _execute(
+    async def _execute_segment(
         self,
         job: "QueuedJob",
         claimed: "ClaimedRun",
         cancel_event: threading.Event,
     ) -> bool:
+        """The run body on the process loop; whether the stream entry was acknowledged."""
         handle = FencedRunHandle(
-            self._store, job.run_id, cancel_event, claimed.attempt
+            self._store,
+            job.run_id,
+            cancel_event,
+            claimed.attempt,
+            segment_id=claimed.segment_id,
         )
-        # Correlation for the WHOLE segment: every log line in this
-        # thread carries run_id/tenant (JSON mode), and the execution
+        # Correlation for the WHOLE segment: every log line of this
+        # segment carries run_id/tenant (JSON mode), and the execution
         # span parents itself in the submitter's trace via the
-        # traceparent persisted in request_payload. The segment runs in a
-        # copy of the context, so neither binding outlives it. The setup lives INSIDE the try so a telemetry failure reaches the
+        # traceparent persisted in request_payload. The segment's task
+        # has a context of its own, so neither binding outlives it. The setup lives INSIDE the try so a telemetry failure reaches the
         # log below instead of the segment's task, like every other
         # failure of this body.
         telemetry_stack = ExitStack()
@@ -1142,60 +1252,26 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                         ("Run has no saved assignment (request_payload is empty); "
                         "execution cannot start.")
                     )
-                resolved = self._resolver.resolve(payload["body"])
                 requested_stack = payload.get("body", {}).get("stack")
+                try:
+                    resolved = self._resolver.resolve(payload["body"])
+                except StackResolutionError as exc:
+                    raise RunExecutionFailure(
+                        "provider_unavailable",
+                        f"The model provider {requested_stack!r} this run was accepted on is not configured any more.",
+                    ) from exc
                 if requested_stack and not resolved.stack_name:
-                    # The API resolved this run against a named stack
-                    # the worker does not know — executing on default
-                    # providers would silently swap the model/search
-                    # configuration underneath the user.
-                    raise RuntimeError(
-                        f'Stack {requested_stack!r} is not configured for this worker; worker and API must share the same stack configuration.'
+                    # The API resolved this run against a named stack the
+                    # worker does not know. Running it on the default
+                    # providers would swap the model underneath the user.
+                    raise RunExecutionFailure(
+                        "provider_unavailable",
+                        f"The model provider {requested_stack!r} is not configured for this worker; "
+                        "worker and API must share the same providers.",
                     )
-                algorithm = self._registry.get(resolved.mode)
+                workflow = self._registry.workflow(resolved.mode)
                 body = payload.get("body", {}) or {}
-                run_request = RunRequest(
-                    mode=resolved.mode,
-                    question=payload["question"],
-                    history=payload.get("history", ""),
-                    messages=payload.get("messages", []),
-                    agent_overrides=resolved.agent_overrides,
-                    knowledge_filters=resolved.knowledge_filters,
-                    ui_language=str(body.get("ui_language", "") or ""),
-                    autonomy=str(body.get("autonomy", "") or ""),
-                    session_id=str(body.get("session_id", "") or ""),
-                    document_id=str(body.get("document_id", "") or ""),
-                    response_form=str(body.get("response_form", "") or ""),
-                    skill_ids=tuple(
-                        str(item) for item in (body.get("skill_ids") or [])
-                    ),
-                    skill_revisions={
-                        str(key): int(value)
-                        for key, value in (
-                            body.get("skill_revisions") or {}
-                        ).items()
-                    },
-                    tool_directives=tuple(
-                        str(item)
-                        for item in (body.get("tool_directives") or [])
-                    ),
-                    source_policy=body.get("source_policy") or {},
-                    web_recency=body.get("web_recency") or None,
-                    canvas_context=body.get("canvas_context") or None,
-                    report_requirement=str(
-                        body.get("report_requirement", "") or ""
-                    ),
-                    report_rules=tuple(
-                        dict(item)
-                        for item in (body.get("report_rules") or [])
-                    ),
-                    attached_reports=tuple(
-                        dict(item)
-                        for item in (body.get("attached_reports") or [])
-                    ),
-                    work_profile=str(body.get("work_profile", "") or ""),
-                    handover=body.get("handover") or None,
-                )
+                run_request = stored_run_request(payload, resolved)
                 # Reconstruct quota attribution from the persisted effective
                 # actor UUID — the worker has no live principal, but the run's
                 # token spend must still count toward that user's monthly
@@ -1238,32 +1314,25 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                         scopes=frozenset(claimed.execution_scopes),
                     )
 
-                def _check_authority() -> None:
-                    check_run = getattr(
-                        self._store, "check_execution_authority", None
-                    )
-                    if callable(check_run):
-                        check_run(job.run_id)
-                    if self._dependency_authorizer is None:
-                        # The actor and pinned-dependency probes live in
-                        # the authorizer; a scoped segment must not run
-                        # unchecked. Unscoped segments keep the historical
-                        # behaviour (no authorizer, no dependency check).
-                        if principal is not None:
-                            raise AuthorizationRevoked(
-                                "worker has no dependency authorizer"
-                            )
-                    else:
-                        self._dependency_authorizer.check(
-                            run_request,
-                            principal,
-                        )
+                # One probe for the whole segment, shared with the
+                # in-process path: the run is checked also without an
+                # actor; the actor and pinned-dependency probes live in the
+                # authorizer, and a segment with an actor never runs
+                # without it.
+                authority = SegmentAuthority(
+                    run_store=self._store,
+                    run_id=job.run_id,
+                    authorizer=self._dependency_authorizer,
+                    request=run_request,
+                    principal=principal,
+                    owner_user_id=claimed.created_by_user_id,
+                )
 
                 # Admission for this segment: a resumed segment carries a
                 # NEW effective actor who was never checked in this
                 # process, and the job may have been queued long ago. Fail
                 # closed before burning provider tokens.
-                _check_authority()
+                await authority.acheck()
                 requested_token_budget = int(
                     body.get("token_budget", 0) or 0
                 ) or None
@@ -1278,7 +1347,7 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                         " remain authoritative.",
                         job.run_id,
                     )
-                    handle.emit(
+                    await handle.aemit(
                         ACTIVITY_EVENT,
                         {
                             "activity_id": (
@@ -1299,9 +1368,9 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                     )
                     requested_token_budget = None
                 segment_started = time.monotonic()  # narrow to pure execution
-                execute_run_request(
+                await execute_run_request(
                     handle,
-                    algorithm=algorithm,
+                    workflow=workflow,
                     run_request=run_request,
                     resolved=resolved,
                     runtime=self._runtime,
@@ -1312,15 +1381,14 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                     workspace_id=claimed.workspace_id,
                     trace_root=not body.get("parent_task_id"),
                     authority_check=(
-                        _check_authority
-                        if principal is not None
-                        else None
+                        authority.check if authority.scoped else None
                     ),
                     answer_publisher=self._answer_publisher,
+                    segment=segment_binding(handle, authority),
                 )
             except Exception as exc:  # noqa: BLE001 — terminal-write then ack
                 log.exception("Worker run %s failed", job.run_id)
-                terminate_native_run(handle, exc)
+                await terminate_native_run(handle, exc)
             # Segment metric AFTER terminal resolution (including the
             # exception path's terminate_native_run): the landed
             # terminal (completed|failed|cancelled) or the park is the
@@ -1341,7 +1409,7 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                 # Terminal state is committed (or the run is PARKED in a
                 # waiting status — its resume re-enqueues a fresh
                 # message); only now may the stream forget the job.
-                aio.call_from_thread(self._queue.ack(job.message_id))
+                await self._queue.ack(job.message_id)
                 old_message_acked = True
                 _count_worker_job(
                     "runs",

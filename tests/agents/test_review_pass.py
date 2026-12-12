@@ -8,6 +8,8 @@ kernel's behaviour over the pass stays pinned by the Deep-mode tests.
 
 from __future__ import annotations
 
+from tests._catalog import declared_tool_names
+
 import json
 import re
 from dataclasses import replace
@@ -33,14 +35,17 @@ from inqtrix.agents.kernel.review_pass import (
     request_review,
     revise_outputs,
 )
-from inqtrix.agents.kernel.review_edits import FINDING_REASONS, FindingResult, label_bases
-from inqtrix.agents.kernel.tools import ChildScope
+from inqtrix.agents.kernel.review_edits import FINDING_REASONS, FindingResult, changed_units, label_bases
 from inqtrix.agents.phase_models import (
     DeepReviewVerdict,
     DeepRevisionBundle,
 )
-from inqtrix.core.results import HandoverOutput, ReleasedSource
+from inqtrix.harness.contracts.context import PolicySnapshot
+from inqtrix.harness.contracts.results import HandoverOutput, ReleasedSource, WorkHandover
+from inqtrix.harness.contracts.workflows import ChildRequest
 from inqtrix.exceptions import AgentCancelled
+from inqtrix.prompt_language import AnswerLanguage
+from tests._catalog import kernel_system_prompt
 
 CITED = {
     "label": "W1", "url": "https://example.org/cited", "title": "Zitierte Quelle",
@@ -72,11 +77,30 @@ class CallLLM:
 
 
 class ChildStore:
+    """The run store of the run under review: its children and the role's row, still running."""
+
     def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
         self.rows = list(rows or [])
 
     def children(self, run_id: str) -> list[dict[str, Any]]:
         return list(self.rows)
+
+    def get(self, run_id: str, *, visible_to: Any = None) -> dict[str, Any]:
+        return {"run_id": run_id, "status": "running"}
+
+
+class RolePort:
+    """The child-run port of the run under review: it records what the role asks for."""
+
+    def __init__(self) -> None:
+        self.requests: list[ChildRequest] = []
+
+    async def submit_once(self, ctx: Any, request: ChildRequest) -> str:
+        self.requests.append(request)
+        return "run_role"
+
+    async def outcome(self, ctx: Any, child_run_id: str) -> Any:
+        raise AssertionError("the role settles from its child's row")
 
 
 def _reference_id(ref: dict[str, Any]) -> str:
@@ -111,33 +135,28 @@ def _subject(
         diagnostic_ids={"art_memo": set()},
         criteria=criteria,
         evidence_run_id="run_mission",
-        language="de",
+        answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
 
 
 def _host(
     llm: Any = None, *, role_available: bool = True,
     children: list[dict[str, Any]] | None = None, events: list[Any] | None = None,
-    tier: str = "tief", depth: str = "",
+    port: RolePort | None = None,
 ) -> ReviewHost:
     sink = events if events is not None else []
-    scope = ChildScope(
-        run_id="run_mission",
-        run_service=SimpleNamespace(run_store=ChildStore(children)),
-        resolver=None, principal=None, workspace_id="ws", session_id="session",
-        stack_name="", source_policy=None, model_overrides={},
-        knowledge_collection_ids=(), knowledge_scope_explicit=False, knowledge_scope=None,
-        tier=tier, depth=depth or ("deep" if tier == "tief" else "normal"),
-    )
     return ReviewHost(
-        scope=scope,
+        children=port if port is not None else RolePort(),
+        # The rules of the run under review: its workflow declares the role's.
+        execution=SimpleNamespace(run_id="run_mission", policy=PolicySnapshot(child_workflows=frozenset({"agent_kernel"}))),
+        run_service=SimpleNamespace(run_store=ChildStore(children)),
         emit=lambda event, payload: sink.append((event, payload)),
         visible_to=None,
         llm=llm if llm is not None else CallLLM([]),
         timeout=1.0,
-        platform=None,
-        revision_call=ModelCall("agent_synthesis", "write-model", "medium"),
-        review_call=ModelCall("agent_deep_review", "review-model", "high"),
+        revision_call=ModelCall("agent_synthesis", "write-model", "medium", 128_000),
+        review_call=ModelCall("agent_deep_review", "review-model", "high", 128_000),
         role_available=role_available,
     )
 
@@ -176,20 +195,14 @@ def test_material_that_fits_no_transport_is_a_visible_state_and_never_a_pass(mon
     assert llm.calls == []
 
 
-def test_an_existing_review_child_settles_the_transport_on_re_entry(monkeypatch):
+def test_an_existing_review_child_settles_the_transport_on_re_entry():
     """The park re-enters the pass; the estimate must not orphan the child."""
-    submitted: list[str] = []
-
-    def find_child(scope: Any, *, origin_key: str, **kwargs: Any) -> dict[str, Any]:
-        submitted.append(origin_key)
-        return {"run_id": "run_role", "status": "running"}
-
-    monkeypatch.setattr(review_pass, "submit_or_find_child", find_child)
+    port = RolePort()
     llm = CallLLM([])
-    host = _host(llm, children=[{"origin_key": "role-review"}])
+    host = _host(llm, children=[{"origin_key": "role-review"}], port=port)
     with pytest.raises(AwaitingReview):
         request_review(host, _subject())
-    assert submitted == ["role-review"]
+    assert [request.origin_key for request in port.requests] == ["role-review"]
     assert llm.calls == []
 
 
@@ -253,7 +266,7 @@ def test_a_single_call_without_a_valid_verdict_is_a_named_state():
 
 def _clarifications() -> tuple[Any, ...]:
     """One answered and one unanswered clarification of the run under work."""
-    from inqtrix.core.results import HandoverClarification
+    from inqtrix.harness.contracts.results import HandoverClarification
 
     return (
         HandoverClarification(
@@ -300,22 +313,18 @@ def test_both_review_transports_carry_the_runs_clarifications_in_their_own_fence
     a fence of its own: inside the assignment's fence its boundary would be
     neutralized. The server's frame right above it says whose words the
     record holds."""
-    from inqtrix.agents.kernel.work_profiles import render_handover
+    from inqtrix.agents.work_profiles import render_handover
 
     subject = replace(_subject(), clarifications=_clarifications())
     llm = CallLLM([_verdict()])
     assert request_review(_host(llm), subject).transport == TRANSPORT_PROMPT
-    handovers: list[Any] = []
-
-    def find_child(scope: Any, *, handover: Any, **kwargs: Any) -> dict[str, Any]:
-        handovers.append(handover)
-        return {"run_id": "run_role", "status": "running"}
-
-    monkeypatch.setattr(review_pass, "submit_or_find_child", find_child)
+    port = RolePort()
     monkeypatch.setattr(review_pass, "choose_transport", lambda host, subject: TRANSPORT_ROLE)
     with pytest.raises(AwaitingReview):
-        request_review(_host(CallLLM([])), subject)
-    for prompt in (llm.calls[0]["prompt"], render_handover(handovers[0])):
+        request_review(_host(CallLLM([]), port=port), subject)
+    # The role's handover travels as JSON; the host reads it back as the typed record.
+    handover = WorkHandover.model_validate(port.requests[0].handover)
+    for prompt in (llm.calls[0]["prompt"], render_handover(handover, tool_names=declared_tool_names())):
         assert json.loads(_fenced(prompt, "run-clarifications")) == CLARIFICATION_RECORD
         assert _fenced(prompt, "run-assignment") == "\nFasse die Fristen zusammen.\n"
         assert prompt.index('source="run-assignment"') < prompt.index('source="run-clarifications"')
@@ -475,6 +484,18 @@ READING_DIAGNOSTIC = {
     "title": "Lesedaten der Teilaufgabe ‚Meldewege lesen‘",
     "source_run_id": "run_mission", "scope": "document_analysis", "values": {},
 }
+CALL_RECORDS = [
+    {
+        "basis_id": "diagnostic:run_kernel:tool_use", "title": "Werkzeugaufrufe dieses Laufs",
+        "source_run_id": "run_kernel", "scope": "run_tool_use", "values": {"tool_calls": {}},
+    },
+    {
+        "basis_id": "diagnostic:run_kernel:approval:apr_1",
+        "title": "Freigabeentscheidung dieses Laufs zu ‚web_search‘", "source_run_id": "run_kernel",
+        "scope": "run_approval", "values": {"decision": "rejected", "tools": ["web_search"]},
+    },
+]
+"""What a run did, not what it read: the calls it made and the user's decisions on them."""
 
 
 def _named_subject(*, canvas_title: str = "Memo") -> ReviewSubject:
@@ -517,7 +538,8 @@ def _named_subject(*, canvas_title: str = "Memo") -> ReviewSubject:
             ),
         ),
         evidence_run_id="run_mission",
-        language="de",
+        answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
 
 
@@ -892,7 +914,7 @@ def test_no_review_prompt_or_schema_offers_a_deletion_as_a_fix():
     from inqtrix.agents.phase_models import DeepFindingRevision, DeepReviewFinding
     from inqtrix.agents.prompts import REVISION_CONTENT_RULE, build_deep_revision_prompt
 
-    revision = build_deep_revision_prompt("A", "{}", [])
+    revision = build_deep_revision_prompt("A", "{}", [], answer_language=AnswerLanguage(None, "unresolved"))
     schemas = json.dumps(
         [DeepReviewFinding.model_json_schema(), DeepFindingRevision.model_json_schema()],
     )
@@ -916,7 +938,7 @@ def test_a_revision_speaks_in_the_voice_of_its_passage():
     from inqtrix.agents.prompts import REVISION_CONTENT_RULE, build_deep_revision_prompt
 
     prompts = [
-        build_deep_revision_prompt("A", "{}", [], knowledge=knowledge) for knowledge in (True, False)
+        build_deep_revision_prompt("A", "{}", [], knowledge=knowledge, answer_language=AnswerLanguage(None, "unresolved")) for knowledge in (True, False)
     ]
     assert (
         REVISION_OWN_VOICE in REVISION_CONTENT_RULE,
@@ -977,7 +999,7 @@ def _review_failure_reasons() -> set[str]:
     import ast
     import inspect
 
-    from inqtrix.agents.kernel import work_profiles
+    from inqtrix.agents import work_profiles
 
     reasons: set[str] = set()
     for node in ast.walk(ast.parse(inspect.getsource(review_pass))):
@@ -1028,7 +1050,7 @@ def test_an_exhausted_budget_is_its_own_reason_and_not_model_debris(caplog):
     like the review had malfunctioned. The reason stays typed so the parent
     can tell what happened; the sentence says what a person can act on.
     """
-    from inqtrix.agents.kernel.work_profiles import WORK_RESULT_BUDGET_EXHAUSTED
+    from inqtrix.agents.work_profiles import WORK_RESULT_BUDGET_EXHAUSTED
 
     review = Review(
         transport=TRANSPORT_ROLE,
@@ -1094,38 +1116,22 @@ def test_the_transport_without_tools_assigns_no_re_reading():
     assert (handover.evidence_references, handover.evidence_run_id) == (0, "")
 
 
-def test_the_review_role_is_priced_like_the_run_that_ordered_it():
-    """The role inherits the commissioning Stufe instead of the server default.
+def test_the_review_role_inherits_the_tier_of_the_run_that_ordered_it():
+    """The role names no tier of its own, so the host prices it like its parent.
 
     A review commissioned by a "tief" run must not start at the server's
-    default depth: the Stufe the user selected would reach the parent and
+    default depth: the tier the user selected would reach the parent and
     stop at the handover, so the deepest runs would verify on the
-    shallowest budget.
+    shallowest budget. How the host prices an inheriting role is proven at
+    the port (``tests/test_child_runs.py``).
     """
-    submitted: list[dict[str, Any]] = []
-
-    def submit(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        submitted.append(kwargs)
-        return {"run_id": "run_role", "status": "running"}
-
-    host = _host(children=[], tier="tief")
+    port = RolePort()
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(review_pass, "submit_or_find_child", submit)
         patch.setattr(review_pass, "choose_transport", lambda host, subject: TRANSPORT_ROLE)
         with pytest.raises(AwaitingReview):
-            request_review(host, _subject())
-    assert submitted[0]["agent_overrides"] == {"agent_tier": "tief"}
-
-    # A run that names no Stufe keeps the legacy depth path, and its
-    # review is priced by that depth rather than by the server's default.
-    legacy = _host(children=[], tier="", depth="deep")
-    submitted.clear()
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(review_pass, "submit_or_find_child", submit)
-        patch.setattr(review_pass, "choose_transport", lambda host, subject: TRANSPORT_ROLE)
-        with pytest.raises(AwaitingReview):
-            request_review(legacy, _subject())
-    assert submitted[0]["agent_overrides"] == {"depth": "deep"}
+            request_review(_host(children=[], port=port), _subject())
+    (request,) = port.requests
+    assert (request.workflow_id, request.role, request.tier) == ("agent_kernel", "review", None)
 
 
 def test_a_tier_that_owes_no_verification_needs_no_reason():
@@ -1163,7 +1169,8 @@ def test_no_reason_lets_the_runtimes_own_language_reach_the_reader(caplog):
         for key in MESSAGES
         if key.startswith("review_unavailable_") and key != "review_unavailable_generic"
     )
-    assert {"failed", "result_missing", "schema_invalid", "budget_exhausted"} <= set(reasons)
+    # Every reason the role path ends with has its sentence; "unavailable" is a role that could not start.
+    assert {"unavailable", "failed", "result_missing", "schema_invalid", "budget_exhausted"} <= set(reasons)
     for reason in reasons:
         detail = rp.reader_detail(
             Review(transport=TRANSPORT_ROLE, reason=reason, detail="Raw runtime English."),
@@ -1226,7 +1233,8 @@ def _kernel_subject(*, chat: str = "Chat nennt A [K3].") -> ReviewSubject:
         evidence_for=evidence_for,
         diagnostic_ids={"chat": set(), "art_memo": set()},
         evidence_run_id="run_kernel",
-        language="de",
+        answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
 
 
@@ -1315,7 +1323,8 @@ def test_an_edit_cannot_copy_an_identifier_the_call_carried(identifier):
         ledger=ledger, cited=[dict(OTHER)], evidence=evidence_for([dict(OTHER)]),
         evidence_for=evidence_for,
         diagnostic_ids={"chat": set(), "art_x": {DIAGNOSTIC["basis_id"]}},
-        evidence_run_id="run_kernel", language="de",
+        evidence_run_id="run_kernel", answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
     assessment = assess_review(_read_everything(
         subject, grounded=False,
@@ -1600,7 +1609,7 @@ def test_the_revision_rule_replaces_no_new_sources():
     unlabeled sentence; the rule names what may be cited instead."""
     from inqtrix.agents.prompts import REVISION_CITATION_RULE, build_deep_revision_prompt
 
-    prompt = build_deep_revision_prompt("Auftrag.", "{}", [])
+    prompt = build_deep_revision_prompt("Auftrag.", "{}", [], answer_language=AnswerLanguage(None, "unresolved"))
     assert (REVISION_CITATION_RULE in prompt, "no new sources" in prompt) == (True, False)
 
 
@@ -1610,7 +1619,7 @@ def test_the_revision_rule_replaces_no_new_sources():
 def _review_prompts() -> list[str]:
     """Both review transports' system prompts, each through its own builder:
     the role's is built from the registered profile, as its graph builds it."""
-    from inqtrix.agents.kernel.work_profiles import resolve_work_profile
+    from inqtrix.agents.work_profiles import resolve_work_profile
     from inqtrix.agents.prompts import (
         build_review_call_system_prompt,
         build_work_profile_system_prompt,
@@ -1631,7 +1640,7 @@ def test_the_fidelity_checks_reach_both_review_transports_and_the_revision_once(
 
     assert [
         *(prompt.count(REVIEW_FIDELITY_CHECKS) for prompt in _review_prompts()),
-        build_deep_revision_prompt("A", "{}", []).count(REVISION_FIDELITY_RULES),
+        build_deep_revision_prompt("A", "{}", [], answer_language=AnswerLanguage(None, "unresolved")).count(REVISION_FIDELITY_RULES),
     ] == [1, 1, 1]
 
 
@@ -1665,7 +1674,7 @@ def test_the_review_and_the_revision_name_every_fidelity_category():
         (heading.findall(prompt), [phrase in prompt for _name, phrase in FIDELITY_CATEGORIES])
         for prompt in (
             *_review_prompts(),
-            build_deep_revision_prompt("A", "{}", []),
+            build_deep_revision_prompt("A", "{}", [], answer_language=AnswerLanguage(None, "unresolved")),
             build_revision_check_system_prompt(),
         )
     ] == [(names, [True] * len(FIDELITY_CATEGORIES))] * 4
@@ -1695,7 +1704,7 @@ def test_the_reviewers_fidelity_duties_stay_out_of_the_revision():
     )
 
     review_call, role = _review_prompts()
-    revision = build_deep_revision_prompt("A", "{}", [])
+    revision = build_deep_revision_prompt("A", "{}", [], answer_language=AnswerLanguage(None, "unresolved"))
     recheck = build_revision_check_system_prompt()
     assert [
         (text in review_call, text in role, text in revision, text in recheck)
@@ -1709,14 +1718,13 @@ def test_the_writer_prompts_carry_no_review_fidelity_checks():
     from inqtrix.agents.prompts import (
         REVIEW_FIDELITY_CHECKS,
         agent_answer_system_prompt,
-        build_agent_kernel_system_prompt,
     )
     from inqtrix.prompts import evidence_fidelity_block
 
     writers = "".join((
         evidence_fidelity_block(),
         agent_answer_system_prompt(),
-        build_agent_kernel_system_prompt(),
+        kernel_system_prompt(),
     ))
     assert ("FIDELITY CHECKS" in writers, REVIEW_FIDELITY_CHECKS in writers) == (False, False)
 
@@ -1824,7 +1832,12 @@ def test_an_information_criterion_stays_open_whatever_was_applied():
     assert [entry["state"] for entry in facts["criteria_uncovered"]] == ["open"]
 
 
-@pytest.mark.parametrize("named_reason", ["anchor_missing", "segment_without_basis_label"])
+@pytest.mark.parametrize(
+    "named_reason",
+    # A finding outside what the run changed decides no revision, and still
+    # names a part of the gap that stayed as written.
+    ["anchor_missing", "segment_without_basis_label", "outside_turn"],
+)
 def test_a_criterion_with_an_unapplied_finding_stays_open(named_reason):
     results = [
         _criterion_result("finding_1", 2, "applied"),
@@ -1914,7 +1927,8 @@ def _checked_subject() -> ReviewSubject:
         evidence_for=evidence_for,
         diagnostic_ids={"chat": set()},
         evidence_run_id="run_kernel",
-        language="de",
+        answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
 
 
@@ -2051,6 +2065,31 @@ HOLD_BOTH = _checks(_check("finding_1"), _check("finding_2"))
 
 HOLD_FIRST = _checks(_check("finding_1"), _check("finding_2", "not_carried"))
 """A re-check that holds the first edit and rejects the second."""
+
+
+def test_a_replacement_with_an_escaped_citation_is_delivered_with_the_citation_raw():
+    """The model may escape a citation bracket it adds to its replacement (one
+    that escapes a label of the quote drops that label and is not applied). The
+    re-check reads the escaped bracket as text, but the delivered output holds
+    the citation raw and the replacement's dollar sign escaped, each read where
+    it stands, and every byte outside the replacement as the revision composed
+    it."""
+    subject = _checked_subject()
+    quote = CHECKED_FINDINGS[0][0]
+    llm = CallLLM([
+        DeepRevisionBundle(edits=[{
+            "finding_id": "finding_1",
+            "replacement": "Die Meldung kostet 5 $ und erfolgt binnen 24 Stunden [K1] \\[K2\\].",
+        }]),
+        unquoted("finding_1"),
+    ])
+
+    revision = revise_outputs(_host(llm), subject, _checked_assessment(subject, 1), output_bundle="{}")
+
+    assert (revision.status, revision.outputs) == (
+        "revised",
+        {"chat": CHECKED_CHAT.replace(quote, "Die Meldung kostet 5 \\$ und erfolgt binnen 24 Stunden [K1] [K2].")},
+    )
 
 
 @pytest.mark.parametrize("problem", list(REJECTED_ROWS))
@@ -2498,7 +2537,8 @@ def _revise(
         ledger={_reference_id(ref): dict(ref) for ref in references},
         cited=[dict(ref) for ref in references], evidence=evidence_for(references),
         evidence_for=evidence_for, diagnostic_ids={"chat": set()},
-        evidence_run_id="run_kernel", language="de",
+        evidence_run_id="run_kernel", answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
     assessment = assess_review(_read_everything(
         subject, grounded=False,
@@ -2616,7 +2656,8 @@ def test_the_recheck_basis_holds_every_label_the_replacement_cites():
         allowed_references={"chat": references},
         ledger={_reference_id(ref): dict(ref) for ref in references},
         cited=[dict(kept)], evidence=evidence_for([dict(kept)]), evidence_for=evidence_for,
-        diagnostic_ids={"chat": set()}, evidence_run_id="run_kernel", language="de",
+        diagnostic_ids={"chat": set()}, evidence_run_id="run_kernel", answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
     assessment = assess_review(_read_everything(
         subject, grounded=False,
@@ -2658,7 +2699,8 @@ def test_the_recheck_basis_holds_the_reading_record_a_diagnostic_edit_rests_on()
         allowed_references={"art_x": []}, ledger={}, cited=[], evidence=evidence_for([]),
         evidence_for=evidence_for,
         diagnostic_ids={"art_x": {DIAGNOSTIC["basis_id"], other["basis_id"]}},
-        evidence_run_id="run_kernel", language="de",
+        evidence_run_id="run_kernel", answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
     assessment = assess_review(_read_everything(
         subject, grounded=False,
@@ -2699,7 +2741,8 @@ def test_a_diagnostic_edit_beside_a_source_without_text_is_still_rechecked():
         ledger={_reference_id(WEB_ONLY): dict(WEB_ONLY)}, cited=[dict(WEB_ONLY)],
         evidence=evidence_for([dict(WEB_ONLY)]), evidence_for=evidence_for,
         diagnostic_ids={"art_x": {DIAGNOSTIC["basis_id"]}},
-        evidence_run_id="run_kernel", language="de",
+        evidence_run_id="run_kernel", answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
     assessment = assess_review(_read_everything(
         subject, grounded=False,
@@ -2743,7 +2786,8 @@ def test_a_reading_record_quote_counts_only_from_the_record_its_finding_rests_on
         allowed_references={"art_x": []}, ledger={}, cited=[], evidence=evidence_for([]),
         evidence_for=evidence_for,
         diagnostic_ids={"art_x": {DIAGNOSTIC["basis_id"], other["basis_id"]}},
-        evidence_run_id="run_kernel", language="de",
+        evidence_run_id="run_kernel", answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
     assessment = assess_review(_read_everything(
         subject, grounded=False,
@@ -2837,7 +2881,8 @@ def test_a_reading_record_quote_copied_from_the_prompt_verifies():
         canvases=(HandoverOutput(kind="canvas", artifact_id="art_x", revision=1, title="Canvas"),),
         allowed_references={"art_x": []}, ledger={}, cited=[], evidence=evidence_for([]),
         evidence_for=evidence_for, diagnostic_ids={"art_x": {RECORD["basis_id"]}},
-        evidence_run_id="run_kernel", language="de",
+        evidence_run_id="run_kernel", answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
     assessment = assess_review(_read_everything(
         subject, grounded=False,
@@ -2889,7 +2934,8 @@ def test_a_source_two_labels_name_stays_out_of_the_recheck_basis():
         allowed_references={"chat": references}, ledger=ledger,
         cited=references[:1], evidence=evidence_for(list(ledger.values())),
         evidence_for=evidence_for, diagnostic_ids={"chat": set()},
-        evidence_run_id="run_kernel", language="de",
+        evidence_run_id="run_kernel", answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
     assessment = assess_review(_read_everything(
         subject, grounded=False,
@@ -4032,7 +4078,7 @@ def test_the_limits_rule_reaches_only_the_recheck():
         REVIEW_FIDELITY_CHECKS,
         REVISION_FIDELITY_RULES,
         *_review_prompts(),
-        build_deep_revision_prompt("A", "{}", []),
+        build_deep_revision_prompt("A", "{}", [], answer_language=AnswerLanguage(None, "unresolved")),
     ]
     assert [
         (prompt.count(RECHECK_LIMITS_RULE), prompt.count(RECHECK_LIMITS_PHRASE))
@@ -4286,7 +4332,8 @@ def _knowledge_subject(**overrides: Any) -> ReviewSubject:
         "evidence_for": evidence_for,
         "diagnostic_ids": {"chat": set()},
         "evidence_run_id": "run_kernel",
-        "language": "de",
+        "answer_language": AnswerLanguage("de", "detected"),
+        "tool_names": declared_tool_names(),
         **overrides,
     })
 
@@ -4305,6 +4352,8 @@ def _plain_review(**verdict: Any) -> Review:
     pytest.param({"evidence": {"sources": [], "searches": {},
                                "run_diagnostics": [READING_DIAGNOSTIC]}},
                  True, id="a-run-diagnostic"),
+    pytest.param({"evidence": {"sources": [], "searches": {}, "run_diagnostics": CALL_RECORDS}},
+                 False, id="only-records-of-the-runs-calls"),
     pytest.param({"evidence": {"sources": [], "searches": {}, "run_diagnostics": [],
                                "unavailable_origins": [{"source_run_id": "run_c", "reason": "gone"}]}},
                  True, id="an-unavailable-origin"),
@@ -4314,7 +4363,8 @@ def _plain_review(**verdict: Any) -> Review:
 def test_a_run_holds_stored_evidence_as_soon_as_it_holds_any_source(overrides, stored):
     """Knowledge mode is the run with nothing to check a statement against:
     one reference, released document, diagnostic, missing origin or output
-    reference makes it a run with sources."""
+    reference makes it a run with sources. A record of the run's own calls
+    is no source: it says what the run did, not what a statement rests on."""
     assert review_pass.has_stored_evidence(_knowledge_subject(**overrides)) is stored
 
 
@@ -4323,13 +4373,13 @@ def test_both_review_transports_carry_knowledge_mode_only_without_sources():
     single call and the role alike, and only for a run without sources;
     the single call then carries no empty evidence block and the role no
     evidence address."""
-    from inqtrix.agents.kernel.work_profiles import render_handover
+    from inqtrix.agents.work_profiles import render_handover
     from inqtrix.agents.prompts import REVIEW_KNOWLEDGE_MODE
 
     def texts(subject: ReviewSubject) -> tuple[str, str]:
         return (
             review_pass.review_call_input(subject)[1],
-            render_handover(review_pass.review_handover(subject)),
+            render_handover(review_pass.review_handover(subject), tool_names=declared_tool_names()),
         )
 
     single, role = texts(_knowledge_subject())
@@ -4347,7 +4397,7 @@ def test_both_review_transports_carry_knowledge_mode_only_without_sources():
 def test_a_stored_handover_without_the_field_reads_as_one_with_sources():
     """A handover stored before the field existed validates and reads as
     the review it was: one with sources."""
-    from inqtrix.core.results import WorkHandover
+    from inqtrix.harness.contracts.results import WorkHandover
 
     stored = review_pass.review_handover(_subject()).model_dump(mode="json")
     stored.pop("stored_evidence")
@@ -4379,7 +4429,7 @@ def test_a_revision_from_knowledge_carries_its_own_rule_and_no_evidence_blocks()
     )
 
     prompts = [
-        build_deep_revision_prompt("A", "{}", [], knowledge=knowledge) for knowledge in (True, False)
+        build_deep_revision_prompt("A", "{}", [], knowledge=knowledge, answer_language=AnswerLanguage(None, "unresolved")) for knowledge in (True, False)
     ]
     assert [
         (REVISION_KNOWLEDGE_RULE in prompt, REVISION_CITATION_RULE in prompt,
@@ -4466,7 +4516,8 @@ def _provider_subject(answer: str) -> ReviewSubject:
         evidence_for=evidence_for,
         diagnostic_ids={"chat": set()},
         evidence_run_id="run_kernel",
-        language="de",
+        answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
 
 
@@ -4612,7 +4663,8 @@ def _stored_assessment(reviewed: str):
         evidence_for=evidence_for,
         diagnostic_ids={"chat": set()},
         evidence_run_id="run_kernel",
-        language="de",
+        answer_language=AnswerLanguage("de", "detected"),
+        tool_names=declared_tool_names(),
     )
     review = Review(
         verdict=DeepReviewVerdict.model_validate(_verdict()),
@@ -4810,3 +4862,153 @@ def test_the_review_report_carries_the_revision_note_into_its_open_lines():
     assert [(line["kind"], line["text"]) for line in facts["open_lines"]] == [
         ("not_checked", "Vor der Überarbeitung festgestellt: Die Frist für Altverträge ist offen."),
     ]
+
+
+# -- scope of the run's writes ---------------------------------------------
+
+
+def _turn_subject(base: str | None, memo: str) -> ReviewSubject:
+    """The memo as a canvas the run under work did not write alone: *base*
+    is its text before the run's first write, ``None`` not determinable."""
+    return replace(_subject(memo=memo), turn_bases={"art_memo": base})
+
+
+TURN_BASE = "Eins.\n\n## Alt\n\nZwei.\n\nDrei.\n\n## Vier alt\n\nFünf."
+TURN_MEMO = "Eins.\n\n## Neu\n\nZwei geändert.\n\nDrei.\n\n## Vier neu\n\nFünf."
+
+
+def _turn_assessment(subject: ReviewSubject, *quotes: str) -> review_pass.Assessment:
+    return assess_review(_read_everything(
+        subject, complete=False, findings=[_finding(quote) for quote in quotes],
+    ), subject)
+
+
+def _located_and_named(assessment: review_pass.Assessment) -> tuple[list[str], list[tuple[str, str]]]:
+    return (
+        [item["finding_id"] for item in assessment.located],
+        [(result.finding_id, result.reason) for result in assessment.results],
+    )
+
+
+def test_a_finding_is_applied_only_inside_what_the_run_changed():
+    """On a canvas the run did not write alone, a finding is applied only
+    when every unit its passage touches was changed by the run and the
+    passage does not reach beyond them: one across a changed and an
+    unchanged sentence, and one that takes the line break before a changed
+    heading, are reported instead."""
+    subject = _turn_subject(TURN_BASE, TURN_MEMO)
+    assessment = _turn_assessment(subject, "## Neu", "Zwei geändert.\n\nDrei.", "\n## Vier neu")
+    assert _located_and_named(assessment) == (
+        ["finding_1"], [("finding_2", "outside_turn"), ("finding_3", "outside_turn")],
+    )
+
+
+def test_a_finding_that_quotes_a_changed_sentence_whole_is_inside_it():
+    """The scope reads whole sentences: the review quotes sentences, never
+    a clause, and a run that changed "30" to "14" changed the sentence."""
+    subject = _turn_subject("# Memo\n\nFrist: 30 Tage.\n\nFehler.", "# Memo\n\nFrist: 14 Tage.\n\nFehler.")
+    assert _located_and_named(_turn_assessment(subject, "Frist: 14 Tage.")) == (["finding_1"], [])
+
+
+def test_a_review_whose_every_finding_lies_outside_the_turn_ends_open():
+    """Nothing was asked to be revised, so nothing was refused: the review
+    ends open, as a review whose every finding marked its passage."""
+    subject = _turn_subject(TURN_BASE, TURN_MEMO)
+    assessment = _turn_assessment(subject, "Eins.", "Drei.")
+    assert (assessment.status, _located_and_named(assessment)) == (
+        "open", ([], [("finding_1", "outside_turn"), ("finding_2", "outside_turn")]),
+    )
+
+
+def test_an_undeterminable_canvas_reports_every_finding():
+    subject = _turn_subject(None, TURN_MEMO)
+    assert _located_and_named(_turn_assessment(subject, "## Neu")) == (
+        [], [("finding_1", "outside_turn")],
+    )
+
+
+def test_an_output_without_a_base_stays_fully_revisable():
+    """The chat answer and a canvas the run created and wrote alone carry no
+    entry; only the kernel host fills the field."""
+    subject = _subject(memo=TURN_MEMO)
+    assert subject.turn_bases == {}
+    assert _located_and_named(_turn_assessment(subject, "Eins.")) == (["finding_1"], [])
+
+
+def test_the_base_passes_the_writers_boundary_before_it_is_compared():
+    """A person's version with a masked label: the writer that copies it
+    stores the label unmasked, which changes no sentence of the base."""
+    reviewed = "# Neu\n\nEins.\n\nZwei.\n\nDrei [K1]."
+    units = changed_units("# Alt\n\nEins.\n\nZwei.\n\nDrei \\[K1\\].", reviewed, output_id="art_memo")
+    assert [(reviewed[start:end], changed) for start, end, changed in units] == [
+        ("# Neu", True), ("Eins.", False), ("Zwei.", False), ("Drei [K1].", False),
+    ]
+
+
+def test_a_point_inserted_into_a_numbered_list_changes_only_itself():
+    """The points after it are renumbered, which changes none of their words."""
+    reviewed = "# Liste\n\n1. Erster Punkt.\n2. Zweiter Punkt.\n3. Dritter Punkt.\n4. Vierter Punkt."
+    units = changed_units(
+        "# Liste\n\n1. Erster Punkt.\n2. Dritter Punkt.\n3. Vierter Punkt.", reviewed,
+        output_id="art_memo",
+    )
+    assert [reviewed[start:end] for start, end, changed in units if changed] == ["2. Zweiter Punkt."]
+
+
+def test_a_reviewed_text_outside_the_canonical_form_leaves_the_scope_undeterminable(caplog):
+    """Units are found in the reviewed text by position, in the canonical
+    form; a grouped bracket no writer splits leaves no position to trust."""
+    base, reviewed = "# Memo\n\nEins [E1].", "# Memo\n\nEins [E1, E2]."
+    with caplog.at_level("WARNING", logger="inqtrix.agents.kernel.review_edits"):
+        assert changed_units(base, reviewed, output_id="art_memo") is None
+    assert "canvas art_memo is not determinable: the reviewed text is not in canonical form" in caplog.text
+    assert "Eins" not in caplog.text, "the warning names the cause, never text"
+    subject = _turn_subject(base, reviewed)
+    assert _located_and_named(_turn_assessment(subject, "# Memo")) == ([], [("finding_1", "outside_turn")])
+
+
+def test_a_finding_outside_the_turn_reads_as_a_finding_not_applied():
+    """Nothing marks its passage, so its line names why it was not applied."""
+    lines = review_pass.finding_lines([_result("finding_1", "named", "outside_turn")], {}, "de")
+    assert [(line.kind, line.text, line.reason) for line in lines] == [(
+        "finding",
+        "Befund nicht angewendet (nicht nachweislich Teil dessen, was dieser Auftrag "
+        "am Dokument geändert hat): x",
+        "outside_turn",
+    )]
+
+
+def test_the_review_call_never_reads_the_scope():
+    """The review judges the outputs as they are; which part the run changed
+    only decides what a revision may touch afterwards."""
+    from inqtrix.agents.work_profiles import render_handover
+
+    plain = _subject(memo=TURN_MEMO)
+    scoped = replace(plain, turn_bases={"art_memo": TURN_BASE})
+    assert review_pass.review_call_input(scoped) == review_pass.review_call_input(plain)
+    for by_value in (False, True):
+        assert render_handover(review_pass.review_handover(scoped, by_value=by_value), tool_names=declared_tool_names()) == render_handover(
+            review_pass.review_handover(plain, by_value=by_value),
+            tool_names=declared_tool_names(),
+        )
+
+
+@pytest.mark.parametrize("decision", [
+    AnswerLanguage("de", "ui"), AnswerLanguage("en", "weak"), AnswerLanguage("de", "detected"),
+    AnswerLanguage(None, "unresolved"),
+], ids=lambda decision: f"{decision.code or 'none'}-{decision.source}")
+def test_the_revision_writes_under_the_runs_decision(decision):
+    """The revision writes reader text: it opens with the directive of the
+    run's one decision, the tie-break directive where the interface language
+    or a lead of one decided, never a fixed directive in its place."""
+    subject = replace(_subject(), answer_language=decision)
+    review = Review(verdict=DeepReviewVerdict.model_validate(_verdict(
+        complete=False,
+        findings=[{
+            "target": "artifact", "artifact_id": "art_memo", "kind": "output_requirement",
+            "finding": "Überschrift ergänzen.", "quote": "Fehler.", "basis_ids": [],
+        }],
+    )))
+    llm = CallLLM([DeepRevisionBundle(edits=[{"finding_id": "finding_1", "replacement": "## Fristen\n\nFehler."}])])
+    revise_outputs(_host(llm), subject, assess_review(review, subject), output_bundle="{}")
+    assert llm.calls[0]["prompt"].split("\n", 1)[0] == decision.directive

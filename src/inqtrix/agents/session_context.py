@@ -18,14 +18,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
-from inqtrix.agents.artifact_names import (
+from inqtrix.artifact_names import (
     NAMED_ARTIFACT_KINDS,
     assign_artifact_file_names,
 )
 from inqtrix.agents.clarification import round_qa_lines
 from inqtrix.agents.context_sources import encode_source
+from inqtrix.agents.run_access import arun_visible_to_both
 from inqtrix.untrusted_content import neutralize_fence_delimiters, untrusted_fence
 from inqtrix.pagination import decode_cursor
 
@@ -70,19 +71,19 @@ readers of the history (the writer guard's projection) strip it again."""
 _QUESTION_CUT_MARKER = " [... question shortened]"
 
 
-def _question_cut_marker(run_id: str, cite: bool) -> str:
+def _question_cut_marker(run_id: str, reader: str) -> str:
     """The marker a shortened question of *run_id* ends in.
 
-    Always visible. Where the run can read conversation sources it also
-    names that question's original, per line: the ``question``
-    source :mod:`inqtrix.services.agent_source_service` lists for every
-    earlier run of the session. The id is server data, so it may stand
-    outside a fence.
+    Always visible. Where the run can read conversation sources, *reader*
+    names that question's original, per line: the ``question`` source
+    :mod:`inqtrix.services.agent_source_service` lists for every earlier
+    run of the session. The id is server data, so it may stand outside a
+    fence.
     """
-    if not cite or not run_id:
+    if not reader or not run_id:
         return _QUESTION_CUT_MARKER
     source = encode_source("question", run_id, "", "request")
-    return f' [... question shortened; full text: read_context(source_id="{source}")]'
+    return f' [... question shortened; full text: {reader}(source_id="{source}")]'
 
 _TERMINAL_WORDS = {
     "completed": "completed",
@@ -119,40 +120,42 @@ class SessionContextPack:
     answer still resolves instead of being marked unsupported."""
 
 
-def build_session_context(
+async def build_session_context(
     session_id: str,
     *,
     run_store: Any,
     control: "AgentControlStore",
-    run_async: Callable[[Awaitable[Any]], Any],
     visible_to: Any,
+    owner_visible_to: Any,
     current_run_id: str,
-    cite_questions: bool = False,
+    question_reader: str = "",
 ) -> SessionContextPack:
     """Compose the pack from durable rows (never raises — a context
     failure must not kill the run; it degrades VISIBLY to empty).
 
     Args:
-        run_store: The run store port (sync surface).
+        run_store: The run store port (async surface).
         control: The agent control store (async surface).
-        run_async: Bridge that executes a coroutine from this sync worker
-            thread (the algorithm passes ``aio.call_from_thread``).
-        visible_to: The owner's resolved visibility — the context
-            can only ever contain what the OWNER may see.
+        visible_to: The segment actor's resolved visibility.
+        owner_visible_to: The run owner's visibility, or
+            :data:`~inqtrix.agents.run_access.SAME_AS_ACTOR`. The
+            deliverables index names a session document only when both
+            subjects may see the run that anchors it.
         current_run_id: Excluded (the turn being answered).
-        cite_questions: Whether this run can read conversation sources
-            (``search_context``/``read_context``): a shortened question
-            then names its original (:func:`_question_cut_marker`).
+        question_reader: The tool that reads a conversation source, as the
+            catalog names it, where this run can read them: a shortened
+            question then names its original (:func:`_question_cut_marker`).
+            Empty where the run cannot.
     """
     try:
-        return _build(
+        return await _build(
             session_id,
             run_store=run_store,
             control=control,
-            run_async=run_async,
             visible_to=visible_to,
+            owner_visible_to=owner_visible_to,
             current_run_id=current_run_id,
-            cite_questions=cite_questions,
+            question_reader=question_reader,
         )
     except Exception:  # noqa: BLE001 — degrade visibly, never kill intake
         log.warning(
@@ -164,19 +167,19 @@ def build_session_context(
         return SessionContextPack()
 
 
-def _build(
+async def _build(
     session_id: str,
     *,
     run_store: Any,
     control: "AgentControlStore",
-    run_async: Callable[[Awaitable[Any]], Any],
     visible_to: Any,
+    owner_visible_to: Any,
     current_run_id: str,
-    cite_questions: bool = False,
+    question_reader: str = "",
 ) -> SessionContextPack:
     summaries = [
         summary
-        for summary in run_store.list_session_runs(
+        for summary in await run_store.alist_session_runs(
             session_id, visible_to=visible_to
         )
         if summary.get("run_id") != current_run_id
@@ -186,7 +189,7 @@ def _build(
     # registry, never the run-based history (each visibly, per part).
     artifacts: list[Any] = []
     try:
-        artifacts = run_async(control.list_session_artifacts(session_id))
+        artifacts = await control.list_session_artifacts(session_id)
     except Exception:  # noqa: BLE001 — degrade visibly, keep the history
         log.warning(
             "Artifact registry for %s unavailable; history context is built without the"
@@ -194,6 +197,21 @@ def _build(
             session_id,
             exc_info=True,
         )
+    # A session document has no subject of its own: the index names it only
+    # when the actor and the run's owner may both see the run that anchors
+    # it, the same rule the canvas tools apply on reading and revising.
+    readable_runs: dict[str, bool] = {}
+    for artifact in artifacts:
+        if artifact.run_id not in readable_runs:
+            readable_runs[artifact.run_id] = await arun_visible_to_both(
+                run_store,
+                artifact.run_id,
+                actor_visible_to=visible_to,
+                owner_visible_to=owner_visible_to,
+            )
+    artifacts = [
+        artifact for artifact in artifacts if readable_runs[artifact.run_id]
+    ]
     # File names derive from the titles in created order (the listing is
     # oldest first) — same algorithm as the frontend, pinned by the
     # shared parity fixture.
@@ -228,9 +246,9 @@ def _build(
         try:
             after = None
             while True:
-                page, cursor = run_async(control.list_artifacts(
+                page, cursor = await control.list_artifacts(
                     str(summary["run_id"]), kind="evidence_bundle", after=after,
-                ))
+                )
                 reference_artifacts.extend(page)
                 if not cursor:
                     break
@@ -275,19 +293,18 @@ def _build(
             )
         if run_id in verbatim_ids:
             turns.append(
-                _verbatim_turn(
+                await _verbatim_turn(
                     summary,
                     run_id=run_id,
                     run_store=run_store,
                     control=control,
-                    run_async=run_async,
                     visible_to=visible_to,
-                    question_cut=_question_cut_marker(run_id, cite_questions),
+                    question_cut=_question_cut_marker(run_id, question_reader),
                 )
             )
         else:
             turns.append(
-                _one_liner(summary, _question_cut_marker(run_id, cite_questions))
+                _one_liner(summary, _question_cut_marker(run_id, question_reader))
             )
     return SessionContextPack(
         history_block=_within_budget(turns),
@@ -349,7 +366,7 @@ def _owner_text(text: str) -> str:
     )
 
 
-def _full_question(
+async def _full_question(
     summary: dict[str, Any],
     *,
     run_id: str,
@@ -372,7 +389,7 @@ def _full_question(
     if not summary.get("question_clipped"):
         return question
     try:
-        full = run_store.get(run_id, visible_to=visible_to).get("question_full")
+        full = (await run_store.aget(run_id, visible_to=visible_to)).get("question_full")
     except Exception:  # noqa: BLE001 — degrade visibly, keep the turn
         log.warning(
             "session context: full question unavailable for run %s; "
@@ -384,13 +401,12 @@ def _full_question(
     return str(full).strip() if full else question
 
 
-def _verbatim_turn(
+async def _verbatim_turn(
     summary: dict[str, Any],
     *,
     run_id: str,
     run_store: Any,
     control: "AgentControlStore",
-    run_async: Callable[[Awaitable[Any]], Any],
     visible_to: Any,
     question_cut: str = _QUESTION_CUT_MARKER,
 ) -> _VerbatimTurn:
@@ -401,13 +417,13 @@ def _verbatim_turn(
     # reader could recognise — a bare "…" looks like something the user
     # typed. Budget pressure is handled in
     # :func:`_within_budget`, which spends answer bodies first.
-    question = _full_question(
+    question = await _full_question(
         summary, run_id=run_id, run_store=run_store, visible_to=visible_to
     )
     lines: list[str] = []
     try:
         for record in reversed(
-            run_async(control.list_clarifications(run_id))
+            await control.list_clarifications(run_id)
         ):
             for prompt, answer in round_qa_lines(
                 questions=list(record.questions),
@@ -418,7 +434,7 @@ def _verbatim_turn(
                 option_id=record.option_id,
             ):
                 lines.append(f"Clarification: {prompt} — Answer: {answer}")
-        for approval in reversed(run_async(control.list_approvals(run_id))):
+        for approval in reversed(await control.list_approvals(run_id)):
             if approval.status == "rejected":
                 note = (
                     f" (reason: {approval.note})" if approval.note else ""
@@ -440,7 +456,7 @@ def _verbatim_turn(
         )
     status = str(summary.get("status", ""))
     if status == "completed":
-        body = _answer_body(run_id, run_store, visible_to)
+        body = await _answer_body(run_id, run_store, visible_to)
         agent_line = f"Agent: {body}" if body else "Agent: (result no longer available)"
     else:
         word = _TERMINAL_WORDS.get(status, status)
@@ -470,9 +486,9 @@ def _one_liner(
     )
 
 
-def _answer_body(run_id: str, run_store: Any, visible_to: Any) -> str:
+async def _answer_body(run_id: str, run_store: Any, visible_to: Any) -> str:
     try:
-        payload = run_store.result(run_id, visible_to=visible_to)
+        payload = await run_store.aresult(run_id, visible_to=visible_to)
     except Exception:  # noqa: BLE001 — pruned result is a normal state
         return ""
     body = str(payload.get("answer", "") or "").strip()

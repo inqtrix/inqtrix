@@ -238,7 +238,7 @@ export function createSessionFixtures({
     assertGuestSecurityHeaders(navigation.headers())
     result.headersVerified = true
     if (displayName !== null) {
-      await page.getByLabel('Ihr Anzeigename').fill(displayName)
+      await page.getByLabel('Dein Anzeigename').fill(displayName)
     }
     await page.getByLabel('Link-Passwort').fill(link.password)
     await page.getByRole('button', { name: 'Dokument öffnen' }).click()

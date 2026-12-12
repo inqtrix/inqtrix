@@ -20,7 +20,9 @@ from inqtrix.server.stacks import (
 )
 from inqtrix.settings import (
     AgentSettings,
+    AzureProfileSettings,
     ModelSettings,
+    ProviderSettings,
     ServerSettings,
     Settings,
     SharingSettings,
@@ -63,7 +65,7 @@ def _bundle(label: str, *, description: str = "") -> StackBundle:
 
 
 def _make_settings() -> Settings:
-    return Settings(models=ModelSettings(), agent=AgentSettings(), server=ServerSettings())
+    return Settings(agent=AgentSettings(), server=ServerSettings())
 
 
 # ------------------------------------------------------------------ #
@@ -169,7 +171,6 @@ def test_the_periodic_sweeps_run_here_too_and_stop_before_the_stores():
 
 def test_restricted_sharing_reconciles_in_multi_stack_lifespan():
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         sharing=SharingSettings(restrict_to_workspace_members=True),
@@ -339,12 +340,15 @@ def test_health_payload_uses_default_stack_agent_settings_model_tier():
         payload = client.get("/health").json()
 
     assert payload["model_tier"] == "fast"
-    assert payload["node_models"]["answer"]["model"] == "fast-model"
 
 
 def test_discovery_payload_marks_missing_provider_models_without_settings_leak():
+    # A profile names a model the injected stack was not built with.
     settings = Settings(
-        models=ModelSettings(reasoning_model="settings-default"),
+        providers=ProviderSettings(llm_providers=["azure"]),
+        azure_profile=AzureProfileSettings(
+            high_model="settings-default", mid_model="settings-default", fast_model="settings-default"
+        ),
         agent=AgentSettings(),
         server=ServerSettings(),
     )
@@ -542,3 +546,18 @@ def test_a_given_auth_provider_is_used_instead_of_one_from_the_settings():
 
     # The settings say "none"; only the given provider makes it "apikey".
     assert config["auth_mode"] == "apikey"
+
+
+def test_the_multi_stack_server_sets_up_tracing_like_the_server(monkeypatch):
+    """``INQTRIX_TRACING`` works the same in both factories: each installs the
+    process-global tracer provider for the API role."""
+    import inqtrix.observability.otel as otel
+    from inqtrix.server.stacks import create_multi_stack_app
+
+    roles: list[str] = []
+    monkeypatch.setattr(otel, "setup_tracing", lambda settings, *, service_role: roles.append(service_role))
+
+    create_multi_stack_app(settings=_make_settings(), stacks={"stack_a": _bundle("a")}, default_stack="stack_a")
+
+    assert roles == ["api"]
+

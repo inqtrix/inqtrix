@@ -168,7 +168,7 @@ export function ContextChipLegend({
               chip.readiness === 'pending' && 'border-warning/50 bg-warning/10 text-warning',
               chip.readiness === 'failed' && 'border-destructive/50 bg-destructive/10 text-destructive',
               canReorder && 'cursor-grab active:cursor-grabbing',
-              draggedKey === key && 'scale-[0.98] cursor-grabbing opacity-80 shadow-[0_8px_20px_var(--shadow-soft)] ring-1 ring-ring/50',
+              draggedKey === key && 'scale-[0.98] cursor-grabbing opacity-80 shadow-float ring-1 ring-ring/50',
             )}
             data-chip-scope={canReorder && scope ? scope : undefined}
             data-chip-scope-index={canReorder ? scopeIndex : undefined}

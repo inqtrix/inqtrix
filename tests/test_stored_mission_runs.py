@@ -19,8 +19,9 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from inqtrix.agents.control_ports import ApprovalRecord
+from inqtrix.harness.contracts.ports import ApprovalRecord
 from tests.test_runs_sharing import OWNER, make_sharing_client, scoped, user_headers
+from tests._run_bodies import on_lane
 
 MISSION_HISTORY: list[tuple[str, dict[str, Any]]] = [
     ("inqtrix.agent.plan.proposed", {"plan_id": "plan_v1", "version": 1, "task_count": 3}),
@@ -98,7 +99,7 @@ def _stored_run(
         workflow_contract=1,
         question="Welche Fristen gelten?",
         stack_name="default",
-        work=work,
+        work=on_lane(work),
         kind="agent",
         created_by_user_id=OWNER,
         created_by_tenant_id="default",

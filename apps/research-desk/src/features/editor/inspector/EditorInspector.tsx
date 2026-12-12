@@ -63,6 +63,7 @@ import {
   CalmCollaborationStatus,
   startupPresentation,
 } from './model'
+import { translations, type TranslationDictionary } from '@/i18n/translations'
 
 type InspectorDecision = 'accept' | 'reject'
 
@@ -114,163 +115,6 @@ export type EditorInspectorProps = {
   selectedChangeId: string | null
 }
 
-const copy = {
-  de: {
-    accept: 'Annehmen',
-    acceptAll: 'Alle annehmen',
-    all: 'Alle',
-    allAuthors: 'Alle Personen',
-    allTypes: 'Alle Arten',
-    assistant: 'KI',
-    author: 'Person',
-    batchAcceptBody: 'Alle gefilterten offenen Änderungen annehmen?',
-    batchAcceptTitle: 'Änderungen annehmen',
-    batchRejectBody: 'Alle gefilterten offenen Änderungen ablehnen?',
-    batchRejectTitle: 'Änderungen ablehnen',
-    cancel: 'Abbrechen',
-    changes: 'Änderungen',
-    comments: 'Kommentare',
-    commentMode: 'Kommentieren',
-    close: 'Inspector schließen',
-    status: {
-      access_revoked: 'Zugriff entzogen',
-      error: 'Synchronisierungsfehler',
-      inactive: 'Lokal',
-      read_only: 'Schreibgeschützt',
-      reconnecting: 'Verbindung wird wiederhergestellt',
-      saved: 'Gespeichert',
-      saving: 'Wird gespeichert',
-      saving_delayed: 'Speichern verzögert',
-      syncing: 'Wird synchronisiert',
-      origin_rejected: 'Serveradresse stimmt nicht',
-      reload_required: 'Neu laden erforderlich',
-    },
-    projection: 'Bestätigter Stand',
-    diagnostics: 'Verbindungsdiagnose',
-    reconnectAttempt: 'Verbindungsversuch',
-    nextReconnect: 'Nächster Versuch',
-    retryNow: 'Jetzt erneut verbinden',
-    signInAgain: 'Erneut anmelden',
-    reloadPage: 'Seite neu laden',
-    unconfirmed: 'Nicht bestätigte Änderungen',
-    none: 'Keine',
-    participants: 'Teilnehmende',
-    deletion: 'Löschung',
-    display: 'Anzeige',
-    edit: 'Bearbeiten',
-    final: 'Final',
-    format: 'Formatierung',
-    history: 'Verlauf',
-    insertion: 'Einfügung',
-    loading: 'Änderungen werden geladen',
-    modification: 'Änderung',
-    replacement: 'Ersetzung',
-    next: 'Nächste Änderung',
-    noChanges: 'Keine offenen Änderungen.',
-    noHistory: 'Kein Verlauf für diese Filter.',
-    open: 'Offen',
-    original: 'Original',
-    previous: 'Vorherige Änderung',
-    proposed: 'Vorgeschlagen',
-    reject: 'Ablehnen',
-    rejectAll: 'Alle ablehnen',
-    simple: 'Einfach',
-    sourceReadOnly: 'Quelltext ist in der Zusammenarbeit schreibgeschützt.',
-    suggest: 'Vorschlagen',
-    suggestLocked: 'Diese Freigabe erlaubt nur Vorschläge.',
-    structure: 'Struktur',
-    type: 'Art',
-    technicalDetails: 'Technische Details',
-    moreEdits: 'weitere Änderungen',
-    removedSuggestionBy: '{name} hat einen Vorschlag von {author} entfernt',
-    withdrewSuggestion: '{name} hat einen Vorschlag zurückgezogen',
-    removedSuggestionsOne: '{name} hat einen Vorschlag entfernt',
-    removedSuggestions: '{name} hat {count} Vorschläge entfernt',
-    suggestionRemovedBy: 'Vorschlag von {author} entfernt',
-    suggestionWithdrawnBy: 'Vorschlag von {author} zurückgezogen',
-    moreRemovedSuggestionsOne: '+{count} weiterer entfernter Vorschlag',
-    moreRemovedSuggestions: '+{count} weitere entfernte Vorschläge',
-    viewLocked: 'Diese Freigabe ist schreibgeschützt.',
-  },
-  en: {
-    accept: 'Accept',
-    acceptAll: 'Accept all',
-    all: 'All',
-    allAuthors: 'All people',
-    allTypes: 'All types',
-    assistant: 'AI',
-    author: 'Person',
-    batchAcceptBody: 'Accept all filtered open changes?',
-    batchAcceptTitle: 'Accept changes',
-    batchRejectBody: 'Reject all filtered open changes?',
-    batchRejectTitle: 'Reject changes',
-    cancel: 'Cancel',
-    changes: 'Changes',
-    comments: 'Comments',
-    commentMode: 'Comment',
-    close: 'Close inspector',
-    status: {
-      access_revoked: 'Access revoked',
-      error: 'Sync error',
-      inactive: 'Local',
-      read_only: 'Read-only',
-      reconnecting: 'Reconnecting',
-      saved: 'Saved',
-      saving: 'Saving',
-      saving_delayed: 'Saving delayed',
-      syncing: 'Syncing',
-      origin_rejected: 'Server address mismatch',
-      reload_required: 'Reload required',
-    },
-    projection: 'Confirmed version',
-    diagnostics: 'Connection diagnostics',
-    reconnectAttempt: 'Connection attempt',
-    nextReconnect: 'Next attempt',
-    retryNow: 'Reconnect now',
-    signInAgain: 'Sign in again',
-    reloadPage: 'Reload page',
-    unconfirmed: 'Unconfirmed changes',
-    none: 'None',
-    participants: 'Participants',
-    deletion: 'Deletion',
-    display: 'Display',
-    edit: 'Edit',
-    final: 'Final',
-    format: 'Formatting',
-    history: 'History',
-    insertion: 'Insertion',
-    loading: 'Loading changes',
-    modification: 'Change',
-    replacement: 'Replacement',
-    next: 'Next change',
-    noChanges: 'No open changes.',
-    noHistory: 'No history for these filters.',
-    open: 'Open',
-    original: 'Original',
-    previous: 'Previous change',
-    proposed: 'Proposed',
-    reject: 'Reject',
-    rejectAll: 'Reject all',
-    simple: 'Simple',
-    sourceReadOnly: 'Source is read-only during collaboration.',
-    suggest: 'Suggest',
-    suggestLocked: 'This share permits suggestions only.',
-    structure: 'Structure',
-    type: 'Type',
-    technicalDetails: 'Technical details',
-    moreEdits: 'more edits',
-    removedSuggestionBy: '{name} removed a suggestion by {author}',
-    withdrewSuggestion: '{name} withdrew a suggestion',
-    removedSuggestionsOne: '{name} removed a suggestion',
-    removedSuggestions: '{name} removed {count} suggestions',
-    suggestionRemovedBy: 'Suggestion by {author} removed',
-    suggestionWithdrawnBy: 'Suggestion by {author} withdrawn',
-    moreRemovedSuggestionsOne: '+{count} more removed suggestion',
-    moreRemovedSuggestions: '+{count} more removed suggestions',
-    viewLocked: 'This share is read-only.',
-  },
-} as const
-
 function InspectorTabTrigger({
   count,
   countClassName,
@@ -287,10 +131,10 @@ function InspectorTabTrigger({
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span className="block h-7 min-w-0">
+        <span className="block h-full min-w-0">
           <TabsTrigger
             aria-label={accessibleLabel}
-            className="h-7 w-full min-w-0 gap-1 overflow-hidden px-2 text-xs"
+            className="w-full min-w-0 gap-1 overflow-hidden px-2 text-xs"
             value={value}
           >
             <span className="min-w-0 truncate">{label}</span>
@@ -341,7 +185,7 @@ export function EditorInspector({
   selectedChangeId,
 }: EditorInspectorProps) {
   const { locale } = useLocale()
-  const labels = copy[locale]
+  const labels = translations[locale].editorInspector
   const filteredChanges = useMemo(
     () => filterInspectorChanges(changes, openFilters),
     [changes, openFilters],
@@ -395,7 +239,7 @@ export function EditorInspector({
     >
       <div className="flex inqtrix-panel-header items-center gap-2 border-b border-border px-3">
         <TabsList className={cn(
-          'grid h-8 min-w-0 flex-1 rounded-md p-0.5',
+          'grid min-w-0 flex-1',
           collaborationActive ? 'grid-cols-3' : 'grid-cols-1',
         )}>
           {collaborationActive ? (
@@ -450,7 +294,7 @@ export function EditorInspector({
         value="changes"
       >
         <div className="flex flex-col gap-2 border-b border-border px-3 py-2">
-          <div className="grid grid-cols-2 gap-0.5 rounded-md bg-muted/60 p-0.5">
+          <div className="grid h-control-sm grid-cols-2 gap-0.5 rounded-md bg-accent p-0.5">
             <SegmentButton
               active={changesView === 'open'}
               count={changes.length}
@@ -466,7 +310,7 @@ export function EditorInspector({
 
           {changesView === 'open' ? (
             <>
-              <div aria-label={labels.display} className="grid grid-cols-4 gap-0.5 rounded-md bg-muted/60 p-0.5">
+              <div aria-label={labels.display} className="grid h-control-sm grid-cols-4 gap-0.5 rounded-md bg-accent p-0.5">
                 {(['simple', 'all', 'final', 'original'] as const).map((mode) => (
                   <SegmentButton
                     active={display === mode}
@@ -501,7 +345,7 @@ export function EditorInspector({
                   value={openFilters.type ?? 'all'}
                 />
               </div>
-              <div className="flex h-7 items-center justify-between gap-2">
+              <div className="flex h-control-sm items-center justify-between gap-2">
                 <span className="t-meta-sm truncate text-muted-foreground">
                   {filteredChanges.length} {labels.open.toLocaleLowerCase(locale)}
                 </span>
@@ -607,13 +451,13 @@ export function EditorInspector({
         ) : null}
 
         <Dialog
-          closeLabel={labels.cancel}
+          closeLabel={translations[locale].common.cancel}
           description={batchDecision === 'accept' ? labels.batchAcceptBody : labels.batchRejectBody}
           dismissable={!isDecisionPending}
           footer={(
             <>
               <Button onClick={() => setBatchDecision(null)} size="sm" type="button" variant="outline">
-                {labels.cancel}
+                {translations[locale].common.cancel}
               </Button>
               <Button
                 disabled={isDecisionPending || !canDecide}
@@ -632,7 +476,7 @@ export function EditorInspector({
           title={batchDecision === 'accept' ? labels.batchAcceptTitle : labels.batchRejectTitle}
         >
           <p className="t-meta text-muted-foreground">
-            {filteredChanges.length} {labels.changes.toLocaleLowerCase(locale)}
+            {countLabel(filteredChanges.length, labels.changeCountOne, labels.changeCount)}
           </p>
         </Dialog>
       </TabsContent>
@@ -656,7 +500,7 @@ export function EditorWriteModeControl({
   sourceReadOnly: boolean
 }) {
   const { locale } = useLocale()
-  const labels = copy[locale]
+  const labels = translations[locale].editorInspector
   if (!collaborationActive) return null
   const editLocked = sourceReadOnly || access !== 'edit' || !canEdit
   const suggestLocked = sourceReadOnly
@@ -675,7 +519,7 @@ export function EditorWriteModeControl({
       : labels.suggestLocked
 
   return (
-    <div className="flex h-7 shrink-0 items-center rounded-md bg-muted/60 p-0.5" role="group">
+    <div className="flex h-control-sm shrink-0 items-center rounded-md bg-accent p-0.5" role="group">
       <ModeButton
         active={mode === 'edit'}
         disabled={editLocked}
@@ -701,13 +545,13 @@ export function EditorWriteModeControl({
         onClick={() => onModeChange('comment')}
       />
       {/* The read-only badge owns its slot permanently — `invisible` keeps
-          the 24px reserved, so leaving/entering view mode never re-lays the
+          the slot reserved, so leaving/entering view mode never re-lays the
           group out. */}
       <Tooltip>
         <TooltipTrigger asChild>
           <span
             className={cn(
-              'flex size-6 items-center justify-center text-muted-foreground',
+              'flex h-full w-control-sm items-center justify-center text-muted-foreground',
               mode !== 'view' && 'invisible',
             )}
             tabIndex={mode === 'view' ? 0 : -1}
@@ -740,7 +584,7 @@ export function EditorCollaborationStatus({
   variant: 'inspector' | 'topbar'
 }) {
   const { locale } = useLocale()
-  const labels = copy[locale]
+  const labels = translations[locale].editorInspector
   const [actionPending, setActionPending] = useState(false)
   const calmedKind = useCalmCollaborationStatusKind(model.kind, model.unconfirmedSince)
   // Startup grace: within the first COLLABORATION_STARTUP_GRACE_MS the two
@@ -772,7 +616,7 @@ export function EditorCollaborationStatus({
   const visibleKind = presented.kind
   const statusLabel = labels.status[visibleKind]
   const projectionLabel = model.projectionConfirmedAt
-    ? `${labels.projection}: ${new Date(model.projectionConfirmedAt).toLocaleString(locale)}`
+    ? `${labels.projection}: ${new Date(model.projectionConfirmedAt).toLocaleString(intlLocale(locale))}`
     : null
   const participantLabel = model.participants.length === 0
     ? `0 ${labels.participants}`
@@ -823,6 +667,7 @@ export function EditorCollaborationStatus({
           ? 'border-b border-border px-3 py-1'
           : 'max-w-60',
       )}
+      data-editor-open-document-id={model.documentId ?? undefined}
       data-editor-status-kind={visibleKind}
       role="status"
       title={fullLabel}
@@ -832,8 +677,8 @@ export function EditorCollaborationStatus({
           <button
             aria-label={fullLabel}
             className={cn(
-              'flex w-full min-w-0 items-center justify-between gap-2 rounded-md px-1.5 text-left outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring',
-              variant === 'inspector' ? 'h-7' : 'h-7 bg-muted/60',
+              'flex h-control-sm w-full min-w-0 items-center justify-between gap-2 rounded-md px-1.5 text-left transition-colors hover:bg-accent inqtrix-focus',
+              variant === 'topbar' && 'bg-muted/60',
             )}
             type="button"
           >
@@ -919,7 +764,7 @@ export function EditorCollaborationStatus({
             <DiagnosticRow
               label={labels.projection}
               value={model.projectionConfirmedAt
-                ? new Date(model.projectionConfirmedAt).toLocaleString(locale)
+                ? new Date(model.projectionConfirmedAt).toLocaleString(intlLocale(locale))
                 : labels.none}
             />
             <DiagnosticRow
@@ -935,7 +780,7 @@ export function EditorCollaborationStatus({
             {model.nextReconnectAt ? (
               <DiagnosticRow
                 label={labels.nextReconnect}
-                value={new Date(model.nextReconnectAt).toLocaleTimeString(locale)}
+                value={new Date(model.nextReconnectAt).toLocaleTimeString(intlLocale(locale))}
               />
             ) : null}
           </div>
@@ -987,7 +832,7 @@ function OpenChanges({
   error: string | null
   expandedId: string | null
   isDecisionPending: boolean
-  labels: typeof copy.de | typeof copy.en
+  labels: TranslationDictionary['editorInspector']
   locale: 'de' | 'en'
   onDecision: (decision: InspectorDecision, patchIds: string[]) => void
   onExpandedChange: (id: string | null) => void
@@ -1087,7 +932,7 @@ function HistoryChanges({
   error: string | null
   expandedId: string | null
   isLoading: boolean
-  labels: typeof copy.de | typeof copy.en
+  labels: TranslationDictionary['editorInspector']
   locale: 'de' | 'en'
   onExpandedChange: (id: string | null) => void
 }) {
@@ -1223,8 +1068,8 @@ function SegmentButton({ active, count, label, onClick }: {
     <button
       aria-pressed={active}
       className={cn(
-        'flex h-7 min-w-0 items-center justify-center gap-1 rounded-md px-1 text-xs font-medium transition-colors',
-        active ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
+        'flex h-full min-w-0 items-center justify-center gap-1 rounded-sm px-1 text-xs font-medium transition-colors inqtrix-focus',
+        active ? 'bg-card text-foreground shadow-thumb' : 'text-muted-foreground hover:text-foreground',
       )}
       onClick={onClick}
       type="button"
@@ -1248,8 +1093,8 @@ function ModeButton({ active, disabled, icon, label, lockLabel, onClick }: {
       aria-label={label}
       aria-pressed={active}
       className={cn(
-        'flex h-6 items-center gap-1 rounded-sm px-2 text-xs font-medium transition-colors',
-        active ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
+        'flex h-full items-center gap-1 rounded-sm px-2 text-xs font-medium transition-colors inqtrix-focus',
+        active ? 'bg-card text-foreground shadow-thumb' : 'text-muted-foreground hover:text-foreground',
         // Locked state changes COLOR only, never geometry: an extra lock
         // glyph here once made the whole group ~72px wider while the
         // session came up, shifting the toolbar, the title truncation
@@ -1269,7 +1114,7 @@ function ModeButton({ active, disabled, icon, label, lockLabel, onClick }: {
   if (!lockLabel) return button
   return (
     <Tooltip>
-      <TooltipTrigger asChild><span className="inline-flex" tabIndex={0}>{button}</span></TooltipTrigger>
+      <TooltipTrigger asChild><span className="inline-flex h-full" tabIndex={0}>{button}</span></TooltipTrigger>
       <TooltipContent>{lockLabel}</TooltipContent>
     </Tooltip>
   )
@@ -1286,7 +1131,7 @@ function IconButton({ children, disabled, label, onClick }: {
       <TooltipTrigger asChild>
         <Button
           aria-label={label}
-          className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+          className="shrink-0"
           disabled={disabled}
           onClick={onClick}
           size="icon"
@@ -1312,7 +1157,7 @@ function DecisionButton({ decision, disabled, label, onClick }: {
       <TooltipTrigger asChild>
         <Button
           aria-label={label}
-          className={cn('size-7', decision === 'accept' && 'text-success hover:text-success')}
+          className={cn(decision === 'accept' && 'text-success hover:text-success')}
           disabled={disabled}
           onClick={onClick}
           size="icon"
@@ -1366,14 +1211,14 @@ function uniqueParticipants(participants: readonly InspectorParticipant[]): Insp
     .sort((left, right) => left.name.localeCompare(right.name))
 }
 
-function suggestionTypeOptions(labels: typeof copy.de | typeof copy.en) {
+function suggestionTypeOptions(labels: TranslationDictionary['editorInspector']) {
   return (['insertion', 'deletion', 'replacement', 'format', 'structure'] as const).map((type) => ({
     label: suggestionTypeLabel(type, labels),
     value: type,
   }))
 }
 
-function historyTypeOptions(labels: typeof copy.de | typeof copy.en) {
+function historyTypeOptions(labels: TranslationDictionary['editorInspector']) {
   return (['direct', 'suggestion', 'decision', 'comment', 'system'] as const).map((type) => ({
     label: historyTypeLabel(type, labels),
     value: type,
@@ -1382,16 +1227,16 @@ function historyTypeOptions(labels: typeof copy.de | typeof copy.en) {
 
 function suggestionTypeLabel(
   type: SuggestionKind,
-  labels: typeof copy.de | typeof copy.en,
+  labels: TranslationDictionary['editorInspector'],
 ): string {
   return labels[type]
 }
 
 function historyTypeLabel(
   type: InspectorHistoryKind,
-  labels: typeof copy.de | typeof copy.en,
+  labels: TranslationDictionary['editorInspector'],
 ): string {
-  const historyLabels = labels === copy.de
+  const historyLabels = labels === translations.de.editorInspector
     ? { comment: 'Kommentar', decision: 'Entscheidung', direct: 'Direkte Änderung', suggestion: 'Vorschlag', system: 'System' }
     : { comment: 'Comment', decision: 'Decision', direct: 'Direct edit', suggestion: 'Suggestion', system: 'System' }
   return historyLabels[type]
@@ -1406,7 +1251,7 @@ function historyTypeLabel(
 function removalHeadline(
   entry: InspectorHistoryEntry,
   count: number,
-  labels: typeof copy.de | typeof copy.en,
+  labels: TranslationDictionary['editorInspector'],
 ): string {
   const [only] = entry.removedSuggestions ?? []
   if (count === 1 && only) {
@@ -1434,7 +1279,7 @@ function activityHeadline(
   const count = Math.max(1, entry.suggestionIds.length)
   const firstEdit = entry.summary?.[0]
   const removedCount = entry.removedSuggestionCount ?? 0
-  if (removedCount > 0) return removalHeadline(entry, removedCount, copy[locale])
+  if (removedCount > 0) return removalHeadline(entry, removedCount, translations[locale].editorInspector)
   if (locale === 'de') {
     if (entry.type === 'comment') {
       const actions = {
@@ -1458,7 +1303,7 @@ function activityHeadline(
     if (entry.type === 'suggestion') {
       // German nouns keep their capital letter: "eine Einfügung".
       const kind = firstEdit && firstEdit.kind !== 'direct'
-        ? suggestionTypeLabel(firstEdit.kind, copy.de)
+        ? suggestionTypeLabel(firstEdit.kind, translations.de.editorInspector)
         : 'Änderung'
       return `${entry.actor.name} schlug eine ${kind} vor`
     }
@@ -1488,7 +1333,7 @@ function activityHeadline(
   }
   if (entry.type === 'suggestion') {
     const kind = firstEdit && firstEdit.kind !== 'direct'
-      ? suggestionTypeLabel(firstEdit.kind, copy.en).toLocaleLowerCase('en')
+      ? suggestionTypeLabel(firstEdit.kind, translations.en.editorInspector).toLocaleLowerCase('en')
       : 'change'
     return `${entry.actor.name} suggested a ${kind}`
   }

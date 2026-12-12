@@ -27,6 +27,7 @@ that observes it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import gc
 import logging
@@ -36,6 +37,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Coroutine, Generator
+from contextlib import AbstractContextManager
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
 from dataclasses import dataclass, field
@@ -80,6 +82,20 @@ _thread_state = threading.local()
 _bound_loop: contextvars.ContextVar[asyncio.AbstractEventLoop | None] = contextvars.ContextVar(
     "inqtrix_bound_loop", default=None
 )
+_lane_entry: contextvars.ContextVar[Callable[[], AbstractContextManager[object]] | None] = (
+    contextvars.ContextVar("inqtrix_lane_entry", default=None)
+)
+
+
+def with_lane_entry(entry: Callable[[], AbstractContextManager[object]]) -> contextvars.Context:
+    """A copy of this context in which every wait on the transition lane runs inside *entry*.
+
+    A segment frame starts its body in it: a stop then knows when the body waits on a
+    thread it cannot cancel, wherever in the body that wait starts.
+    """
+    context = contextvars.copy_context()
+    context.run(_lane_entry.set, entry)
+    return context
 
 
 def _mark_blocking_thread() -> None:
@@ -386,14 +402,17 @@ async def run_legacy_segment(fn: Callable[[], T]) -> T:
 
     The thread gets a copy of this context with the running loop bound into it, so its
     ``call_from_thread`` reaches the loop that started the segment. The lane is never
-    tighter than the claim's slots; a cancelled waiter leaves the thread running.
+    tighter than the claim's slots; a cancelled waiter leaves the thread running. Inside a
+    segment's body the wait runs in the body's lane entry (:func:`with_lane_entry`).
     """
     state = _state_of_running_loop()
     if state.legacy is None:
         raise LoopNotConfigured("this loop was configured without a transition lane")
     context = contextvars.copy_context()
     context.run(_bound_loop.set, asyncio.get_running_loop())
-    return await asyncio.wrap_future(state.legacy.submit(context.run, fn))
+    entry = _lane_entry.get()
+    with entry() if entry is not None else contextlib.nullcontext():
+        return await asyncio.wrap_future(state.legacy.submit(context.run, fn))
 
 
 def start_legacy_segment(fn: Callable[[], T]) -> Future[T]:
@@ -409,6 +428,37 @@ def start_legacy_segment(fn: Callable[[], T]) -> Future[T]:
     context = contextvars.Context()
     context.run(_bound_loop.set, state.loop)
     return state.legacy.submit(context.run, fn)
+
+
+def start_task(
+    make: Callable[[], Coroutine[Any, Any, Any]],
+    tasks: set[asyncio.Task[Any]],
+    *,
+    name: str,
+) -> None:
+    """Start a job body as a task on the process loop from any thread; nobody has to wait for it.
+
+    The task gets a fresh context, as ``start_legacy_segment`` gives its thread, and
+    stands in *tasks* until it ends, so whoever closes can wait for it. From another
+    thread the start is queued on the loop, and *make* runs there.
+
+    Raises:
+        LoopNotConfigured: There is no process loop.
+    """
+    state = _state_of(None)
+    if state is None or state.loop.is_closed():
+        raise LoopNotConfigured("no process loop to start a task on")
+    loop = state.loop
+
+    def start() -> None:
+        task = loop.create_task(make(), name=name, context=contextvars.Context())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    if _running_loop() is loop:
+        start()
+    else:
+        loop.call_soon_threadsafe(start)
 
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:

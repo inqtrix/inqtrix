@@ -9,6 +9,7 @@ off so the TestClient (http) keeps the cookies.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 
@@ -17,6 +18,10 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from inqtrix.auth.api_key import build_local_provider
+from inqtrix.auth.credentials import LOCAL_ISSUER
+from inqtrix.auth.directory import SignInIssuer
+from inqtrix.auth.local import LocalAuthProvider
+from inqtrix.auth.pat import MemoryPatStore, PatVerifier
 from inqtrix.auth.principal import resolve_auth_mode
 from inqtrix.server.routers.auth import build_auth_router
 from inqtrix.settings import AuthSettings, Settings
@@ -25,8 +30,8 @@ OWNER_EMAIL = "owner@example.com"
 OWNER_PASSWORD = "correct-horse-battery"  # >= 12 chars
 
 
-def make_client() -> TestClient:
-    settings = Settings(
+def _local_settings() -> Settings:
+    return Settings(
         auth=AuthSettings(
             mode="local",
             session_secret="s" * 32,
@@ -34,7 +39,10 @@ def make_client() -> TestClient:
             oidc_insecure_dev_cookies=True,  # http test client keeps cookies
         )
     )
-    provider = build_local_provider(settings)
+
+
+def make_client(provider: LocalAuthProvider | None = None) -> TestClient:
+    provider = provider or build_local_provider(_local_settings())
     app = FastAPI()
     app.include_router(build_auth_router(provider))
     principal_dep = provider.build_principal_dependency()
@@ -306,3 +314,61 @@ def test_change_password_requires_current_and_session():
         json={"current_password": OWNER_PASSWORD, "new_password": "new-correct-horse-1"},
     )
     assert anon.status_code in (401, 403)
+
+
+def test_the_built_provider_checks_tokens_under_the_local_issuer():
+    provider = build_local_provider(_local_settings())
+
+    assert provider.pats.sign_in_issuer == SignInIssuer(LOCAL_ISSUER)
+
+
+def test_the_owner_token_counts_and_a_token_of_another_issuer_does_not():
+    # The owner is created the way every local account is; an account bound
+    # under an identity provider cannot sign in here, so its token stops.
+    provider = build_local_provider(_local_settings())
+    client = make_client(provider)
+    _create_owner(client)
+    csrf = client.cookies.get("inqtrix_csrf")
+    owner_token = client.post(
+        "/api/auth/tokens", json={"name": "ci"}, headers={"X-CSRF-Token": csrf}
+    ).json()["token"]
+
+    async def token_of_an_idp_account() -> str:
+        user = await provider.users.record_login(
+            tenant_id="default",
+            issuer="https://idp.example",
+            subject="idp-subject",
+            email="idp@example.com",
+            email_verified=True,
+            display_name=None,
+        )
+        minted = await provider.pat_service.create_token(
+            tenant_id="default", owner_user_id=user.user_id, name="foreign"
+        )
+        return minted.plaintext
+
+    foreign_token = asyncio.run(token_of_an_idp_account())
+    client.cookies.clear()
+
+    assert client.get("/v1/protected", headers={"Authorization": f"Bearer {owner_token}"}).status_code == 200
+    assert client.get("/v1/protected", headers={"Authorization": f"Bearer {foreign_token}"}).status_code == 401
+
+
+def test_a_token_verifier_of_another_issuer_is_refused_at_construction():
+    built = build_local_provider(_local_settings())
+
+    with pytest.raises(ValueError, match="token verifier"):
+        LocalAuthProvider(
+            authenticator=built.authenticator,
+            credentials=built.credentials,
+            sessions=built.sessions,
+            flows=built.flows,
+            session_secret="s" * 32,
+            session_max_age_seconds=3600,
+            pats=PatVerifier(
+                store=MemoryPatStore(),
+                pepper="p" * 32,
+                user_lookup=built.users,
+                sign_in_issuer=SignInIssuer("https://idp.example", ignores_trailing_slashes=True),
+            ),
+        )

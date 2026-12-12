@@ -66,10 +66,8 @@ def test_stack_template_separates_configuration_from_credentials() -> None:
         "INQTRIX_SESSION_SECRET",
         "INQTRIX_PAT_PEPPER",
     }.issubset(secrets)
-    assert "LITELLM_API_KEY" not in secrets
     assert "PERPLEXITY_API_KEY" not in secrets
     secrets_text = _SECRETS_EXAMPLE.read_text(encoding="utf-8")
-    assert "# LITELLM_API_KEY=CHANGE_ME_LITELLM_KEY" in secrets_text
     assert "# PERPLEXITY_API_KEY=CHANGE_ME_PERPLEXITY_KEY" in secrets_text
 
 
@@ -126,8 +124,10 @@ def _read_variable_names() -> set[str]:
     for value in vars(settings_module).values():
         if not (isinstance(value, type) and issubclass(value, BaseSettings)):
             continue
+        # A class read under a prefix (a provider profile) names its fields with it.
+        prefix = value.model_config.get("env_prefix", "") or ""
         for field_name, field in value.model_fields.items():
-            names.add((field.alias or field_name).upper())
+            names.add((field.alias or f"{prefix}{field_name}").upper())
             if isinstance(field.validation_alias, AliasChoices):
                 names.update(
                     str(choice).upper()
@@ -194,12 +194,20 @@ def test_every_credential_the_stack_template_names_has_a_secrets_line() -> None:
     "template", [_CONFIG_EXAMPLE, _SECRETS_EXAMPLE, _STARTER_EXAMPLE], ids=lambda path: path.name
 )
 def test_the_env_templates_name_no_retired_setting(template: Path) -> None:
-    """A retired name only confuses: it does nothing or stops the start."""
+    """A retired name only confuses: it does nothing or stops the start.
+
+    Whole names only: ``INQTRIX_LLM_PROVIDERS`` is no mention of the retired
+    ``INQTRIX_LLM_PROVIDER``.
+    """
     from inqtrix.settings import RETIRED_SETTINGS
 
     text = template.read_text(encoding="utf-8")
 
-    named = [entry.name for entry in RETIRED_SETTINGS if entry.name in text]
+    named = [
+        entry.name
+        for entry in RETIRED_SETTINGS
+        if re.search(rf"(?<![A-Z0-9_]){re.escape(entry.name)}(?![A-Z0-9_])", text)
+    ]
 
     assert not named, (
         f"{template.name} still names retired settings: {named}"
@@ -283,3 +291,25 @@ def test_every_profile_secret_the_preflight_demands_is_offered_in_the_template()
         "the preflight refuses these profiles without a secret the "
         f"credential template never mentions: {missing}"
     )
+
+
+VISIBLE_MASKED_NAMES = {
+    # The pair contract demands the database DSN visible; its password comes from the secrets file.
+    "INQTRIX_DATABASE_URL",
+    "INQTRIX_MIGRATION_DATABASE_URL",
+    "LANGFUSE_DATABASE_URL",
+    # The workers' Valkey topology is visible; its password comes from the secrets file.
+    "INQTRIX_VALKEY_URL",
+    # A key id travels with its secret but is none itself.
+    "LANGFUSE_INIT_PROJECT_PUBLIC_KEY",
+}
+"""Names the output masks that may still stand in the visible stack config, each with its reason."""
+
+
+def test_every_masked_name_is_refused_in_the_config_or_named_visible() -> None:
+    """The two name patterns of the preflight drift apart unseen unless every masked name is placed."""
+    from inqtrix.deploy.preflight import _SECRET_KEY_RE, _SENSITIVE_NAME_RE
+
+    masked = {name for name in _read_variable_names() if _SENSITIVE_NAME_RE.search(name)}
+
+    assert sorted(name for name in masked if not _SECRET_KEY_RE.search(name)) == sorted(VISIBLE_MASKED_NAMES)

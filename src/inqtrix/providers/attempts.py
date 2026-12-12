@@ -306,6 +306,34 @@ def call_on_loop(coro: Coroutine[Any, Any, T]) -> T:
         deliver()
 
 
+async def await_reporting_retries(
+    call: Coroutine[Any, Any, T], retries: RetryLog, report: Callable[[dict[str, Any]], Awaitable[None]]
+) -> T:
+    """Await a provider call on the process loop; each retry it takes reaches *report* while it runs, in order.
+
+    The awaited face of :func:`call_on_loop`. On the loop no thread waits that could report a
+    retry as it happens, so *retries* keeps them, and this looks for new ones every
+    ``_CANCEL_PROBE_POLL_SECONDS``. A report that fails is logged and the call goes on. A stop
+    of the run cancels the awaiting task, and with it the call.
+    """
+    task = asyncio.ensure_future(call)
+    reported = 0
+    try:
+        while True:
+            await asyncio.wait({task}, timeout=_CANCEL_PROBE_POLL_SECONDS)
+            notices = retries.notices()
+            for notice in notices[reported:]:
+                try:
+                    await report({**notice, "progress_emitted": True})
+                except Exception:
+                    log.exception("Provider retry observer failed")
+            reported = len(notices)
+            if task.done():
+                return task.result()
+    finally:
+        task.cancel()
+
+
 @asynccontextmanager
 async def provider_attempt(
     info: AttemptInfo,

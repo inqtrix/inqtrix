@@ -1,0 +1,70 @@
+@layer components {
+  /* A page of the library: its head is one row as high as the frame's corner,
+     the page's name at its start, the search and the one main action at its
+     end. The row starts 16 px from the page's edge, like what follows it. */
+  .inqtrix-page-head {
+    --frame-lead-pad: 1rem;
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 12px;
+    height: var(--header-h);
+    padding-inline-end: var(--page-side);
+  }
+
+  /* A page keeps its width on a large screen (--page-max) and stands in the
+     middle of its place: its head, what follows the head and its content
+     share one column, 16 px from the place's edge at the least. The column is
+     made of padding, so that what rolls keeps its bar at the place's edge. */
+  .inqtrix-page-head,
+  .inqtrix-page-column {
+    --page-side: max(1rem, (100% - var(--page-max)) / 2 + 1rem);
+  }
+
+  .inqtrix-page-column {
+    padding-inline: var(--page-side);
+  }
+
+  /* While the sidebar is hidden the head makes room for the corner, unless the
+     column starts beyond it anyway. */
+  .inqtrix-page-head.inqtrix-frame-lead {
+    padding-inline-start: max(var(--page-side), var(--frame-lead-pad) + var(--frame-corner-inset, 0px));
+  }
+
+  .inqtrix-page-head-actions {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    margin-inline-start: auto;
+  }
+
+  /* The search of a page is 220 px wide where there is room. In a narrow
+     place it waits behind its lens: opened, the field takes the head's row
+     and the page's name steps aside; it stays while it holds a query. */
+  .inqtrix-page-search {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+  }
+
+  .inqtrix-page-search > [data-search-field] {
+    width: 13.75rem;
+  }
+
+  .inqtrix-page-head:has([data-searching]) > h1 {
+    @variant narrow-place {
+      display: none;
+    }
+  }
+
+  .inqtrix-page-head:has([data-searching]) > .inqtrix-page-head-actions,
+  .inqtrix-page-search[data-searching],
+  .inqtrix-page-search[data-searching] > [data-search-field] {
+    @variant narrow-place {
+      flex: 1;
+      width: auto;
+      min-width: 0;
+    }
+  }
+}

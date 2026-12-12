@@ -19,9 +19,9 @@ import logging
 import re
 import threading
 import time
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, AsyncIterator
+from functools import partial
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,22 +30,21 @@ from inqtrix.model_cards import build_models_catalog
 from inqtrix.model_routing import describe_chat_model_options, describe_node_resolutions
 from inqtrix.providers import instrument_providers
 from inqtrix.providers.base import ProviderContext
+from inqtrix.server.body_models import install_body_schemas
 from inqtrix.server.app import (
-    close_job_store,
-    close_periodic_sweeps,
-    job_stores,
-    process_loop_lifespan,
-    start_job_stores,
-    start_periodic_sweeps,
+    FASTAPI_TELEMETRY,
+    install_db_integrity_handler,
+    serving_lifespan,
     warn_placeholder_secrets,
 )
 from inqtrix.server.routes import create_router, register_routes
 from inqtrix.auth.api_key import build_auth_provider
 from inqtrix.auth.principal import AuthProvider
 from inqtrix.server.security import make_cors_middleware_kwargs
-from inqtrix.runs.memory_store import RunStore
-from inqtrix.services.health_service import provider_label, provider_ready
+from inqtrix.runtime_logging import unwrap_provider
+from inqtrix.services.health_service import provider_ready
 from inqtrix.settings import AgentSettings, Settings
+from inqtrix.storage.db import resolve_process_engine
 from inqtrix.strategies import StrategyContext, create_default_strategies, resolve_claim_extract_model
 
 log = logging.getLogger(__name__)
@@ -143,13 +142,15 @@ class _DiscoveryCache:
     ) -> dict[str, Any]:
         rendered = []
         for name, bundle in stacks.items():
+            llm_label = type(unwrap_provider(bundle.providers.llm)).__name__
+            search_label = type(unwrap_provider(bundle.providers.search)).__name__
             rendered.append(
                 {
                     "name": name,
-                    "llm": provider_label(bundle.providers.llm),
-                    "search": provider_label(bundle.providers.search),
-                    "ready": provider_ready(bundle.providers.llm, label=provider_label(bundle.providers.llm))
-                    and provider_ready(bundle.providers.search, label=provider_label(bundle.providers.search)),
+                    "llm": llm_label,
+                    "search": search_label,
+                    "ready": provider_ready(bundle.providers.llm, label=llm_label)
+                    and provider_ready(bundle.providers.search, label=search_label),
                     "description": bundle.description,
                     "models": _stack_models_payload(bundle, default_agent_settings),
                 }
@@ -219,6 +220,74 @@ def _stack_models_payload(
     }
 
 
+def resolve_stack(bundle: StackBundle, settings: Settings) -> StackBundle:
+    """A stack as every host runs it: instrumented providers and strategies derived from its LLM.
+
+    Idempotent for providers that are wrapped already; strategies the bundle
+    brings are kept.
+    """
+    providers = instrument_providers(bundle.providers, settings)
+    strategies = bundle.strategies
+    if strategies is None:
+        agent_for_defaults = bundle.agent_settings or settings.agent
+        strategies = create_default_strategies(
+            agent_for_defaults,
+            llm=providers.llm,
+            claim_extract_model=resolve_claim_extract_model(providers.llm),
+            claim_extract_timeout=agent_for_defaults.claim_extract_timeout,
+        )
+    return StackBundle(
+        providers=providers,
+        strategies=strategies,
+        agent_settings=bundle.agent_settings,
+        description=bundle.description,
+    )
+
+
+def mount_stack_discovery(
+    router: Any,
+    *,
+    stacks: dict[str, StackBundle],
+    default_stack: str,
+    settings: Settings,
+    cache: "_DiscoveryCache | None" = None,
+) -> None:
+    """Mount ``GET /v1/stacks`` on *router*: every server lists its stacks here.
+
+    The stack list is the one source of model data; a server built from
+    injected providers lists them as one stack. The route is
+    unauthenticated by design: a frontend reads the stack list before it
+    has a key.
+    """
+    discovery = cache if cache is not None else _DiscoveryCache()
+
+    @router.get("/v1/stacks")
+    def list_stacks() -> dict[str, Any]:
+        return discovery.get(
+            stacks=stacks,
+            default_stack=default_stack,
+            default_agent_settings=settings.agent,
+        )
+
+
+def stacks_from_settings(settings: Settings) -> tuple[dict[str, StackBundle], str]:
+    """One stack per LLM provider ``INQTRIX_LLM_PROVIDERS`` lists, and the first as the default.
+
+    API and worker build the same stacks from the same settings, so a run
+    resolves to the same stack on both.
+
+    Raises:
+        RuntimeError: If no provider is listed; the message shows the form.
+    """
+    from inqtrix.providers import create_profile_providers
+
+    stacks = {
+        name: resolve_stack(StackBundle(providers=providers), settings)
+        for name, providers in create_profile_providers(settings).items()
+    }
+    return stacks, settings.providers.llm_providers[0]
+
+
 def create_multi_stack_app(
     *,
     settings: Settings,
@@ -268,33 +337,19 @@ def create_multi_stack_app(
     # rule and the traces are guarantees only if they do not depend on how
     # a provider was constructed. Idempotent for pre-wrapped providers.
     # Defaults are derived via the same factory the single-stack path uses.
-    resolved_stacks: dict[str, StackBundle] = {}
-    for name, bundle in stacks.items():
-        providers = instrument_providers(bundle.providers, settings)
-        strategies = bundle.strategies
-        if strategies is None:
-            agent_for_defaults = bundle.agent_settings or settings.agent
-            strategies = create_default_strategies(
-                agent_for_defaults,
-                llm=providers.llm,
-                claim_extract_model=resolve_claim_extract_model(
-                    providers.llm,
-                    fallback=settings.models.effective_claim_extract_model,
-                ),
-                claim_extract_timeout=agent_for_defaults.claim_extract_timeout,
-            )
-        resolved_stacks[name] = StackBundle(
-            providers=providers,
-            strategies=strategies,
-            agent_settings=bundle.agent_settings,
-            description=bundle.description,
-        )
+    resolved_stacks = {name: resolve_stack(bundle, settings) for name, bundle in stacks.items()}
 
     # Same instance pepper as create_app and the worker: subject
     # pseudonyms must correlate across processes and restarts.
     from inqtrix.auth.log_redaction import configure_stable_pseudonyms
 
     configure_stable_pseudonyms(settings.auth.pseudonym_pepper)
+
+    # Tracing (INQTRIX_TRACING) as in create_app: the process-global tracer
+    # provider, installed once; a missing extra degrades loudly to off.
+    from inqtrix.observability.otel import setup_tracing
+
+    setup_tracing(settings, service_role="api")
 
     _semaphore: asyncio.Semaphore | None = None
 
@@ -304,10 +359,11 @@ def create_multi_stack_app(
             _semaphore = asyncio.Semaphore(settings.server.max_concurrent)
         return _semaphore
 
-    run_store = RunStore.from_settings(settings.server)
-
     if auth_provider is None:
         auth_provider = build_auth_provider(settings)
+    # One engine per process, shared with the auth provider when it owns one,
+    # and the run store of the configured backend, as in create_app.
+    database_engine = resolve_process_engine(auth_provider, settings.storage)
     warn_placeholder_secrets(settings)
     cors_kwargs = make_cors_middleware_kwargs(settings.server)
     api_key_active = auth_provider.mode == "apikey"
@@ -315,13 +371,7 @@ def create_multi_stack_app(
 
     discovery_cache = _DiscoveryCache()
 
-    @asynccontextmanager
-    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        async with process_loop_lifespan(settings), _application_lifespan(_app):
-            yield
-
-    @asynccontextmanager
-    async def _application_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    def _log_starting() -> None:
         log.info(
             "Inqtrix multi-stack server starting | stacks=%d | default=%s "
             "| max_concurrent=%d | run_max_concurrent=%d | run_queue_max_size=%d "
@@ -336,76 +386,22 @@ def create_multi_stack_app(
             "on" if cors_active else "off",
         )
         for name, bundle in resolved_stacks.items():
-            llm_label = provider_label(bundle.providers.llm)
-            search_label = provider_label(bundle.providers.search)
             log.info(
                 "  stack=%s | llm=%s | search=%s | description=%s",
                 name,
-                llm_label,
-                search_label,
+                type(unwrap_provider(bundle.providers.llm)).__name__,
+                type(unwrap_provider(bundle.providers.search)).__name__,
                 bundle.description or "(none)",
             )
-        from inqtrix.services.system_runtime import (
-            database_runtime_contract_ready,
-        )
 
-        database_ready = await database_runtime_contract_ready(
-            _app.state.container
-        )
-        _app.state.database_contract_ready = database_ready
-        if database_ready:
-            await start_job_stores(_app.state.container)
-        if not database_ready:
-            log.warning(
-                "Database runtime contract is not ready; multi-stack "
-                "business routes remain gated until /readyz succeeds."
-            )
-        if database_ready and settings.sharing.restrict_to_workspace_members:
-            from inqtrix.services.workspace_administration import (
-                ensure_workspace_share_reconciliation,
-            )
+    def _log_stopping() -> None:
+        log.info("Inqtrix multi-stack server stopping | stacks=%d", len(resolved_stacks))
 
-            revoked = await ensure_workspace_share_reconciliation(
-                _app,
-                container.workspace_admin,
-                tenant_id="default",
-            )
-            if revoked:
-                log.warning(
-                    "Workspace-Share-Reconciliation revoked %d invalid "
-                    "active share(s) before multi-stack readiness.",
-                    revoked,
-                )
-            else:
-                log.info(
-                    "Workspace-Share-Reconciliation completed without changes."
-                )
-        start_periodic_sweeps(_app.state.container)
-        try:
-            yield
-        finally:
-            log.info(
-                "Inqtrix multi-stack server stopping | stacks=%d",
-                len(resolved_stacks),
-            )
-            await close_periodic_sweeps(_app.state.container)
-            for store in job_stores(_app.state.container):
-                await close_job_store(store)
-            collaboration_service = getattr(
-                container, "editor_collaboration_service", None
-            )
-            if collaboration_service is not None:
-                await collaboration_service.aclose()
-            # The auth provider releases the HTTP clients of its identity
-            # provider; they reopen on use if the lifespan starts again.
-            close_auth = getattr(container.auth_provider, "aclose", None)
-            if close_auth is not None:
-                await close_auth()
-            # Same release as the single-stack factory: request code still
-            # unwinding above may hand work to a lane, so this goes last.
-            lanes = getattr(container, "execution_lanes", None)
-            if lanes is not None:
-                lanes.close()
+    # Usage ledger before the routes, as in create_app: the usage read surface
+    # resolves the recorder while it is being built.
+    from inqtrix.usage.recorder import install_usage_recorder
+
+    install_usage_recorder(settings, engine=database_engine)
 
     app_router = create_router()
 
@@ -425,10 +421,7 @@ def create_multi_stack_app(
         strategies=default_bundle.strategies or create_default_strategies(
             default_agent_settings,
             llm=default_bundle.providers.llm,
-            claim_extract_model=resolve_claim_extract_model(
-                default_bundle.providers.llm,
-                fallback=settings.models.effective_claim_extract_model,
-            ),
+            claim_extract_model=resolve_claim_extract_model(default_bundle.providers.llm),
             claim_extract_timeout=default_agent_settings.claim_extract_timeout,
         ),
         settings=settings,
@@ -436,17 +429,13 @@ def create_multi_stack_app(
         auth_provider=auth_provider,
         stacks=resolved_stacks,
         default_stack=default_stack,
-        run_store=run_store,
+        database_engine=database_engine,
     )
 
-    # The discovery route is unauthenticated by design.
-    @app_router.get("/v1/stacks")
-    def list_stacks() -> dict[str, Any]:
-        return discovery_cache.get(
-            stacks=resolved_stacks,
-            default_stack=default_stack,
-            default_agent_settings=settings.agent,
-        )
+    mount_stack_discovery(
+        app_router, stacks=resolved_stacks, default_stack=default_stack, settings=settings,
+        cache=discovery_cache,
+    )
 
     enable_openapi = settings.server.enable_openapi
     app = FastAPI(
@@ -454,12 +443,17 @@ def create_multi_stack_app(
         docs_url="/docs" if enable_openapi else None,
         redoc_url="/redoc" if enable_openapi else None,
         openapi_url="/openapi.json" if enable_openapi else None,
-        lifespan=_lifespan,
+        lifespan=partial(
+            serving_lifespan, settings=settings, starting=_log_starting, stopping=_log_stopping
+        ),
+        telemetry=FASTAPI_TELEMETRY,
     )
     if cors_kwargs is not None:
         app.add_middleware(CORSMiddleware, **cors_kwargs)
 
+    install_db_integrity_handler(app)
     app.include_router(app_router)
+    install_body_schemas(app)
     app.state.container = container
 
     from inqtrix.auth.principal_generation import (
@@ -471,6 +465,13 @@ def create_multi_stack_app(
     from inqtrix.server.database_gate import install_database_contract_gate
 
     install_database_contract_gate(app, container=container)
+
+    # The same /metrics as create_app: behind INQTRIX_METRICS_ENABLED and,
+    # with an API key, the same Bearer gate. Call metrics count for the
+    # whole process; they do not tell the stacks apart.
+    from inqtrix.server.metrics import setup_metrics
+
+    setup_metrics(app, container=container, settings=settings)
 
     # Registered LAST so it runs outermost and the gate's 503 carries a
     # request id (see create_app); same proxy-hops policy as create_app.

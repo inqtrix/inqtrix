@@ -241,10 +241,10 @@ def test_degradation_message_is_one_text_for_capability_and_route(complete: bool
     """The capability and the synchronous route read the one registry text;
     a second hand-written copy drifts (it did: "reranking" vs "final
     ranking")."""
-    from inqtrix.capabilities import build_capability_registry
+    from tests._catalog import call, catalog
     from inqtrix.knowledge.stores.memory import MemoryKnowledgeStore
     from inqtrix.knowledge.stores.ports import RetrievalCandidateBatch, RetrievalDegradation
-    from tests.test_capabilities import ANON, make_knowledge_service
+    from tests.test_capabilities import ANON, HOST, make_knowledge_service
     from tests.test_knowledge_routes import _create_collection_with_document, make_knowledge_client
 
     def degradation(returned: int) -> RetrievalDegradation:
@@ -264,8 +264,8 @@ def test_degradation_message_is_one_text_for_capability_and_route(complete: bool
         return replace(outcome, retrieval_degradations=[degradation(1 if complete else 0)])
 
     service.search_reported = degraded  # type: ignore[method-assign]
-    capability = asyncio.run(build_capability_registry(knowledge_service=service).invoke(
-        "knowledge.search", {"query": "Haftung", "top_k": 1}, ANON,
+    capability = asyncio.run(call(
+        catalog(host=HOST, knowledge=service), "knowledge.search", {"query": "Haftung", "top_k": 1}, ANON,
     )).warnings[0].message
 
     store = MemoryKnowledgeStore()

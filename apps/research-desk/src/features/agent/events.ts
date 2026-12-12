@@ -29,7 +29,7 @@ import type {
 } from '@/features/researchRuns/types'
 import { asFiniteNumber, asString, asStringArray } from '@/lib/coerce'
 import { isoFromUnixSeconds, unixSecondsFromIso } from '@/lib/time'
-import { normalizeAgentOperation } from './activityPresentation'
+import { describeOperation, isHiddenOperation } from './presentation/operationDescriptors'
 import { mergeResearchSnapshot } from './taskProgress'
 
 /**
@@ -57,6 +57,14 @@ export const RETIRED_AGENT_EVENT_TYPES: ReadonlySet<string> = new Set([
 const EVIDENCE_LIMIT_OPERATION_CODES: ReadonlySet<string> = new Set([
   'task.evidence_needs_review',
   'task.evidence_partial',
+])
+
+/** How the end of a stopped run settles a call it had started: cut off
+ * (`cancelled`), or possibly in effect before the stop (`outcome_unknown`).
+ * Both rows read as stopped, never as done. */
+const STOPPED_CALL_STATUSES: ReadonlySet<string> = new Set([
+  'cancelled',
+  'outcome_unknown',
 ])
 
 /** The in-place key of a run's one sufficiency row (`appendStep` updates
@@ -115,7 +123,7 @@ export function applyAgentRunEvent(
       next.artifactsStale = true
       applyTerminalRunTime(next, event)
       settleOpenKernelToolRows(next, record, 'completed')
-      settleOpenTodoOnCompletion(next)
+      settleTodosOnCompletion(next)
       return next
     case 'inqtrix.run.failed': {
       next.status = 'failed'
@@ -145,6 +153,10 @@ export function applyAgentRunEvent(
       if (snapshot) next.snapshot = snapshot
       return next
     }
+    case 'inqtrix.agent.limit.decided':
+      // The run then completes with a partial answer; its end says so.
+      if (stringField(data, 'choice') === 'partial') next.partialResult = true
+      return next
 
     case 'inqtrix.agent.phase.changed': {
       const phase = stringField(data, 'phase')
@@ -623,9 +635,9 @@ export function applyAgentRunEvent(
     case 'inqtrix.agent.activity': {
       const rawProbe = stringField(data, 'probe')
       const operationCode = stringField(data, 'operation') || rawProbe
-      const operation =
-        normalizeAgentOperation(operationCode)
-        ?? normalizeAgentOperation(rawProbe)
+      // A probe that names a described tool or operation is no detail of
+      // its own (stored runs carried the code there).
+      const probeIsName = Boolean(describeOperation(operationCode) ?? describeOperation(rawProbe))
       const taskId = stringField(data, 'task_id') || undefined
       const status = stringField(data, 'status') || undefined
       const parsedError = errorInfo(data.error)
@@ -645,7 +657,7 @@ export function applyAgentRunEvent(
       const detail =
         stringField(data, 'detail')
         || stringField(data, 'query')
-        || (operation ? '' : rawProbe)
+        || (probeIsName ? '' : rawProbe)
       // A status update without a detail of its own (a retry notice of a
       // stored mission task) takes the detail of the task's latest activity
       // row when that row is of the same operation, so it settles that
@@ -656,11 +668,7 @@ export function applyAgentRunEvent(
       const effectiveDetail = detail || (
         status !== undefined
         && previousTaskActivity !== undefined
-        && (
-          (operation !== undefined
-            && previousTaskActivity.activityOperation === operation)
-          || previousTaskActivity.activityOperationCode === operationCode
-        )
+        && previousTaskActivity.activityOperationCode === operationCode
           ? previousTaskActivity.detail ?? ''
           : ''
       )
@@ -680,8 +688,10 @@ export function applyAgentRunEvent(
         || stringField(data, 'operation_id')
         || stringField(data, 'query')
         || effectiveDetail
-      const activityKey = operation
-        ? `${record.phase}:${operation}:${taskId ?? ''}:${invocationKey}`
+      // Every coded line upserts by its operation and invocation; the key
+      // reads the code as the event names it, never a mapping of names.
+      const activityKey = operationCode
+        ? `${record.phase}:${operationCode}:${taskId ?? ''}:${invocationKey}`
         : undefined
       const previousStep = activityKey
         ? record.stepLog.find((item) => item.activityKey === activityKey)
@@ -701,7 +711,6 @@ export function applyAgentRunEvent(
         detail: effectiveDetail,
         label: stringField(data, 'label') || undefined,
         status,
-        operation,
         operationCode: operationCode || undefined,
         current: numberField(data, 'current'),
         total: numberField(data, 'total'),
@@ -720,7 +729,6 @@ export function applyAgentRunEvent(
         activityKey,
         activityKind: next.activity.kind,
         findings: reviewFindings(data),
-        activityOperation: operation,
         activityOperationCode: next.activity.operationCode,
         detail: next.activity.detail || undefined,
         kind: 'activity',
@@ -745,9 +753,11 @@ export function applyAgentRunEvent(
       // Kernel ReAct-loop tool events ride the ONE activity-step
       // protocol: started appends a running row,
       // finished settles THAT row via the shared activityKey upsert.
-      // write_todos travels as todo.updated -> run.todos (the checklist
-      // block), so its tool row would duplicate the list; ask_user
-      // parks the run (clarification rows are the story there).
+      // A tool whose descriptor hides it shows no row: the planner's list
+      // travels as todo.updated -> run.todos (the checklist block), and a
+      // question parks the run (clarification rows are the story there).
+      // The register holds the server's descriptors before a run's events
+      // apply: they arrive with the capabilities the desk waits for.
       const started = event.type === 'inqtrix.agent.tool.started'
       const callId = stringField(data, 'invocation_id')
         || stringField(data, 'tool_call_id')
@@ -762,10 +772,12 @@ export function applyAgentRunEvent(
       if (!tool) {
         return next
       }
-      if (tool === 'write_todos' || tool === 'ask_user') {
+      if (isHiddenOperation(tool)) {
         return next
       }
-      const operation = normalizeAgentOperation(tool)
+      // A tool nobody describes keeps its name as the row's label, so it
+      // never hides behind a guess.
+      const label = describeOperation(tool) ? undefined : tool
       // Phase-free key: the call id IS the identity — a phase flip
       // between started and finished must still settle the same row.
       const activityKey = `tool:${callId || tool}`
@@ -773,17 +785,19 @@ export function applyAgentRunEvent(
         ? toolArgsPreviewText(stringField(data, 'args_preview'))
         : record.stepLog.find((item) => item.activityKey === activityKey)
           ?.detail
+      const finished = stringField(data, 'status')
       const status = started
         ? 'running'
-        : stringField(data, 'status') === 'error'
+        : finished === 'error'
           ? 'failed'
-          : 'completed'
+          : STOPPED_CALL_STATUSES.has(finished)
+            ? 'cancelled'
+            : 'completed'
       next.activity = {
         kind: 'searching',
         detail: detail || '',
-        label: operation ? undefined : tool,
+        label,
         status,
-        operation,
         operationCode: tool,
         count: 1,
         at: event.created_at,
@@ -793,11 +807,10 @@ export function applyAgentRunEvent(
       appendActivityStep(next, {
         activityKey,
         activityKind: 'searching',
-        activityOperation: operation,
         activityOperationCode: tool,
         detail: detail || undefined,
         kind: 'activity',
-        label: operation ? undefined : tool,
+        label,
         status,
         ...(todoIndex !== undefined ? { todoIndex } : {}),
         ...(artifactId ? { artifactId } : {}),
@@ -1042,12 +1055,11 @@ export function applyAgentRunEvent(
     target: AgentRunRecord,
     entry: Omit<AgentStepEntry, 'at' | 'seq'>,
   ): void {
-    const operation = entry.activityOperation
-    // An explicit activityKey upserts even without a normalized
-    // operation (kernel tool rows of tools outside the vocabulary) —
-    // otherwise tool.finished would append a SECOND line instead of
-    // settling the running one.
-    if (!operation && !entry.activityKey) {
+    const code = entry.activityOperationCode
+    // An explicit activityKey upserts even without a code — otherwise
+    // tool.finished would append a SECOND line instead of settling the
+    // running one.
+    if (!code && !entry.activityKey) {
       appendStep(target, entry)
       return
     }
@@ -1055,7 +1067,7 @@ export function applyAgentRunEvent(
     // fallback only serves legacy entries without one.
     const activityKey =
       entry.activityKey
-      ?? `${record.phase}:${operation}:${entry.taskId ?? ''}`
+      ?? `${record.phase}:${code}:${entry.taskId ?? ''}`
     const log =
       target.stepLog === record.stepLog
         ? [...record.stepLog]
@@ -1078,8 +1090,6 @@ export function applyAgentRunEvent(
       ...(options ? { arrivedLive: options.arrivedLive } : undefined),
       detail: entry.detail ?? log[existing].detail,
       label: entry.label ?? log[existing].label,
-      activityOperation:
-        entry.activityOperation ?? log[existing].activityOperation,
       activityOperationCode:
         entry.activityOperationCode ?? log[existing].activityOperationCode,
       activityCount:
@@ -1139,27 +1149,33 @@ function settleOpenKernelToolRows(
 }
 
 /**
- * Close the checklist entry the model was on when the run SUCCEEDED.
+ * Close the checklist of a run that SUCCEEDED as far as its answer closed it.
  *
- * The list is written by a tool call, so every state change costs the
- * model one more turn — and the last entry is always the one it finishes
- * by answering, after which there is no turn left to tick it. The run
- * then ends with a checklist that says "2/3" and draws a live dot beside
- * a step that is over: the same false-readout the open tool rows above
- * have, settled the same way and in the same place.
+ * The planner's texts tell the model that its final answer finishes the
+ * last step, so no turn ticks it, and the step the last working call
+ * started is ticked by nobody either. The last step reads as done; the
+ * step in progress reads as done when the tool rows that served it all
+ * completed, settled the same way and in the same place as the open tool
+ * rows above. A step in progress that no row served, or whose row failed,
+ * keeps saying where the model was (a refused batch is not done because
+ * the run answered), and a step the model never started stays open.
  *
- * Only `completed` settles, and only `in_progress`. A cancelled or
- * failed run really did stop mid-step, and an entry the model never
- * started is not finished just because the run is — both keep what they
- * say.
+ * Only `completed` settles. A cancelled or failed run really did stop
+ * mid-step and keeps the list as reported.
  */
-function settleOpenTodoOnCompletion(next: AgentRunRecord): void {
+function settleTodosOnCompletion(next: AgentRunRecord): void {
   const todos = next.todos
-  if (!todos?.some((todo) => todo.status === 'in_progress')) return
+  if (!todos?.length) return
+  const served = (index: number) => {
+    const rows = next.stepLog.filter((item) => item.todoIndex === index && item.status !== undefined)
+    return rows.length > 0 && rows.every((item) => item.status === 'completed')
+  }
   // `map` builds a new array, so the record this one was copied from
   // keeps the list the model actually reported.
-  next.todos = todos.map((todo) => (
-    todo.status === 'in_progress' ? { ...todo, status: 'completed' } : todo
+  next.todos = todos.map((todo, index) => (
+    index === todos.length - 1 || (todo.status === 'in_progress' && served(index))
+      ? { ...todo, status: 'completed' }
+      : todo
   ))
 }
 

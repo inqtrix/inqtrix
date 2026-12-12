@@ -8,7 +8,7 @@ The binding coding conventions for the Inqtrix repository. Deviations are called
 
 - **Python ≥ 3.11** for the library itself (matches `pyproject.toml`).
 - **Type hints** on every new function, method, and class. Prefer `TypedDict`, `Literal`, and `Protocol` where they add meaningful constraints; avoid `Any`.
-- **English** for all committed artefacts: code, comments, docstrings, variable names, README, `docs/**`, commit messages, test IDs, log messages, tool and API error texts, and every LLM prompt template (see "Language policy" below). The only non-English artefacts are user-facing UI strings (`translations.ts`), demo content, seed templates and fixtures that deliberately model a German user.
+- **English** for all committed artefacts: code, comments, docstrings, variable names, README, `docs/**`, commit messages, test IDs, log messages, tool and API error texts, and every LLM prompt template (see "Language policy" below). The only non-English artefacts are user-facing UI strings (`translations.ts` and the `texts.ts` files it spreads), demo content, seed templates and fixtures that deliberately model a German user.
 
 ## Language policy
 
@@ -16,7 +16,11 @@ The binding coding conventions for the Inqtrix repository. Deviations are called
   instruction in `src/inqtrix/**` is English. Prompts never hard-code an answer language.
 - **The answer language is the language of the question.** Each writing path receives its language directive from
   `inqtrix.prompt_language` (one source of truth), phrased in the target language itself. The Research report writer
-  opens its system message with the directive; the kernel's writers open their user message with it.
+  opens its system message with the directive; the kernel's writers open their user message with it. Where the
+  question leaves its language open, the client's interface language decides, under a directive that asks for the
+  question's language first; a lead of a single function word gets that same directive. The Research writer is the
+  one exception: its classifier decides first, and without a language from its classifier, a lead of a single
+  function word still gets the fixed directive there.
   Providers preserve the placement chosen by the caller. Contractual headings (summary, open points, sources) come
   from the same module per language; code never searches for a German heading literal.
 - **Real umlauts in German text.** User-visible German (UI strings, demo content, seed templates, fixtures, and the
@@ -101,10 +105,12 @@ Use the smallest abstraction that has a demonstrated shared responsibility:
   If consumers need different contracts, keep them separate rather than
   accumulating unrelated conditionals.
 
-The Research Desk visual roles live in code: the `.t-*` typography roles,
-`.icon-*` icon roles and colour tokens in
-`apps/research-desk/src/styles/globals.css`, and the control primitives in
-`apps/research-desk/src/components/ui/`. Feature code uses a role or a
+The Research Desk visual roles live in code: the `.t-*` typography roles and
+`.icon-*` icon roles in `apps/research-desk/src/styles/roles.css`, the colour
+tokens in `tokens.css` and `themes.css` beside it, and the control primitives
+in `apps/research-desk/src/components/ui/`, each with its stylesheet beside it.
+`globals.css` only imports the stylesheets, in the order that decides which of
+two equally specific rules wins. Feature code uses a role or a
 primitive instead of an ad-hoc size; an ESLint rule in
 `apps/research-desk/eslint.config.js` warns on arbitrary `text-[..px]` and
 `leading-[..]` values under `src/features/`.

@@ -1,6 +1,5 @@
 import type { VerificationAdapter } from '../adapter.ts'
 import { agentDeskLiveAdapter } from './agent-desk-live.ts'
-import { chatPromptLiveAdapter } from './chat-prompt-live.ts'
 import { collaborationLoadAdapter } from './collaboration-load.ts'
 import { collaborationPlaywrightAdapter } from './collaboration-playwright.ts'
 import { editorSystemLiveAdapter } from './editor-system-live.ts'
@@ -15,7 +14,6 @@ export const VERIFICATION_ADAPTERS: readonly VerificationAdapter[] = [
   collaborationPlaywrightAdapter,
   editorSystemLiveAdapter,
   agentDeskLiveAdapter,
-  chatPromptLiveAdapter,
   collaborationLoadAdapter,
   runLoadAdapter,
   webEdgeContainersAdapter,

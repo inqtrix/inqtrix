@@ -1,7 +1,7 @@
 """Native tool-calling contract of the provider layer.
 
 Secures: the shared OpenAI-response -> ChatTurn mapping (id passthrough
-and synthesis, strict argument parsing), the LiteLLM/Azure ``chat()``
+and synthesis, strict argument parsing), the Azure ``chat()``
 request shape (tools forwarded, message array verbatim), and the loud
 base-class default for providers that never opted in.
 """
@@ -13,13 +13,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from inqtrix.providers.azure import AzureOpenAILLM
 from inqtrix.exceptions import AgentStructuredOutputError
 from inqtrix.providers.base import (
     ChatTurn,
     LLMProvider,
     chat_turn_from_openai_response,
 )
-from inqtrix.providers.litellm import LiteLLM
 from tests._sdk_doubles import serve_sdk_calls
 
 
@@ -103,13 +103,12 @@ def test_chat_turn_empty_arguments_default_to_empty_object():
     assert turn.tool_calls[0].arguments == {}
 
 
-def test_litellm_chat_forwards_messages_and_tools():
+def test_the_openai_adapter_chat_forwards_messages_and_tools():
     client = MagicMock()
     client.chat.completions.create.return_value = _response(
         content="Fertig.", tool_calls=None
     )
-    provider = LiteLLM(api_key="test-key", default_model="gpt-4o")
-    serve_sdk_calls(provider, client)
+    provider = _azure_with_client(client)
 
     messages = [
         {"role": "system", "content": "Du bist der Kernel."},
@@ -145,15 +144,14 @@ def test_litellm_chat_forwards_messages_and_tools():
     # The conversation is sent VERBATIM — the agent loop owns history.
     assert call_kwargs["messages"] == messages
     assert call_kwargs["tools"] == tools
-    assert call_kwargs["max_tokens"] == 99
+    assert call_kwargs[provider._token_budget_parameter] == 99
     assert call_kwargs["stream"] is False
 
 
-def test_litellm_chat_without_tools_omits_the_parameter():
+def test_the_openai_adapter_chat_without_tools_omits_the_parameter():
     client = MagicMock()
     client.chat.completions.create.return_value = _response(content="Hi.")
-    provider = LiteLLM(api_key="test-key", default_model="gpt-4o")
-    serve_sdk_calls(provider, client)
+    provider = _azure_with_client(client)
 
     provider.chat([{"role": "user", "content": "Hi"}])
     assert "tools" not in client.chat.completions.create.call_args.kwargs
@@ -231,8 +229,8 @@ def test_provider_opt_in_defaults_are_loud():
     assert provider.supports_tool_calls() is False
     with pytest.raises(NotImplementedError):
         provider.chat([{"role": "user", "content": "Hi"}])
-    assert LiteLLM(
-        api_key="k", default_model="m"
+    assert AzureOpenAILLM(
+        azure_endpoint="https://t.openai.azure.com/", api_key="k", default_model="m"
     ).supports_tool_calls() is True
 
 
@@ -297,8 +295,6 @@ _WEB_TOOL = [
 
 
 def _azure_with_client(client):
-    from inqtrix.providers.azure import AzureOpenAILLM
-
     provider = AzureOpenAILLM(
         azure_endpoint="https://test-resource.openai.azure.com/",
         api_key="test-key",
@@ -308,18 +304,12 @@ def _azure_with_client(client):
     return provider
 
 
-@pytest.mark.parametrize("build", ["litellm", "azure"])
-def test_chat_sends_the_obligation_to_call_a_tool_only_when_asked(build):
+def test_chat_sends_the_obligation_to_call_a_tool_only_when_asked():
     """``tool_choice`` reaches the request when the caller binds it, and a
     plain turn sends none (the model stays free to answer in text)."""
     client = MagicMock()
     client.chat.completions.create.return_value = _response(content="Hi.")
-    provider = (
-        LiteLLM(api_key="test-key", default_model="gpt-4o")
-        if build == "litellm"
-        else _azure_with_client(client)
-    )
-    serve_sdk_calls(provider, client)
+    provider = _azure_with_client(client)
     messages = [{"role": "user", "content": "Prüfe."}]
 
     provider.chat(messages, tools=_WEB_TOOL, tool_choice="required")

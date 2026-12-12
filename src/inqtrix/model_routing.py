@@ -60,6 +60,8 @@ NODE_TIER_ASSIGNMENT: dict[str, str] = {
     # assembly-line steps, stronger ones only where the leverage is material.
     "agent_sufficiency": "fast",
     "agent_file_analysis": "mid",
+    # Distilling a run into the agent's memory; it ran on the default tier before it had a row.
+    "agent_memory_reflection": "mid",
     # The cognitive kernel has ONE node id for the tool loop: the kernel
     # is the brain and intelligence lives here. Tool/child calls
     # keep their own node tiers; the kernel never inherits downward.
@@ -189,7 +191,7 @@ def describe_resolution(
     The single resolution function in this module: :func:`resolve_model` and
     :func:`resolve_effort` are thin wrappers over it, and every visibility
     surface reads its output -- the ``node_model_resolution`` run-event (React
-    live view), the forensic log, and the ``/health`` / ``/v1/stacks`` discovery
+    live view), the forensic log, and the ``/v1/stacks`` discovery
     blocks. One place decides a node's effective model, and that decision is
     reported with provenance, so a default never grips silently and no
     surface invents a model the resolution did not choose.
@@ -326,8 +328,8 @@ def describe_node_resolutions(
     """Describe model routing for every algorithm LLM call site.
 
     The helper does not make model decisions itself; it is only the shared
-    collection point for visibility surfaces such as ``/health`` and
-    ``/v1/stacks``. When provider metadata is missing it returns unresolved
+    collection point for visibility surfaces such as ``/v1/stacks``.
+    When provider metadata is missing it returns unresolved
     descriptors for every node instead of leaking global settings defaults.
     """
     if models is None:

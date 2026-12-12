@@ -1,4 +1,9 @@
-"""Bounded, versioned source transfers over the saved conversation."""
+"""What a run took from its sources: coverage, receipts, materials and the ids of conversation sources.
+
+The records a reader reads a source in live with the context plugin's port
+(:mod:`inqtrix.plugins.context.ports`) and the shared windows in
+:mod:`inqtrix.harness.contracts.sources`.
+"""
 
 from __future__ import annotations
 
@@ -8,19 +13,15 @@ import logging
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictInt, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
-from inqtrix.agents.context_archive import (
-    ARCHIVE_READ_WINDOW_CHARS, ArchiveVersionConflict, text_hash, window_bounds,
-)
-from inqtrix.urls import scrub_credential_urls
+from inqtrix.text import merge_ranges, unread_ranges
 
 log = logging.getLogger(__name__)
 
 SOURCE_PAGE_SIZE = 50
 SOURCE_MAX_MATCHES = 20
 SOURCE_SCAN_CHARS = 100_000
-SOURCE_QUERY_CHARS = 512
 SOURCE_UNSCANNED_LISTED = 12
 """Sources an incomplete search names as not reached yet, at most.
 
@@ -38,7 +39,6 @@ These material dependencies travel with the private transcript descriptor
 the current deletion state whenever a later run of the same conversation
 opens that transcript. A guessed id, a search hit alone or a text inside a
 document never creates a dependency; only the producing tool does."""
-SourceKind = Literal["question", "result", "artifact", "archive", "transcript", "clarification", "approval"]
 
 
 def merge_materials(items) -> dict[str, list[dict[str, Any]]]:
@@ -105,72 +105,6 @@ def merge_source_receipts(receipts) -> dict[str, Any]:
             "restricted_inputs": restricted, "materials": merge_materials(materials)}
 
 
-class ContextSearchInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    query: str = Field(default="", max_length=SOURCE_QUERY_CHARS)
-    source_id: str = ""
-    cursor: str = ""
-    case_sensitive: bool = False
-
-
-class TextWindowInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    offset: StrictInt = Field(default=0, ge=0)
-    content_hash: str = ""
-    max_chars: StrictInt = Field(default=ARCHIVE_READ_WINDOW_CHARS, ge=1, le=ARCHIVE_READ_WINDOW_CHARS)
-
-
-class ContextReadInput(TextWindowInput):
-    source_id: str = Field(min_length=1)
-
-
-class MaterialReadInput(TextWindowInput):
-    """A direct resource reader pins both representation and content."""
-    version: str = ""
-
-
-class MaterialWindow(BaseModel):
-    version: str
-    content_hash: str
-    offset: int
-    end: int
-    total_chars: int
-    is_full_source: bool
-    next_read: dict[str, Any] | None
-
-
-class MaterialReadOutput(BaseModel):
-    representation: str = "text"
-    window: MaterialWindow
-
-
-def material_version(text: str, version_prefix: str) -> tuple[str, str]:
-    """``(version, content_hash)`` of one text representation — the ONE spelling.
-
-    Every reader pins its continuation to this pair, and every later check
-    against a pinned read (a quote's citation, a resumed window) recomputes
-    it here instead of rebuilding the format.
-    """
-    digest = text_hash(text)
-    return f"{version_prefix}:{digest}", digest
-
-
-def material_window(text: str, version_prefix: str, payload: MaterialReadInput) -> tuple[str, MaterialWindow]:
-    """Slice the existing text; identifiers alone never assert content integrity."""
-    version, digest = material_version(text, version_prefix)
-    if payload.offset and (not payload.version or not payload.content_hash):
-        raise ValueError("A continuation requires the source version and content fingerprint.")
-    if payload.version and payload.version != version:
-        raise ArchiveVersionConflict("Document changed; restart the read against its current version.")
-    start, end = window_bounds(len(text), payload.offset, payload.max_chars, payload.content_hash, digest)
-    return text[start:end], MaterialWindow(
-        version=version, content_hash=digest, offset=start, end=end, total_chars=len(text),
-        is_full_source=start == 0 and end == len(text),
-        next_read={**payload.model_dump(), "offset": end, "version": version, "content_hash": digest}
-        if end < len(text) else None,
-    )
-
-
 SOURCE_COVERAGE = "source_coverage"
 """``ToolMessage.artifact`` key under which every windowed reader attaches
 its coverage records (a list of :class:`SourceCoverageRecord` dumps).
@@ -214,32 +148,6 @@ class SourceCoverageRecord(BaseModel):
             if len(pair) != 2 or pair[0] < 0 or pair[1] < pair[0]:
                 raise ValueError("A coverage range is a pair with 0 <= start <= end.")
         return [[int(start), int(end)] for start, end in value]
-
-
-def merge_ranges(ranges: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Sorted union of half-open ranges; overlapping and adjacent ranges fuse."""
-    merged: list[tuple[int, int]] = []
-    for start, end in sorted((int(a), int(b)) for a, b in ranges):
-        if end <= start:
-            continue
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-    return merged
-
-
-def unread_ranges(read: Iterable[tuple[int, int]], total: int) -> list[tuple[int, int]]:
-    """The complement of the merged *read* ranges within ``[0, total)``."""
-    gaps: list[tuple[int, int]] = []
-    cursor = 0
-    for start, end in merge_ranges(read):
-        if start > cursor:
-            gaps.append((cursor, min(start, total)))
-        cursor = max(cursor, end)
-    if cursor < total:
-        gaps.append((cursor, total))
-    return [gap for gap in gaps if gap[1] > gap[0]]
 
 
 def coverage_records_from_artifact(artifact: Any) -> list[SourceCoverageRecord]:
@@ -387,51 +295,6 @@ class SourceCoverageLedger:
             gaps = ", ".join(f"[{start}, {end})" for start, end in entry["unread_ranges"]) or "a further page"
             parts.append(f"{entry['kind']} {entry['source_id']}: unread {gaps} of {entry['total']} {entry['unit']}")
         return "; ".join(parts)
-
-
-class ContextSource(BaseModel):
-    source_id: str
-    kind: SourceKind
-    title: str
-    origin_run_id: str
-    version: str
-    available: bool = True
-    unavailable_reason: str = ""
-
-    @field_validator("title")
-    @classmethod
-    def credential_safe_title(cls, value: str) -> str:
-        """Display metadata must not bypass the original reader's protection."""
-        return scrub_credential_urls(value)
-
-
-class ContextWindow(BaseModel):
-    source: ContextSource
-    text: str
-    offset: int
-    end: int
-    total_chars: int
-    content_hash: str
-    representation: str
-    is_full_source: bool
-    next_read: dict[str, Any] | None
-    _authorization_receipt: dict[str, Any] = PrivateAttr(default_factory=dict)
-
-
-class ContextSearchOutput(BaseModel):
-    """Coverage belongs to this response; a supplied cursor is not proof of prior reading."""
-    sources: list[ContextSource]
-    matches: list[dict[str, Any]] = Field(default_factory=list)
-    scanned_ranges: list[dict[str, Any]] = Field(default_factory=list)
-    unavailable_sources: list[ContextSource] = Field(default_factory=list)
-    unscanned_sources: list[ContextSource] = Field(default_factory=list)
-    unscanned_total: int = 0
-    scan_complete: bool
-    corpus_complete: bool
-    next_cursor: str | None
-    next_search: ContextSearchInput | None = None
-    query: str
-    _authorization_receipt: dict[str, Any] = PrivateAttr(default_factory=dict)
 
 
 def encode_source(kind: str, run_id: str, local_id: str, version: str) -> str:

@@ -14,22 +14,29 @@ short-lived engines for the same reason.
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import asyncio
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import insert, select, text
 from sqlalchemy.exc import OperationalError
 
+from inqtrix.exceptions import RunNotFound
 from inqtrix.runs import durable_store
 from inqtrix.runs.postgres_store import PostgresRunStore
+from inqtrix.runs.records import RunActive
+from inqtrix.server.app import start_job_stores
 from inqtrix.storage.db import build_engine, build_session_factory
+from inqtrix.storage.identity_orm import audit_log
 from inqtrix.storage.runs_orm import run_events, runs
 from inqtrix.storage.migrate import run_migrations
+from tests._run_bodies import on_lane
 
 TEST_DATABASE_URL = os.environ.get("INQTRIX_TEST_DATABASE_URL", "")
 
@@ -112,7 +119,7 @@ async def _started_store(**kwargs) -> PostgresRunStore:
     return store
 
 
-def _build_store(*, queue=None) -> PostgresRunStore:
+def _build_store(*, queue=None, checkpoint_cleanup=None) -> PostgresRunStore:
     return PostgresRunStore(
         engine=build_engine(TEST_DATABASE_URL),
         app_role=APP_ROLE,
@@ -121,6 +128,7 @@ def _build_store(*, queue=None) -> PostgresRunStore:
         max_queue_size=10,
         completed_ttl_seconds=300,
         worker_id="pytest-lost-worker",
+        checkpoint_cleanup=checkpoint_cleanup,
     )
 
 
@@ -137,13 +145,17 @@ async def _submit(store, work, question="Frage zur Verlust-Erkennung?"):
         workflow_contract=1,
         question=question,
         stack_name="default",
-        work=work,
+        work=on_lane(work),
         request_payload={"question": "x", "body": {"mode": "research"}},
     )
 
 
 def _reset_fence_throttle(store) -> None:
     store._last_execution_lost_check = None
+
+
+def _reset_restart_sweep_throttle(store) -> None:
+    store._restart_sweep_tried_at = None
 
 
 async def wait_for_status(store, run_id, statuses, timeout=10.0):
@@ -197,13 +209,20 @@ async def _seed_run(
     cancel_requested: bool = False,
     claimed_by: str | None = None,
     attempt: int = 0,
+    mode: str = "research",
+    kind: str = "standard",
+    parent_run_id: str | None = None,
+    root_run_id: str | None = None,
 ) -> None:
     now = time.time()
     await _db_execute(
         insert(runs).values(
             run_id=run_id,
             tenant_id="default",
-            mode="research",
+            mode=mode,
+            kind=kind,
+            parent_run_id=parent_run_id,
+            root_run_id=root_run_id,
             workflow_contract=1,
             status=status,
             question="verwaiste Zeile",
@@ -484,6 +503,201 @@ async def test_restart_sweep_runs_when_the_store_starts():
         )
         assert {row.status for row in rows} == {"failed"}
         assert {row.error["type"] for row in rows} == {"server_restarted"}
+    finally:
+        await store.aclose()
+
+
+RESTARTED = {"message": "A server restart interrupted the run.", "type": "server_restarted"}
+
+
+async def _statuses(*run_ids: str) -> dict[str, str]:
+    rows = await _db_fetch(
+        select(runs.c.run_id, runs.c.status).where(runs.c.run_id.in_(run_ids))
+    )
+    return {row.run_id: row.status for row in rows}
+
+
+@pytest.mark.asyncio
+async def test_a_restart_without_a_queue_worker_ends_every_open_run_of_the_earlier_process(
+    caplog,
+):
+    """Parked runs of the earlier process end with its running ones, parents with their children.
+
+    Without a queue worker their work lived in the earlier process, so a
+    parked run can never resume: it ends like a running one, each run with
+    its own ``server_restarted``, and no child that ends in the same pass
+    wakes its parent.
+    """
+    suffix = uuid.uuid4().hex
+    approval, answer, parent = (f"run_{name}_{suffix}" for name in ("approval", "answer", "parent"))
+    running_child, parked_child = f"run_child_r_{suffix}", f"run_child_p_{suffix}"
+    agent = {"mode": "agent_kernel", "kind": "agent"}
+    lineage = {"kind": "agent_child", "parent_run_id": parent, "root_run_id": parent}
+    await _seed_run(approval, status="waiting_for_approval", age_seconds=20, **agent)
+    await _seed_run(answer, status="waiting_for_input", age_seconds=20, **agent)
+    await _seed_run(parent, status="waiting_for_children", age_seconds=20, **agent)
+    await _seed_run(
+        running_child, status="running", age_seconds=10, active_started_age=5, **lineage
+    )
+    await _seed_run(
+        parked_child, status="waiting_for_approval", age_seconds=10, mode="agent_kernel", **lineage
+    )
+    ids = (approval, answer, parent, running_child, parked_child)
+
+    with caplog.at_level(logging.WARNING, logger="inqtrix.runs.postgres_store"):
+        store = await _started_store()
+    try:
+        rows = await _db_fetch(
+            select(runs.c.run_id, runs.c.status, runs.c.error).where(runs.c.run_id.in_(ids))
+        )
+        assert {row.run_id: (row.status, row.error) for row in rows} == {
+            run_id: ("failed", RESTARTED) for run_id in ids
+        }
+        for run_id in ids:
+            events = await _db_fetch(
+                select(run_events.c.type)
+                .where(run_events.c.run_id == run_id)
+                .order_by(run_events.c.sequence)
+            )
+            types = [row.type for row in events]
+            # The terminal write leads with its snapshot companion; no wake in between.
+            assert types[-1] == "inqtrix.run.failed" and "inqtrix.run.queued" not in types, (
+                run_id, types,
+            )
+            audited = await _db_fetch(
+                select(audit_log.c.action).where(
+                    audit_log.c.resource_id == run_id, audit_log.c.action == "run.failed"
+                )
+            )
+            assert len(audited) == 1, run_id
+        assert not any("no execution remains" in record.getMessage() for record in caplog.records)
+        with pytest.raises(RunActive, match="is not waiting"):
+            await store.aresume_run(approval)
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_restart_sweep_never_ends_a_run_this_process_created():
+    """Only rows created before the store was built belong to the earlier process."""
+    earlier = f"run_earlier_{uuid.uuid4().hex}"
+    own_parked = f"run_own_parked_{uuid.uuid4().hex}"
+    own_queued = f"run_own_queued_{uuid.uuid4().hex}"
+    await _seed_run(earlier, status="waiting_for_approval", age_seconds=30, mode="agent_kernel", kind="agent")
+    store = _build_store()
+    try:
+        await _seed_run(own_parked, status="waiting_for_approval", age_seconds=0, mode="agent_kernel", kind="agent")
+        await _seed_run(own_queued, status="queued", age_seconds=0, queued_since_age=0)
+
+        await store.asweep()
+
+        assert await _statuses(earlier, own_parked, own_queued) == {
+            earlier: "failed",
+            own_parked: "waiting_for_approval",
+            own_queued: "queued",
+        }
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_run_created_while_the_clock_lags_the_store_still_counts_as_its_own():
+    """The stamp of a new run never lies before the store's construction, whatever the clock does."""
+    store = _build_store()
+    try:
+        # Equivalent to a wall clock that jumped back after the build.
+        store._own_rows_since = time.time() + 30
+        run_id = (await _submit(store, lambda handle: handle.wait("waiting_for_approval")))["run_id"]
+        await wait_for_status(store, run_id, {"waiting_for_approval"})
+        # A sweep retried later in this process.
+        store._sweep_orphans = True
+        _reset_restart_sweep_throttle(store)
+
+        await store.asweep()
+
+        assert (await store.aget(run_id))["status"] == "waiting_for_approval"
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_restart_sweep_that_rolled_back_is_retried_after_its_interval(monkeypatch, caplog):
+    """The sweep flag clears only with the commit of the pass that ran it.
+
+    A failed statement in the start pass rolls the sweep back; a later
+    pass retries it, but not within the retry interval, so a row the sweep
+    cannot end costs one wait per interval instead of one per request.
+    """
+    parked = f"run_parked_{uuid.uuid4().hex}"
+    await _seed_run(parked, status="waiting_for_approval", age_seconds=30, mode="agent_kernel", kind="agent")
+    store = _build_store()
+    original = PostgresRunStore._delete_retained_runs_db
+    failures = {"left": 1}
+
+    async def fail_once(self, *args, **kwargs):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise RuntimeError("synthetic cleanup failure")
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(PostgresRunStore, "_delete_retained_runs_db", fail_once)
+    try:
+        with caplog.at_level(logging.WARNING, logger="inqtrix.runs.postgres_store"):
+            await store.astart()
+        assert "Startup cleanup failed" in caplog.text
+        assert await _statuses(parked) == {parked: "waiting_for_approval"}
+        assert store._sweep_orphans is True
+
+        # Within the interval a later pass leaves the sweep alone.
+        await store.asweep()
+        assert await _statuses(parked) == {parked: "waiting_for_approval"}
+
+        _reset_restart_sweep_throttle(store)
+        await store.asweep()
+        assert await _statuses(parked) == {parked: "failed"}
+        assert store._sweep_orphans is False
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_fails_after_the_sweep_leaves_it_to_a_later_pass():
+    """The caller's own error rolls the sweep back with its transaction; nothing is lost."""
+    parked = f"run_parked_{uuid.uuid4().hex}"
+    await _seed_run(parked, status="waiting_for_input", age_seconds=30, mode="agent_kernel", kind="agent")
+    store = _build_store()
+    try:
+        with pytest.raises(RunNotFound):
+            await store.aget(f"run_unknown_{uuid.uuid4().hex}")
+        assert await _statuses(parked) == {parked: "waiting_for_input"}
+        assert store._sweep_orphans is True
+
+        _reset_restart_sweep_throttle(store)
+        await store.asweep()
+        assert await _statuses(parked) == {parked: "failed"}
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_start_of_a_process_without_a_queue_worker_ends_a_retired_parked_run():
+    """The restart sweep replaces the binding check at the start; the checkpoint stays for removal."""
+    retired = f"run_retired_{uuid.uuid4().hex}"
+    await _seed_run(retired, status="waiting_for_approval", age_seconds=30, mode="workspace_agent", kind="agent")
+    cleaned: list[str] = []
+
+    async def cleanup(run_id, *_args, **_kwargs):
+        cleaned.append(run_id)
+
+    store = _build_store(checkpoint_cleanup=cleanup)
+    try:
+        await start_job_stores(SimpleNamespace(run_store=store))
+
+        rows = await _db_fetch(
+            select(runs.c.status, runs.c.error).where(runs.c.run_id == retired)
+        )
+        assert [(row.status, row.error) for row in rows] == [("failed", RESTARTED)]
+        assert retired not in cleaned
     finally:
         await store.aclose()
 

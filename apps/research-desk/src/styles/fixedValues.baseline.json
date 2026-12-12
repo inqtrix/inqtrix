@@ -1,0 +1,383 @@
+{
+  "totals": {
+    "fontSize": 101,
+    "lineHeight": 36,
+    "elementSize": 376,
+    "radius": 16,
+    "shadow": 47,
+    "colour": 40,
+    "motion": 41
+  },
+  "files": {
+    "src/components/ErrorBoundary.tsx": {
+      "fontSize": 3
+    },
+    "src/components/markdown/MarkdownBlockFrame.tsx": {
+      "shadow": 1
+    },
+    "src/components/markdown/MarkdownRenderer.tsx": {
+      "fontSize": 16,
+      "lineHeight": 10,
+      "elementSize": 7,
+      "shadow": 1
+    },
+    "src/components/markdown/MarkdownSelectionCopyMenu.tsx": {
+      "elementSize": 5
+    },
+    "src/components/markdown/MermaidFigure.tsx": {
+      "fontSize": 1,
+      "elementSize": 2,
+      "colour": 14
+    },
+    "src/components/markdown/markdownBlockExport.ts": {
+      "colour": 1
+    },
+    "src/components/markdown/mermaidTheme.ts": {
+      "colour": 1
+    },
+    "src/components/ui/avatar.tsx": {
+      "fontSize": 2,
+      "elementSize": 2
+    },
+    "src/components/ui/button.tsx": {
+      "elementSize": 1
+    },
+    "src/components/ui/chip.tsx": {
+      "fontSize": 1,
+      "elementSize": 1
+    },
+    "src/components/ui/command-menu.tsx": {
+      "fontSize": 5,
+      "elementSize": 1
+    },
+    "src/components/ui/conversation-skeleton.tsx": {
+      "elementSize": 14
+    },
+    "src/components/ui/dropdown-menu.tsx": {
+      "elementSize": 6
+    },
+    "src/components/ui/explorer-list.tsx": {
+      "fontSize": 2,
+      "elementSize": 2
+    },
+    "src/components/ui/field.css": {
+      "shadow": 1
+    },
+    "src/components/ui/kbd.tsx": {
+      "fontSize": 1,
+      "elementSize": 1
+    },
+    "src/components/ui/mention-menu.tsx": {
+      "fontSize": 8,
+      "elementSize": 5
+    },
+    "src/components/ui/option-menu.tsx": {
+      "elementSize": 2
+    },
+    "src/components/ui/panel-toggle.tsx": {
+      "elementSize": 1
+    },
+    "src/components/ui/phase-segments.tsx": {
+      "elementSize": 2
+    },
+    "src/components/ui/resizable.tsx": {
+      "elementSize": 1,
+      "motion": 1
+    },
+    "src/components/ui/scroll-area.tsx": {
+      "elementSize": 1
+    },
+    "src/components/ui/select.tsx": {
+      "elementSize": 5
+    },
+    "src/components/ui/separator.tsx": {
+      "elementSize": 1
+    },
+    "src/components/ui/status-badge.tsx": {
+      "fontSize": 1,
+      "elementSize": 2
+    },
+    "src/components/ui/switch.tsx": {
+      "elementSize": 4
+    },
+    "src/components/ui/textarea.tsx": {
+      "fontSize": 2,
+      "elementSize": 1
+    },
+    "src/components/ui/tooltip.tsx": {
+      "fontSize": 1
+    },
+    "src/components/ui/welcome-state.tsx": {
+      "elementSize": 2
+    },
+    "src/features/admin/AccessTokensPanel.tsx": {
+      "fontSize": 1,
+      "elementSize": 3
+    },
+    "src/features/admin/AdminWorkspacesPanel.tsx": {
+      "elementSize": 2
+    },
+    "src/features/admin/UsersPanel.tsx": {
+      "fontSize": 2,
+      "elementSize": 9
+    },
+    "src/features/agent/AgentComposer.tsx": {
+      "fontSize": 2,
+      "elementSize": 10,
+      "radius": 1,
+      "motion": 1
+    },
+    "src/features/agent/AgentPulseTrack.tsx": {
+      "elementSize": 5
+    },
+    "src/features/agent/AgentSessionRail.tsx": {
+      "elementSize": 5,
+      "shadow": 4
+    },
+    "src/features/agent/AgentWorkspace.tsx": {
+      "fontSize": 1,
+      "lineHeight": 1,
+      "elementSize": 3
+    },
+    "src/features/agent/ComposerGateTray.tsx": {
+      "fontSize": 2,
+      "elementSize": 1
+    },
+    "src/features/agent/SourceToggle.tsx": {
+      "fontSize": 1,
+      "elementSize": 1
+    },
+    "src/features/agent/WebEvidenceSourceRow.tsx": {
+      "elementSize": 1
+    },
+    "src/features/agent/agent.css": {
+      "radius": 3,
+      "shadow": 10,
+      "motion": 38
+    },
+    "src/features/agent/canvas/CanvasCommentPopover.tsx": {
+      "fontSize": 1,
+      "elementSize": 2
+    },
+    "src/features/agent/canvas/views.tsx": {
+      "fontSize": 1,
+      "lineHeight": 1,
+      "elementSize": 8,
+      "shadow": 1
+    },
+    "src/features/agent/timeline/AgentTimeline.tsx": {
+      "fontSize": 7,
+      "lineHeight": 7,
+      "elementSize": 15,
+      "radius": 1
+    },
+    "src/features/agent/timeline/inlineMarkdown.tsx": {
+      "fontSize": 1
+    },
+    "src/features/canvas/CanvasHost.tsx": {
+      "elementSize": 11
+    },
+    "src/features/composer/AgentInlineInput.tsx": {
+      "fontSize": 1,
+      "lineHeight": 1
+    },
+    "src/features/composer/CommandPillView.tsx": {
+      "fontSize": 1,
+      "lineHeight": 1,
+      "elementSize": 7,
+      "radius": 1
+    },
+    "src/features/composer/ComposerIconButton.tsx": {
+      "elementSize": 1
+    },
+    "src/features/composer/ComposerStopButton.tsx": {
+      "elementSize": 2,
+      "radius": 1,
+      "colour": 5
+    },
+    "src/features/composer/ContextChipLegend.tsx": {
+      "fontSize": 1,
+      "lineHeight": 1,
+      "elementSize": 6,
+      "shadow": 2
+    },
+    "src/features/composer/ContextTokenMeter.tsx": {
+      "fontSize": 1,
+      "elementSize": 5
+    },
+    "src/features/composer/MentionComposer.tsx": {
+      "fontSize": 1,
+      "lineHeight": 1
+    },
+    "src/features/composer/MentionPillView.tsx": {
+      "fontSize": 1,
+      "lineHeight": 1,
+      "radius": 1
+    },
+    "src/features/deepResearch/deepResearch.css": {
+      "shadow": 1
+    },
+    "src/features/editor/BlockHandle.tsx": {
+      "elementSize": 7
+    },
+    "src/features/editor/CollaborationNoticeBars.tsx": {
+      "elementSize": 2
+    },
+    "src/features/editor/DocumentDiffView.tsx": {
+      "fontSize": 1,
+      "elementSize": 1
+    },
+    "src/features/editor/EditorDocumentChangesSection.tsx": {
+      "elementSize": 7,
+      "radius": 1
+    },
+    "src/features/editor/EditorInstructionFeedbackCard.tsx": {
+      "elementSize": 5
+    },
+    "src/features/editor/EditorWorkspace.tsx": {
+      "fontSize": 5,
+      "lineHeight": 1,
+      "elementSize": 34,
+      "radius": 1,
+      "shadow": 1,
+      "motion": 1
+    },
+    "src/features/editor/GuestEditorPage.tsx": {
+      "elementSize": 11
+    },
+    "src/features/editor/MarkdownSourceEditor.tsx": {
+      "fontSize": 1,
+      "lineHeight": 1,
+      "elementSize": 9,
+      "shadow": 1
+    },
+    "src/features/editor/SelectionToolbar.tsx": {
+      "elementSize": 11
+    },
+    "src/features/editor/SuggestionErrorLine.tsx": {
+      "elementSize": 1
+    },
+    "src/features/editor/TableControls.tsx": {
+      "elementSize": 22,
+      "radius": 1
+    },
+    "src/features/editor/codeBlockView.tsx": {
+      "elementSize": 2
+    },
+    "src/features/editor/core/MarkdownEditorSurface.tsx": {
+      "elementSize": 1
+    },
+    "src/features/editor/inspector/EditorInspector.tsx": {
+      "fontSize": 3,
+      "elementSize": 4,
+      "colour": 4
+    },
+    "src/features/editor/inspector/TeamCommentsPanel.tsx": {
+      "elementSize": 4,
+      "colour": 2
+    },
+    "src/features/editor/inspector/collaborationAdapter.ts": {
+      "colour": 6
+    },
+    "src/features/editor/inspector/model.ts": {
+      "colour": 1
+    },
+    "src/features/editor/mathNodeView.tsx": {
+      "fontSize": 2,
+      "elementSize": 1
+    },
+    "src/features/editor/tiptap.ts": {
+      "colour": 5
+    },
+    "src/features/files/Dropzone.tsx": {
+      "fontSize": 1,
+      "elementSize": 1
+    },
+    "src/features/files/FilePreviewBody.tsx": {
+      "fontSize": 1,
+      "elementSize": 1,
+      "shadow": 1
+    },
+    "src/features/files/OriginalFileTab.tsx": {
+      "elementSize": 3
+    },
+    "src/features/files/PdfViewer.tsx": {
+      "elementSize": 3,
+      "shadow": 1,
+      "colour": 1
+    },
+    "src/features/knowledge/KnowledgeSourcePanel.tsx": {
+      "fontSize": 1,
+      "lineHeight": 1,
+      "elementSize": 2
+    },
+    "src/features/onboarding/OwnerSetupScreen.tsx": {
+      "fontSize": 4,
+      "lineHeight": 2,
+      "elementSize": 10,
+      "shadow": 1
+    },
+    "src/features/quota/QuotaAdminPanel.tsx": {
+      "elementSize": 3
+    },
+    "src/features/quota/QuotaMeter.tsx": {
+      "fontSize": 1,
+      "elementSize": 2
+    },
+    "src/features/researchDesk/components/AuthLockScreen.tsx": {
+      "fontSize": 6,
+      "lineHeight": 3,
+      "elementSize": 23,
+      "shadow": 3
+    },
+    "src/features/researchDesk/components/LoadingWorkspace.tsx": {
+      "elementSize": 5,
+      "shadow": 1
+    },
+    "src/features/researchDesk/frame/AccountMenu.tsx": {
+      "elementSize": 2
+    },
+    "src/features/researchDesk/frame/frame.css": {
+      "shadow": 2
+    },
+    "src/features/researchRuns/ModelTierPicker.tsx": {
+      "fontSize": 1,
+      "lineHeight": 1,
+      "elementSize": 13
+    },
+    "src/features/researchRuns/ReasoningEffortControl.tsx": {
+      "fontSize": 3,
+      "elementSize": 3
+    },
+    "src/features/sharing/EditorGuestLinksSection.tsx": {
+      "fontSize": 1,
+      "elementSize": 4
+    },
+    "src/features/sharing/ShareDialog.tsx": {
+      "elementSize": 5
+    },
+    "src/features/sharing/SharingPanel.tsx": {
+      "elementSize": 1
+    },
+    "src/features/textImprove/TextImproveButton.tsx": {
+      "elementSize": 2
+    },
+    "src/features/textImprove/TextImproveFieldLayer.tsx": {
+      "shadow": 1
+    },
+    "src/features/textImprove/TextImproveReviewPanel.tsx": {
+      "fontSize": 2,
+      "lineHeight": 3,
+      "elementSize": 5,
+      "radius": 1,
+      "shadow": 2
+    },
+    "src/styles/content/editor.css": {
+      "shadow": 11
+    },
+    "src/styles/content/markdown.css": {
+      "radius": 4,
+      "shadow": 1
+    }
+  }
+}

@@ -9,7 +9,7 @@
  * elements, so the words are what both sides share. Citation links stay
  * outside the mark, and so does every label-like word (`W1`, `K12`), on
  * both sides alike. Each run of marked text becomes one `span` carrying
- * `data-claim-state` and `data-claim-note`, styled in `globals.css`; the
+ * `data-claim-state` and `data-claim-note`, styled in `styles/content/markdown.css`; the
  * first span of a mark takes the focus, so a keyboard reaches its note.
  */
 

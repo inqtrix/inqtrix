@@ -158,7 +158,7 @@ describe('team discussion handed to the assistant', () => {
       threadId: 'thread-gone',
     })
     expect(() => withHandedOverDiscussions([], discussions, 'de')).toThrow(
-      'Eine übergebene Team-Diskussion ist nicht mehr verfügbar. Entfernen Sie sie und senden Sie erneut.',
+      'Eine übergebene Team-Diskussion ist nicht mehr verfügbar. Entferne sie und sende erneut.',
     )
     expect(() => withHandedOverDiscussions([], discussions, 'en')).toThrow(
       'A handed-over team discussion is no longer available. Remove it and send again.',

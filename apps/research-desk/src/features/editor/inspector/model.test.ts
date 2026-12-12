@@ -16,6 +16,7 @@ import {
   adjacentChangeId,
   beginCollaborationPublicationFocus,
   buildEditorCollaborationStatusModel,
+  surfaceDocumentId,
   buildInspectorChanges,
   consumeCollaborationPublicationFocus,
   isCollaborationPublicationFocusCurrent,
@@ -165,11 +166,22 @@ describe('inspector collaboration model', () => {
       synced: false,
     })
     expect(syncing).toMatchObject({
+      documentId: null,
       projectionConfirmedAt: '2026-07-15T10:00:00.000Z',
       kind: 'syncing',
       participantOverflow: 1,
       visibleParticipants: participants.slice(0, 3),
     })
+    expect(buildEditorCollaborationStatusModel({
+      access: 'edit',
+      active: true,
+      canEdit: true,
+      connectionStatus: 'connected',
+      documentId: 'doc-7',
+      durabilityStatus: 'saved',
+      participants,
+      synced: true,
+    }).documentId).toBe('doc-7')
 
     const saving = buildEditorCollaborationStatusModel({
       access: 'edit',
@@ -615,5 +627,28 @@ describe('calm saving status', () => {
     expect(shown.at(-1)).toEqual([3_100, 'error'])
     at(3_200, 'read_only', null)
     expect(shown.at(-1)).toEqual([3_200, 'read_only'])
+  })
+})
+
+describe('surfaceDocumentId', () => {
+  it('names the document of the session under collaboration, also while it lags behind the chosen one', () => {
+    expect(surfaceDocumentId({
+      activeDocumentId: 'doc-chosen',
+      collaborationActive: true,
+      collaborationDocumentId: 'doc-session',
+    })).toBe('doc-session')
+    expect(surfaceDocumentId({
+      activeDocumentId: 'doc-chosen',
+      collaborationActive: true,
+      collaborationDocumentId: null,
+    })).toBeNull()
+  })
+
+  it('names the chosen document without collaboration', () => {
+    expect(surfaceDocumentId({
+      activeDocumentId: 'doc-chosen',
+      collaborationActive: false,
+      collaborationDocumentId: 'doc-session',
+    })).toBe('doc-chosen')
   })
 })

@@ -23,7 +23,7 @@ from sqlalchemy import case, exists, func, insert, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from inqtrix.agents.artifact_lines import count_line_changes
-from inqtrix.agents.control_ports import (
+from inqtrix.harness.contracts.ports import (
     TERMINAL_APPROVAL_SETTLE_NOTE,
     APPROVAL_STATUS_BY_DECISION,
     ApprovalAlreadyDecided,
@@ -32,14 +32,7 @@ from inqtrix.agents.control_ports import (
     ArtifactLocked,
     ContextArchiveImmutable,
     ArtifactBatchRevision,
-    ArtifactNotFound,
-    ArtifactPublicationFenced,
-    ArtifactRecord,
-    ArtifactRevisionConflict,
     ArtifactRevisionRecord,
-    ClarificationAlreadyAnswered,
-    ClarificationNotFound,
-    ClarificationRecord,
     PlanNotFound,
     PlanRecord,
     PlanTaskRecord,
@@ -47,8 +40,19 @@ from inqtrix.agents.control_ports import (
     RUN_SINGLETON_ARTIFACT_KINDS,
     check_creatable_approval,
 )
+from inqtrix.harness.contracts.ports import (
+    ClarificationAlreadyAnswered,
+    ClarificationNotFound,
+    ClarificationRecord,
+)
+from inqtrix.harness.contracts.ports import (
+    ArtifactNotFound,
+    ArtifactPublicationFenced,
+    ArtifactRecord,
+    ArtifactRevisionConflict,
+)
 from inqtrix.auth.permissions import SharePermission
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.pagination import encode_cursor
 from inqtrix.project.base_session_store import BaseSessionStore
 from inqtrix.runs.durable_store import DEFAULT_TENANT
@@ -63,11 +67,20 @@ from inqtrix.storage.agent_control_orm import (
 from inqtrix.storage.resource_access import lock_resource_access
 from inqtrix.storage.runs_orm import runs
 from inqtrix.agents.context_archive import (
-    ARCHIVE_PAYLOAD_KEY, ARCHIVE_READ_WINDOW_CHARS, TRANSCRIPT_PAYLOAD_KEY,
-    ArchiveCatalogueEntry, ArchiveIntegrityError, ArchiveWindow,
-    catalogue_entry, is_private_archive, is_exact_archive, legacy_window, part_info,
-    prepare_archive, validate_parts, window_bounds, window_from_parts,
+    ARCHIVE_PAYLOAD_KEY,
+    TRANSCRIPT_PAYLOAD_KEY,
+    ArchiveIntegrityError,
+    catalogue_entry,
+    is_private_archive,
+    is_exact_archive,
+    legacy_window,
+    part_info,
+    prepare_archive,
+    validate_parts,
+    window_from_parts,
 )
+from inqtrix.harness.contracts.sources import window_bounds
+from inqtrix.harness.contracts.sources import ARCHIVE_READ_WINDOW_CHARS, ArchiveCatalogueEntry, ArchiveWindow
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession

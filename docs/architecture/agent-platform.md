@@ -1,7 +1,7 @@
 # Agent platform (Agent Desk)
 
-> Files: `src/inqtrix/agents/`, `src/inqtrix/capabilities/`,
-> `src/inqtrix/core/results.py`,
+> Files: `src/inqtrix/agents/`, `src/inqtrix/plugins/`,
+> `src/inqtrix/harness/contracts/results.py`,
 > `src/inqtrix/services/agent_control_service.py`,
 > `src/inqtrix/server/routers/agent_runs.py`, migrations 0029/0030
 
@@ -62,7 +62,7 @@ same review pass as `standard`.
 
 | Stufe | Clarification | Web budget | Delegation (kernel) | Verification | Output |
 |---|---|---|---|---|---|
-| `schnell` | none: `ask_user` is removed, and the message asks for visibly named assumptions instead | exactly one `web_instant` and one `search_project_knowledge` (both enforced at the kernel tool chokepoint, counted per successful search; reading a document spends neither) | none; no document analysis (`analyze_document`) | citation labels only (no review) | chat answer; a document only on request |
+| `schnell` | none: `ask_user` is removed, and the message asks for visibly named assumptions instead | exactly one `web_instant` and one `search_project_knowledge` (both enforced at the kernel tool chokepoint, counted per successful search; reading a document spends neither); the message asks to search the collections the user released for the run (attached, or the session's knowledge switch), otherwise to use project knowledge only when the assignment names collections | none; no document analysis (`analyze_document`) | citation labels only (no review) | chat answer; a document only on request |
 | `gruendlich` (server default) | 1 round published | research children run profile `schnell` (1 round) | research and knowledge children (`run_web_research`, `delegate_batch` modes `research` and `knowledge`), document analysis (`analyze_document`) | the review pass | the kernel's routing: chat for a conversational answer, a canvas document for an artifact the user keeps or asks for |
 | `tief` | 2 rounds published | research children run profile `compact` | research and knowledge children, document analysis | the same review pass (the kernel adds no measured quote findings of its own) | canvas document, unless the user chose a form |
 
@@ -199,9 +199,10 @@ with `reason: "workflow_retired"`; the plan and task routes
 stored approval of another kind than `tool` answers 400 with
 `reason: "workflow_retired"` and leaves the approval as it was (see
 [Runs API](../extending/runs-api.md#native-runs)). A parked mission run
-ends with `workflow_retired` when the process that resumes parked runs
-starts: the queue worker at its start and then once a minute, without a
-queue worker the API process once at its start.
+ends with `workflow_retired` when the queue worker starts and then once a
+minute; without a queue worker the restart sweep of the API process ends it
+at its start as `failed` with `server_restarted`, like every other open run
+of the earlier process.
 
 A kernel turn that follows a mission turn in the same session builds its
 session context from the stored rows of every earlier turn, the mission's
@@ -422,14 +423,14 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   children use the configured provider search and the same web-search ledger
   contract; neither creates a separate crawler or page-reader path.
 * **Same platform seams.** Registry algorithm behind the normal
-  RunService -> queue -> worker path; sync `graph.stream` only; shared
-  checkpointer with `thread_id=run_id`; park/resume against control
-  rows. The stream runs with `durability="sync"`: each superstep's
-  checkpoint is stored before the next superstep starts, so the
-  checkpoint holding a model step's tool calls is stored before any of
-  those tools runs, and LangGraph's background checkpoint chain cannot
-  exhaust its own thread pool (under the library default `"async"`, a run
-  with many fast supersteps can wait on itself forever). Each superstep
+  RunService -> queue -> worker path; the graph runs awaited on the
+  process loop (`graph.astream`: every middleware hook, tool and model
+  turn is awaited, and the synchronous model passes such as the review
+  run on the transition lane); shared checkpointer with
+  `thread_id=run_id`; park/resume against control rows. The stream runs
+  with `durability="sync"`: each superstep's checkpoint is stored before
+  the next superstep starts, so the checkpoint holding a model step's
+  tool calls is stored before any of those tools runs. Each superstep
   therefore waits for one checkpoint write; with Postgres that is a round
   trip through the checkpointer pool. Compiled graph variants are cached
   per `(autonomy, source_policy.web, source_policy.knowledge, max_tool_calls)` —
@@ -437,15 +438,25 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   surface are both compile-time; per-segment state travels through a
   ContextVar, so the compiled graphs are stateless and shared across
   users.
-* **Checkpointing.** `PostgresSaver` (sync — worker threads) on its own
-  psycopg pool with `thread_id=run_id`; its tables are library-owned
-  (`saver.setup()`), NOT Alembic-managed. The checkpoint is ONLY a
+* **Checkpointing.** `AsyncPostgresSaver` on its own psycopg
+  `AsyncConnectionPool` with `thread_id=run_id`. The process owner (API
+  lifespan, worker entry point) opens it on the process loop before
+  anything runs and closes it there; the kernel's threads use the saver's
+  sync methods, which hand each call to that loop. Its tables are
+  library-owned (`saver.setup()`), NOT Alembic-managed; the setup runs on a
+  short connection of its own, so the pool holds none until the saver is
+  used. The checkpoint is ONLY a
   resumability cache: a run whose checkpoint is missing starts afresh only
   when its approvals, clarifications, artifacts and children are all read
   and all empty (`agents/checkpoint_guard.py`).
   Otherwise it fails loudly ("The checkpoint for this agent run was lost")
   while control and artifact data stay intact, and the assignment restarts
-  as a new run. Terminal runs delete their checkpoint thread.
+  as a new run. The segment that ends a run deletes its checkpoint thread
+  after the run's terminal write, a cancelled or failed one too: a
+  conversation archives its transcript first where the segment did not and
+  keeps the checkpoint where that fails; a role archives none. A park keeps
+  the thread, and so does a segment whose terminal write another attempt
+  fenced out.
 * **Effective actor and resume authority.** A run keeps its original owner,
   but every executable segment has an explicit `execution_actor_user_id` and
   scope ceiling. Approve, edit, or resume atomically records the deciding
@@ -453,8 +464,21 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   revision, and next status. The worker resolves that canonical user live and
   uses the same actor for quotas, audit, child runs, skills, knowledge, and
   tools. It never reconstructs or falls back to the owner's authority. A
-  shared editor can therefore continue the run only with resources that editor
-  may currently use.
+  shared editor can therefore continue the run only with what the editor and
+  the run's owner may both currently use. At every safepoint the pinned
+  dependencies are rechecked for the owner too: the owner's account, the
+  pinned collections and skills, the skills earlier segments loaded, the
+  attached reports and the target document; a lost one ends the run with
+  `authorization_revoked`. A read without such a pin checks the owner when it
+  happens: an editor document without a target, and a session canvas
+  document, which has no subject of its own, so the segment reads, revises or
+  lists it only when both may see the run that currently anchors it; any other
+  document answers like an unknown id (`agents/run_access.py`). The editor's
+  private stores stay closed in such a segment: long-term memory is neither
+  read nor fed, the skill catalog lists nothing, `load_skill` loads only the
+  skills attached to the run, and compaction keeps to the plain archive. A
+  run-wide grant counts only in the segments of the person who gave it. Quota,
+  audit and attribution stay with the editor.
 * **Pinned dependencies and revocation safepoints.** An unscoped "all visible
   collections" request is normalized to concrete collection ids before
   execution, and every attached skill is pinned by id plus integer revision.
@@ -484,18 +508,26 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   current is no web question (`PROJECT_DOCUMENT_CURRENCY_RULE`). Limit: these
   are prompt rules; no deterministic check reads the query text before it
   leaves.
-* **Policy gates.** `agents/kernel/policy.py` maps autonomy onto HITL
+* **Policy gates.** Every operation declares its approval rule; the
+  harness (`harness/approval.py`) reads the rules into one table per
+  autonomy mode, and the kernel's approval middleware
+  (`agents/kernel/middleware.py`) asks them per call. The rules map autonomy onto HITL
   gates: balanced gates `web_instant` (query verbatim in the approval
-  payload), UN-scoped `search_project_knowledge` (a `when` predicate),
-  and both child-run tools (`run_web_research`, `delegate_batch`). A grant of `delegate_batch` for the run covers a batch
+  payload), `search_project_knowledge` unless the user picked the run's
+  knowledge scope or granted the search for the run (collection ids the
+  model sets itself are no consent: they can name every collection of the
+  boundary), and both child-run tools (`run_web_research`, `delegate_batch`). A grant of `delegate_batch` for the run covers a batch
   with a knowledge assignment only when the user picked the run's knowledge
   scope (attached collections, or the session switch for every visible
   collection), granted the knowledge search itself for the run, or gave the
   grant at the approval of a batch with a knowledge assignment whose card
   named the collections: over a scope the user did not pick, a batch granted
   at a card of research alone asks again, as the agent's own knowledge
-  search does, and that search keeps asking for itself. The approval of a
-  batch with a knowledge assignment names the collections. Strict also gates broad internal reads,
+  search does, and that search keeps asking for itself. An approval card
+  names the collections wherever the operation behind its tool declares
+  `knowledge_scope` among the facts of its card (`gate_context`): the
+  knowledge search, the document reader, the document analysis, and a
+  batch for a knowledge assignment. Strict also gates broad internal reads,
   while
   `read_evidence` consumes already registered evidence without a new approval;
   `propose_editor_patch` gates in EVERY mode, and no run-wide grant frees it.
@@ -506,18 +538,29 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   run as a `kind="tool"` approval whose id derives from the
   checkpoint-stable interrupt id; decisions map onto the HITL resume
   contract (approve/reject fan out over the batch, edit replaces the
-  args of exactly one action, tool never swappable).
+  args of exactly one action, tool never swappable). A decision meets the
+  calls its card showed. A call of the same turn that the card did not show,
+  and that the rule gates by now for the person who decides (a run-wide grant
+  counts only for its giver), is answered without running in the same
+  checkpointed update as the decision (`KernelApprovalMiddleware`), so it
+  does not run in a later segment either when the run parks again before its
+  tools run; the model calls the tool again, and that call asks.
   Edited arguments are validated against the selected tool's real Pydantic
   input model; unknown fields and type errors are rejected. Tool name and
   stored action id are immutable. Identity, tenant, run, workspace, and
   authorization context are never editable model arguments — the server
   injects them and rechecks the target resource at execution.
 * **Tools.** All wrappers over the capability registry or
-  platform services, identity injected via `CapabilityContext` (never a
-  model-controlled argument). Denials and outages return as VISIBLE
+  platform services. Identity comes from the segment's frozen execution
+  context and the host, which resolves the actor's visibility once per
+  segment (never a model-controlled argument). Denials and outages return as VISIBLE
   tool results the prompt obliges the model to acknowledge.
   `write_canvas` writes session-scoped `deliverable` artifacts with
-  optimistic concurrency (`expected_revision`); child-run tools park
+  optimistic concurrency (`expected_revision`) and keeps a write receipt
+  (`canvas_write`: the artifact and the one revision the call stored, kept
+  beside its tool result in the run's checkpoint, never on the wire); the
+  review reads which revisions the run wrote from these receipts alone.
+  Child-run tools park
   slot-free (`waiting_for_children`) and re-find their child via
   `origin_key=tool_call_id` on resume re-execution (persisted in the
   replay payload, no schema change).
@@ -692,7 +735,9 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   the same after park/resume. Agent-generated Markdown is normalized at
   write boundaries so currency dollars cannot open accidental KaTeX spans;
   fenced/inline code, URLs, block math, and recognized inline formulas
-  remain byte-preserved.
+  remain byte-preserved. A review revision escapes only its applied
+  replacements, each read where it stands in the whole text, so every byte
+  outside them keeps the reviewed form.
 * **Document read windows.** `read_project_document` and
   `read_editor_document` transfer one bounded original range with its
   representation, version, content fingerprint, total size and complete
@@ -714,10 +759,11 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   across a section boundary, no verified section, another version). Citing is
   allowed exactly where reading is, only within ranges the run's coverage
   ledger records as transferred, and spends no source budget.
-* **Document analysis.** `analyze_document(document_ids, objective, fields)`
+* **Document analysis.** `analyze_document(document_ids, objective, fields)`,
+  the operation `documents.analyze` of the documents plugin,
   has the server read whole project documents (at most
   `INQTRIX_AGENT_DOCUMENT_ANALYSIS_MAX_DOCUMENTS` per call, one to five
-  fields) with the window sweep of `agents/document_analysis.py`: one
+  fields) with the window sweep of `plugins/documents/sweep.py`: one
   structured call of the `agent_file_analysis` node per window, at most
   `INQTRIX_AGENT_MAX_PARALLEL_QUERIES_PER_TASK` at a time, every reported
   passage checked through `knowledge.document.cite`, and no call that joins
@@ -749,7 +795,7 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   (`too_long`); every other refusal keeps a named status (`not_in_window`,
   `spans_chunks`, `chunk_unverified`, `chunk_stale`), and the quotes travel in
   batches of at most 250. Every limit a reading can name is a row of
-  `document_analysis.REASONS`: a *coverage* limit blocks completeness and
+  `REASONS` in `knowledge/reading.py`: a *coverage* limit blocks completeness and
   absence, an *evidence* limit (a named passage that did not become evidence,
   passages beyond the per-window limit, a window that may hold more) blocks
   absence only, and `source_bound` marks the two limits of the stored document
@@ -818,7 +864,12 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   handover carries the same ledger as run diagnostics, one per source version
   the run read (read ranges, unread remainder, read completely), for the
   chat answer and the canvases the run itself wrote; a delegated run's memo
-  keeps its own reading record. Every message the harness
+  keeps its own reading record. Beside it the handover carries the run's
+  call records: each decided tool approval and the tools the run called
+  (successful calls per tool, also when there are none), so a requirement
+  on the procedure such as "without web search" is checkable. A call record
+  says what the run did, not what a statement rests on: a run that holds
+  nothing else is still reviewed from general knowledge. Every message the harness
   places into the transcript itself carries the harness-note prefix explained
   in the system prompt, so the model never attributes runtime advice to the
   user; user steering receives its own distinguishable framing.
@@ -957,12 +1008,18 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   `WRITING_STYLE_BLOCK` (the house writing style of conversational answers).
 * **Prompt language.** The kernel system prompt, every other prompt of a
   kernel run, the tool descriptions and every text a tool hands back to the
-  model are English; the ANSWER language is a per-run fact, which the kernel
-  resolves from the question. The directive for that language
-  (`directive_for`) is the FIRST line of the kernel's user message and of
-  every prompt that writes reader text: the review handover (in one call or
-  for the role), the revision, the document-window calls and the memory
-  reflection. Structured-output schema descriptions follow the same contract:
+  model are English; the ANSWER language is a per-run fact: one decision per
+  segment (`KernelDeps.answer_language`, made in `_build_deps` from the
+  unfiltered question and the run's `ui_language`), which every server text
+  of the run reads. The decision's directive (`AnswerLanguage.directive`: a
+  fixed one only for a confident signal, the tie-break directive for the
+  interface language or a lead of one function word) is the FIRST line of
+  the kernel's user message and of every prompt that writes reader text: the
+  review handover (in one call or for the role), the revision, the
+  document-window calls and the memory reflection. A review role reads the
+  decision its handover carries (code and source), never its own goal; a
+  knowledge child receives the parent's decided language as its
+  `ui_language`. Structured-output schema descriptions follow the same contract:
   they describe the expected fields in English and defer reader-facing text
   to the answer language rather than naming a fixed language.
   Server-written reader text (default titles such as the answer artifact's,
@@ -974,8 +1031,11 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   option wording and
   assumptions of the run's clarification record, the older conversation a
   context compaction condenses and the summary it puts back. The delimiter is
-  neutralized inside the payload in every spelling, so embedded text can
-  neither close a fence nor forge one; titles and URLs that stand on the
+  neutralized inside the payload in every spelling the neutralizer counts (any
+  letter case, and whitespace or an invisible gap character after `<` and
+  around `/`), so embedded text can neither close a fence nor forge one that
+  way; other format characters, full-width or small less-than signs and
+  invisible characters inside the tag name are not counted; titles and URLs that stand on the
   server's own lines outside a fence are neutralized the same way. What a
   fence means is stated once, in `UNTRUSTED_CONTENT_RULE`, and the provider
   layer appends it to the system instruction of every model call
@@ -1071,7 +1131,10 @@ names collections explicitly (chip or `/wissen`) or a knowledge-desk ask is
 refused at submission with HTTP 503 `knowledge_store_unavailable` while the
 store is down; a run that merely could use knowledge is admitted and its
 knowledge tool fails loudly with `knowledge.store_unavailable` instead of
-falling back to another source.
+falling back to another source. A search whose query the embedding service
+does not embed (one short attempt and one retry, `QUERY_EMBEDDING_TIMEOUT`
+seconds each) fails the same way with `knowledge.embedding_unavailable`: the
+model reads why and the run goes on without project knowledge.
 
 The composer's knowledge switch (`/wissen`, or the knowledge glyph next to
 the web glyph) submits `knowledge_filters.scope = "all"`: the server resolves
@@ -1086,8 +1149,8 @@ scope label, so parent and child report the same provenance. `/v1/capabilities` 
 `agent.knowledge_scope_all`. The execution snapshot reports
 `knowledge_scope` (`all` | `pinned` | `inherited`) and
 `knowledge_collection_count` so the transcript can say which boundary a run
-searched, and every `knowledge.search` capability span (a plain child of the
-kernel tool observation) carries it as plain attributes:
+searched, and the span of every `knowledge.search` call (the kernel tool
+observation of `search_project_knowledge`) carries it as plain attributes:
 `inqtrix.knowledge.scope` is `pinned`, with the resolved collection ids and
 their count (`inqtrix.knowledge.collection_ids`,
 `inqtrix.knowledge.collection_count`), or `unbounded` for an unscoped
@@ -1114,16 +1177,34 @@ Skills are SERVER-ENFORCED policy objects, not a prompt category: the
 entity (`content/skills.py::SkillRecord`, table `skill_templates`,
 migration 0041 with the usual RLS recipe) bundles instructions,
 clarification points, a deliverable hint, an approval requirement
-(`requires_plan`), a tool whitelist, and the invocation rule under one
-`/label`. CRUD lives at
+(`requires_plan`: `auto` lets the permission mode decide, `always` asks; a
+stored or sent `never` reads as `auto`), a tool whitelist, and the invocation
+rule under one `/label`. CRUD lives at
 `/v1/skills` (mandatory integer `expected_revision`, 409 on a stale write,
 sharing through
-`resource_type="skill_template"` with consent); SKILL.md round-trips
+`resource_type="skill_template"` with consent). Each write records who saved
+the current version (`updated_by_user_id`, migration 0103): the owner on
+create, the signed-in actor on every update. Responses to the owner carry it
+as `last_editor`, a kind and never a person: `owner`, `other_user` (another
+user saved last) or `unknown` (saved before 0103, or the writer's account
+was erased); recipients get no such field. The owner takes a version over
+with a `PUT` of the unchanged fields and the revision the owner opened.
+SKILL.md round-trips
 through `content/skill_markdown.py` (agentskills.io-compatible, policy
 fields under the `x-inqtrix` frontmatter key), exposed as
 `GET /v1/skills/{id}/markdown` and `POST /v1/skills/import` — the
 import parser maps only the file shape, the service validator stays
-the single policy gate.
+the single policy gate. The import response names what the skill does not
+carry (`not_taken`, each with `field`, `reason` and `value`): a foreign
+`allowed-tools` is a pre-approval in the Agent Skills standard
+(`pre_approval`, with the value as the file wrote it), never taken over, so
+the skill imports without restriction and every approval stays; any other
+key Inqtrix does not know, at the top, under `x-inqtrix` or in a
+clarification point or its option, is left out as `not_supported`,
+named by its path; and a file the instructions refer to under
+`scripts/`, `references/` or `assets/` is named as `file_reference`,
+because a SKILL.md carries no files and the reference points at
+nothing. The skill editor shows these lines after an import.
 
 * **Placeholder coupling.** Every `{{name}}` in the instructions must
   have a same-named clarification point (loud 400); points without a
@@ -1133,8 +1214,8 @@ the single policy gate.
   points become options-chip clarification rounds (options map 1:1),
   missing optional points run on their `default_assumption` — visibly
   named in the run.
-* **Admission.** The composer submits `skill_ids` (slash menu) plus
-  `tool_directives` (hard kernel hints from the closed
+* **Admission.** The composer submits `skill_ids` (slash menu); an API
+  client may add `tool_directives` (hard kernel hints from the closed
   `AGENT_TOOL_DIRECTIVES` whitelist — unknown ids are a loud 400).
   The runs router admits skills through live owner-or-accepted-direct-share
   visibility (indistinct 404, `skills_max_attached` cap) and pins each skill's
@@ -1146,7 +1227,7 @@ the single policy gate.
   gates in every mode: an attached skill runs an autonomous run under the
   balanced gates (the only way a skill can force review), and loading such
   a skill mid-run in Auto is refused, because the gate set is compiled; `auto`
-  follows the mode; `never` changes nothing in the kernel. The strictest
+  follows the mode; a stored or sent `never` reads as `auto`. The strictest
   activated skill wins; the patch gate (`propose_editor_patch`) is
   untouchable by skills, and so is the one call it lets pass without a
   card, the proposal to a collaboration document the tool refuses.
@@ -1156,7 +1237,10 @@ the single policy gate.
   run the same `SkillPointCheck` and durably resolved every required input.
   Each frame names whose instructions it carries as a kind, never as a
   person: `the user's own skill` or `shared by another user`, decided by
-  the access rule (owner id against the run's principal); a caller without
+  the access rule (owner id against the run's principal). An own skill
+  names its version as well: `the user's own skill, last edited by another
+  user` or `the user's own skill, last editor not recorded`, decided by the
+  stored writer; the owner's own version reads as before. A caller without
   a viewer keeps the neutral `user content`. The point check reads only
   words the user wrote: the assignment, their earlier lines and their
   answers to clarifications, never an earlier answer of the agent.
@@ -1164,8 +1248,8 @@ the single policy gate.
   main-model call. Dynamic `load_skill` uses the same resolver and activates
   the skill/tool restrictions only after its required inputs are answered.
   Own `model_allowed` +
-  autocomplete-eligible skills (ownerless ones in the modes without user
-  accounts) disclose as one-liners under a
+  autocomplete-eligible skills in a version their owner saved (ownerless
+  ones in the modes without user accounts) disclose as one-liners under a
   deterministic character budget (`skills_disclosure_budget_chars`,
   visible overflow line). The kernel's `load_skill` tool activates a
   disclosed skill mid-run (gated in balanced/strict, free in
@@ -1174,14 +1258,18 @@ the single policy gate.
   so a tool limit acquired before a park survives park/resume without
   policy drift. Shared-in skills are
   structurally never model-activatable for the recipient, who can still
-  attach them. Who may activate a skill stays the owner's choice: a
+  attach them. What guards the owner's runs stays the owner's choice: a
   recipient with an edit grant rewrites the skill, but a `PUT` of theirs
-  that changes `invocation` is refused as a whole (400), in either
-  direction, so an editor cannot make the owner's model load the editor's
-  text unasked. A disclosed one-liner is one line: line breaks in a
-  description or in `when_to_use` fold to spaces. An editor can still
-  rewrite the text of a skill its owner already set to `model_allowed`;
-  the record keeps no last writer.
+  that changes `invocation`, `requires_plan` or `allowed_tools` is refused
+  as a whole (400, naming the field), in either direction, so an editor
+  can neither make the owner's model load a skill nor loosen its plan rule
+  or tool list. The text an editor saves never reaches the owner's model
+  on its own either: a version another user saved last, or one whose
+  writer is not recorded, is absent from the owner's catalog and refused
+  by `load_skill` until the owner saves it once; the owner may still
+  attach it, and its frame says whose version it is. A disclosed one-liner
+  is one line: line breaks in a description or in `when_to_use` fold to
+  spaces.
 * **Output form.** A skill's `deliverable` holds two kinds of value.
   `chat` and `canvas` name the surface the result lands on: they are the
   second level of the kernel's one output-form rule, stated once in the
@@ -1192,10 +1280,20 @@ the single policy gate.
   the text: a format line in the skill's block, with the surface left to
   the same rule. An empty value leaves the form to the agent.
 * **`allowed_tools` enforcement.** The union over activated skills
-  narrows the run at the dispatch chokepoints: kernel tool bodies
-  refuse blocked tools with a visible tool error. The kernel's
+  narrows the run at the dispatch chokepoint: the guard of the skills
+  plugin refuses a blocked tool with a visible tool error.
   `analyze_document` is allowed wherever `read_project_document` is
-  (`SKILL_TOOL_IMPLIED_BY`); the closed list does not name it.
+  (its operation declares that name as `skill_check_as`); the closed list
+  does not name it. A skill may
+  name `delegate_batch`, which allows the batch only: each assignment still
+  passes the check of the tool it stands for, so a research assignment also
+  needs `run_web_research` and a knowledge assignment
+  `search_project_knowledge` in the list. The question
+  to the user (`ask_user`) stays free of every list, because a skill must
+  not remove the human gate, and so do the two readers of the run's own
+  material, `read_canvas` and `read_evidence`, which reach no source and
+  halt for nothing; the catalog refuses any other generated tool that
+  declares itself free.
 * **Capabilities.** `features.skills` plus
   `agent.skills {max_attached, disclosure_budget_chars}`; the skill
   LIST itself comes only from the authenticated `GET /v1/skills`
@@ -1208,7 +1306,7 @@ Settings: `INQTRIX_AGENT_SKILLS_MAX_ATTACHED` (3),
 
 A specialised model role that has to LOOK THINGS UP is a bounded run of the
 same kernel, never a second agent loop. A work profile
-(`agents/kernel/work_profiles.py`) names the role's tool surface, its typed
+(`agents/work_profiles.py`) names the role's tool surface, its typed
 result, its prompt and its model-routing node; the built-in profile is
 `review`.
 
@@ -1425,9 +1523,26 @@ never an unbounded loop:
   one before), so a deleted table row or list item leaves no blank line that
   would end its block; the re-check places every later replacement by the
   same spans. An unmet output requirement reads `revised` when every
-  counted model finding that concerns it was applied, `verified` when the
-  re-check also held every one of those edits, and open otherwise; neither
-  state says the criterion is met.
+  counted model finding that concerns it was applied and none lies outside
+  what the run changed, `verified` when the re-check also held every one of
+  those edits, and open otherwise; neither state says the criterion is met.
+  On a canvas that existed before the run, an edit stays inside what the
+  run's own writes changed: the server compares the reviewed revision with
+  the stored revision before the run's first write to it (the base, passed
+  through the writer's own Markdown boundary first), in whole headings,
+  sentences, list items, table rows and code blocks by the same unit key as
+  the re-check, and applies a finding only when every unit its passage
+  touches was changed by the run and the passage reaches beyond none of
+  them. Every other finding there is reported (`outside_turn`), never
+  applied. The run's write receipts must reach from the base to the
+  reviewed revision without a gap; a revision someone else stored in
+  between, a write without a receipt, an unreadable base, a reviewed text
+  outside the canonical citation form or a canvas beyond the comparison
+  limit leaves the canvas undeterminable: nothing on it is revised, every
+  finding there is reported, and a warning names the canvas and the cause.
+  The chat answer and a canvas the run created and wrote alone stay
+  revisable everywhere. The review call never sees this scope; it only
+  narrows what a revision may touch.
 * **Re-check of applied edits.** Each applied edit of a model finding is
   re-checked, and the server, not the model, decides it. The server lists
   where the edit changed its passage: both sides are read in headings,
@@ -1513,7 +1628,7 @@ never an unbounded loop:
   activity lists each named finding with its reason, and its text stands.
   The run then sends its outcome record (`inqtrix.agent.outcome`), built from
   its review: once per segment that leaves the kernel with a decision (the
-  normal end directly before the checkpoint is deleted; a cancel at the
+  normal end, after everything that can still fail the run; a cancel at the
   model boundary or during the review; a graph error; any error after the
   loop; a limit's partial answer or cancel), never for a park and never for
   a role run, with every line through the run's reader guard. A Stufe that
@@ -1525,7 +1640,8 @@ never an unbounded loop:
   normal writing tool before review. A review that failed, delivered no
   typed result, delivered an invalid one or exhausted its budget preserves
   the existing outputs with a terminal `kernel_deep_review` narration that
-  names the reason. Unusable edits, a revision that does not fit its context
+  names the reason; a stop during the review or the revision ends that
+  narration naming the stop. Unusable edits, a revision that does not fit its context
   and CAS conflicts preserve them too: the summary counts the findings they
   named, and `critic_revision_discarded` gives each one's reason.
 * **Prompt bias.** The deep user-message section biases research toward

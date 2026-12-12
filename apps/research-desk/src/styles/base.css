@@ -1,0 +1,34 @@
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    color-scheme: light;
+    /* Anchor the app shell to the viewport and stop the whole page from
+       rubber-band/overscroll scrolling (notably Safari) — the inner panes are
+       the real scroll containers. This is overscroll containment, NOT a global
+       overflow lock, so fixed auth/onboarding overlays still scroll. */
+    height: 100%;
+    overscroll-behavior: none;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    margin: 0;
+    height: 100%;
+    overscroll-behavior: none;
+    font-family: var(--font-sans);
+  }
+
+  html[data-theme-transition-suppressed],
+  html[data-theme-transition-suppressed] *,
+  html[data-theme-transition-suppressed] *::before,
+  html[data-theme-transition-suppressed] *::after {
+    transition: none !important;
+  }
+}

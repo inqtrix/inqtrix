@@ -12,13 +12,16 @@ PACKAGE_ROOT = SOURCE_ROOT / "inqtrix"
 
 BASE_MODULES = (
     "aio",
+    "artifact_names",
     "citation_labels",
     "constants",
     "embedding_cards",
     "exceptions",
     "i18n",
     "json_helpers",
+    "legacy_lane",
     "legal",
+    "markdown_text",
     "model_cards",
     "model_routing",
     "observability.semconv",
@@ -99,6 +102,11 @@ APP_PORT_MODULES = (
     "usage.models",
 )
 APP_PORT_SUFFIX = "_ports"
+# The port modules of plugins the application layer may import, with their value types: a
+# service implements a plugin's protocol and builds its records. Only ``plugins.<id>.ports``
+# modules may stand here, never operations or manifests; the list grows only with a port
+# whose records a service builds.
+PLUGIN_PORT_MODULES: tuple[str, ...] = ("plugins.context.ports", "plugins.skills.ports")
 
 _LAYER_OF_PREFIX = {
     "harness.contracts": "K0",
@@ -111,7 +119,6 @@ _LAYER_OF_PREFIX = {
     **dict.fromkeys(KNOWLEDGE_MODULES, "F:knowledge"),
     **dict.fromkeys(PROVIDER_MODULES, "F:providers"),
     "plugins": "P",
-    "capabilities": "P",
     "agents": "R",
     **dict.fromkeys(APPLICATION_MODULES, "A"),
     **dict.fromkeys(INFRASTRUCTURE_MODULES, "I"),
@@ -139,9 +146,27 @@ def _is_app_port(module: str) -> bool:
 
 
 def _same_plugin(importer: str, imported: str) -> bool:
-    # ``plugins`` holds one package per plugin; ``capabilities`` is one package.
-    depth = 3 if importer.startswith("inqtrix.plugins.") else 2
-    return importer.split(".")[:depth] == imported.split(".")[:depth]
+    # ``plugins`` holds one package per plugin, and its root belongs to none of them.
+    if importer == "inqtrix.plugins":
+        return False
+    return importer.split(".")[:3] == imported.split(".")[:3]
+
+
+# What the root of ``plugins`` reads of a plugin: the module with its factory and,
+# with the first plugin port, the module with its port types; never its operations.
+_BOOTSTRAP_READS = frozenset({"manifest", "ports"})
+
+
+def _bootstrap_reads_plugin(importer: str, imported: str) -> bool:
+    # The root of ``plugins`` builds the one catalog from every plugin's factory; no
+    # plugin reaches the root or another plugin.
+    parts = imported.split(".")
+    return (
+        importer == "inqtrix.plugins"
+        and len(parts) == 4
+        and parts[:2] == ["inqtrix", "plugins"]
+        and parts[3] in _BOOTSTRAP_READS
+    )
 
 
 def edge_allowed(importer: str, imported: str) -> bool:
@@ -160,7 +185,9 @@ def edge_allowed(importer: str, imported: str) -> bool:
         }[source]
         return target in reach
     if target == "K0":
-        return True
+        # Every layer reads the contracts but the base, which reaches only the standard
+        # library, third-party libraries and other base modules.
+        return source != "B"
     if target in {"K1", "K2", "K3"}:
         # Everything outside the kernel reaches it through the facade only.
         return imported == "inqtrix.harness" and source in {"P", "R", "A"}
@@ -179,7 +206,9 @@ def edge_allowed(importer: str, imported: str) -> bool:
     if source == "P":
         if target in {"B", "Q"} or target.startswith("F:"):
             return True
-        return target == "P" and _same_plugin(importer, imported)
+        return target == "P" and (
+            _same_plugin(importer, imported) or _bootstrap_reads_plugin(importer, imported)
+        )
     if source == "R":
         return (
             target in {"B", "Q", "R"}
@@ -190,6 +219,7 @@ def edge_allowed(importer: str, imported: str) -> bool:
         return (
             target in {"A", "B", "I", "Q", "R"}
             or target.startswith("F:")
+            or (target == "P" and imported.removeprefix("inqtrix.") in PLUGIN_PORT_MODULES)
         )
     if source == "I":
         return (
@@ -215,11 +245,15 @@ class Edge:
         return f"{self.path}:{self.line}"
 
 
+MIGRATIONS = ("inqtrix", "storage", "migrations")
+"""The one folder the scan leaves out: the schema history, which imports what each revision needed then."""
+
+
 def iter_module_files(root: Path = PACKAGE_ROOT) -> Iterator[tuple[str, Path]]:
-    """Yield every module of the package with its dotted name, without migrations."""
+    """Yield every module of the package with its dotted name, without the schema's migrations."""
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root.parent)
-        if "migrations" in relative.parts:
+        if relative.parts[: len(MIGRATIONS)] == MIGRATIONS:
             continue
         parts = list(relative.with_suffix("").parts)
         if parts[-1] == "__init__":

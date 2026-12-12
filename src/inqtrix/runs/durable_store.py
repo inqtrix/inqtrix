@@ -34,15 +34,18 @@ from collections import deque
 from dataclasses import dataclass, field
 from functools import partial
 from queue import Queue
-from typing import TYPE_CHECKING, Any, Coroutine
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine
+
+from sqlalchemy import event
 
 from inqtrix import aio
+from inqtrix.harness.contracts.segments import CancelSignal
 from inqtrix.observability.metrics_defs import active_metrics
 from inqtrix.storage.db import build_session_factory, tenant_session
 from inqtrix.urls import sanitize_error
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncEngine
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 log = logging.getLogger(__name__)
 
@@ -68,13 +71,18 @@ _TERMINAL_WRITE_BACKOFF_CAP_SECONDS = 15.0
 _EXECUTION_LOST_GRACE_SECONDS = 60.0
 _EXECUTION_LOST_CHECK_INTERVAL_SECONDS = 15.0
 
+# A restart sweep that failed is tried again by a later cleanup pass, at most
+# this often, so a row it cannot end costs one wait per interval instead of one
+# in every request; the lost-execution fence keeps the same interval.
+_RESTART_SWEEP_RETRY_SECONDS = _EXECUTION_LOST_CHECK_INTERVAL_SECONDS
+
 
 @dataclass
 class _LocalJob:
     """In-process execution state for one job (no-queue mode only)."""
 
     work: Any = field(repr=False, default=None)
-    cancel_event: threading.Event = field(default_factory=threading.Event)
+    cancel_event: CancelSignal = field(default_factory=CancelSignal)
     parked: bool = False
     """The job's run sits in a waiting status (agent interrupt): the
     dispatch worker keeps ``work`` so a resume can re-dispatch it."""
@@ -204,8 +212,10 @@ class PollingJobSubscription:
 def resolve_orphan_sweep(queue: Any, recover_orphans: bool | None) -> bool:
     """Whether this store instance may run the blanket orphan sweep.
 
-    The sweep unconditionally fails every queued/running row and is only
-    correct for the documented single-process no-queue deployment.
+    In the run store the sweep fails every open row a previous process
+    created, parked ones included; the stores of indexing, upload and
+    deletion apply their own rules to it. It is only correct for the
+    documented single-process no-queue deployment.
     ``recover_orphans`` therefore overrides the historical ``queue is
     None`` inference: the queue-backed worker constructs its store with
     ``queue=None`` (claim-mode wiring) but must NOT sweep — Valkey
@@ -222,8 +232,9 @@ class DurableJobStoreBase:
 
     Subclasses set two class attributes (``_dispatch_thread_prefix``,
     ``_job_kind``) and implement the schema-bearing hooks (``_claim_db``,
-    ``_make_handle``, ``_auto_complete``, plus the public ``fail`` the
-    no-queue worker calls). The ``__init__`` here builds the session factory on
+    ``_make_handle`` or, where the handle needs the claim,
+    ``_make_claimed_handle``, ``_auto_complete``, plus the public ``fail``
+    the no-queue worker calls). The ``__init__`` here builds the session factory on
     the engine of the process and owns the in-process dispatch bookkeeping;
     subclasses add their own sizing/retention/audit state after calling
     ``super()``.
@@ -279,14 +290,23 @@ class DurableJobStoreBase:
         # with ``queue=None`` (worker-claim wiring, not in-process
         # ownership) and must pass an explicit ``False`` — its
         # crash-recovery path is stream reclaim, and the blanket sweep
-        # would fail every queued/running run of the deployment on
-        # worker start.
+        # would fail every open run of the deployment on worker start.
         #
         # ``_recovers_orphans`` is the standing capability (it also
         # gates the lost-execution fence); ``_sweep_orphans`` is the
-        # one-shot restart-sweep flag consumed by the first cleanup.
+        # restart-sweep flag. Both stores clear it once a sweep committed
+        # (``_retire_restart_sweep_after_commit``), so a pass that rolls
+        # back leaves it to a later one.
         self._recovers_orphans = resolve_orphan_sweep(queue, recover_orphans)
         self._sweep_orphans = self._recovers_orphans
+        # The restart sweep ends only rows created before this store existed.
+        # Every row this process creates is stamped no earlier than this
+        # point (each store clamps the stamp when it creates a row), so no
+        # sweep touches one, however late it runs and whatever the wall
+        # clock does.
+        self._own_rows_since = time.time()
+        # Monotonic time of the last restart sweep attempt (None: none yet).
+        self._restart_sweep_tried_at: float | None = None
         self._last_execution_lost_check: float | None = None
 
     # -- async bridge ----------------------------------------------------- #
@@ -308,6 +328,33 @@ class DurableJobStoreBase:
 
     async def astart(self) -> None:
         """The work a store does once when its process starts serving."""
+
+    def _restart_sweep_due(self) -> bool:
+        """Whether this cleanup pass runs the pending restart sweep.
+
+        The first attempt always does; after an attempt, the next one waits
+        :data:`_RESTART_SWEEP_RETRY_SECONDS`, so a row the sweep cannot end
+        (a lock a lost connection still holds) delays one request per
+        interval instead of every request.
+        """
+        now = time.monotonic()
+        tried = self._restart_sweep_tried_at
+        if tried is not None and now - tried < _RESTART_SWEEP_RETRY_SECONDS:
+            return False
+        self._restart_sweep_tried_at = now
+        return True
+
+    def _retire_restart_sweep_after_commit(self, session: "AsyncSession") -> None:
+        """Clear the restart-sweep flag once *session*'s transaction committed.
+
+        A pass that rolls back (a failed statement, a failed commit, the
+        caller's own error) leaves the flag set, so a later cleanup pass
+        runs the sweep again.
+        """
+
+        @event.listens_for(session.sync_session, "after_commit", once=True)
+        def _retire(_committed_session: Any) -> None:
+            self._sweep_orphans = False
 
     async def aclose(self) -> None:
         """Drain local segments before the engine they write through goes.
@@ -504,18 +551,28 @@ class DurableJobStoreBase:
         cancel_event: threading.Event,
         claimed: Any,
     ) -> None:
-        """One job body on the transition lane, then the handoff on the loop."""
+        """One job body, then the handoff on the loop."""
         crashed = True
         try:
-            crashed = await asyncio.wrap_future(
-                aio.start_legacy_segment(
-                    partial(self._run_local, entity_id, work, cancel_event, claimed)
-                )
-            )
+            crashed = await self._run_body(entity_id, work, cancel_event, claimed)
         finally:
             with self._lock:
                 self._release_local(entity_id, crashed=crashed)
             self._kick_dispatch()
+
+    async def _run_body(
+        self,
+        entity_id: str,
+        work: Any,
+        cancel_event: threading.Event,
+        claimed: Any,
+    ) -> bool:
+        """The job body on the transition lane; whether it crashed. The run store awaits its own."""
+        return await asyncio.wrap_future(
+            aio.start_legacy_segment(
+                partial(self._run_local, entity_id, work, cancel_event, claimed)
+            )
+        )
 
     def _enter_execution_telemetry(
         self, stack: Any, entity_id: str, claimed: Any
@@ -544,33 +601,49 @@ class DurableJobStoreBase:
                 write()
                 return
             except Exception:  # noqa: BLE001 — retry transient outages
-                if (
-                    self._closing
-                    or self._closed
-                    or attempt == _TERMINAL_WRITE_ATTEMPTS
-                ):
-                    log.error(
-                        "Terminal write for %s %s abandoned after %d attempts; the row "
-                        "remains active until lost-execution detection terminates it on"
-                        " the next read.",
-                        self._job_kind,
-                        entity_id,
-                        attempt,
-                        exc_info=True,
-                    )
+                if self._terminal_write_abandoned(entity_id, attempt, delay):
                     raise
-                log.warning(
-                    "Terminal write for %s %s failed (attempt %d/%d); retrying in %.0f "
-                    "s.",
-                    self._job_kind,
-                    entity_id,
-                    attempt,
-                    _TERMINAL_WRITE_ATTEMPTS,
-                    delay,
-                    exc_info=attempt == 1,
-                )
-                time.sleep(delay)
-                delay = min(delay * 2, _TERMINAL_WRITE_BACKOFF_CAP_SECONDS)
+            time.sleep(delay)
+            delay = min(delay * 2, _TERMINAL_WRITE_BACKOFF_CAP_SECONDS)
+
+    async def _apersist_terminal_outcome(
+        self, entity_id: str, write: Callable[[], Awaitable[None]]
+    ) -> None:
+        """The retry of :meth:`_persist_terminal_outcome` for a body on the loop."""
+        delay = _TERMINAL_WRITE_BACKOFF_START_SECONDS
+        for attempt in range(1, _TERMINAL_WRITE_ATTEMPTS + 1):
+            try:
+                await write()
+                return
+            except Exception:  # noqa: BLE001 — retry transient outages
+                if self._terminal_write_abandoned(entity_id, attempt, delay):
+                    raise
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _TERMINAL_WRITE_BACKOFF_CAP_SECONDS)
+
+    def _terminal_write_abandoned(self, entity_id: str, attempt: int, delay: float) -> bool:
+        """Log one failed terminal write; whether the retry gives up on it."""
+        if self._closing or self._closed or attempt == _TERMINAL_WRITE_ATTEMPTS:
+            log.error(
+                "Terminal write for %s %s abandoned after %d attempts; the row "
+                "remains active until lost-execution detection terminates it on"
+                " the next read.",
+                self._job_kind,
+                entity_id,
+                attempt,
+                exc_info=True,
+            )
+            return True
+        log.warning(
+            "Terminal write for %s %s failed (attempt %d/%d); retrying in %.0f s.",
+            self._job_kind,
+            entity_id,
+            attempt,
+            _TERMINAL_WRITE_ATTEMPTS,
+            delay,
+            exc_info=attempt == 1,
+        )
+        return False
 
     # -- lost-execution fence (no-queue mode) ----------------------------- #
 

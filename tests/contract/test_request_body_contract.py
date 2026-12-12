@@ -31,7 +31,6 @@ from inqtrix.server.app import create_app
 from inqtrix.settings import (
     AgentSettings,
     AuthSettings,
-    ModelSettings,
     ServerSettings,
     Settings,
     StorageSettings,
@@ -140,7 +139,6 @@ def server_client() -> Iterator[tuple[TestClient, str]]:
     saved_key = log_redaction._stable_key
     saved_warned = log_redaction._fallback_warned
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(testing_mode=True),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),

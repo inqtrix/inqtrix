@@ -46,7 +46,7 @@ export function PanelToggle({
           aria-expanded={expanded}
           aria-label={label}
           className={cn(
-            'size-7 shrink-0 text-foreground/75 hover:text-foreground',
+            'shrink-0 text-foreground/75 hover:text-foreground',
             expanded && 'bg-brand-subtle text-brand hover:bg-brand-subtle/80 hover:text-brand',
             className,
           )}

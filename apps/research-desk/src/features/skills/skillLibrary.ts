@@ -1,4 +1,6 @@
 import type { ResourceAccess } from '@/features/sharing/types'
+import { fill } from '@/i18n/fill'
+import type { TranslationDictionary } from '@/i18n/translations'
 
 /**
  * Skill library domain logic: the wire types of
@@ -21,6 +23,11 @@ export type SkillPointInfo = {
   default_assumption: string
 }
 
+/** Who saved the version in force, as the server tells the owner: the owner,
+ * another user, or not recorded (saved before the server recorded it, or by
+ * an account since deleted). A recipient gets no field. */
+export type SkillLastEditor = 'owner' | 'other_user' | 'unknown'
+
 /** The `/v1/skills` wire record. */
 export type SkillInfo = {
   id: string
@@ -32,7 +39,7 @@ export type SkillInfo = {
   clarification_points: SkillPointInfo[]
   deliverable: '' | 'chat' | 'canvas' | 'email' | 'talking_points'
   allowed_tools: string[]
-  requires_plan: 'always' | 'auto' | 'never'
+  requires_plan: 'always' | 'auto'
   invocation: 'user_only' | 'model_allowed'
   argument_hint: string
   model_tier: '' | 'high' | 'mid' | 'fast'
@@ -42,34 +49,53 @@ export type SkillInfo = {
   created_at: number
   updated_at: number
   access: SkillAccess
+  last_editor?: SkillLastEditor
+}
+
+/** A part of an imported SKILL.md the skill does not carry: a pre-approval (`allowed-tools`), never
+ * taken over, a field Inqtrix does not know, or a file the instructions refer to (a SKILL.md
+ * carries no files). */
+export type SkillNotTaken = {
+  field: string
+  reason: 'pre_approval' | 'not_supported' | 'file_reference'
+  value: string
+}
+
+/** The import response: the new skill, and what the import did not take over. */
+export type ImportedSkill = SkillInfo & { not_taken: SkillNotTaken[] }
+
+/** The skill an import made, apart from the report of what it did not take over. */
+export function splitImport(imported: ImportedSkill): { skill: SkillInfo; notTaken: SkillNotTaken[] } {
+  const { not_taken: notTaken, ...skill } = imported
+  return { skill, notTaken }
+}
+
+/** What the sheet says after an import that left parts of the file out; empty when it took everything. */
+export function importNotice(
+  notTaken: readonly SkillNotTaken[],
+  s: { importPreApproval: string; importNotSupported: string; importFileReferences: string },
+): string {
+  const lines = notTaken
+    .filter((item) => item.reason === 'pre_approval')
+    .map((item) => fill(s.importPreApproval, { value: item.value }))
+  const unknown = notTaken.filter((item) => item.reason === 'not_supported').map((item) => item.field)
+  if (unknown.length) lines.push(fill(s.importNotSupported, { fields: unknown.join(', ') }))
+  const files = notTaken.filter((item) => item.reason === 'file_reference').map((item) => item.value)
+  if (files.length) lines.push(fill(s.importFileReferences, { files: files.join(', ') }))
+  return lines.join(' ')
 }
 
 /** The writable fields (create/update body). */
 export type SkillPayload = Omit<
   SkillInfo,
-  'id' | 'created_at' | 'updated_at' | 'revision' | 'access'
+  'id' | 'created_at' | 'updated_at' | 'revision' | 'access' | 'last_editor'
 >
 
-/** Kernel tool names a skill may allow — the author-facing vocabulary
- * the backend enforces (kernel guard + planner task-kind mapping). */
 /** Server twins of content/skills.py MAX_CLARIFICATION_POINTS /
  * MAX_POINT_OPTIONS — the editor caps VISIBLY at the same numbers the
  * validator enforces. */
 export const MAX_SKILL_POINTS = 5
 export const MAX_POINT_OPTIONS = 4
-
-export const SKILL_ALLOWED_TOOL_OPTIONS = [
-  'search_context',
-  'read_context',
-  'search_project_knowledge',
-  'read_project_document',
-  'web_instant',
-  'run_web_research',
-  'write_canvas',
-  'read_editor_document',
-  'search_editor_document',
-  'propose_editor_patch',
-] as const
 
 const PLACEHOLDER_PATTERN = /\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}/g
 
@@ -185,13 +211,58 @@ export function canEditSkill(skill: SkillInfo | null): boolean {
 }
 
 /**
- * Who may activate a skill stays the owner's choice: the owner's model
- * activates a `model_allowed` skill on its own, so a recipient who edits
- * the text must not be the one who switches that on. The server refuses a
- * recipient's change of `invocation`; the editor does not offer it.
+ * Who may activate a skill, whether its run must show a plan and which
+ * tools it may use stay the owner's choice: the owner's model activates a
+ * `model_allowed` skill on its own, so a recipient who edits the text must
+ * not be the one who widens what it does. The server refuses a recipient's
+ * change of `invocation`, `requires_plan` and `allowed_tools`; the editor
+ * does not offer it.
  */
-export function canChangeSkillInvocation(skill: SkillInfo | null): boolean {
+export function canChangeOwnerSettings(skill: SkillInfo | null): boolean {
   return skill == null || skill.access.mode !== 'shared'
+}
+
+type SkillTexts = TranslationDictionary['skills']
+
+/** What the owner is told of a version someone else saved, or whose editor
+ * is not recorded: the badge in the library, the head of the notice, the
+ * note in the slash menu and on the capsule. Null for the owner's own
+ * version and wherever the server names no editor. */
+export function lastEditorNote(skill: Pick<SkillInfo, 'last_editor'>, texts: SkillTexts): string | null {
+  if (skill.last_editor === 'other_user') return texts.lastEditorOther
+  if (skill.last_editor === 'unknown') return texts.lastEditorUnknown
+  return null
+}
+
+/**
+ * Whether a newer version of the open skill may replace a draft nobody has
+ * changed, without asking. Not a version of an own skill someone else
+ * saved: every save of the owner adopts the version it was opened with, so
+ * a version loaded unseen would be adopted by the next ordinary save.
+ */
+export function reloadsSilently(skill: SkillInfo): boolean {
+  return skill.access.mode === 'shared' || skill.last_editor === undefined || skill.last_editor === 'owner'
+}
+
+/** A skill as the slash menu of the Agent Desk lists it. */
+export type SlashSkill = Pick<SkillInfo, 'argument_hint' | 'description' | 'id' | 'label' | 'last_editor'>
+
+export function slashSkill(skill: SkillInfo): SlashSkill {
+  return {
+    argument_hint: skill.argument_hint,
+    description: skill.description,
+    id: skill.id,
+    label: skill.label,
+    last_editor: skill.last_editor,
+  }
+}
+
+/** The second line of a skill in the slash menu: who saved it last, when
+ * that is not the owner, before its argument hint or its description. */
+export function slashSkillHint(skill: SlashSkill, texts: SkillTexts): string {
+  const note = lastEditorNote(skill, texts)
+  const hint = skill.argument_hint || skill.description
+  return note && hint ? `${note} · ${hint}` : note ?? hint
 }
 
 /** Deletion stays owner-only (shares never delete). */

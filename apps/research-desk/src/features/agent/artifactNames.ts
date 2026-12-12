@@ -4,24 +4,24 @@
  * The name is DISPLAY AND ADDRESS, never a key: identity stays the
  * artifactId, the name is `slug(title) + ".md"` made unique per session
  * with a `-2` suffix in created order. Byte-exact port of the Python
- * reference (`src/inqtrix/agents/artifact_names.py`), pinned by the
+ * reference (`src/inqtrix/artifact_names.py`), pinned by the
  * shared fixture `tests/fixtures/artifact_name_parity.json` — change
  * one side only via the fixture.
  */
 
+import { foldToAscii } from '@/lib/asciiFold'
+
 export const ARTIFACT_NAME_FALLBACK = 'dokument'
 
 export function artifactSlug(title: string): string {
-  // normalize(NFKD) -> toLowerCase -> strip combining marks ->
-  // non-alnum runs to '-' -> strip edge dashes -> THEN slice to 48
-  // (a slice landing on a dash keeps it, exactly like the Python side).
-  // A title that already carries the extension ("bericht.md") must not
-  // become "bericht-md.md": strip ONE trailing ".md" before slugging.
-  const normalized = title
-    .replace(/\s*\.md\s*$/i, '')
-    .normalize('NFKD')
+  // foldToAscii (umlauts and \u00df written out, other accents dropped) ->
+  // toLowerCase -> non-alnum runs to '-' -> strip edge dashes -> THEN
+  // slice to 48 (a slice landing on a dash keeps it, exactly like the
+  // Python side). A title that already carries the extension
+  // ("bericht.md") must not become "bericht-md.md": strip ONE trailing
+  // ".md" before slugging.
+  const normalized = foldToAscii(title.replace(/\s*\.md\s*$/i, ''))
     .toLowerCase()
-    .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48)

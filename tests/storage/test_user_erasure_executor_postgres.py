@@ -63,6 +63,8 @@ _CLEANUP_ORDER = (
     "runs",
     "workspaces",
     "knowledge_collections",
+    "skill_templates",
+    "prompt_templates",
     "auth_sessions",
     "personal_access_tokens",
     "local_credentials",
@@ -490,6 +492,88 @@ def test_a_decision_on_somebody_elses_run_keeps_the_run(factory, tenant) -> None
     assert row is not None, "another person's run must survive"
     assert row.created_by_user_id == owner
     assert row.execution_actor_user_id is None
+
+
+def test_a_skill_somebody_else_saved_last_stays_with_its_owner(factory, tenant) -> None:
+    """Erasing the editor clears who saved the version; the owner keeps the text, unrecorded."""
+    from inqtrix.auth.permissions import AccessMode, ResourceAccess
+    from inqtrix.content.skills import last_editor, model_may_activate
+    from inqtrix.storage.skills_postgres import _record_from_row
+
+    admin, subject, (owner,) = _people(factory, tenant, colleagues=1)
+    skill_id = f"sk_{uuid.uuid4().hex[:20]}"
+
+    async def content(session):
+        await session.execute(
+            sa.insert(_tables()["skill_templates"]).values(
+                id=skill_id,
+                tenant_id=tenant,
+                owner_user_id=owner,
+                label="fremd",
+                title="Fremd",
+                instructions_markdown="Text des Mitbearbeiters",
+                invocation="model_allowed",
+                created_at=_NOW,
+                updated_at=_NOW + 1,
+                updated_by_user_id=subject,
+            )
+        )
+
+    _transaction(factory, content)
+    _erase(factory, tenant, admin, subject)
+
+    async def read(session):
+        skills = _tables()["skill_templates"]
+        return (
+            await session.execute(sa.select(skills).where(skills.c.id == skill_id))
+        ).first()
+
+    row = _transaction(factory, read)
+    assert row is not None, "the owner's skill must survive the editor's erasure"
+    assert (row.owner_user_id, row.updated_by_user_id) == (owner, None)
+    assert row.instructions_markdown == "Text des Mitbearbeiters"
+    stored = _record_from_row(row)
+    assert last_editor(stored) == "unknown"
+    assert not model_may_activate(stored, ResourceAccess(AccessMode.OWNER))
+
+
+def test_a_rule_somebody_else_saved_last_stays_with_its_owner(factory, tenant) -> None:
+    """Erasing the editor clears who saved the version; the owner keeps the text, unrecorded."""
+    from inqtrix.content.prompt_templates import last_editor
+    from inqtrix.storage.prompt_templates_postgres import _record_from_row
+
+    admin, subject, (owner,) = _people(factory, tenant, colleagues=1)
+    template_id = f"pt_{uuid.uuid4().hex[:20]}"
+
+    async def content(session):
+        await session.execute(
+            sa.insert(_tables()["prompt_templates"]).values(
+                id=template_id,
+                tenant_id=tenant,
+                owner_user_id=owner,
+                title="Fremd",
+                label="fremd",
+                content_markdown="Text des Mitbearbeiters",
+                created_at=_NOW,
+                updated_at=_NOW + 1,
+                updated_by_user_id=subject,
+            )
+        )
+
+    _transaction(factory, content)
+    _erase(factory, tenant, admin, subject)
+
+    async def read(session):
+        rules = _tables()["prompt_templates"]
+        return (
+            await session.execute(sa.select(rules).where(rules.c.id == template_id))
+        ).first()
+
+    row = _transaction(factory, read)
+    assert row is not None, "the owner's rule must survive the editor's erasure"
+    assert (row.owner_user_id, row.updated_by_user_id) == (owner, None)
+    assert row.content_markdown == "Text des Mitbearbeiters"
+    assert last_editor(_record_from_row(row)) == "unknown"
 
 
 def test_a_workspace_refuses_the_start_with_the_reason_the_preview_shows(

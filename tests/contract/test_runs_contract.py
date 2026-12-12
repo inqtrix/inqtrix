@@ -18,6 +18,7 @@ from tests.contract._app import (
     minimal_agent_result,
     wait_for_run_status,
 )
+from tests._run_bodies import on_lane
 
 RUN_SUMMARY_KEYS = {
     "access",
@@ -429,7 +430,7 @@ def test_child_events_and_polling_enforce_inherited_workspace() -> None:
             stack_name="default",
             workspace_id="workspace-a",
             kind="agent",
-            work=run_parent,
+            work=on_lane(run_parent),
         )
         assert parent_started.wait(timeout=2)
         try:

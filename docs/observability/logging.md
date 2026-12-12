@@ -394,6 +394,8 @@ Runs and chat turns write one `INFO` line when they start and one when they end,
 
 `<status>` is one of `status=completed`, `status=parked` (the run waits to be resumed, which starts a new segment), `status=cancelled` or `status=failed, failure_code=<code>`, followed by `, error_type=<type>` when an exception ended the work. The failure code is the one the run records, for example `token_budget_exceeded`. The research loop's own `RUN start:` and `RUN end:` lines stay as they are.
 
+An exception from a run's body, or from the end after it, writes `Run <run_id> failed.` as an `ERROR` with its traceback once the segment has written the run's end as failed. A stop that reaches the end after the body returned (while the answer is published) and a changed contract end the run as cancelled and write no `ERROR`; the run's span then reads `cancelled`. A provider call the stop abandons writes `<call> abandoned after run cancellation was requested.` as `INFO`: a stop is an ordinary end of a run, no warning. The end of a segment books its spend, writes the terminal state and then closes the run's thread; after a stop it first ends the calls the segment had left open and sends the run's outcome record. A closing step that fails writes a `WARNING` with its name, and the steps after it still run: `Run <run_id>: closing step quota failed.`, `open_calls`, `outcome` or `close_thread` in the same form; after a failed `close_thread` the run's checkpoint stays until the run is removed. A close that runs longer than ten seconds writes `Run <run_id>: closing step close_thread still runs after 10 s; it goes on in the background.`, and the worker's drain and the API's shutdown wait for it. A worker whose drain deadline passes first writes `Worker <worker id>: drain timed out while the end of a finished segment still ran.`
+
 A chat that runs out of time writes a `WARNING`:
 
 - `Chat request timed out after <n>s (mode=<mode>); the client gets 504.`
@@ -486,11 +488,13 @@ Every handler that `configure_logging(...)` builds carries `InqtrixLogFilter` fr
   for the token identifier. Unknown identifiers, incorrect secrets, and
   revoked or expired credentials retain distinct diagnostics without printing
   the raw token id or secret. Their public response remains a uniform 401.
-- In `gateway` mode the same warning, `PAT rejected: token reference
-  res_<hex16> is <reason>.`, also names `ttl_cap` (the token is older than
-  `INQTRIX_GATEWAY_PAT_MAX_TTL_DAYS`), `owner_inactive` (its owner started no
-  gateway session within `INQTRIX_GATEWAY_PAT_INACTIVE_DAYS`) and
-  `foreign_issuer` (the owner's account belongs to another identity source).
+- In every cookie-session mode the same warning, `PAT rejected: token
+  reference res_<hex16> is <reason>.`, also names `foreign_issuer` (the running
+  sign-in cannot sign the owner's account in, for example after a change of the
+  sign-in mode or the OIDC issuer). In `gateway` mode it also names `ttl_cap`
+  (the token is older than `INQTRIX_GATEWAY_PAT_MAX_TTL_DAYS`) and
+  `owner_inactive` (its owner started no gateway session within
+  `INQTRIX_GATEWAY_PAT_INACTIVE_DAYS`).
 - Orphan-object cleanup diagnostics use `ten` references for tenant ids and
   `res` references for object keys. A key embeds its tenant and must not expose
   that identity through a formatted log message. The registry lookup and
@@ -609,7 +613,7 @@ their error; no compaction event is written for them.
 
 The agent's quick web search may ask for a form of the answer (`table`,
 `timeline`). A search provider that names no answer form is not handed one and
-searches as usual (logger `inqtrix.capabilities.catalog.web`):
+searches as usual (logger `inqtrix.plugins.web_research.operations`):
 
 - `Web search runs without the requested answer form <form>: the search
   provider <class> names no answer form.` (INFO, once per such search): `<form>`
@@ -684,8 +688,8 @@ The worker's durable-claim path emits two operator-relevant line families:
   cancelled, at a claim or in this sweep.
 - `Run <run id> <how it ended>; <n> active child runs cancelled (<reason>).`
   (WARNING): a run that ended other than by completing took live children
-  along. `<how it ended>` is `failed`, `failed (<error type>)` after a restart,
-  a lost execution or two hours in the queue (`queued_timeout`), `lost its execution authority`, `timed out waiting`,
+  along. `<how it ended>` is `failed`, `failed (<error type>)` after a lost
+  execution or two hours in the queue (`queued_timeout`), `lost its execution authority`, `timed out waiting`,
   `was cancelled` (a run that stopped on its own) or `ended for its workflow
   binding`; `<reason>` is `parent_failed` or `parent_cancelled`. Queued and
   waiting children ended at once, running ones were asked to stop and end with

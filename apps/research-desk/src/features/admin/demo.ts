@@ -11,6 +11,7 @@ import type {
 import type {
   InqtrixCapabilities,
   InqtrixHealth,
+  InqtrixStack,
 } from '@/features/researchRuns/types'
 import { DEMO_OWNER } from '@/features/sharing/demoShares'
 
@@ -18,7 +19,8 @@ import { DEMO_OWNER } from '@/features/sharing/demoShares'
 // digital twin (anonymised demo data; never Date.now()).
 const DEMO_TS = 1_767_225_600
 const DAY = 86_400
-const DEMO_USER_IDS = {
+/** The accounts of the demo beside its owner. */
+export const DEMO_USER_IDS = {
   ines: '00000000-0000-4000-8000-000000000011',
   mara: '00000000-0000-4000-8000-000000000012',
   paul: '00000000-0000-4000-8000-000000000014',
@@ -166,9 +168,9 @@ export function seedAccessTokens(): AccessToken[] {
 
 /**
  * Seeded identity for the demo System panel: a plausible local-mode deployment
- * stack so the read-only panel shows real-looking provider/model identity
- * offline (the live panel reads /health). Only the fields the panel reads
- * are meaningful; the rest satisfy the type.
+ * so the read-only panel shows real-looking provider identity offline (the
+ * live panel reads /health). Only the fields the panel reads are meaningful;
+ * the rest satisfy the type.
  */
 export function seedSystemHealth(): InqtrixHealth {
   return {
@@ -176,100 +178,115 @@ export function seedSystemHealth(): InqtrixHealth {
     auth_required: true,
     llm: { provider: 'anthropic', status: 'ready' },
     search: { provider: 'perplexity', status: 'ready' },
-    chat_model_options: [
-      {
-        effort: 'medium',
-        effort_source: 'demo',
-        model: 'claude-opus-4-8',
-        model_source: 'demo',
-        requested_tier: 'high',
-        tier: 'high',
-      },
-      {
-        effort: 'medium',
-        effort_source: 'demo',
-        model: 'claude-sonnet-4-6',
-        model_source: 'demo',
-        requested_tier: 'mid',
-        tier: 'mid',
-      },
-      {
-        effort: 'none',
-        effort_source: 'demo',
-        model: 'claude-haiku-4-5',
-        model_source: 'demo',
-        requested_tier: 'fast',
-        tier: 'fast',
-      },
-    ],
-    models_catalog: [
-      {
-        card: {
-          capabilities: ['analysis', 'long-context', 'reasoning'],
-          category: 'high',
-          context_window_tokens: 200_000,
-          description: 'Deep analysis model for demanding research answers.',
-          display_name: 'Claude Opus 4.8',
-          id: 'claude-opus-4-8',
-          input_modalities: ['text', 'image'],
-          knowledge_cutoff: '2026-01',
-          max_output_tokens: 32_000,
-          pricing: { input_per_mtok: 15, output_per_mtok: 75 },
-          reasoning_levels: ['minimal', 'medium', 'high'],
-          speed: 'langsam',
-          vendor: 'Anthropic',
-        },
-        model_id: 'claude-opus-4-8',
-      },
-      {
-        card: {
-          capabilities: ['analysis', 'chat', 'coding'],
-          category: 'mid',
-          context_window_tokens: 200_000,
-          description: 'Balanced default model for everyday chat and research.',
-          display_name: 'Claude Sonnet 4.6',
-          id: 'claude-sonnet-4-6',
-          input_modalities: ['text', 'image'],
-          knowledge_cutoff: '2026-01',
-          max_output_tokens: 32_000,
-          pricing: { input_per_mtok: 3, output_per_mtok: 15 },
-          reasoning_levels: ['minimal', 'medium', 'high'],
-          speed: 'mittel',
-          vendor: 'Anthropic',
-        },
-        model_id: 'claude-sonnet-4-6',
-      },
-      {
-        card: {
-          capabilities: ['chat', 'summarization'],
-          category: 'fast',
-          context_window_tokens: 200_000,
-          description: 'Fast, low-latency model for compact responses.',
-          display_name: 'Claude Haiku 4.5',
-          id: 'claude-haiku-4-5',
-          input_modalities: ['text'],
-          knowledge_cutoff: '2026-01',
-          max_output_tokens: 16_000,
-          pricing: { input_per_mtok: 0.8, output_per_mtok: 4 },
-          reasoning_levels: [],
-          speed: 'schnell',
-          vendor: 'Anthropic',
-        },
-        model_id: 'claude-haiku-4-5',
-      },
-    ],
-    node_models: {
-      direct_chat: {
-        effort: 'medium',
-        effort_source: 'demo',
-        model: 'claude-sonnet-4-6',
-        model_source: 'demo',
-        node: 'direct_chat',
-        requested_tier: 'mid',
-        tier: 'mid',
-      },
-    },
     status: 'ok',
+  }
+}
+
+/**
+ * The demo's one stack: the models the picker, the connection section and the
+ * system panel show offline, whichever demo stack is chosen (the live app reads
+ * them from /v1/stacks).
+ */
+export function seedDemoStack(): InqtrixStack {
+  return {
+    models: {
+      chat_model_options: [
+        {
+          effort: 'medium',
+          effort_source: 'demo',
+          model: 'claude-opus-4-8',
+          model_source: 'demo',
+          requested_tier: 'high',
+          tier: 'high',
+        },
+        {
+          effort: 'medium',
+          effort_source: 'demo',
+          model: 'claude-sonnet-4-6',
+          model_source: 'demo',
+          requested_tier: 'mid',
+          tier: 'mid',
+        },
+        {
+          effort: 'none',
+          effort_source: 'demo',
+          model: 'claude-haiku-4-5',
+          model_source: 'demo',
+          requested_tier: 'fast',
+          tier: 'fast',
+        },
+      ],
+      models_catalog: [
+        {
+          card: {
+            capabilities: ['analysis', 'long-context', 'reasoning'],
+            category: 'high',
+            context_window_tokens: 200_000,
+            description: 'Deep analysis model for demanding research answers.',
+            display_name: 'Claude Opus 4.8',
+            id: 'claude-opus-4-8',
+            input_modalities: ['text', 'image'],
+            knowledge_cutoff: '2026-01',
+            max_output_tokens: 32_000,
+            pricing: { input_per_mtok: 15, output_per_mtok: 75 },
+            reasoning_levels: ['minimal', 'medium', 'high'],
+            speed: 'langsam',
+            vendor: 'Anthropic',
+          },
+          model_id: 'claude-opus-4-8',
+        },
+        {
+          card: {
+            capabilities: ['analysis', 'chat', 'coding'],
+            category: 'mid',
+            context_window_tokens: 200_000,
+            description: 'Balanced default model for everyday chat and research.',
+            display_name: 'Claude Sonnet 4.6',
+            id: 'claude-sonnet-4-6',
+            input_modalities: ['text', 'image'],
+            knowledge_cutoff: '2026-01',
+            max_output_tokens: 32_000,
+            pricing: { input_per_mtok: 3, output_per_mtok: 15 },
+            reasoning_levels: ['minimal', 'medium', 'high'],
+            speed: 'mittel',
+            vendor: 'Anthropic',
+          },
+          model_id: 'claude-sonnet-4-6',
+        },
+        {
+          card: {
+            capabilities: ['chat', 'summarization'],
+            category: 'fast',
+            context_window_tokens: 200_000,
+            description: 'Fast, low-latency model for compact responses.',
+            display_name: 'Claude Haiku 4.5',
+            id: 'claude-haiku-4-5',
+            input_modalities: ['text'],
+            knowledge_cutoff: '2026-01',
+            max_output_tokens: 16_000,
+            pricing: { input_per_mtok: 0.8, output_per_mtok: 4 },
+            reasoning_levels: [],
+            speed: 'schnell',
+            vendor: 'Anthropic',
+          },
+          model_id: 'claude-haiku-4-5',
+        },
+      ],
+      node_models: {
+        direct_chat: {
+          effort: 'medium',
+          effort_source: 'demo',
+          model: 'claude-sonnet-4-6',
+          model_source: 'demo',
+          node: 'direct_chat',
+          requested_tier: 'mid',
+          tier: 'mid',
+        },
+      },
+      reasoning_model: 'claude-opus-4-8',
+    },
+    name: 'anthropic_perplexity',
+    ready: true,
   }
 }
 

@@ -8,11 +8,12 @@ so its deletion never needs the checkpoint store.
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
 
-from inqtrix.agents.checkpointing import cleanup_run_checkpoint
+from inqtrix.agents.checkpointing import acleanup_run_checkpoint, cleanup_run_checkpoint
 from inqtrix.core.constants import AGENT_MODE_IDS, AGENT_RUN_MODE_IDS
 from inqtrix.exceptions import RunCleanupFailed
 
@@ -47,6 +48,21 @@ def test_runs_without_a_thread_never_need_the_checkpoint_store(
 def test_a_claimed_agent_run_without_the_checkpoint_store_fails_visibly() -> None:
     with pytest.raises(RunCleanupFailed):
         cleanup_run_checkpoint(None, "run_1", "workspace_agent")
+
+
+def test_the_durable_store_cleanup_awaits_the_strict_delete() -> None:
+    deleted: list[str] = []
+
+    class Threads:
+        async def adelete_thread_strict(self, thread_id: str) -> None:
+            deleted.append(thread_id)
+
+    asyncio.run(acleanup_run_checkpoint(Threads(), "run_mission", "workspace_agent"))
+    asyncio.run(acleanup_run_checkpoint(None, "run_1", "agent_kernel", never_claimed=True))
+    with pytest.raises(RunCleanupFailed):
+        asyncio.run(acleanup_run_checkpoint(None, "run_1", "agent_kernel"))
+
+    assert deleted == ["run_mission"]
 
 
 def test_the_agent_run_modes_are_pinned_and_cover_every_admitted_engine() -> None:

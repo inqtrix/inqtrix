@@ -8,6 +8,8 @@ prior answer) and the follow-the-agent event stream.
 
 from __future__ import annotations
 
+from tests._catalog import declared_tool_names
+
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -20,7 +22,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from inqtrix.agents.prompts import (
-    build_agent_kernel_system_prompt,
     build_kernel_user_message,
 )
 from inqtrix.prompt_language import OUTPUT_FORMAT_BLOCK
@@ -35,10 +36,12 @@ from inqtrix.settings import (
     Settings,
     StorageSettings,
 )
+from inqtrix.prompt_language import AnswerLanguage, resolve_answer_language
+from tests._catalog import kernel_system_prompt
 
 
 def test_kernel_system_prompt_covers_tools_and_rendering():
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     # The rendering SSOT is embedded verbatim (the drift rule).
     assert OUTPUT_FORMAT_BLOCK in prompt
     for tool_name in (
@@ -64,7 +67,7 @@ def test_kernel_system_prompt_covers_tools_and_rendering():
 
 def test_kernel_cognition_prompt_rules_are_present():
     """The prompt pins recency routing, query discipline, and clarification."""
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     # Recency awareness — training knowledge is dated, web_instant
     # covers everything time-critical.
     assert "your training knowledge may be outdated" in prompt
@@ -88,7 +91,7 @@ def test_kernel_cognition_prompt_rules_are_present():
 def test_kernel_user_message_composes_context_sections():
     message = build_kernel_user_message(
         "Ueberarbeite die Mail.",
-        history_block="User: Entwirf eine Mail.\nAgent: Erledigt.",
+        tool_names=declared_tool_names(), history_block="User: Entwirf eine Mail.\nAgent: Erledigt.",
         artifact_registry=(
             {
                 "artifact_id": "art_1",
@@ -100,7 +103,7 @@ def test_kernel_user_message_composes_context_sections():
         ),
         last_response_form="canvas",
         response_form="chat",
-        autonomy="autonomous",
+        autonomy="autonomous", answer_language=AnswerLanguage("de", "detected"),
     )
     assert "Conversation so far in this session" in message
     assert "artifact_id art_1, revision 2" in message
@@ -118,7 +121,7 @@ def test_kernel_user_message_composes_context_sections():
         f"{directive_for('de')}\n\nToday's date: {today()}."
     )
 
-    bare = build_kernel_user_message("Nur die Frage.")
+    bare = build_kernel_user_message("Nur die Frage.", tool_names=declared_tool_names(), answer_language=resolve_answer_language("Nur die Frage."))
     assert bare == (
         f"{directive_for('de')}\n\nToday's date: {today()}.\n\n"
         "Assignment:\nNur die Frage."
@@ -130,21 +133,20 @@ def test_kernel_user_message_directive_follows_the_question_language() -> None:
     neutral directive — the kernel never defaults to German (five of twelve
     English baseline questions were answered in German before)."""
     from inqtrix.agents.prompts import (
-        build_agent_kernel_system_prompt,
         build_kernel_user_message,
     )
     from inqtrix.prompt_language import QUESTION_LANGUAGE_DIRECTIVE, directive_for
 
     english = build_kernel_user_message(
-        "How does the energy balance of a storage system work and what matters?",
+        "How does the energy balance of a storage system work and what matters?", tool_names=declared_tool_names(), answer_language=resolve_answer_language("How does the energy balance of a storage system work and what matters?"),
     )
     assert english.startswith(directive_for("en"))
     assert "Antworte IMMER auf Deutsch" not in english
-    neutral = build_kernel_user_message("DSGVO Pflichten")
+    neutral = build_kernel_user_message("DSGVO Pflichten", tool_names=declared_tool_names(), answer_language=resolve_answer_language("DSGVO Pflichten"))
     assert neutral.startswith(QUESTION_LANGUAGE_DIRECTIVE)
-    explicit = build_kernel_user_message("Nur die Frage.", answer_language="fr")
+    explicit = build_kernel_user_message("Nur die Frage.", tool_names=declared_tool_names(), answer_language=AnswerLanguage("fr" or None, "detected" if "fr" else "unresolved"))
     assert explicit.startswith(directive_for("fr"))
-    assert "Du arbeitest auf Deutsch" not in build_agent_kernel_system_prompt()
+    assert "Du arbeitest auf Deutsch" not in kernel_system_prompt()
 
 
 class ScriptedToolLLM(LLMProvider):
@@ -224,12 +226,13 @@ def _web_turn(
     )
 
 
-def make_client(llm: ScriptedToolLLM, search: Any = None) -> TestClient:
+def make_client(
+    llm: ScriptedToolLLM, search: Any = None, *, agent: AgentSettings | None = None
+) -> TestClient:
     app = FastAPI()
     router = create_router()
     settings = Settings(
-        models=ModelSettings(),
-        agent=AgentSettings(),
+        agent=agent or AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
     )
@@ -299,15 +302,59 @@ def test_follow_up_turn_sees_the_prior_answer():
         assert "Die Hauptstadt ist Canberra." in user_message
 
 
+def _zones_off_utc() -> tuple[str, str]:
+    """Two zones on different calendar days, the first never on UTC's day.
+
+    Kiritimati runs fourteen hours ahead of UTC, Pago Pago eleven behind:
+    from ten o'clock UTC on Kiritimati has the next day, before eleven Pago
+    Pago the day before. A date that ignores the zone matches neither."""
+    import datetime
+
+    ahead, behind = "Pacific/Kiritimati", "Pacific/Pago_Pago"
+    if datetime.datetime.now(datetime.timezone.utc).hour >= 10:
+        return ahead, behind
+    return behind, ahead
+
+
+def _date_in(zone: str) -> str:
+    import datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime.datetime.now(ZoneInfo(zone)).strftime("%d. %B %Y")
+
+
+@pytest.mark.parametrize("sent", ["users", None, "Mars/Olympus_Mons"], ids=["browser-zone", "no-zone", "unknown-zone"])
+def test_a_run_dates_its_assignment_in_the_users_zone_else_the_operators(sent):
+    """The date followed the container clock (UTC): between midnight and one
+    in Berlin the model read yesterday's date. The run now takes the zone the
+    browser sends, and the operator's zone where none or an unknown one came."""
+    off_utc, other = _zones_off_utc()
+    # The zone the date must follow is never on UTC's day.
+    users, operator = (off_utc, other) if sent == "users" else (other, off_utc)
+    llm = ScriptedToolLLM([_text_turn("Erledigt.")])
+    client = make_client(llm, agent=AgentSettings(INQTRIX_TIME_ZONE=operator))
+    with client:
+        body: dict[str, Any] = {"question": "Was gilt heute?", "mode": "agent_kernel"}
+        if sent is not None:
+            body["time_zone"] = users if sent == "users" else sent
+        run_id = client.post("/v1/runs", json=body).json()["run_id"]
+        wait_status(client, run_id, {"completed"})
+
+    user_message = llm.chat_calls[0]["messages"][-1]["content"]
+    assert f"Today's date: {_date_in(off_utc)}." in user_message
+    assert _date_in(other) not in user_message
+
+
 def test_previews_mark_their_cut_visibly():
     """No silent caps: a clipped preview must SHOW the cut."""
-    from inqtrix.agents.kernel.algorithm import _visible_clip
+    from inqtrix.agents.kernel.algorithm import _RESULT_PREVIEW_LIMIT
+    from inqtrix.harness import clip
 
-    assert _visible_clip("kurz") == "kurz"
-    clipped = _visible_clip("x" * 500)
+    assert clip("kurz", _RESULT_PREVIEW_LIMIT) == "kurz"
+    clipped = clip("x" * 500, _RESULT_PREVIEW_LIMIT)
     assert clipped.endswith("…")
     assert len(clipped) == 201
-    assert _visible_clip("y" * 200) == "y" * 200
+    assert clip("y" * 200, _RESULT_PREVIEW_LIMIT) == "y" * 200
 
 
 def test_follow_events_cover_tools_narration_and_phases():
@@ -940,7 +987,7 @@ def test_the_kernel_states_the_requirement_through_the_one_builder():
     )
 
     section = report_requirement_section("X")
-    kernel = build_kernel_user_message("Auftrag.", report_requirement="X")
+    kernel = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), report_requirement="X", answer_language=resolve_answer_language("Auftrag."))
     assert section.splitlines()[0] in kernel
     assert section in kernel
 
@@ -948,7 +995,7 @@ def test_the_kernel_states_the_requirement_through_the_one_builder():
 def test_no_requirement_adds_no_section():
     from inqtrix.agents.prompts import build_kernel_user_message
 
-    assert "Output requirement" not in build_kernel_user_message("Auftrag.")
+    assert "Output requirement" not in build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), answer_language=resolve_answer_language("Auftrag."))
 
 
 def test_a_tool_row_points_at_the_todo_updated_in_its_own_turn():

@@ -23,7 +23,7 @@ export function WelcomeState({
 }: WelcomeStateProps) {
   return (
     <div className={cn('mx-auto flex w-full max-w-xl flex-col items-center text-center', className)}>
-      <div className="flex size-10 items-center justify-center rounded-xl border border-border bg-surface text-brand shadow-[0_1px_2px_var(--shadow-hairline)]">
+      <div className="flex size-10 items-center justify-center rounded-xl border border-border bg-surface text-brand shadow-card">
         <BrandMark className="size-5" />
       </div>
       {kicker ? (

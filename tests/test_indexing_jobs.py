@@ -8,6 +8,7 @@ workers' progress, quota, fencing, resume, and publication contracts.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 import time
@@ -2651,3 +2652,76 @@ def test_a_batch_the_content_filter_blocks_completes_and_counts_the_omission(
         if event["type"] == "inqtrix.index.document_completed"
     ]
     assert [event["data"]["context_omitted_chunks"] for event in completed] == [1]
+
+
+class _RecordingAuthority:
+    """The authority surface the memory store calls, recording each job effect."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.effects: list[dict] = []
+
+    def registered_resource_access_guard(self, **kwargs):
+        del kwargs
+        return contextlib.nullcontext()
+
+    def append_registered_resource_effects(self, **kwargs) -> None:
+        self.effects.append(kwargs)
+
+
+def test_a_failed_job_reads_as_a_failure_in_the_audit_and_names_its_job() -> None:
+    authority = _RecordingAuthority()
+    store = _store()
+    store.bind_authority_coordinator(authority)  # type: ignore[arg-type]
+
+    def fail(handle: IndexingJobHandle) -> None:
+        raise RuntimeError("embedding provider down")
+
+    failed = _submit(store, collection_id="col_failed", work=fail, created_by_user_id=OWNER_USER_ID,
+                     created_by_tenant_id="default")
+    done = _submit(store, collection_id="col_done", created_by_user_id=OWNER_USER_ID, created_by_tenant_id="default")
+    _wait_until(lambda: {"indexing.failed", "indexing.completed"} <= {effect["action"] for effect in authority.effects})
+
+    by_action = {effect["action"]: effect for effect in authority.effects}
+    assert by_action["indexing.failed"]["outcome"] == "failure"
+    assert by_action["indexing.failed"]["correlation"] == {"run_id": failed["job_id"]}
+    assert by_action["indexing.completed"]["outcome"] == "success"
+    assert by_action["indexing.completed"]["correlation"] == {"run_id": done["job_id"]}
+
+
+def test_a_job_state_wakes_the_indexing_lists_in_the_memory_store_like_in_postgres() -> None:
+    # On "indexing" the web app refreshes only the lists a job can change; a
+    # scope it does not know reloads every list, which the Postgres twin never causes.
+    authority = _RecordingAuthority()
+    store = _store()
+    store.bind_authority_coordinator(authority)  # type: ignore[arg-type]
+
+    _submit(store, collection_id="col_done", created_by_user_id=OWNER_USER_ID, created_by_tenant_id="default")
+    _wait_until(lambda: "indexing.completed" in {effect["action"] for effect in authority.effects})
+
+    assert {effect["scope"] for effect in authority.effects} == {"indexing"}
+
+
+def test_the_memory_authority_carries_the_outcome_to_the_audit_entry() -> None:
+    from inqtrix.auth.directory import MemoryUserDirectory
+    from inqtrix.auth.identity_memory import MemoryIdentityStore
+    from inqtrix.auth.memory_authority import MemoryAuthorityCoordinator, MemoryResourceSnapshot
+
+    identity = MemoryIdentityStore()
+    authority = MemoryAuthorityCoordinator()
+    authority.bind_users(MemoryUserDirectory())
+    identity.bind_authority_coordinator(authority)
+    authority.register_resource(
+        "knowledge_collection",
+        lambda tenant_id, resource_id: MemoryResourceSnapshot(exists=True, owner_user_id=OWNER_USER_ID),
+    )
+
+    with authority.lock:
+        authority.append_registered_resource_effects(
+            tenant_id="default", actor_user_id=OWNER_USER_ID, action="indexing.failed",
+            resource_type="knowledge_collection", resource_id="col_failed", scope="indexing",
+            outcome="failure", correlation={"run_id": "idx_1"},
+        )
+
+    entry = identity.audit_entries[-1]
+    assert (entry.action, entry.outcome, entry.correlation) == ("indexing.failed", "failure", {"run_id": "idx_1"})

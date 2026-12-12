@@ -1,0 +1,89 @@
+@layer components {
+  /* A card: one button on the card's ground with a hairline, flat at rest.
+     The pointer darkens the hairline; the card whose thing is open carries
+     the brand colour on it. A gallery lays cards out from 250 px width. */
+  .inqtrix-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    background: var(--card);
+    color: var(--foreground);
+    text-align: start;
+    transition: border-color var(--motion-control);
+  }
+
+  .inqtrix-card:hover {
+    border-color: color-mix(in oklab, var(--foreground) 28%, var(--border));
+  }
+
+  .inqtrix-card:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+  }
+
+  .inqtrix-card[aria-current="true"] {
+    border-color: var(--brand);
+  }
+
+  .inqtrix-card-head {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .inqtrix-card-text {
+    display: -webkit-box;
+    min-height: 2lh;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-height: 1.45;
+  }
+
+  .inqtrix-card-foot {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .inqtrix-gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(15.625rem, 100%), 1fr));
+    gap: 12px;
+  }
+
+  /* The last card of a gallery may make a new thing: a dashed line on the
+     page's ground, its sign and its words in the middle. Where it cannot, it
+     says why and steps back. */
+  .inqtrix-card-new {
+    align-items: center;
+    justify-content: center;
+    border-style: dashed;
+    background: transparent;
+    text-align: center;
+  }
+
+  .inqtrix-card-new:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+
+  .inqtrix-card-new:disabled:hover {
+    border-color: var(--border);
+  }
+
+  /* ---- Deep Research: the place of the reports and the page of one ------------ */
+
+  /* A research's card says more than a template's: a gist of two lines, its
+     figures and a bar. Its gallery gives each card more room. */
+  .inqtrix-gallery[data-gallery="wide"] {
+    grid-template-columns: repeat(auto-fill, minmax(min(20rem, 100%), 1fr));
+  }
+}

@@ -35,6 +35,7 @@ from inqtrix.runtime_logging import emit_runtime_event, sanitize_event_payload
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.settings import ObservabilitySettings
 from tests._tracing_helpers import everything_a_span_exports
+from tests._run_bodies import on_lane
 
 
 def _settings(mode: str, **overrides) -> SimpleNamespace:
@@ -291,7 +292,7 @@ def test_memory_store_submit_persists_traceparent():
                 workflow_contract=1,
                 question="traced",
                 stack_name="default",
-                work=lambda handle: None,
+                work=on_lane(lambda handle: None),
                 request_payload={"body": {}},
             )
         record = store._records[summary["run_id"]]
@@ -319,7 +320,7 @@ def test_memory_store_trace_id_survives_event_ring_eviction():
     summary = store.submit(
         mode="research",
         workflow_contract=1,
-        question="ring", stack_name="default", work=work
+        question="ring", stack_name="default", work=on_lane(work)
     )
     run_id = summary["run_id"]
     import time as _time
@@ -835,7 +836,7 @@ def test_the_app_names_request_spans_by_route_through_its_real_middleware_stack(
 
     from inqtrix.providers.base import ProviderContext
     from inqtrix.server.app import create_app
-    from inqtrix.settings import AgentSettings, ModelSettings, Settings
+    from inqtrix.settings import AgentSettings, Settings
 
     class _NoLLM:
         def is_available(self) -> bool:
@@ -847,7 +848,7 @@ def test_the_app_names_request_spans_by_route_through_its_real_middleware_stack(
 
     exporter = _server_span_exporter(monkeypatch)
     app = create_app(
-        settings=Settings(models=ModelSettings(), agent=AgentSettings()),
+        settings=Settings(agent=AgentSettings()),
         providers=ProviderContext(llm=_NoLLM(), search=_NoSearch()),
     )
     with TestClient(app) as client:

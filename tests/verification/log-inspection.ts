@@ -30,7 +30,6 @@ const WINDOW_START_TOLERANCE_MS = 120_000
 /** Profiles that run against the regular stack and expect it to stay quiet. */
 export const QUIET_PROFILES: readonly VerificationProfile[] = [
   'agent-desk',
-  'chat-prompt',
   'load-smoke',
   'system-smoke',
 ]

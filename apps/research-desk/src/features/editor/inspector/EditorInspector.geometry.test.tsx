@@ -71,8 +71,8 @@ describe('EditorWriteModeControl geometry', () => {
     // entering view mode must not re-lay the group out.
     const locked = writeModeMarkup('locked')
     const unlocked = writeModeMarkup('unlocked')
-    expect(locked).toContain('size-6')
-    expect(unlocked).toContain('size-6')
+    expect(locked).toContain('w-control-sm')
+    expect(unlocked).toContain('w-control-sm')
     expect(unlocked).toContain('invisible')
     expect(locked).not.toContain('invisible')
   })

@@ -20,7 +20,7 @@ type UseServerDiscoveryOptions = {
 
 type StackDiscoveryCacheEntry = {
   payload?: InqtrixStackList
-  promise?: Promise<InqtrixStackList | null>
+  promise?: Promise<InqtrixStackList>
   status: StackDiscoveryStatus
 }
 
@@ -95,11 +95,7 @@ export function useServerDiscovery({ enabled }: UseServerDiscoveryOptions) {
       // determinable, so listing may proceed once the caller is admitted.
       if (!ignore) setReady(true)
 
-      let capabilitiesSupportsStacks = false
       if (capabilitiesResult.status === 'fulfilled') {
-        capabilitiesSupportsStacks = Boolean(
-          capabilitiesResult.value?.features?.multi_stack,
-        )
         if (!ignore) setCapabilities(capabilitiesResult.value)
       } else if (!ignore) {
         // 404 = older backend without the capability manifest; every
@@ -112,23 +108,13 @@ export function useServerDiscovery({ enabled }: UseServerDiscoveryOptions) {
       }
 
       try {
-        // Ask the manifest instead of probing: a single-stack server does
-        // not mount GET /v1/stacks at all.
-        const stackPayload = capabilitiesSupportsStacks
-          ? await discoverStacks()
-          : null
+        // Every server lists its stacks: the one source of model data.
+        const stackPayload = await discoverStacks()
         if (!ignore) {
-          if (stackPayload) {
-            setDefaultStackName(stackPayload.default)
-            setStackNames(stackPayload.stacks.map((stack) => stack.name))
-            setStackDiscoveryStatus('available')
-            setStacks(stackPayload.stacks)
-          } else {
-            setDefaultStackName(null)
-            setStackNames([])
-            setStackDiscoveryStatus('unsupported')
-            setStacks([])
-          }
+          setDefaultStackName(stackPayload.default)
+          setStackNames(stackPayload.stacks.map((stack) => stack.name))
+          setStackDiscoveryStatus('available')
+          setStacks(stackPayload.stacks)
         }
       } catch (error) {
         if (!ignore) {
@@ -180,7 +166,6 @@ export function retryServerDiscovery(discover: () => Promise<boolean>): () => vo
 
 async function discoverStacks() {
   const cached = stackDiscoveryCache.get(STACK_DISCOVERY_CACHE_KEY)
-  if (cached?.status === 'unsupported') return null
   if (cached?.payload) return cached.payload
   if (cached?.promise) return cached.promise
 

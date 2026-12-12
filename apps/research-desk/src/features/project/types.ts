@@ -6,6 +6,7 @@ import type { JobFilter, JobPhase, JobStatus, AppView } from '@/features/researc
 import type { ExplorerSortState } from '@/features/project/explorerSort'
 import type { AutoResumePlan } from '@/features/fileLibrary/indexingTypes'
 import type { Locale } from '@/i18n/translations'
+import type { chatRuleCategories } from './chatRules'
 import { asFiniteNumber, asNonEmptyString } from '@/lib/coerce'
 import type {
   ContrastMode,
@@ -71,9 +72,7 @@ export type ProjectPanelLayoutState = {
   knowledgeHistory: number
   knowledgeSource: number
   researchReport: number
-  agentSessions: number
   agentCanvas: number
-  editorTree: number
   editorComments: number
 }
 
@@ -82,7 +81,6 @@ export type ProjectUiState = {
   activeView: AppView
   chatChainingEnabled: boolean
   expandedJobId: string | null
-  isAgentSessionsVisible: boolean
   isChatHistoryVisible: boolean
   isKnowledgeHistoryVisible: boolean
   isComposerVisible: boolean
@@ -393,7 +391,6 @@ export type EditorUiState = {
   isAssistantVisible: boolean
   isCommentPanelVisible: boolean
   isDiffVisible: boolean
-  isTreeVisible: boolean
   openDocumentIds: string[]
   panelTab: EditorPanelTab
   selectedCommentId: string | null
@@ -417,6 +414,9 @@ export type ProjectPreferences = {
    * user picks one. */
   lastResearchProfile: LastResearchProfile
   locale: Locale
+  /** The provider stack the user chose, where the server serves several; `''` until the user picks
+   * one, and the server's default stack applies. */
+  modelProvider: string
   theme: ThemeMode
   themePreset: ThemePreset
   userBubbleTone: UserBubbleTone
@@ -487,7 +487,6 @@ export type ResearchRunRecord = {
   createdAt: string
   /** Run-tree role; absent = plain standalone run (historical shape). */
   kind?: 'standard' | 'agent' | 'agent_child'
-  parentRunId?: string
   sessionId?: string
   durationSeconds?: number
   error?: string
@@ -523,14 +522,17 @@ export type ResearchRunRecord = {
 
 export type ChatRole = 'assistant' | 'user'
 
-export type ChatRuleCategory = 'context' | 'function' | 'instruction'
+/** A kind of rule, as `chatRuleCategories` lists them. */
+export type ChatRuleCategory = (typeof chatRuleCategories)[number]
 
 export type ChatRuleVisibility = {
   /** Agent Desk: a rule can be attached to an agent task as its
-   * result requirement. Off by default — an existing rule was written
-   * for chat or the editor and should not start steering reports
-   * without its owner saying so. */
+   * result requirement. The page of the templates writes this field from
+   * its switch "Agent Desk". */
   agent: boolean
+  /** The surface the Agent Desk replaced. A rule made for it counts in the
+   * Agent Desk (`chatRuleAvailability`); the page of the templates writes
+   * `false` here once it saves a rule. */
   chat: boolean
   editor: boolean
 }
@@ -1293,7 +1295,6 @@ export function fromRunSummary(
     cancelRequested: summary.cancel_requested === true ? true : undefined,
     createdAt: submittedAt,
     kind: summary.kind,
-    parentRunId: summary.parent_run_id,
     sessionId: summary.session_id,
     durationSeconds: terminalStatus(summary.status)
       ? summary.elapsed_seconds ?? undefined
@@ -1356,7 +1357,7 @@ export function mergeRunSummary(
  * Ring cap on a run's stored event timeline. The whole (filtered) array is
  * rendered in the report log, so this bounds the DOM for a pathological run;
  * generous enough that no real run (a 20-round DEEP run is ~400 events) is
- * ever trimmed, so phase-visit counting and the cancel marker are unaffected.
+ * ever trimmed, so the cancel marker is unaffected.
  */
 export const RUN_EVENT_LOG_CAP = 500
 

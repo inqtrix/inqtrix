@@ -150,7 +150,7 @@ export function CanvasHost({
             <DropdownMenuTrigger asChild>
               <Button
                 aria-label={labels.tabOverflow}
-                className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+                className="shrink-0"
                 size="icon"
                 type="button"
                 variant="ghost"
@@ -175,7 +175,7 @@ export function CanvasHost({
                     />
                     <button
                       aria-label={labels.closeTab}
-                      className="absolute right-1.5 top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/tabrow:opacity-100"
+                      className="absolute right-1 top-1/2 grid size-control-sm -translate-y-1/2 place-items-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/tabrow:opacity-100 inqtrix-focus"
                       onClick={(event) => {
                         event.stopPropagation()
                         onCloseTab(tab.key)
@@ -194,7 +194,7 @@ export function CanvasHost({
         <button
           aria-pressed={canvas.pinned}
           className={cn(
-            'inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2.5 transition-colors',
+            'inline-flex h-control-sm shrink-0 items-center gap-1.5 rounded-full border px-2.5 transition-colors inqtrix-focus',
             canvas.pinned
               ? 'border-border bg-surface text-muted-foreground hover:text-foreground'
               : 'border-brand/20 bg-brand-subtle text-brand hover:bg-brand-subtle/80',
@@ -223,7 +223,7 @@ export function CanvasHost({
           <TooltipTrigger asChild>
             <Button
               aria-label={labels.close}
-              className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+              className="shrink-0"
               onClick={onClose}
               size="icon"
               type="button"
@@ -299,7 +299,7 @@ function CanvasTabChip({
     <div
       aria-selected={isActive}
       className={cn(
-        'group flex h-6 shrink-0 cursor-pointer select-none items-center gap-1 rounded-md border px-2 transition-colors',
+        'group flex h-control-sm shrink-0 cursor-pointer select-none items-center gap-1 rounded-md border px-2 transition-colors inqtrix-focus',
         isActive
           ? 'border-border bg-surface text-foreground'
           : 'border-transparent text-muted-foreground hover:bg-surface/60 hover:text-foreground',

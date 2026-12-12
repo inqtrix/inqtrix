@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useMemo, useState } from 'react'
+import { type FormEvent, Fragment, useEffect, useId, useMemo, useState } from 'react'
 
 import { AlertTriangle, Check, Copy, KeyRound, Plus, Trash2 } from '@/components/icons'
 import {
@@ -11,6 +11,18 @@ import {
 import { messageFromError } from '@/api/requestErrorText'
 import { InitialsAvatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
+import {
+  DataList,
+  DataListBody,
+  DataListCell,
+  DataListChevron,
+  DataListColumn,
+  DataListDetail,
+  DataListFact,
+  DataListHead,
+  DataListName,
+  DataListRow,
+} from '@/components/ui/data-list'
 import { Dialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import {
@@ -20,23 +32,15 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableEmpty,
-  TableHead,
-  TableHeader,
-  TableRow,
-  TableSkeleton,
-} from '@/components/ui/table'
+import { State } from '@/components/ui/state'
 import type { AuthMode } from '@/features/auth/authMode'
 import {
   MIN_PASSWORD_LENGTH,
   isPasswordAcceptable,
 } from '@/features/auth/passwordPolicy'
-import { StatusBadge } from '@/features/settings/parts'
+import { SectionIntro, SectionNotice } from '@/components/ui/settings-list'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { countLabel } from '@/i18n/plural'
 import type { AccountErasureProgress } from './accountErasure'
@@ -51,10 +55,12 @@ import {
 import { useAccountErasures } from './useAccountErasures'
 import type { useAdminUsers } from './useAdminUsers'
 import { copyTextToClipboard } from '@/lib/clipboard'
+import { intlLocale } from '@/lib/time'
+import { fill } from '@/i18n/fill'
 
 function formatDate(seconds: number | null, locale: string): string | null {
   if (seconds == null) return null
-  return new Date(seconds * 1000).toLocaleDateString(locale, {
+  return new Date(seconds * 1000).toLocaleDateString(intlLocale(locale), {
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
@@ -70,6 +76,20 @@ function suggestPassword(): string {
   return Array.from(bytes, (value) => alphabet[value % alphabet.length]).join('')
 }
 
+/** The columns of the list: a narrow place shows who and in which state, one
+ * with room the role as well, a wide one the last sign-in too. */
+const COLUMNS = {
+  narrow: 'minmax(0, 1fr) auto',
+  roomy: 'minmax(0, 1.6fr) minmax(0, 1fr) 10rem',
+  wide: 'minmax(0, 1.8fr) minmax(0, 1fr) 8rem 10rem',
+}
+
+/**
+ * The accounts of this installation as a list: who, in which role, when
+ * last signed in, in which state. An account is a few settings, so its row
+ * opens in place: right under it stand the role, the switch that locks the
+ * account and what else one does to it.
+ */
 export function UsersPanel({
   admin,
   mode,
@@ -80,12 +100,15 @@ export function UsersPanel({
   sessionUserId: string | null
 }) {
   const { locale, t } = useLocale()
+  const a = t.adminUsers
   const { createUser, resetPassword, setDisabled, setRole, state } = admin
   const [createOpen, setCreateOpen] = useState(false)
+  const [openId, setOpenId] = useState<string | null>(null)
   const [resetTarget, setResetTarget] = useState<AdminUser | null>(null)
   const [eraseTarget, setEraseTarget] = useState<AdminUser | null>(null)
   const [enableTarget, setEnableTarget] = useState<AdminUser | null>(null)
   const [retryError, setRetryError] = useState<string | null>(null)
+  const detailId = useId()
   const rows = useMemo(() => sortUsers(state.users), [state.users])
   // Rows in their list order, so the erasures followed first are the ones
   // the administrator sees first.
@@ -100,48 +123,49 @@ export function UsersPanel({
       setRetryError(messageFromError(error))
     })
   }
+  // Passwords are set here only where the installation keeps them itself.
+  const keepsPasswords = mode === 'local' || state.demo
+  const nameOf = (user: AdminUser) => user.display_name ?? user.email ?? user.id
+  const roleOf = (user: AdminUser) => (user.instance_role === 'admin' ? a.roleAdmin : a.roleUser)
+  const lockReason = (guard: ReturnType<typeof canDisable>): string | undefined =>
+    guard.allowed
+      ? undefined
+      : guard.reason === 'self'
+        ? a.lockedSelf
+        : a.lockedLastAdmin
+  const setActive = (user: AdminUser, active: boolean) => {
+    // Enabling what the identity system deleted or locked asks first: see
+    // enableWarningCopy.
+    if (active && enableWarning(user)) {
+      setEnableTarget(user)
+      return
+    }
+    void setDisabled(user.id, !active)
+  }
 
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <div className="flex items-center justify-between gap-3">
-        <p className="t-meta max-w-xl text-muted-foreground">
-          {t.adminUsers.description}
-        </p>
-        {mode === 'local' || state.demo ? (
-          <Button
-            className="shrink-0 gap-1.5 bg-brand text-brand-foreground hover:bg-brand/90"
-            onClick={() => setCreateOpen(true)}
-            size="sm"
-          >
-            <Plus className="size-4" />
-            {t.adminUsers.createButton}
+    <div className="flex min-w-0 flex-col gap-4" data-admin-users>
+      <SectionIntro
+        action={keepsPasswords ? (
+          <Button onClick={() => setCreateOpen(true)} type="button">
+            <Plus />
+            {a.createButton}
           </Button>
-        ) : null}
-      </div>
+        ) : undefined}
+      >
+        {a.description}
+      </SectionIntro>
 
-      {state.mutationError ? (
-        <p className="flex gap-1.5 text-xs font-medium text-destructive" role="alert">
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <span>{t.adminUsers.mutationFailed}</span>
-        </p>
-      ) : null}
+      {state.mutationError ? <SectionNotice>{a.mutationFailed}</SectionNotice> : null}
 
       {/* A refresh that failed says so. Without this the panel would keep
           the rows it had and look perfectly current — the quieter half of
           the lie an empty state tells when it hides a failed load. */}
       {state.status === 'error' ? (
-        <p className="flex gap-1.5 text-xs font-medium text-destructive" role="alert">
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <span>{t.adminUsers.loadFailed}</span>
-        </p>
+        <SectionNotice>{t.adminUsers.loadFailed}</SectionNotice>
       ) : null}
 
-      {retryError ? (
-        <p className="flex gap-1.5 text-xs font-medium text-destructive" role="alert">
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <span>{retryError}</span>
-        </p>
-      ) : null}
+      {retryError ? <SectionNotice>{retryError}</SectionNotice> : null}
 
       {erasures.observationStopped ? (
         <p className="t-meta text-muted-foreground" role="status">
@@ -149,175 +173,90 @@ export function UsersPanel({
         </p>
       ) : null}
 
-      <Table variant="fluid">
-        <TableHeader>
-          <TableRow>
-            <TableHead>{t.adminUsers.colUser}</TableHead>
-            <TableHead>{t.adminUsers.colRole}</TableHead>
-            <TableHead>{t.adminUsers.colStatus}</TableHead>
-            <TableHead>{t.adminUsers.colLastLogin}</TableHead>
-            <TableHead className="text-right">{t.adminUsers.colActions}</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {/* The skeleton belongs to the FIRST load only. Every mutation
-              refetches the list, and swapping a filled table for a skeleton
-              collapses the page height -- the scroll position falls to the
-              top and the row just toggled is off screen. Rows stay put while
-              a refresh runs; they are replaced when the new list arrives. */}
-          {state.status === 'loading' && rows.length === 0 ? (
-            <TableSkeleton colSpan={5} />
-          ) : rows.length === 0 ? (
-            <TableEmpty colSpan={5} title={t.adminUsers.empty} />
-          ) : (
-            rows.map((user) => {
+      {/* The skeleton belongs to the FIRST load only. Every mutation
+          refetches the list, and swapping a filled list for a skeleton
+          collapses the page height -- the scroll position falls to the
+          top and the row just changed is off screen. Rows stay put while
+          a refresh runs; they are replaced when the new list arrives. */}
+      {state.status === 'loading' && rows.length === 0 ? (
+        <div aria-busy="true" className="flex flex-col gap-2" data-admin-users-loading>
+          <Skeleton className="h-control-lg" />
+          <Skeleton className="h-control-lg" />
+          <Skeleton className="h-control-lg" />
+        </div>
+      ) : rows.length === 0 ? (
+        <p className="py-6 text-center t-meta text-muted-foreground" data-admin-users-empty>{a.empty}</p>
+      ) : (
+        <DataList columns={COLUMNS} data-admin-users-list label={a.title}>
+          <DataListHead>
+            <DataListColumn>{a.colUser}</DataListColumn>
+            <DataListColumn from="roomy">{a.colRole}</DataListColumn>
+            <DataListColumn from="wide">{a.colLastLogin}</DataListColumn>
+            <DataListColumn>{a.colStatus}</DataListColumn>
+          </DataListHead>
+          <DataListBody>
+            {rows.map((user) => {
               const self = isSelf(user, sessionUserId)
               // An account being erased is cut off already; nothing about it
-              // can change any more, so every control on its row is off.
+              // can change any more.
               const erasing = isErasing(user)
-              const roleGuardUser = canSetRole(rows, user, sessionUserId, 'user')
-              const disableGuard = canDisable(rows, user, sessionUserId)
-              const lockReason = (
-                guard: ReturnType<typeof canDisable>,
-              ): string | undefined =>
-                guard.allowed
-                  ? undefined
-                  : guard.reason === 'self'
-                    ? t.adminUsers.lockedSelf
-                    : t.adminUsers.lockedLastAdmin
+              const open = openId === user.id
+              const lastLogin = formatDate(user.last_login_at, locale) ?? a.neverLoggedIn
               return (
-                <TableRow key={user.id}>
-                  <TableCell>
-                    <div className="flex items-center gap-2.5">
-                      <InitialsAvatar
-                        displayName={user.display_name}
-                        email={user.email}
-                      />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="t-list truncate text-foreground">
-                            {user.display_name ?? user.email}
-                          </span>
-                          {self ? (
-                            <StatusBadge
-                              density="table"
-                              label={t.adminUsers.you}
-                              tone="brand"
-                            />
-                          ) : null}
-                        </div>
-                        <span className="t-meta-sm block truncate text-muted-foreground">
-                          {user.email}
-                        </span>
-                      </div>
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <Select
-                      disabled={
-                        erasing ||
-                        (!roleGuardUser.allowed && user.instance_role === 'admin')
-                      }
-                      onValueChange={(value) =>
-                        void setRole(user.id, value as 'admin' | 'user')
-                      }
-                      value={user.instance_role}
-                    >
-                      <SelectTrigger
-                        aria-label={`${t.adminUsers.colRole}: ${user.display_name || user.email || user.id}`}
-                        className="w-32 border-border bg-background shadow-none disabled:bg-surface/60 disabled:text-muted-foreground disabled:opacity-100"
-                        density="table"
-                        title={lockReason(roleGuardUser)}
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="admin">
-                          {t.adminUsers.roleAdmin}
-                        </SelectItem>
-                        <SelectItem value="user">
-                          {t.adminUsers.roleUser}
-                        </SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </TableCell>
-                  <TableCell>
-                    {erasing ? (
-                      <ErasureStatus
-                        onRetry={() => retryErasure(user.id)}
+                <Fragment key={user.id}>
+                  <DataListRow data-user={user.id} muted={erasing} open={open}>
+                    <DataListName
+                      aria-controls={open ? `${detailId}-${user.id}` : undefined}
+                      aria-expanded={open}
+                      detail={user.email}
+                      leading={<InitialsAvatar className="size-6" displayName={user.display_name} email={user.email} />}
+                      onClick={() => setOpenId(open ? null : user.id)}
+                      title={self ? (
+                        <>
+                          {nameOf(user)}
+                          <span className="text-muted-foreground" data-user-self> · {a.you}</span>
+                        </>
+                      ) : nameOf(user)}
+                    />
+                    <DataListCell className="t-list-regular text-muted-foreground" from="roomy">
+                      <span className="truncate">{roleOf(user)}</span>
+                    </DataListCell>
+                    <DataListCell className="t-list-regular tabular-nums text-muted-foreground" from="wide">
+                      {lastLogin}
+                    </DataListCell>
+                    <DataListCell className="justify-between">
+                      {erasing ? (
+                        <ErasureStatus brief onRetry={() => retryErasure(user.id)} progress={erasures.progress[user.id]} />
+                      ) : (
+                        <UserStatus brief user={user} />
+                      )}
+                      <DataListChevron />
+                    </DataListCell>
+                  </DataListRow>
+                  {open ? (
+                    <DataListDetail data-user-detail={user.id} id={`${detailId}-${user.id}`}>
+                      <UserDetail
+                        erasing={erasing}
+                        lastLogin={lastLogin}
+                        onErase={() => setEraseTarget(user)}
+                        onResetPassword={keepsPasswords ? () => setResetTarget(user) : undefined}
+                        onRetryErasure={() => retryErasure(user.id)}
+                        onSetActive={(active) => setActive(user, active)}
+                        onSetRole={(role) => void setRole(user.id, role)}
                         progress={erasures.progress[user.id]}
+                        reasonAgainstDemoting={lockReason(canSetRole(rows, user, sessionUserId, 'user'))}
+                        reasonAgainstDisabling={lockReason(canDisable(rows, user, sessionUserId))}
+                        self={self}
+                        user={user}
                       />
-                    ) : (
-                      <UserStatus user={user} />
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    <span className="t-mono tabular-nums text-muted-foreground">
-                      {formatDate(user.last_login_at, locale) ??
-                        t.adminUsers.neverLoggedIn}
-                    </span>
-                  </TableCell>
-                  <TableCell className="text-right">
-                    {/* The Status column already shows active/disabled; the
-                        switch's aria-label carries the action verb, so no
-                        (easily-inverted) inline text label is needed. */}
-                    <div className="flex items-center justify-end gap-1">
-                      {mode === 'local' || state.demo ? (
-                        <Button
-                          aria-label={t.adminUsers.resetButton}
-                          className="size-7 text-muted-foreground"
-                          disabled={erasing}
-                          onClick={() => setResetTarget(user)}
-                          size="icon"
-                          title={t.adminUsers.resetButton}
-                          variant="ghost"
-                        >
-                          <KeyRound className="icon-sm" />
-                        </Button>
-                      ) : null}
-                      <Button
-                        aria-label={t.adminUsers.eraseButton}
-                        className="size-7 text-muted-foreground hover:text-destructive"
-                        disabled={self || erasing}
-                        onClick={() => setEraseTarget(user)}
-                        size="icon"
-                        title={t.adminUsers.eraseButton}
-                        variant="ghost"
-                      >
-                        <Trash2 className="icon-sm" />
-                      </Button>
-                      <Switch
-                        aria-label={
-                          user.disabled
-                            ? t.adminUsers.enable
-                            : t.adminUsers.disable
-                        }
-                        checked={!user.disabled && !erasing}
-                        disabled={
-                          erasing || (!user.disabled && !disableGuard.allowed)
-                        }
-                        onCheckedChange={(checked) => {
-                          // Enabling what the identity system deleted or
-                          // locked asks first: see enableWarningCopy.
-                          if (checked && enableWarning(user)) {
-                            setEnableTarget(user)
-                            return
-                          }
-                          void setDisabled(user.id, !checked)
-                        }}
-                        density="table"
-                        title={
-                          user.disabled ? undefined : lockReason(disableGuard)
-                        }
-                      />
-                    </div>
-                  </TableCell>
-                </TableRow>
+                    </DataListDetail>
+                  ) : null}
+                </Fragment>
               )
-            })
-          )}
-        </TableBody>
-      </Table>
+            })}
+          </DataListBody>
+        </DataList>
+      )}
 
       {enableTarget ? (
         <EnableWarningDialog
@@ -360,48 +299,137 @@ export function UsersPanel({
 }
 
 /**
+ * What the open row of an account shows right under it: the role, the
+ * switch that locks the account, and at the end what else one does to it.
+ * What cannot be changed says why in words below. A fact whose column the
+ * place has no room for stands here as well.
+ */
+export function UserDetail({
+  erasing,
+  lastLogin,
+  onErase,
+  onResetPassword,
+  onRetryErasure,
+  onSetActive,
+  onSetRole,
+  progress,
+  reasonAgainstDemoting,
+  reasonAgainstDisabling,
+  self,
+  user,
+}: {
+  erasing: boolean
+  lastLogin: string
+  onErase: () => void
+  /** Absent where the identity system keeps the passwords. */
+  onResetPassword: (() => void) | undefined
+  onRetryErasure: () => void
+  onSetActive: (active: boolean) => void
+  onSetRole: (role: 'admin' | 'user') => void
+  progress: AccountErasureProgress | undefined
+  /** Why this account must stay an administrator, if it must. */
+  reasonAgainstDemoting: string | undefined
+  /** Why this account must stay active, if it must. */
+  reasonAgainstDisabling: string | undefined
+  self: boolean
+  user: AdminUser
+}) {
+  const { t } = useLocale()
+  const a = t.adminUsers
+  // An account being erased is cut off already: its erasure is all there
+  // is to see and to do.
+  if (erasing) return <ErasureStatus onRetry={onRetryErasure} progress={progress} />
+  const roleLocked = reasonAgainstDemoting !== undefined && user.instance_role === 'admin'
+  const activeLocked = !user.disabled && reasonAgainstDisabling !== undefined
+  // One sentence where both are locked for the same reason.
+  const reasons = [...new Set([roleLocked ? reasonAgainstDemoting : undefined, activeLocked ? reasonAgainstDisabling : undefined])]
+    .filter((reason): reason is string => reason !== undefined)
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+        <span className="flex items-center gap-2">
+          <span className="t-meta text-muted-foreground">{a.colRole}</span>
+          <Select
+            disabled={roleLocked}
+            onValueChange={(value) => onSetRole(value as 'admin' | 'user')}
+            value={user.instance_role}
+          >
+            <SelectTrigger aria-label={`${a.colRole}: ${user.display_name || user.email || user.id}`} className="w-40" density="table">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="admin">{a.roleAdmin}</SelectItem>
+              <SelectItem value="user">{a.roleUser}</SelectItem>
+            </SelectContent>
+          </Select>
+        </span>
+        <label className="flex items-center gap-2 t-list-regular">
+          <Switch
+            aria-label={user.disabled ? a.enable : a.disable}
+            checked={!user.disabled}
+            disabled={activeLocked}
+            onCheckedChange={onSetActive}
+          />
+          {a.activeSwitch}
+        </label>
+        <DataListFact data-user-fact="last-login" label={a.colLastLogin} until="wide">
+          <span className="tabular-nums">{lastLogin}</span>
+        </DataListFact>
+        <span className="ml-auto flex items-center gap-1" data-user-actions>
+          {onResetPassword ? (
+            <Button onClick={onResetPassword} size="sm" type="button" variant="ghost">
+              <KeyRound />
+              {a.resetButton}
+            </Button>
+          ) : null}
+          <Button disabled={self} onClick={onErase} size="sm" type="button" variant="ghost">
+            <Trash2 />
+            {a.eraseButton}
+          </Button>
+        </span>
+      </div>
+      {reasons.map((reason) => (
+        <p className="t-meta text-muted-foreground" data-user-locked key={reason}>{reason}</p>
+      ))}
+      {user.deprovisioned && user.erasure_pending ? (
+        <p className="t-meta text-muted-foreground" data-user-hint>{a.erasurePendingHint}</p>
+      ) : user.disabled && user.disabled_source === 'provisioning' ? (
+        <p className="t-meta text-muted-foreground" data-user-hint>{a.statusDisabled} {a.disabledByProvisioning}.</p>
+      ) : null}
+    </div>
+  )
+}
+
+/**
  * The state of an account that is not being erased: active, disabled and by
  * whom, or a tombstone of the identity system and whether its erasure still
  * waits for somebody to start it.
  */
-export function UserStatus({ user }: { user: AdminUser }) {
+export function UserStatus({ brief = false, user }: { brief?: boolean; user: AdminUser }) {
   const { t } = useLocale()
+  const a = t.adminUsers
   if (user.deprovisioned) {
     return (
-      <div className="flex flex-wrap items-center gap-1">
-        <StatusBadge
-          density="table"
-          label={t.adminUsers.statusDeprovisioned}
-          tone="destructive"
-        />
+      <span className="flex min-w-0 flex-col items-start gap-0.5" data-user-state="deprovisioned">
+        <State tone="attention">{a.statusDeprovisioned}</State>
         {user.erasure_pending ? (
           <>
-            <StatusBadge
-              density="table"
-              label={t.adminUsers.statusErasurePending}
-              tone="warning"
-            />
-            <span className="t-meta-sm text-muted-foreground">
-              {t.adminUsers.erasurePendingHint}
-            </span>
+            <span className="t-meta text-warning">{a.statusErasurePending}</span>
+            {brief ? null : <span className="t-meta text-muted-foreground">{a.erasurePendingHint}</span>}
           </>
         ) : null}
-      </div>
+      </span>
     )
   }
   return (
-    <div className="flex flex-wrap items-center gap-1">
-      <StatusBadge
-        density="table"
-        label={user.disabled ? t.adminUsers.statusDisabled : t.adminUsers.statusActive}
-        tone={user.disabled ? 'destructive' : 'success'}
-      />
-      {user.disabled && user.disabled_source === 'provisioning' ? (
-        <span className="t-meta-sm text-muted-foreground">
-          {t.adminUsers.disabledByProvisioning}
-        </span>
+    <span className="flex min-w-0 flex-col items-start gap-0.5" data-user-state={user.disabled ? 'disabled' : 'active'}>
+      <State tone={user.disabled ? undefined : 'done'}>
+        {user.disabled ? a.statusDisabled : a.statusActive}
+      </State>
+      {user.disabled && user.disabled_source === 'provisioning' && !brief ? (
+        <span className="t-meta text-muted-foreground">{a.disabledByProvisioning}</span>
       ) : null}
-    </div>
+    </span>
   )
 }
 
@@ -446,7 +474,7 @@ function EnableWarningDialog({
   if (copy === null) return null
   return (
     <Dialog
-      closeLabel={t.adminTokens.cancel}
+      closeLabel={t.common.cancel}
       description={user.email ?? undefined}
       onClose={onCancel}
       open
@@ -456,7 +484,7 @@ function EnableWarningDialog({
         <p className="t-body text-foreground">{copy.description}</p>
         <div className="flex items-center justify-end gap-2 pt-1">
           <Button onClick={onCancel} size="sm" type="button" variant="ghost">
-            {t.adminTokens.cancel}
+            {t.common.cancel}
           </Button>
           <Button onClick={onConfirm} size="sm" type="button">
             {t.adminUsers.enableConfirm}
@@ -529,7 +557,7 @@ function ResetPasswordDialog({
               variant="outline"
             >
               {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
-              {copied ? t.adminUsers.copied : t.adminUsers.copyPassword}
+              {copied ? t.common.copied : t.adminUsers.copyPassword}
             </Button>
           </div>
         </div>
@@ -540,7 +568,7 @@ function ResetPasswordDialog({
   const canSubmit = isPasswordAcceptable(password) && !submitting
   return (
     <Dialog
-      closeLabel={t.adminTokens.cancel}
+      closeLabel={t.common.cancel}
       description={t.adminUsers.resetDescription}
       onClose={onClose}
       open
@@ -582,7 +610,7 @@ function ResetPasswordDialog({
         ) : null}
         <div className="flex items-center justify-end gap-2 pt-1">
           <Button onClick={onClose} size="sm" type="button" variant="ghost">
-            {t.adminTokens.cancel}
+            {t.common.cancel}
           </Button>
           <Button
             className="bg-brand text-brand-foreground hover:bg-brand/90"
@@ -668,7 +696,7 @@ function CreateUserDialog({
               variant="outline"
             >
               {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
-              {copied ? t.adminUsers.copied : t.adminUsers.copyPassword}
+              {copied ? t.common.copied : t.adminUsers.copyPassword}
             </Button>
           </div>
         </div>
@@ -681,7 +709,7 @@ function CreateUserDialog({
 
   return (
     <Dialog
-      closeLabel={t.adminTokens.cancel}
+      closeLabel={t.common.cancel}
       description={t.adminUsers.createDescription}
       onClose={onClose}
       open
@@ -763,7 +791,7 @@ function CreateUserDialog({
         ) : null}
         <div className="flex items-center justify-end gap-2 pt-1">
           <Button onClick={onClose} size="sm" type="button" variant="ghost">
-            {t.adminTokens.cancel}
+            {t.common.cancel}
           </Button>
           <Button
             className="bg-brand text-brand-foreground hover:bg-brand/90"
@@ -918,7 +946,7 @@ function EraseUserDialog({
             type="button"
             variant="ghost"
           >
-            {t.adminTokens.cancel}
+            {t.common.cancel}
           </Button>
           <Button
             className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
@@ -945,9 +973,7 @@ export function ErasePreviewSummary({ preview }: { preview: AdminErasurePreview 
   return (
     <div className="rounded-md border border-warning/25 bg-warning/10 p-3 space-y-1.5">
       <p className="t-meta text-foreground">
-        {t.adminUsers.eraseSummary
-          .replace('{deleted}', () => countLabel(preview.deleted_rows, t.adminUsers.eraseDeletedRowsOne, t.adminUsers.eraseDeletedRows))
-          .replace('{cleared}', () => countLabel(preview.cleared_rows, t.adminUsers.eraseClearedRowsOne, t.adminUsers.eraseClearedRows))}
+        {fill(t.adminUsers.eraseSummary, { deleted: countLabel(preview.deleted_rows, t.adminUsers.eraseDeletedRowsOne, t.adminUsers.eraseDeletedRows), cleared: countLabel(preview.cleared_rows, t.adminUsers.eraseClearedRowsOne, t.adminUsers.eraseClearedRows) })}
       </p>
       {preview.delegated_rows > 0 ? (
         <p className="t-meta text-foreground" data-testid="erase-delegated">
@@ -991,48 +1017,48 @@ export function ErasePreviewSummary({ preview }: { preview: AdminErasurePreview 
  * names who holds it.
  */
 export function ErasureStatus({
+  brief = false,
   onRetry,
   progress,
 }: {
+  /** In a row of the list: the state alone; the sheet says the rest. */
+  brief?: boolean
   onRetry: () => void
   progress: AccountErasureProgress | undefined
 }) {
   const { t } = useLocale()
-  const retry = (
-    <Button className="h-7 px-2" onClick={onRetry} size="sm" variant="outline">
-      {t.adminUsers.erasureRetry}
+  const a = t.adminUsers
+  const retry = brief ? null : (
+    <Button onClick={onRetry} size="sm" type="button" variant="outline">
+      {t.common.retry}
     </Button>
   )
   if (progress?.state === 'failed') {
     return (
-      <div className="flex flex-col items-start gap-1">
-        <StatusBadge
-          density="table"
-          label={t.adminUsers.erasureFailed}
-          tone="destructive"
-        />
-        {progress.error ? (
-          <span className="t-meta-sm text-muted-foreground">{progress.error}</span>
+      <span className="flex min-w-0 flex-col items-start gap-1" data-user-state="erasure-failed">
+        <span className="t-list-regular text-destructive">{t.common.deleteFailed}</span>
+        {progress.error && !brief ? (
+          <span className="t-meta text-muted-foreground">{progress.error}</span>
         ) : null}
         {retry}
-      </div>
+      </span>
     )
   }
   const detail =
     progress?.state === 'running' && progress.phase
-      ? t.adminUsers.erasureProgress(
-          t.adminUsers.erasureStages[progress.phase],
+      ? a.erasureProgress(
+          a.erasureStages[progress.phase],
           progress.completed,
           progress.total,
         )
       : null
   return (
-    <div className="flex flex-col items-start gap-0.5">
-      <StatusBadge density="table" label={t.adminUsers.erasing} tone="warning" />
+    <span className="flex min-w-0 flex-col items-start gap-0.5" data-user-state="erasing">
+      <State tone="attention">{a.erasing}</State>
       {detail ? (
-        <span className="t-meta-sm tabular-nums text-muted-foreground">{detail}</span>
+        <span className="truncate t-meta tabular-nums text-muted-foreground">{detail}</span>
       ) : null}
       {progress?.state === 'unknown' ? retry : null}
-    </div>
+    </span>
   )
 }

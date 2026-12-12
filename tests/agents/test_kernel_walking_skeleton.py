@@ -25,13 +25,12 @@ from fastapi.testclient import TestClient
 from inqtrix.providers.attempts import report_retry
 from inqtrix.agents.kernel.compaction import COMPACTION_STATE
 from inqtrix.agents.kernel.interrupts import (
-    CLARIFICATION_INTERRUPT,
     TOOL_APPROVAL_INTERRUPT,
     ask_user_clarification_id,
     translate_kernel_interrupt,
 )
+from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT
 from inqtrix.agents.kernel.middleware import KERNEL_SUMMARY_PROMPT
-from inqtrix.capabilities.contracts import CapabilityContext
 from inqtrix.harness.contracts.events import CONTEXT_COMPACTED_EVENT
 from inqtrix.providers.base import ChatTurn, LLMProvider, ToolCallRequest
 from inqtrix.server.routes import create_router, register_routes
@@ -44,6 +43,9 @@ from inqtrix.settings import (
     StorageSettings,
 )
 from inqtrix.untrusted_content import UNTRUSTED_FENCE_CLOSE
+from tests._segments import SegmentsHost, read_in_kernel_segment
+
+HOST = SegmentsHost()
 
 
 class ScriptedToolLLM(LLMProvider):
@@ -217,7 +219,6 @@ def make_kernel_client(
     platform_overrides: dict[str, Any] | None = None,
 ) -> TestClient:
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -275,7 +276,6 @@ def run_events(client: TestClient, run_id: str) -> list[dict[str, Any]]:
 
 def test_default_mode_flip_requires_registered_kernel():
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(DEPTH="deep"),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -293,7 +293,6 @@ def test_default_mode_flip_requires_registered_kernel():
     # off): no mode is published, so the desk never submits a 400 mode;
     # the desk itself stays, blocked with the switch as its reason.
     settings2 = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -340,7 +339,7 @@ def test_kernel_model_retries_use_agent_activity_channel():
 def test_kernel_completion_materializes_answer_artifact():
     """A completed kernel run persists the ``answer`` artifact the desk renders.
 
-    An answer returned only in ``AgentResult`` and never as a
+    An answer returned only in ``RunResult`` and never as a
     ``kind="answer"`` artifact would leave the Agent Desk without answer
     text. This pins the materialization + the
     ``artifact.created`` event the frontend refetches on.
@@ -440,6 +439,59 @@ def test_ask_user_park_resume_trajectory():
             t["function"]["name"] for t in (llm.chat_calls[0]["tools"] or [])
         }
         assert "ask_user" in tool_names
+
+
+def test_an_answer_wakes_only_the_run_whose_open_question_it_answers():
+    """Two runs wait for an answer. An answer under the other run's question finds nothing
+    and wakes neither. One run goes on with its answer and asks a second question: while it
+    waits again, a different answer to its first question is refused and the same one is a
+    replay, and neither wakes it. Each run goes on only with the answer to its open question,
+    and the model is asked exactly as often as the two runs need."""
+    second_question = ChatTurn(
+        text="",
+        tool_calls=(ToolCallRequest(id="call_ask0002", name="ask_user", arguments={
+            "question": "Für welches Jahr?", "options": ["2025", "2026"], "default_assumption": "2026",
+        }),),
+        finish_reason="tool_calls", model="high-model", prompt_tokens=50, completion_tokens=12, raw=None,
+    )
+    llm = ScriptedToolLLM([_ask_turn(), _ask_turn(), second_question, _answer_turn(), _answer_turn()])
+    client = make_kernel_client(llm)
+
+    def answer(run_id: str, clarification_id: str, option_id: str) -> int:
+        return client.post(
+            f"/v1/runs/{run_id}/clarifications/{clarification_id}", json={"option_id": option_id}
+        ).status_code
+
+    with client:
+        first, second = (
+            client.post("/v1/runs", json={"question": question, "mode": "agent_kernel"}).json()["run_id"]
+            for question in ("Fasse den EU AI Act zusammen.", "Fasse den Data Act zusammen.")
+        )
+        for run_id in (first, second):
+            wait_status(client, run_id, {"waiting_for_input"})
+        [format_question] = client.get(f"/v1/runs/{first}/clarifications").json()["data"]
+
+        foreign = answer(second, format_question["clarification_id"], "q1_o2")
+        assert foreign == 404, "an answer under another run's question was taken"
+        answered = answer(first, format_question["clarification_id"], "q1_o2")
+        deadline = time.time() + 10.0
+        while len(client.get(f"/v1/runs/{first}/clarifications").json()["data"]) < 2:
+            assert time.time() < deadline, "the run never asked its second question"
+            time.sleep(0.02)
+        wait_status(client, first, {"waiting_for_input"})
+        refused = answer(first, format_question["clarification_id"], "q1_o3")
+        replayed = answer(first, format_question["clarification_id"], "q1_o2")
+        rows = client.get(f"/v1/runs/{first}/clarifications").json()["data"]
+        [year_question] = [row for row in rows if row["clarification_id"] != format_question["clarification_id"]]
+        year_answered = answer(first, year_question["clarification_id"], "q1_o2")
+        wait_status(client, first, {"completed"})
+        still_waiting = client.get(f"/v1/runs/{second}").json()["status"]
+        [own_question] = client.get(f"/v1/runs/{second}/clarifications").json()["data"]
+        own_answered = answer(second, own_question["clarification_id"], "q1_o1")
+        wait_status(client, second, {"completed"})
+
+    assert (answered, refused, replayed, year_answered, own_answered) == (200, 409, 200, 200, 200)
+    assert (still_waiting, len(llm.chat_calls)) == ("waiting_for_input", 5)
 
 
 def test_tool_limit_extension_resumes_checkpoint_without_repeating_model_call():
@@ -792,8 +844,11 @@ def test_a_second_compaction_after_a_park_folds_the_first_and_keeps_the_assignme
         sections = [
             json.loads(
                 asyncio.run(
-                    client.container.agent_source_service.read_archive(  # type: ignore[attr-defined]
-                        section_id, CapabilityContext(principal=None, run_id=run_id)
+                    read_in_kernel_segment(
+                        segment := HOST.open(principal=None, run_id=run_id),
+                        lambda: client.container.agent_source_service.read_archive(  # type: ignore[attr-defined]
+                            section_id, segment
+                        ),
                     )
                 )[0].text
             )
@@ -857,7 +912,6 @@ def test_the_shipping_default_registers_the_kernel():
     )
     llm = ScriptedToolLLM([])
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -890,7 +944,6 @@ def test_a_missed_gate_names_itself_instead_of_reading_as_switched_off():
             return False
 
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -913,7 +966,6 @@ def test_a_missed_gate_names_itself_instead_of_reading_as_switched_off():
 
 def test_without_agent_runs_there_is_no_desk():
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -942,7 +994,6 @@ def test_a_switched_off_kernel_is_an_unknown_mode():
     app = FastAPI()
     router = create_router()
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -981,7 +1032,6 @@ def test_kernel_gate_warns_without_tool_calls(caplog):
     app = FastAPI()
     router = create_router()
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -1032,7 +1082,6 @@ def test_kernel_gate_reads_an_unimplemented_capability_as_missing(caplog):
     app = FastAPI()
     router = create_router()
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -1069,22 +1118,24 @@ def test_ask_user_discards_empty_question_without_parking():
         run_coro,
         set_kernel_deps,
     )
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import bound_kernel_tools, kernel_segment
 
     store = MemoryAgentControlStore()
     set_kernel_deps(
-        KernelDeps(
-            run_id="run_guard",
-            control=store,
-            platform=None,  # type: ignore[arg-type]
-            llm=None,  # type: ignore[arg-type]
-            model=None,
-            reasoning_effort=None,
-            timeout=1.0,
+        kernel_segment(
+            KernelDeps(
+                run_id="run_guard",
+                control=store,
+                platform=None,  # type: ignore[arg-type]
+                llm=None,  # type: ignore[arg-type]
+                model=None,
+                reasoning_effort=None,
+                timeout=1.0,
+            )
         )
     )
     try:
-        ask_user = build_kernel_tools()[0]
+        ask_user = {tool.name: tool for tool in bound_kernel_tools()}["ask_user"]
         message = ask_user.invoke(
             {
                 "name": "ask_user",
@@ -1338,7 +1389,7 @@ def test_the_durable_request_hands_over_the_users_half_of_its_transcript():
     request is projected exactly like the session's own history.
     """
     from inqtrix.agents.kernel.algorithm import _request_user_text
-    from inqtrix.core.results import RunRequest
+    from inqtrix.harness.contracts.results import RunRequest
 
     text = _request_user_text(RunRequest(
         question="Fasse zusammen.",
@@ -1347,3 +1398,39 @@ def test_the_durable_request_hands_over_the_users_half_of_its_transcript():
     ))
     assert "kd_user" in text and "kd_guide" in text
     assert "kd_model" not in text
+
+
+def test_an_answered_round_is_recorded_as_clarified_once():
+    """The coverage judge only saw the original question: the answer the user gave is recorded on
+    the run, once, although the call runs again after the run woke."""
+    from types import SimpleNamespace
+
+    from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.projections.interaction import ask_user_text
+
+    deps = KernelDeps(
+        run_id="run_clarified",
+        control=MemoryAgentControlStore(),
+        platform=None,  # type: ignore[arg-type]
+        llm=None,  # type: ignore[arg-type]
+        model=None,
+        reasoning_effort=None,
+        timeout=1.0,
+    )
+    answered = SimpleNamespace(
+        questions=[], question="Welche Region?", options=[], answers={}, answer="Nur EU",
+        option_id="", default_assumption="EU",
+    )
+    unanswered = SimpleNamespace(**{**vars(answered), "answer": ""})
+    set_kernel_deps(deps)
+    try:
+        first, _ = ask_user_text(answered)
+        again, _ = ask_user_text(answered)
+        silent, _ = ask_user_text(unanswered)
+    finally:
+        set_kernel_deps(None)
+
+    assert first == again == "Question: Welche Region?\nUser's answer: Nur EU"
+    assert silent == "The user did not answer. Continue with the assumption: EU."
+    assert deps.clarified_answers == [first]

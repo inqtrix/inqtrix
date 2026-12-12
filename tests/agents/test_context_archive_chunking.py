@@ -14,6 +14,7 @@ from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.context_archive import CONTEXT_ARCHIVE_SECTION_CHARS
 from inqtrix.agents.control_memory import MemoryAgentControlStore
 from inqtrix.settings import AgentPlatformSettings
+from tests._process_loop import run_on_configured_loop
 
 
 def _deps() -> KernelDeps:
@@ -33,7 +34,7 @@ def test_chunked_archive_preserves_exact_text_across_part_boundaries():
     # Formatting belongs to the read projection, never the stored source.
     fence = chr(96) * 3
     body = f" \n{fence}python\n" + ("wert = 1\n\n\n" * 6_000) + "\t \n"
-    ids = deps.append_context_archive_chunked("Komprimierter Verlauf", body)
+    ids = run_on_configured_loop(deps.append_context_archive_chunked("Komprimierter Verlauf", body))
     written = [asyncio.run(deps.control.get_artifact(deps.run_id, item))[0] for item in ids]
     assert len(ids) >= 2
     assert "".join(row.content_markdown for row in written) == body
@@ -42,13 +43,13 @@ def test_chunked_archive_preserves_exact_text_across_part_boundaries():
 
 def test_chunked_archive_keeps_short_sections_singular():
     deps = _deps()
-    ids = deps.append_context_archive_chunked("Titel", "kurzer Text")
+    ids = run_on_configured_loop(deps.append_context_archive_chunked("Titel", "kurzer Text"))
     assert len(ids) == 1
     row, _ = asyncio.run(deps.control.get_artifact(deps.run_id, ids[0]))
     assert row.content_markdown == "kurzer Text"
-    spaces = deps.append_context_archive_chunked("Titel", "   ")
+    spaces = run_on_configured_loop(deps.append_context_archive_chunked("Titel", "   "))
     row, _ = asyncio.run(deps.control.get_artifact(deps.run_id, spaces[0]))
     assert row.content_markdown == "   "
-    assert deps.append_context_archive_chunked("Titel", "") == []
+    assert run_on_configured_loop(deps.append_context_archive_chunked("Titel", "")) == []
 
 

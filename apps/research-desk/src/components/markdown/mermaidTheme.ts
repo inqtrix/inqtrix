@@ -26,7 +26,7 @@ export const MERMAID_SUPPORTED_DIAGRAMS = [
 
 export type MermaidSupportedDiagram = (typeof MERMAID_SUPPORTED_DIAGRAMS)[number]
 
-/** Series colours read from `globals.css` — ColorBrewer "Dark2", one
+/** Series colours read from `styles/tokens.css` — ColorBrewer "Dark2", one
  * palette in every theme. */
 export const MERMAID_CHART_TOKENS = [
   '--chart-1',
@@ -39,7 +39,7 @@ export const MERMAID_CHART_TOKENS = [
   '--chart-8',
 ] as const
 
-/** Mermaid-internal SVG classes that `globals.css` styles under
+/** Mermaid-internal SVG classes that `styles/content/mermaid.css` styles under
  * `.inqtrix-mermaid`. They are not a public mermaid contract, so the
  * browser render probe asserts every one of them still appears in the
  * rendered sample set — a mermaid upgrade that renames one goes red there
@@ -102,7 +102,8 @@ export function adaptiveMermaidWidth(type: string | null, containerWidth: number
 }
 
 /** Below this share of its natural width a diagram stops shrinking and the
- * figure scrolls horizontally instead — labels stay legible on a phone. */
+ * figure scrolls horizontally instead, with a shade at the edge where it
+ * goes on — labels stay legible on a phone. */
 export const MERMAID_MIN_SCALE = 0.7
 
 /** Taller diagrams (a long sequence) scroll vertically inside the figure

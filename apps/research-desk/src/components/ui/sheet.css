@@ -1,0 +1,209 @@
+@layer components {
+  /* Beside an open sheet a narrow gallery is the list one picks from: a row
+     per card with its tile, its name and how it is called, on the page's
+     ground. The row of the open thing carries the quiet ground of a chosen
+     row, as does the row under the pointer. */
+  .inqtrix-sheet-layout:has(> .inqtrix-sheet[data-state="open"]) .inqtrix-gallery {
+    @variant narrow-place {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 2px;
+      /* A row reaches 8 px past the column, its hairline included, so that
+         its tile stands under the page's name. */
+      margin-inline: -8px;
+    }
+  }
+
+  .inqtrix-sheet-layout:has(> .inqtrix-sheet[data-state="open"]) .inqtrix-gallery > .inqtrix-card {
+    @variant narrow-place {
+      padding: 6px 7px;
+      border-color: transparent;
+      background: transparent;
+
+      &:hover,
+      &[aria-current="true"] {
+        background: var(--accent);
+      }
+
+      & > .inqtrix-card-text,
+      & > .inqtrix-card-foot {
+        display: none;
+      }
+
+      & .inqtrix-icon-tile {
+        width: 1.75rem;
+        height: 1.75rem;
+      }
+    }
+  }
+
+  /* A sheet: the thing a person opened from a list or a gallery, at the end of
+     the place it was opened in. The slot makes room on the panel's motion while
+     the sheet glides in over it, so the content's edge and the sheet's edge
+     travel together. The sheet is as wide as its edge was pulled (--sheet-w)
+     and leaves the content beside it its share (--sheet-beside, set by
+     SheetLayout). Where the two do not fit side by side (data-fill, set by
+     SheetLayout), the sheet takes the whole place and its head shows the way
+     back instead of the cross. */
+  .inqtrix-sheet-layout {
+    position: relative;
+    display: flex;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* What lies beside a sheet is a place: its own width says which form its
+     content takes. */
+  .inqtrix-sheet-beside {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    container: place / inline-size;
+  }
+
+  .inqtrix-sheet-slot {
+    flex: none;
+    width: min(var(--sheet-w), 100% - var(--sheet-beside));
+    animation: inqtrix-sheet-room var(--motion-panel) both;
+  }
+
+  .inqtrix-sheet-slot[data-state="closed"] {
+    animation-name: inqtrix-sheet-room-back;
+  }
+
+  .inqtrix-sheet {
+    /* How far head, body and foot stand from the sheet's edge. */
+    --sheet-inset: 1rem;
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 0;
+    display: flex;
+    flex-direction: column;
+    width: min(var(--sheet-w), 100% - var(--sheet-beside));
+    background: var(--background);
+    color: var(--foreground);
+    outline: none;
+    animation: inqtrix-sheet-enter var(--motion-panel) both;
+  }
+
+  .inqtrix-sheet[data-state="closed"] {
+    animation-name: inqtrix-sheet-leave;
+  }
+
+  /* The edge's grip reaches over the sheet's first pixels. */
+  .inqtrix-sheet-edge {
+    z-index: 1;
+  }
+
+  .inqtrix-sheet-layout[data-resizing] {
+    cursor: col-resize;
+    user-select: none;
+  }
+
+  .inqtrix-sheet-head {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 4px;
+    height: var(--header-h);
+    padding-inline: var(--sheet-inset) 0.5rem;
+    border-block-end: 1px solid var(--border);
+  }
+
+  .inqtrix-sheet-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 1rem var(--sheet-inset);
+  }
+
+  .inqtrix-sheet-foot {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    min-height: 3rem;
+    padding: 0.5rem var(--sheet-inset);
+    border-block-start: 1px solid var(--border);
+  }
+
+  .inqtrix-sheet-layout[data-fill] > .inqtrix-sheet-slot,
+  .inqtrix-sheet-layout[data-fill] > .inqtrix-sheet-edge {
+    display: none;
+  }
+
+  .inqtrix-sheet-layout[data-fill] > .inqtrix-sheet {
+    width: 100%;
+  }
+
+  /* Covered by the sheet, the content is out of reach; it stays drawn until
+     the sheet has glided over it. */
+  .inqtrix-sheet-layout[data-fill]:has(> .inqtrix-sheet[data-state="open"]) > .inqtrix-sheet-beside {
+    visibility: hidden;
+    transition: visibility var(--motion-panel);
+  }
+
+  /* The way back: its button stands 8 px before the line of the content. */
+  .inqtrix-sheet-layout[data-fill] .inqtrix-sheet-head {
+    padding-inline-start: calc(var(--sheet-inset) - 0.5rem);
+  }
+
+  @keyframes inqtrix-sheet-room {
+    from {
+      width: 0;
+    }
+  }
+
+  @keyframes inqtrix-sheet-room-back {
+    to {
+      width: 0;
+    }
+  }
+
+  @keyframes inqtrix-sheet-enter {
+    from {
+      transform: translateX(100%);
+    }
+  }
+
+  @keyframes inqtrix-sheet-leave {
+    to {
+      transform: translateX(100%);
+    }
+  }
+
+  @keyframes inqtrix-sheet-fade {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @keyframes inqtrix-sheet-fade-back {
+    to {
+      opacity: 0;
+    }
+  }
+
+  /* With less motion the room is there at once and the sheet only fades. */
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-sheet-slot {
+      animation: none;
+    }
+
+    .inqtrix-sheet-slot[data-state="closed"] {
+      width: 0;
+    }
+
+    .inqtrix-sheet {
+      animation: inqtrix-sheet-fade var(--duration-fade) both;
+    }
+
+    .inqtrix-sheet[data-state="closed"] {
+      animation-name: inqtrix-sheet-fade-back;
+    }
+
+    .inqtrix-sheet-layout[data-fill]:has(> .inqtrix-sheet[data-state="open"]) > .inqtrix-sheet-beside {
+      transition-duration: var(--duration-fade);
+    }
+  }
+}

@@ -28,6 +28,7 @@ import type { JobStatus } from '@/features/researchDesk/types'
 import { PROJECT_SCHEMA_VERSION } from './types'
 import { normalizeReportReferences } from './reportReferences'
 import { AI_CONTENT_DISCLOSURE, aiDisclosureFrontmatter } from '@/lib/aiDisclosure'
+import { foldToAscii } from '@/lib/asciiFold'
 import { asNonEmptyString, asString } from '@/lib/coerce'
 import {
   chatRuleAutocompleteOrDefault,
@@ -1155,7 +1156,7 @@ function requireKind(data: Record<string, unknown>, kind: string) {
 }
 
 function sanitizeFileSegment(value: string) {
-  const normalized = value
+  const normalized = foldToAscii(value)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')

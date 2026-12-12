@@ -1,3 +1,6 @@
+import { readdirSync } from 'node:fs'
+import path from 'node:path'
+
 import ts from 'typescript'
 
 /**
@@ -32,8 +35,20 @@ const IDENTIFIER_KEYS = new Set([
   'id', 'collectionId', 'groupId', 'runId', 'profile', 'profileId',
 ])
 
+/** Whether `file` holds its copy per locale: the dictionary, the texts file
+ * of an owner (`texts.ts`, `sharedTexts.ts`) or the editor's own copy. */
 function isLocaleFile(file: string): boolean {
-  return file.endsWith('translations.ts') || file.endsWith('editorCopy.ts')
+  return /(^|\/)(translations|texts|[a-z]+Texts|editorCopy)\.ts$/.test(file)
+}
+
+/** Every file below `srcRoot` that holds its copy per locale, as a path
+ * relative to `srcRoot` with forward slashes. The copy guards read these, so
+ * a new texts file is checked without being named anywhere. */
+export function localeFiles(srcRoot: string): string[] {
+  return (readdirSync(srcRoot, { recursive: true }) as string[])
+    .map((file) => file.split(path.sep).join('/'))
+    .filter(isLocaleFile)
+    .sort()
 }
 
 function isCountArgument(node: ts.Node): boolean {
@@ -50,15 +65,16 @@ function interpolation(expression: ts.Expression, tree: ts.SourceFile): string {
     : '{…}'
 }
 
-/** Every copy leaf of `file` in `locale`. A locale file (translations,
- * editor copy) contributes only the chosen locale's subtree; any other
- * source contributes the whole file. */
+/** Every copy leaf of `file` in `locale`. A locale file (see `localeFiles`)
+ * contributes only the chosen locale's subtree, a property or a constant
+ * named after it; any other source contributes the whole file. */
 export function copyLeaves(source: string, file: string, locale: CopyLocale = 'de'): CopyLeaf[] {
   const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
   const roots: ts.Node[] = []
   if (isLocaleFile(file)) {
     function findLocale(node: ts.Node) {
-      if (ts.isPropertyAssignment(node) && node.name.getText(tree) === locale) roots.push(node.initializer)
+      if ((ts.isPropertyAssignment(node) || ts.isVariableDeclaration(node))
+        && node.name.getText(tree) === locale && node.initializer) roots.push(node.initializer)
       else ts.forEachChild(node, findLocale)
     }
     findLocale(tree)

@@ -26,7 +26,7 @@ export function ComposerStopButton({
         <Button
           aria-label={label}
           className={cn(
-            'group/stop relative size-7 shrink-0 overflow-hidden rounded-md border border-destructive/25 bg-destructive text-white shadow-sm shadow-destructive/15 hover:bg-destructive/90 hover:text-white focus-visible:ring-1 focus-visible:ring-destructive/45 focus-visible:ring-offset-0',
+            'group/stop relative shrink-0 overflow-hidden rounded-md border border-destructive/25 bg-destructive text-white hover:bg-destructive/90 hover:text-white',
             className,
           )}
           disabled={disabled}

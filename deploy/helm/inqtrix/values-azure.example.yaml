@@ -14,23 +14,21 @@
 #
 # Azure prerequisites (NOT created by the chart): the model names below are Azure
 # DEPLOYMENT names that must already exist in your Azure OpenAI resource
-# (REASONING_MODEL / TIER_*_MODEL / INQTRIX_EMBEDDING_MODEL), and WEB_SEARCH_AGENT_NAME
+# (INQTRIX_AZURE_*_MODEL / INQTRIX_EMBEDDING_MODEL), and WEB_SEARCH_AGENT_NAME
 # must reference an Azure AI Foundry web-search agent you created beforehand. Replace
 # every placeholder endpoint and project path with your own values.
 
 config:
   INQTRIX_AUTH_MODE: local
-  INQTRIX_LOCAL_REGISTRATION: closed
   INQTRIX_STORAGE_BACKEND: postgres
 
-  INQTRIX_LLM_PROVIDER: azure
+  INQTRIX_LLM_PROVIDERS: azure
   AZURE_OPENAI_ENDPOINT: https://your-resource.openai.azure.com/
-  REASONING_MODEL: gpt-5.4
-  TIER_HIGH_MODEL: gpt-5.4
-  TIER_MID_MODEL: gpt-5.4
-  TIER_FAST_MODEL: gpt-5.4-mini
-  TIER_HIGH_EFFORT: medium
-  INQTRIX_SELECTABLE_CHAT_MODELS: gpt-5.4,gpt-5.4-mini,gpt-5.4-nano
+  INQTRIX_AZURE_HIGH_MODEL: gpt-5.4
+  INQTRIX_AZURE_MID_MODEL: gpt-5.4
+  INQTRIX_AZURE_FAST_MODEL: gpt-5.4-mini
+  INQTRIX_AZURE_HIGH_EFFORT: medium
+  INQTRIX_AZURE_PICKER_MODELS: gpt-5.4,gpt-5.4-mini,gpt-5.4-nano
 
   INQTRIX_SEARCH_PROVIDER: azure_foundry
   AZURE_AI_PROJECT_ENDPOINT: https://your-project.services.ai.azure.com/api/projects/your-project

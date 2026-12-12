@@ -1,0 +1,13 @@
+@layer components {
+  /* Auth-only action tokens preserve neutral --primary consumers such as incognito. */
+  .inqtrix-auth-lock {
+    --auth-action: var(--brand);
+    --auth-action-foreground: var(--brand-foreground);
+    --auth-action-hover: color-mix(in oklch, var(--auth-action) 92%, var(--card));
+    --auth-fade-strength: 12%;
+  }
+
+  .inqtrix-auth-fade {
+    background: radial-gradient(ellipse at 50% 0%, color-mix(in oklch, var(--brand) var(--auth-fade-strength), transparent), transparent 60%);
+  }
+}

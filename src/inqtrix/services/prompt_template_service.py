@@ -206,6 +206,21 @@ class PromptTemplateService:
             visible.append((record, access))
         return visible
 
+    async def require_editable(
+        self,
+        template_id: str,
+        *,
+        tenant_id: str,
+        visible_to: "UserContext | None" = None,
+    ) -> None:
+        """Refuse unless the caller may change *template_id*: the check a route makes before it reads a body.
+
+        Raises:
+            PromptTemplateNotFound: The template is unknown, or the caller holds no edit grant for it.
+        """
+        current = await self._repository.get(template_id, tenant_id=tenant_id)
+        await self._access(current, visible_to, minimum=SharePermission.EDIT)
+
     async def update(
         self,
         template_id: str,

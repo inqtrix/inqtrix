@@ -1,38 +1,36 @@
-import { useLocale } from '@/i18n/LocaleProvider'
 import type { Locale, TranslationDictionary } from '@/i18n/translations'
 import type { AutoResumePlan } from './indexingTypes'
 import { autoResumeNotice, pauseCause, type AutoResumeNotice, type PauseCause } from './pauseNotice'
+import { intlLocale } from '@/lib/time'
+import { fill } from '@/i18n/fill'
 
-/** What a paused index waits for, and when the server tries again on its own. */
-export function IndexPauseNotice({
-  autoResume,
-  errorType,
-  pausedDocuments = 0,
-  status,
-}: {
-  autoResume: AutoResumePlan | null | undefined
-  errorType: string | null | undefined
-  /** Paused documents of a client run; more than one is named. */
-  pausedDocuments?: number
-  status: string | undefined
-}) {
-  const { locale, t } = useLocale()
-  const notice = autoResumeNotice(status, autoResume, Date.now())
-  return (
-    <>
-      <p className="mt-0.5 t-meta-sm [overflow-wrap:anywhere]">
-        {causeText(pauseCause(errorType), t)}
-        {pausedDocuments > 1
-          ? ` ${t.vectorIndex.pausedDocuments.replace('{count}', String(pausedDocuments))}`
-          : null}
-      </p>
-      {notice ? (
-        <p className="mt-0.5 t-meta-sm font-medium [overflow-wrap:anywhere]">
-          {noticeText(notice, t, locale)}
-        </p>
-      ) : null}
-    </>
-  )
+/** The two sentences of a pause: what it waits for, and when the server
+ * tries again on its own (`null` where it plans nothing). */
+export function pauseNoticeTexts(
+  {
+    autoResume,
+    errorType,
+    nowMs,
+    pausedDocuments = 0,
+    status,
+  }: {
+    autoResume: AutoResumePlan | null | undefined
+    errorType: string | null | undefined
+    nowMs: number
+    pausedDocuments?: number
+    status: string | undefined
+  },
+  t: TranslationDictionary,
+  locale: Locale,
+): { cause: string; next: string | null } {
+  const notice = autoResumeNotice(status, autoResume, nowMs)
+  const several = pausedDocuments > 1
+    ? ` ${fill(t.vectorIndex.pausedDocuments, { count: String(pausedDocuments) })}`
+    : ''
+  return {
+    cause: `${causeText(pauseCause(errorType), t)}${several}`,
+    next: notice ? noticeText(notice, t, locale) : null,
+  }
 }
 
 function causeText(cause: PauseCause, t: TranslationDictionary): string {
@@ -53,23 +51,16 @@ function causeText(cause: PauseCause, t: TranslationDictionary): string {
 }
 
 function noticeText(notice: AutoResumeNotice, t: TranslationDictionary, locale: Locale): string {
-  if (notice.kind === 'planned' || notice.kind === 'soon') {
-    const template = notice.kind === 'planned'
-      ? t.vectorIndex.autoResumePlanned.replace(
-          '{time}',
-          () => notice.at.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' }),
-        )
-      : t.vectorIndex.autoResumeSoon
-    return template
-      .replace('{attempt}', String(notice.attempt))
-      .replace('{max}', String(notice.max))
+  if (notice.kind === 'planned') {
+    const time = notice.at.toLocaleTimeString(intlLocale(locale), { hour: '2-digit', minute: '2-digit' })
+    return fill(t.vectorIndex.autoResumePlanned, { attempt: notice.attempt, max: notice.max, time })
   }
+  if (notice.kind === 'soon') return fill(t.vectorIndex.autoResumeSoon, { attempt: notice.attempt, max: notice.max })
+  // A build the server cannot take up again is not continued by hand
+  // either: its sentence says by itself what is left to do.
+  if (notice.reason === 'unavailable') return t.vectorIndex.autoResumeStoppedUnavailable
   const reason = notice.reason === 'exhausted'
-    ? t.vectorIndex.autoResumeStoppedExhausted
-        .replace('{attempts}', String(notice.attempts))
-        .replace('{max}', String(notice.max))
-    : notice.reason === 'access'
-      ? t.vectorIndex.autoResumeStoppedAccess
-      : t.vectorIndex.autoResumeStoppedUnavailable
+    ? fill(t.vectorIndex.autoResumeStoppedExhausted, { attempts: String(notice.attempts), max: String(notice.max) })
+    : t.vectorIndex.autoResumeStoppedAccess
   return `${reason} ${t.vectorIndex.autoResumeManual}`
 }

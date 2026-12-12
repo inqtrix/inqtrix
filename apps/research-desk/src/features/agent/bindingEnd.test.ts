@@ -2,9 +2,19 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { translations } from '@/i18n/translations'
 
-import { bindingEndText, questionToAskAgain, restartChoice } from './bindingEnd'
+import { bindingEndText, offersRestart, questionToAskAgain, restartChoice } from './bindingEnd'
 
 const t = translations.de
+
+describe('the way on from a run that ended', () => {
+  it.each(['failed', 'cancelled'] as const)('is a new start after every end but completion (%s)', (status) => {
+    expect(offersRestart({ status })).toBe(true)
+  })
+
+  it.each(['completed', 'running', 'queued', 'waiting_for_approval'] as const)('is none while a run lives or once it completed (%s)', (status) => {
+    expect(offersRestart({ status })).toBe(false)
+  })
+})
 
 describe('a run its workflow binding ended', () => {
   it.each([

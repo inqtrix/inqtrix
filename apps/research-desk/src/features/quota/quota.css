@@ -1,0 +1,107 @@
+@layer components {
+  /* The limits of a quota under its open row. A wide place has a column per
+     value: the field of each limit stands under its column, what the fields
+     are under the name, and nothing the row says is said again. Where the row
+     has no column per value, each value stands with its name, its share and
+     its field, two side by side where the place has room, one below the other
+     in a narrow one, starting where the row's name starts. */
+  .inqtrix-quota-detail {
+    display: grid;
+    grid-template-columns: subgrid;
+    grid-column: 1 / -1;
+    row-gap: 0.5rem;
+
+    @variant midsize-place {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.75rem 1rem;
+      padding-inline-start: calc(1.5rem + 10px);
+    }
+
+    @variant narrow-place {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0.75rem 1rem;
+      padding-inline-start: calc(1.5rem + 10px);
+    }
+  }
+
+  .inqtrix-quota-detail-lead {
+    padding-inline-start: calc(1.5rem + 10px);
+    line-height: var(--size-control-sm);
+
+    @variant midsize-place {
+      display: none;
+    }
+
+    @variant narrow-place {
+      display: none;
+    }
+  }
+
+  .inqtrix-quota-value {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .inqtrix-quota-value-head {
+    display: none;
+    min-width: 0;
+    flex-direction: column;
+    gap: 6px;
+
+    @variant midsize-place {
+      display: flex;
+    }
+
+    @variant narrow-place {
+      display: flex;
+    }
+  }
+
+  /* What holds without a limit and what caps it, below the limit's field: one
+     below the other under a column, in one line where the value has the
+     width of the place or half of it. */
+  .inqtrix-quota-hint > span {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+
+    @variant midsize-place {
+      display: inline;
+    }
+
+    @variant narrow-place {
+      display: inline;
+    }
+  }
+
+  .inqtrix-quota-hint > span + span::before {
+    @variant midsize-place {
+      content: " · ";
+    }
+
+    @variant narrow-place {
+      content: " · ";
+    }
+  }
+
+  .inqtrix-quota-detail-foot {
+    display: flex;
+    flex-wrap: wrap;
+    grid-column: 1 / -1;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 16px;
+    padding-inline-start: calc(1.5rem + 10px);
+
+    @variant midsize-place {
+      padding-inline-start: 0;
+    }
+
+    @variant narrow-place {
+      padding-inline-start: 0;
+    }
+  }
+}

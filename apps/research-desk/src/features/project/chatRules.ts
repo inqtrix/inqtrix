@@ -9,33 +9,24 @@ export type DatabaseContextReferenceRecord =
   | { fileId: string; kind: 'file-asset' }
   | { groupId: string; kind: 'file-group' }
 
-export type ChatRuleChainTemplate = {
-  instruction: string
-  label: string
-}
-
+/** The kinds of rule, in the order every list of rules shows them. */
 export const chatRuleCategories = ['instruction', 'function', 'context'] as const
-
-const chatRuleCategoryRank: Record<ChatRuleCategory, number> = {
-  instruction: 0,
-  function: 1,
-  context: 2,
-}
 
 export const defaultChatRuleCategory: ChatRuleCategory = 'instruction'
 
 export const defaultChatRuleVisibility: ChatRuleVisibility = {
-  // Opt-IN for the agent surface: an existing rule was written for chat
-  // or the editor, and turning it into a report requirement without its
-  // owner saying so would change what agent runs produce.
+  // What a record without these fields is read as. `chat` stands for the
+  // surface the Agent Desk replaced: a rule made for it counts in the Agent
+  // Desk (chatRuleAvailability), so a rule that says nothing counts there
+  // and in the Editor.
   agent: false,
   chat: true,
   editor: true,
 }
 
 export function chatRuleCategoryOrDefault(value: unknown): ChatRuleCategory {
-  return value === 'function' || value === 'context' || value === 'instruction'
-    ? value
+  return typeof value === 'string' && (chatRuleCategories as readonly string[]).includes(value)
+    ? value as ChatRuleCategory
     : defaultChatRuleCategory
 }
 
@@ -89,25 +80,16 @@ export function normalizeChatRule(rule: ChatRuleRecord): ChatRuleRecord {
   }
 }
 
-export function compareChatRulesByCategory(a: ChatRuleRecord, b: ChatRuleRecord): number {
-  const first = normalizeChatRule(a)
-  const second = normalizeChatRule(b)
-  const categoryDiff = chatRuleCategoryRank[first.category ?? 'instruction']
-    - chatRuleCategoryRank[second.category ?? 'instruction']
-  if (categoryDiff !== 0) return categoryDiff
-  return first.title.localeCompare(second.title) || first.label.localeCompare(second.label)
-}
-
-export function chatFunctionChainTemplatesFromRefs(
-  rules: Readonly<Record<string, ChatRuleRecord>>,
-  refs: readonly ChatContextReferenceRecord[],
-): ChatRuleChainTemplate[] {
-  return refs.flatMap((ref) => {
-    if (ref.kind !== 'chat-rule') return []
-    const rule = rules[ref.ruleId]
-    const normalized = rule ? normalizeChatRule(rule) : null
-    return normalized?.category === 'function'
-      ? [{ instruction: normalized.contentMarkdown, label: normalized.label }]
-      : []
-  })
+/**
+ * Where a rule can be attached. The Agent Desk takes a rule its owner
+ * switched on for it and a rule made for the chat, whose place the Agent
+ * Desk took; a rule taken out of the suggestions counts nowhere.
+ */
+export function chatRuleAvailability(rule: ChatRuleRecord): { agentDesk: boolean; editor: boolean } {
+  const visibility = chatRuleVisibilityOrDefault(rule.visibility)
+  const listed = chatRuleAutocompleteOrDefault(rule.includeInAutocomplete)
+  return {
+    agentDesk: listed && (visibility.agent || visibility.chat),
+    editor: listed && visibility.editor,
+  }
 }

@@ -28,7 +28,6 @@ from inqtrix.server.routes import create_router, register_routes
 from inqtrix.settings import (
     AgentPlatformSettings,
     AgentSettings,
-    ModelSettings,
     ServerSettings,
     Settings,
     StorageSettings,
@@ -93,6 +92,8 @@ def _client(turns: list[Any]) -> TestClient:
         aio.configure_loop(
             loop, blocking_workers=8, provider_workers=8, legacy_segment_workers=16, watch=False
         )
+        # As a serving process does: the saver binds this loop.
+        await container.agent_checkpointer.aopen()
         try:
             yield
         finally:
@@ -100,14 +101,12 @@ def _client(turns: list[Any]) -> TestClient:
             await container.database_engine.dispose()
             # The checkpointer owns a pool on its own driver that no engine
             # disposal reaches; left open, it holds a session later tests see.
-            if container.agent_checkpointer is not None:
-                container.agent_checkpointer.close()
+            await container.agent_checkpointer.aclose()
             aio.close_loop(loop)
 
     app = FastAPI(lifespan=on_a_process_loop)
     router = create_router()
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="postgres", database_url=TEST_DATABASE_URL),

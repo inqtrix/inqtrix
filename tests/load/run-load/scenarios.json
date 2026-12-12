@@ -301,7 +301,7 @@
     ],
     "endpoint_prefix": "http://mock-providers:",
     "provider_variables": {
-      "INQTRIX_LLM_PROVIDER": "azure",
+      "INQTRIX_LLM_PROVIDERS": "azure",
       "INQTRIX_SEARCH_PROVIDER": "perplexity",
       "INQTRIX_EMBEDDING_PROVIDER": "azure",
       "INQTRIX_RERANKER_PROVIDER": "none",

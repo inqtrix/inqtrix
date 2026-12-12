@@ -620,6 +620,99 @@ def test_reindex_unknown_collection_returns_404() -> None:
     }
 
 
+def _queued_rebuilds(client: TestClient, collection_id: str) -> list[dict]:
+    listed = client.get(
+        "/v1/knowledge/indexing-jobs",
+        params={
+            "collection_id": collection_id,
+            "operation_kind": "collection_generation",
+        },
+    )
+    assert listed.status_code == 200
+    return listed.json()["data"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"{not json", id="malformed"),
+        pytest.param(b"null", id="null"),
+        pytest.param(b'["vix_1"]', id="array"),
+        pytest.param(b'"vix_1"', id="string"),
+    ],
+)
+def test_reindex_refuses_a_sent_body_that_is_no_json_object(content: bytes) -> None:
+    """A body that is sent must be one JSON object, as on every other route.
+
+    A broken body read as ``{}`` would queue a rebuild with the defaults,
+    without the index the caller meant to name.
+    """
+    client = make_indexing_client()
+    with client:
+        collection_id = _collection_with_two_documents(client)
+        response = client.post(
+            f"/v1/knowledge/collections/{collection_id}/reindex",
+            content=content,
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 400
+        # Spelled out here, not imported: a reworded refusal must fail this test.
+        assert response.json() == {
+            "error": {"message": "Invalid JSON body", "type": "invalid_request_error"}
+        }
+        assert _queued_rebuilds(client, collection_id) == []
+
+
+@pytest.mark.parametrize(
+    "index_id",
+    [
+        pytest.param(7, id="number"),
+        pytest.param(True, id="true"),
+        pytest.param(["vix_1"], id="array"),
+        pytest.param({"id": "vix_1"}, id="object"),
+        pytest.param("v" * 201, id="longer_than_200"),
+    ],
+)
+def test_reindex_refuses_an_index_id_that_is_no_string(index_id: object) -> None:
+    """``index_id`` names an index in at most 200 characters or is ``null``; anything else is refused, not stored."""
+    client = make_indexing_client()
+    with client:
+        collection_id = _collection_with_two_documents(client)
+        response = client.post(
+            f"/v1/knowledge/collections/{collection_id}/reindex",
+            json={"index_id": index_id},
+        )
+        assert response.status_code == 400
+        assert response.json() == {
+            "error": {
+                "message": "index_id must be a string of at most 200 characters, or null",
+                "type": "invalid_request_error",
+            }
+        }
+        assert _queued_rebuilds(client, collection_id) == []
+
+
+@pytest.mark.parametrize(
+    "send",
+    [
+        pytest.param({}, id="no_body_no_content_type"),
+        pytest.param({"json": {"index_id": None}}, id="index_id_null"),
+    ],
+)
+def test_reindex_without_an_index_queues_the_default_rebuild(send: dict) -> None:
+    """Without a body and a content type, as in the recovery runbook, the defaults hold."""
+    client = make_indexing_client()
+    with client:
+        collection_id = _collection_with_two_documents(client)
+        started = client.post(
+            f"/v1/knowledge/collections/{collection_id}/reindex", **send
+        )
+        assert started.status_code == 202, started.text
+        summary = started.json()
+        assert summary["index_id"] is None
+        assert _poll_until_terminal(client, summary["job_id"])["status"] == "completed"
+
+
 def test_reindex_events_stream_replays_completion() -> None:
     client = make_indexing_client()
     with client:

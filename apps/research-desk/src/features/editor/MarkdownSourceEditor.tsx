@@ -394,7 +394,7 @@ function SourceToolbarButton({
         <Button
           aria-label={label}
           aria-pressed={active}
-          className={cn('size-7 rounded-md', active && 'bg-brand-subtle text-brand')}
+          className={cn(active && 'bg-brand-subtle text-brand')}
           onClick={onClick}
           size="icon"
           type="button"
@@ -627,7 +627,6 @@ function SourceActionButton({
       <TooltipTrigger asChild>
         <Button
           aria-label={label}
-          className="size-7 rounded-md"
           disabled={disabled}
           onClick={onClick}
           size="icon"
@@ -661,7 +660,7 @@ function TableAlignmentButton({
         <Button
           aria-label={label}
           aria-pressed={active}
-          className={cn('size-6 rounded-sm text-muted-foreground', active && 'bg-brand-subtle text-brand')}
+          className={cn('rounded-sm', active && 'bg-brand-subtle text-brand')}
           disabled={disabled}
           onClick={onClick}
           size="icon"

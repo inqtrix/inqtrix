@@ -358,3 +358,27 @@ async def test_group_access_mirrors_session_owner_and_workspace_rules(service) -
     await service.delete_group(
         "kg_1", visible_to=_scoped(USER), request_workspace_id="ws_a"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_run_joins_a_knowledge_session_only_in_its_namespace() -> None:
+    service = KnowledgeSessionsService(store=MemoryKnowledgeSessionStore(), run_store=_HistoricalRuns(set()))
+    claim = dict(title="Q", caller_user_id=ALICE, visible_to=_scoped(ALICE))
+    await service.claim_session("ks_ns", workspace_id="ws-a", **claim)
+
+    for other in ("ws-b", None):
+        with pytest.raises(KnowledgeSessionNotFound):
+            await service.claim_session("ks_ns", workspace_id=other, **claim)
+    again = await service.claim_session("ks_ns", workspace_id="ws-a", **claim)
+    assert again.workspace_id == "ws-a"
+
+
+@pytest.mark.asyncio
+async def test_a_knowledge_session_without_a_namespace_admits_every_namespace() -> None:
+    service = KnowledgeSessionsService(store=MemoryKnowledgeSessionStore(), run_store=_HistoricalRuns(set()))
+    claim = dict(title="Q", caller_user_id=ALICE, visible_to=_scoped(ALICE))
+    await service.claim_session("ks_legacy", workspace_id=None, **claim)
+
+    claimed = await service.claim_session("ks_legacy", workspace_id="ws-b", **claim)
+    assert claimed.workspace_id is None
+

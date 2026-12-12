@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 
 import { LocaleProvider } from '@/i18n/LocaleProvider'
-import { LicensingPanel } from './SettingsWorkspace'
+import { LicensingPanel } from './sections/LicensingSection'
 
 const LEGAL = {
   copyright: 'Copyright (c) 2026 Babak Zandi.',

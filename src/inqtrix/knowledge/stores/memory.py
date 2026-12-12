@@ -269,7 +269,7 @@ class MemoryKnowledgeStore:
                 return
             raise denied_error(denied_resource_id)
 
-        from inqtrix.execution_authority import AuthorizationRevoked
+        from inqtrix.harness.contracts.errors import AuthorizationRevoked
 
         try:
             guard = (

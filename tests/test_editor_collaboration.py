@@ -3626,7 +3626,7 @@ def test_internal_domain_errors_have_stable_http_semantics(
 
 
 class _Registry:
-    """Empty algorithm registry required by the capability manifest."""
+    """Empty workflow registry required by the capability manifest."""
 
     def ids(self) -> tuple[str, ...]:
         """Return no optional algorithms."""
@@ -3662,6 +3662,8 @@ def _capabilities_client(
     public_base_url: str = "http://localhost:8080",
 ) -> TestClient:
     """Build the real manifest route with a minimal no-infrastructure container."""
+    from tests._catalog import declared_catalog
+
     settings = SimpleNamespace(
         server=SimpleNamespace(
             enable_openapi=False,
@@ -3707,7 +3709,9 @@ def _capabilities_client(
         knowledge_ceiling=None,
         file_service=None,
         object_store_backend="none",
-        capability_registry=None,
+        plugin_registry=None,
+        # Every server publishes its gates from the declared catalog, also one that built no plugin.
+        tool_catalog=declared_catalog(),
         auth_provider=SimpleNamespace(mode="local"),
         editor_collaboration_service=service,
         editor_guest_link_service=object() if guest_links_available else None,

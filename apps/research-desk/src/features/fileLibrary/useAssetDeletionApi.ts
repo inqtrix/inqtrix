@@ -212,7 +212,7 @@ export function useAssetDeletionApi({
         ? current
         : { ...current, [operation.operation_id]: operation }
     ))
-    const message = carriedErrorText(operation.error, readerTexts().fileLibrary.deletionFailed)
+    const message = carriedErrorText(operation.error, readerTexts().common.deleteFailed)
     const projectedStatus = operation.status === 'delete_failed'
       ? 'delete_failed'
       : operation.status === 'queued'

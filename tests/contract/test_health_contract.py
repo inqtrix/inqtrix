@@ -20,6 +20,17 @@ HEALTH_REQUIRED_KEYS = {
     "search",
     "testing_mode",
     "report_profile",
+    "high_risk_score_threshold",
+    "model_tier",
+    "auth_required",
+    "auth_mode",
+    "version",
+    "legal",
+    "ai_disclosure",
+}
+
+
+MODEL_DATA_KEYS = {
     "reasoning_model",
     "search_model",
     "classify_model",
@@ -29,14 +40,8 @@ HEALTH_REQUIRED_KEYS = {
     "chat_model_options",
     "models_catalog",
     "context_window_tokens",
-    "high_risk_score_threshold",
-    "model_tier",
-    "auth_required",
-    "auth_mode",
-    "version",
-    "legal",
-    "ai_disclosure",
 }
+"""What ``GET /v1/stacks`` reports per provider and ``/health`` no longer repeats."""
 
 
 def test_health_payload_carries_all_contract_keys():
@@ -51,11 +56,18 @@ def test_health_payload_carries_all_contract_keys():
     assert payload["llm"] == {"provider": "StubLLM", "status": "ready"}
     assert payload["search"] == {"provider": "StubSearch", "status": "ready"}
     assert payload["auth_required"] is False
-    assert isinstance(payload["node_models"], dict)
-    assert isinstance(payload["chat_model_options"], list)
-    assert isinstance(payload["models_catalog"], list)
     assert payload["ai_disclosure"]["marker"] == "ai-generated"
     assert payload["ai_disclosure"]["producer"] == "Inqtrix"
+
+
+def test_health_names_no_models():
+    """The model names, the picker catalog and the context window of every
+    provider are in ``GET /v1/stacks``, its one source; ``/health`` reports
+    liveness and the providers' readiness only."""
+    with make_contract_client() as client:
+        payload = client.get("/health").json()
+
+    assert not MODEL_DATA_KEYS & payload.keys()
 
 
 def test_health_reports_auth_required_true_when_api_key_set():

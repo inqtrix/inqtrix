@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react'
 import { Download, LoaderCircle } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { useLocale } from '@/i18n/LocaleProvider'
+import type { PdfViewOptions } from './PdfViewer'
 
 // Lazy so react-pdf + pdfjs-dist load only when an original PDF is actually
 // opened, instead of weighing down the initial bundle (they are large, and most
@@ -32,6 +33,7 @@ export function OriginalFileTab({
   highlightPage = null,
   highlightTargets,
   load,
+  view,
 }: {
   fileName?: string
   /** 1-based page to scroll to + softly highlight (a cited source page). */
@@ -39,6 +41,8 @@ export function OriginalFileTab({
   /** Quote-first highlight targets for the cited passage on that page. */
   highlightTargets?: readonly string[]
   load: () => Promise<LoadResult>
+  /** How the host wants a PDF shown. */
+  view?: PdfViewOptions
 }) {
   const { t } = useLocale()
   const [state, setState] = useState<State>({ kind: 'loading' })
@@ -91,6 +95,7 @@ export function OriginalFileTab({
           highlightPage={highlightPage}
           highlightTargets={highlightTargets}
           objectUrl={state.objectUrl}
+          view={view}
         />
       </Suspense>
     )

@@ -16,6 +16,8 @@ placeholder stay allowed (context the agent needs verbatim-free).
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import time
 import uuid
@@ -28,16 +30,20 @@ from inqtrix.content.skills import (
     MAX_POINT_OPTIONS,
     SKILL_ALLOWED_TOOLS,
     SKILL_DELIVERABLES,
+    SKILL_EFFORTS,
     SKILL_INVOCATIONS,
+    SKILL_MODEL_TIERS,
     SKILL_REQUIRES_PLAN,
     SkillConflict,
     SkillNotFound,
     SkillRecord,
     SkillRepository,
+    approval_policy,
     new_skill_id,
 )
 
 __all__ = [
+    "SkillCatalogAdapter",
     "SkillService",
     "SkillValidationError",
     "SkillConflict",
@@ -46,20 +52,27 @@ __all__ = [
 
 if TYPE_CHECKING:
     from inqtrix.auth.shares import ShareFacts
+    from inqtrix.harness.contracts.ports import ClarificationRecord
+    from inqtrix.plugins.skills.ports import SkillView
     from inqtrix.auth.permissions import AuthorizationService
     from inqtrix.auth.principal import UserContext
     from inqtrix.user_events import ResourceInvalidator
+
+log = logging.getLogger(__name__)
 
 
 class SkillValidationError(ValueError):
     """Raised for client-payload problems (maps to HTTP 400)."""
 
 
+_OWNER_ONLY_FIELDS = ("invocation", "requires_plan", "allowed_tools")
+"""The fields that guard the owner's runs: who may activate the skill, its
+plan rule and its tool list. An editor with an edit grant changes the rest;
+a request that changes one of these is refused as a whole."""
+
 _LABEL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _PLACEHOLDER_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}")
 
-_EFFORT_TOKENS = ("", "none", "minimal", "low", "medium", "high", "xhigh")
-_TIER_TOKENS = ("", "high", "mid", "fast")
 
 # Author-facing text limits. They are REFUSED, not truncated: silently
 # storing a shortened field hands the author a 200 back for text the
@@ -219,8 +232,8 @@ def _validated_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
         ("deliverable", SKILL_DELIVERABLES),
         ("requires_plan", SKILL_REQUIRES_PLAN),
         ("invocation", SKILL_INVOCATIONS),
-        ("model_tier", _TIER_TOKENS),
-        ("effort", _EFFORT_TOKENS),
+        ("model_tier", SKILL_MODEL_TIERS),
+        ("effort", SKILL_EFFORTS),
     ):
         value = payload.get(enum_field)
         if value is not None and str(value) not in allowed:
@@ -272,7 +285,7 @@ def _validated_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
         "allowed_tools": tuple(
             tool.strip() for tool in raw_tools
         ),
-        "requires_plan": str(payload.get("requires_plan", "auto") or "auto"),
+        "requires_plan": approval_policy(str(payload.get("requires_plan", "auto") or "auto")),
         "invocation": str(
             payload.get("invocation", "user_only") or "user_only"
         ),
@@ -377,6 +390,21 @@ class SkillService:
             visible.append((record, access))
         return visible
 
+    async def require_editable(
+        self,
+        skill_id: str,
+        *,
+        tenant_id: str,
+        visible_to: "UserContext | None" = None,
+    ) -> None:
+        """Refuse unless the caller may change *skill_id*: the check a route makes before it reads a body.
+
+        Raises:
+            SkillNotFound: The skill is unknown, or the caller holds no edit grant for it.
+        """
+        current = await self._repository.get(skill_id, tenant_id=tenant_id)
+        await self._access(current, visible_to, minimum=SharePermission.EDIT)
+
     async def update(
         self,
         skill_id: str,
@@ -388,26 +416,38 @@ class SkillService:
     ) -> SkillRecord:
         """Replace the writable fields (edit grant required).
 
-        Who may activate the skill stays the owner's choice. The owner's
-        model activates a ``model_allowed`` skill on its own
-        (:func:`~inqtrix.content.skills.model_may_activate`), so an editor
-        who could set that value would have another user's model run the
-        editor's text unasked. A recipient's request that changes
-        ``invocation`` is refused as a whole, in either direction.
+        What guards the owner's runs stays the owner's choice
+        (:data:`_OWNER_ONLY_FIELDS`): who may activate the skill, its plan
+        rule and its tool list. An editor who could set them would have the
+        owner's runs follow the editor's text without the owner's gates. A
+        recipient's request that changes one of them is refused as a whole,
+        in either direction, and names the field.
+
+        The repository stamps the signed-in actor as the writer of the new
+        version; a version another user saved no longer activates on its
+        own in the owner's runs, and the owner's next save takes it over
+        (:func:`~inqtrix.content.skills.model_may_activate`).
         """
         current = await self._repository.get(skill_id, tenant_id=tenant_id)
         access = await self._access(
             current, visible_to, minimum=SharePermission.EDIT
         )
         fields = _validated_fields(payload)
-        if (
-            access.mode is AccessMode.SHARED
-            and fields["invocation"] != current.invocation
-        ):
-            raise SkillValidationError(
-                "Field 'invocation' can only be changed by the owner of the "
-                f"skill; it stays {current.invocation!r}"
-            )
+        if access.mode is AccessMode.SHARED:
+            # A save from an older revision is a conflict before the owner's
+            # fields are compared: the owner may have changed one of them
+            # since, and the editor would read a refusal of a field they
+            # never touched.
+            if current.revision != expected_revision:
+                raise SkillConflict(current.id, current.revision)
+            for name in _OWNER_ONLY_FIELDS:
+                stored = getattr(current, name)
+                if fields[name] != stored:
+                    shown = json.dumps(list(stored)) if isinstance(stored, tuple) else repr(stored)
+                    raise SkillValidationError(
+                        f"Field '{name}' can only be changed by the owner of the "
+                        f"skill; it stays {shown}"
+                    )
         updated = SkillRecord(
             id=current.id,
             tenant_id=current.tenant_id,
@@ -523,3 +563,116 @@ class SkillService:
     ) -> dict[str, "ShareFacts"]:
         """Owner and title of many skills in one read (share layer)."""
         return await self._repository.share_facts(skill_ids, tenant_id=tenant_id)
+
+
+class SkillCatalogAdapter:
+    """The user's skills as the skills plugin reads them (``plugins.skills.ports.SkillCatalogPort``).
+
+    Args:
+        skills: The skill service.
+        host: The host of the segment that runs a call; it names the segment's actor, the actor's
+            visibility, whether another editor continues the run, and the skills the run was started with.
+    """
+
+    def __init__(self, skills: SkillService, host: Any) -> None:
+        self._skills = skills
+        self._host = host
+
+    async def get_activatable(self, skill_id: str, ctx: Any) -> "SkillView":
+        """The skill the model may load in *ctx*'s segment; raises ``SkillRefused`` with the reason it reads."""
+        from inqtrix.content.skills import model_may_activate
+        from inqtrix.plugins.skills.ports import SkillRefused
+
+        subjects = self._host.subjects(ctx)
+        if (subjects is None or len(subjects) > 1) and skill_id not in ctx.pins.skill_revisions:
+            # Another editor continues the run: their private skills are not the owner's, so only the
+            # skills attached to the run stay open.
+            log.warning("load_skill: %s refused; another editor continues the run.", skill_id)
+            raise SkillRefused(
+                f"Skill {skill_id} is not available: another editor continues this run, and only the skills "
+                "attached to it stay available. Continue without it and name the gap where relevant.",
+                unavailable=False,
+            )
+        principal = self._host.principal(ctx)
+        try:
+            record, access = await self._skills.get_visible(
+                skill_id,
+                tenant_id=principal.tenant_id if principal is not None else "default",
+                visible_to=self._host.visible_to(ctx),
+            )
+        except Exception:  # noqa: BLE001 — absence and denial read alike
+            log.warning("load_skill: %s is not visible or does not exist.", skill_id)
+            raise SkillRefused(
+                f"Skill {skill_id} is not available. Continue without it and name the gap where relevant.",
+                unavailable=True,
+            ) from None
+        if not model_may_activate(record, access):
+            # Structural injection defense: skills only the user may activate, and skills shared in by
+            # another user, never load themselves; refused before any input is checked or asked.
+            log.warning(
+                "load_skill: %s may only be activated by the user (invocation=%s, access=%s); model activation denied.",
+                skill_id,
+                record.invocation,
+                access.mode.value,
+            )
+            raise SkillRefused(f"The skill '{record.label}' may only be activated by the user.", unavailable=False)
+        return _view(record)
+
+    def attached(self, ctx: Any) -> tuple["SkillView", ...]:
+        """The skills *ctx*'s run was started with, as the segment admitted them before its first turn."""
+        return tuple(_view(record) for record in self._host.attached_skills(ctx))
+
+    def input_round(
+        self, points: Sequence[Mapping[str, Any]], *, run_id: str, clarification_id: str
+    ) -> "ClarificationRecord":
+        """The pending round that asks the first of *points*, as many as one round asks."""
+        from inqtrix.agents.clarification import MAX_QUESTIONS_PER_ROUND, build_clarification, sanitize_questions
+        from inqtrix.agents.phase_models import ClarificationOptionModel, ClarificationQuestionModel
+
+        asked = list(points)[:MAX_QUESTIONS_PER_ROUND]
+        questions = sanitize_questions(
+            [
+                ClarificationQuestionModel(
+                    prompt=str(point.get("question") or ""),
+                    options=[
+                        ClarificationOptionModel(
+                            label=str(option.get("label") or ""),
+                            description=str(option.get("description") or ""),
+                        )
+                        for option in point.get("options", [])
+                    ],
+                    multi_select=bool(point.get("multi_select")),
+                )
+                for point in asked
+            ]
+        )
+        for question, point in zip(questions, asked, strict=True):
+            question["skill_key"] = point["key"]
+        # The skill's author wrote these words before the run: no identifier of the run can be in them,
+        # and the round carries them unchanged.
+        return build_clarification(run_id, questions=questions, clarification_id=clarification_id)
+
+    def render_body(self, skill: "SkillView", answers: Mapping[str, str], ctx: Any) -> str:
+        """The delimited block of *skill* with *answers*, framed for the segment's actor."""
+        from inqtrix.agents.skills_runtime import build_skills_block
+
+        principal = self._host.principal(ctx)
+        return build_skills_block(
+            [skill.record], {skill.skill_id: dict(answers)}, viewer_user_id=getattr(principal, "user_id", None)
+        )
+
+
+def _view(record: Any) -> "SkillView":
+    """A skill record as the skills plugin reads it; each point keeps the key its answers land at."""
+    from inqtrix.agents.skills_runtime import skill_point_key
+    from inqtrix.plugins.skills.ports import SkillView
+
+    return SkillView(
+        skill_id=record.id,
+        label=record.label,
+        revision=record.revision,
+        requires_plan=record.requires_plan,
+        allowed_tools=tuple(record.allowed_tools or ()),
+        points=tuple({**point, "key": skill_point_key(point)} for point in record.clarification_points),
+        record=record,
+    )

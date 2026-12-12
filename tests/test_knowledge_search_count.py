@@ -8,15 +8,15 @@ it ran itself (``knowledge_searches``); an engine that records none says so.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from inqtrix.harness.contracts.context import ExecutionContext
+
 
 import pytest
 
 pytest.importorskip("langchain")
 
-from inqtrix.agents.kernel import tools as kernel_tools
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
 from inqtrix.agents.source_policy import SourcePolicy, execution_payload
+from inqtrix.runs.shared import build_child_progress_payload
 from inqtrix.state import build_run_snapshot
 
 
@@ -58,30 +58,11 @@ def test_an_engine_that_records_no_searches_says_so():
     assert _projected(legacy)["knowledge_searches"] is None
 
 
-def test_a_read_is_a_use_of_the_source_and_no_search():
-    class _Registry:
-        async def invoke(self, capability_id, payload, context):
-            return SimpleNamespace()
-
-    deps = KernelDeps(
-        run_id="run_ks", control=None, platform=None, llm=None,
-        model=None, reasoning_effort=None, timeout=1.0,
-    )
-    deps.capability_registry = _Registry()
-    set_kernel_deps(deps)
-    try:
-        for capability in ("knowledge.document.read", "knowledge.document.read", "knowledge.search"):
-            kernel_tools._invoke_capability_inner(capability, {})
-    finally:
-        set_kernel_deps(None)
-    assert (deps.knowledge_searches, deps.tool_use_counts["knowledge"]) == (1, 3)
-
-
-def test_a_kernel_run_publishes_the_searches_it_ran():
+def test_a_kernel_run_publishes_the_searches_it_ran(monkeypatch):
     """Through a real run: what the settings line of the desk reads."""
     from pydantic import BaseModel, Field
 
-    from inqtrix.capabilities.contracts import CapabilityContext, CapabilityDefinition, Effect
+    from tests._catalog import answering_plugin, install
     from tests.agents.test_kernel_read_tools_policy import (
         RecordingSearch,
         ScriptedToolLLM,
@@ -98,25 +79,23 @@ def test_a_kernel_run_publishes_the_searches_it_ran():
         top_k: int = 8
 
     class _Output(BaseModel):
+        query: str
         hits: list[dict] = Field(default_factory=list)
 
-    async def _handler(payload: BaseModel, context: CapabilityContext) -> BaseModel:
-        del payload, context
-        return _Output()
+    async def _handler(payload: BaseModel, context: ExecutionContext) -> BaseModel:
+        del context
+        # The search echoes its query, as the knowledge capability does.
+        return _Output(query=payload.query)  # type: ignore[attr-defined]
 
     llm = ScriptedToolLLM([
         _tool_turn("call_k1", "search_project_knowledge", {"query": "Frage eins"}),
         _text_turn("Antwort."),
     ])
+    install(monkeypatch, answering_plugin(
+        "knowledge", {"knowledge.search": _handler}, models={"knowledge.search": (_Input, _Output)},
+    ))
     client = make_client(llm, RecordingSearch())
     with client:
-        client.container.capability_registry.register(  # type: ignore[attr-defined]
-            CapabilityDefinition(
-                id="knowledge.search", summary="Search project knowledge.",
-                input_model=_Input, output_model=_Output, effect=Effect.READ,
-                idempotent=True, handler=_handler,
-            )
-        )
         response = client.post("/v1/runs", json={
             "question": "Was steht in den Unterlagen?", "mode": "agent_kernel",
             "autonomy": "balanced", "agent_overrides": {"agent_tier": "schnell"},
@@ -132,3 +111,21 @@ def test_a_kernel_run_publishes_the_searches_it_ran():
         summary = wait_status(client, run_id, {"completed"})
     execution = summary["snapshot"]["execution"]
     assert (execution["knowledge_searches"], execution["tool_use_counts"]["knowledge"]) == (1, 1)
+
+
+def test_a_knowledge_run_names_its_searches_and_its_parent_learns_them():
+    """A knowledge child counts the searches it ran; the parent's settings line adds them (the desk)."""
+    snapshot = build_run_snapshot({"queries": ["a"], "knowledge_queries": 2, "done": True}, current_node="knowledge")
+    # A run that records no searches of the knowledge base names none.
+    agent = build_run_snapshot({"done": True}, current_node="agent_kernel")
+    projected = build_child_progress_payload(
+        child_run_id="run_child",
+        parent_task_id="call_abc:0",
+        run_status="completed",
+        event_type="inqtrix.run.completed",
+        payload={},
+        snapshot=snapshot,
+        attempt=1,
+    )
+    assert (snapshot["knowledge_queries"], "knowledge_queries" in agent) == (2, False)
+    assert projected["snapshot"]["knowledge_queries"] == 2

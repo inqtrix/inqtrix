@@ -18,34 +18,18 @@ from inqtrix.providers.base import (
     get_llm_provider_capabilities,
     get_search_provider_capabilities,
 )
-from inqtrix.providers.litellm import LiteLLM
+from inqtrix.providers.azure import AzureOpenAILLM
 from inqtrix.providers.perplexity import PerplexitySearch
 from inqtrix.providers.base import _bounded_timeout
 from tests._sdk_doubles import async_responses_sdk, serve_sdk_calls
 
 
-def test_litellm_provider_handles_sse_string_response() -> None:
-    client = MagicMock()
-    client.chat.completions.create.return_value = (
-        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"}}]}\n\n'
-        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}\n\n'
-        'data: [DONE]\n\n'
-    )
-    provider = LiteLLM(api_key="test-key", default_model="gpt-4o")
-    serve_sdk_calls(provider, client)  # inject mock
-
-    state = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
-    response = provider.complete_with_metadata("Hello", state=state)
-
-    assert response.content == "Hello"
-    assert response.prompt_tokens == 3
-    assert response.completion_tokens == 2
-    assert response.finish_reason == "stop"
-    assert state["total_prompt_tokens"] == 3
-    assert state["total_completion_tokens"] == 2
+def _openai_adapter() -> AzureOpenAILLM:
+    """The OpenAI-SDK adapter whose shared request, parsing and retry rules these tests pin."""
+    return AzureOpenAILLM(api_key="test-key", base_url="http://localhost:4000/openai/v1/", default_model="gpt-4o")
 
 
-def test_litellm_complete_passes_max_output_tokens() -> None:
+def test_the_openai_adapter_passes_max_output_tokens() -> None:
     client = MagicMock()
     client.chat.completions.create.return_value = MagicMock(
         choices=[MagicMock(message=MagicMock(content="ok"))],
@@ -55,16 +39,16 @@ def test_litellm_complete_passes_max_output_tokens() -> None:
             "usage": {"prompt_tokens": 1, "completion_tokens": 1},
         }),
     )
-    provider = LiteLLM(api_key="test-key", default_model="gpt-4o")
+    provider = _openai_adapter()
     serve_sdk_calls(provider, client)
 
     provider.complete("Hello", max_output_tokens=42)
 
     call_kwargs = client.chat.completions.create.call_args
-    assert call_kwargs.kwargs["max_tokens"] == 42
+    assert call_kwargs.kwargs["max_completion_tokens"] == 42
 
 
-def test_litellm_complete_with_metadata_propagates_finish_reason() -> None:
+def test_the_openai_adapter_propagates_finish_reason() -> None:
     client = MagicMock()
     client.chat.completions.create.return_value = MagicMock(
         choices=[MagicMock(message=MagicMock(content="ok"), finish_reason="length")],
@@ -74,7 +58,7 @@ def test_litellm_complete_with_metadata_propagates_finish_reason() -> None:
             "usage": {"prompt_tokens": 1, "completion_tokens": 1},
         }),
     )
-    provider = LiteLLM(api_key="test-key", default_model="gpt-4o")
+    provider = _openai_adapter()
     serve_sdk_calls(provider, client)
 
     response = provider.complete_with_metadata("Hello")
@@ -85,7 +69,7 @@ def test_litellm_complete_with_metadata_propagates_finish_reason() -> None:
     assert response.raw["choices"][0]["finish_reason"] == "length"
 
 
-def test_litellm_transient_status_retries_with_visible_notice() -> None:
+def test_the_openai_adapter_retries_a_transient_status_with_visible_notice() -> None:
     from openai import APIStatusError
 
     response = MagicMock(
@@ -106,7 +90,7 @@ def test_litellm_transient_status_retries_with_visible_notice() -> None:
     )
     client = MagicMock()
     client.chat.completions.create.side_effect = [transient_error, response]
-    provider = LiteLLM(api_key="test-key", default_model="gpt-4o")
+    provider = _openai_adapter()
     serve_sdk_calls(provider, client)
     observed = []
 
@@ -118,7 +102,7 @@ def test_litellm_transient_status_retries_with_visible_notice() -> None:
     assert client.chat.completions.create.call_count == 2
     assert sleep.call_count == 1
     assert len(observed) == 1
-    assert observed[0]["provider"] == "LiteLLM"
+    assert observed[0]["provider"] == "AzureOpenAI"
     assert observed[0]["error_code"] == "HTTP 503"
     assert observed[0]["progress_emitted"] is True
 
@@ -494,7 +478,7 @@ def test_claim_fanout_width_bounds_by_llm_cap_not_search() -> None:
     assert _claim_fanout_width(0, _UncappedLLM()) == 1
 
 
-def test_litellm_rate_limit_retries_then_succeeds() -> None:
+def test_the_openai_adapter_retries_a_rate_limit_then_succeeds() -> None:
     """A transient 429 is retried with backoff, not aborted."""
     from openai import APIStatusError
 
@@ -514,7 +498,7 @@ def test_litellm_rate_limit_retries_then_succeeds() -> None:
     )
     client = MagicMock()
     client.chat.completions.create.side_effect = [rate_limited, rate_limited, ok]
-    provider = LiteLLM(api_key="k", default_model="gpt-4o")
+    provider = _openai_adapter()
     serve_sdk_calls(provider, client)
     observed = []
 
@@ -531,7 +515,7 @@ def test_litellm_rate_limit_retries_then_succeeds() -> None:
     assert 2.0 <= observed[0]["delay_seconds"] < 3.0
 
 
-def test_litellm_rate_limit_escalates_when_budget_exhausted() -> None:
+def test_the_openai_adapter_escalates_a_rate_limit_when_the_budget_is_spent() -> None:
     from openai import APIStatusError
 
     rl_response = MagicMock()
@@ -542,7 +526,7 @@ def test_litellm_rate_limit_escalates_when_budget_exhausted() -> None:
     )
     client = MagicMock()
     client.chat.completions.create.side_effect = rate_limited
-    provider = LiteLLM(api_key="k", default_model="gpt-4o")
+    provider = _openai_adapter()
     serve_sdk_calls(provider, client)
 
     with patch("inqtrix.providers.attempts._sleep_before_retry"):
@@ -581,7 +565,7 @@ def test_rate_limit_and_transient_failures_share_three_attempts() -> None:
     client.chat.completions.create.side_effect = [
         _status(429), _status(503), _status(429), _status(503), _status(429), ok,
     ]
-    provider = LiteLLM(api_key="k", default_model="gpt-4o")
+    provider = _openai_adapter()
     serve_sdk_calls(provider, client)
 
     with patch("inqtrix.providers.attempts._sleep_before_retry"):

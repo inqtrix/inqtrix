@@ -1,9 +1,15 @@
 """Tests for progress wording that surfaces evidence quality correctly."""
 
+import pytest
 
 from inqtrix.providers.attempts import report_retry
 from inqtrix.i18n import t
-from inqtrix.nodes import _provider_retry_progress_context
+from inqtrix.exceptions import AgentRateLimited, AnthropicAPIError
+from inqtrix.nodes import (
+    _provider_failure_status,
+    _provider_failure_words,
+    _provider_retry_progress_context,
+)
 from inqtrix.state import emit_progress, initial_state
 
 
@@ -172,9 +178,66 @@ def test_provider_retry_context_emits_warning_progress():
             "max_attempts": 5,
             "delay_seconds": 1.25,
             "error_code": "HTTP 503",
+            "status_code": 503,
         })
 
     assert events[0][0] == "inqtrix.progress.message"
     assert events[0][1]["severity"] == "warning"
     assert "TestProvider: Wiederholung 1/5 bei Berichtsabschnitt" in events[0][1]["message"]
-    assert "HTTP 503" in events[0][1]["message"]
+    assert events[0][1]["message"].endswith("nächster Versuch in 1.2 s wegen Anbieterfehler, HTTP 503")
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        ("de", "(unbekanntes Modell); nächster Versuch in 0.5 s wegen Anbieterfehler"),
+        ("en", "(unknown model); next attempt in 0.5s after provider error"),
+    ],
+)
+def test_a_retry_names_neither_the_exception_class_nor_a_missing_model_code(language, expected):
+    # The notice carries what the operator log keeps: the class of a call that
+    # got no HTTP status, and no model name. The reader gets plain words.
+    events = []
+    state = initial_state(
+        "Was ist neu?",
+        run_event_sink=lambda event_type, payload: events.append((event_type, payload)),
+    )
+    state["language"] = language
+
+    with _provider_retry_progress_context(
+        object(),
+        state,
+        kind="model",
+        operation_label="Berichtsabschnitt",
+        testing_mode=True,
+    ) as retries:
+        report_retry("model", {
+            "provider": "TestProvider",
+            "model": "",
+            "attempt": 1,
+            "max_attempts": 3,
+            "delay_seconds": 0.5,
+            "error_code": "APITimeoutError",
+            "status_code": None,
+        })
+
+    message = events[0][1]["message"]
+    assert message.endswith(expected), message
+    assert "APITimeoutError" not in message and "unknown-model" not in message
+    logged = [entry for entry in state["iteration_logs"] if entry.get("event") == "provider_retry"]
+    assert [(entry["reason"], entry["model"]) for entry in logged] == [("APITimeoutError", "unknown-model")]
+    assert retries is not None
+
+
+def test_a_rate_limit_is_named_with_the_status_of_the_error_it_wraps():
+    # A rate limit wraps the SDK error that got the 429; the reader is told
+    # that status, as for every other failed call.
+    state = initial_state("Was ist neu?")
+    state["language"] = "de"
+    original = AnthropicAPIError(
+        model="m", status_code=429, error_type="rate_limit_error", message="slow down"
+    )
+
+    status = _provider_failure_status(AgentRateLimited("m", original))
+
+    assert _provider_failure_words(state, status) == "Anbieterfehler, HTTP 429"

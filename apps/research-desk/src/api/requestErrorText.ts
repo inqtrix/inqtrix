@@ -1,4 +1,5 @@
 import { translations, type Locale, type TranslationDictionary } from '@/i18n/translations'
+import { fill } from '@/i18n/fill'
 
 /**
  * A failed request in the reader's words.
@@ -45,7 +46,7 @@ export function requestErrorText(
     console.warn('Request error without a reader text.', facts)
   }
   return facts.status
-    ? texts.genericWithStatus.replace('{status}', String(facts.status))
+    ? fill(texts.genericWithStatus, { status: String(facts.status) })
     : texts.generic
 }
 

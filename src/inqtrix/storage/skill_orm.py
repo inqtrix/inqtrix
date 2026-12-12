@@ -7,6 +7,10 @@ mirroring the in-memory records exactly.
 ``owner_user_id`` follows the prompt-template UUID rule. Migration 0045 adds
 the physical cross-metadata foreign key with ``ON DELETE RESTRICT``; ``NULL``
 remains reserved for ownerless records in unscoped deployments.
+
+``updated_by_user_id`` names who saved the current version (revision 0103,
+foreign key ``ON DELETE RESTRICT`` as well). ``NULL`` means not recorded:
+saved before 0103, or the writer's account was erased, which clears it.
 """
 
 from __future__ import annotations
@@ -73,6 +77,7 @@ skill_templates = Table(
     Column(
         "revision", BigInteger, nullable=False, server_default=text("1")
     ),
+    Column("updated_by_user_id", UUID(as_uuid=True), nullable=True),
     CheckConstraint(
         "deliverable IN ('', 'chat', 'canvas', 'email', 'talking_points')",
         name="ck_skill_templates_deliverable",

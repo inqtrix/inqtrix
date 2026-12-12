@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, Protocol
 
+from inqtrix.auth.credentials import LOCAL_ISSUER
 from inqtrix.auth.invitations import (
     CONFIRMED_EMAIL_REQUIRED,
     INVITATION_REQUIRED,
@@ -775,7 +776,7 @@ class MemoryUserLifecycleTransaction:
                 return None
             user = await self._users.record_login(
                 tenant_id=tenant_id,
-                issuer="local",
+                issuer=LOCAL_ISSUER,
                 subject=credential.subject,
                 email=credential.email,
                 email_verified=True,

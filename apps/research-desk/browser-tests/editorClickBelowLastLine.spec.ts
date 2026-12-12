@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { enableDemoMode, installBackendFreeDiscoveryRoutes } from './demoApp'
+import { enableDemoMode, installBackendFreeDiscoveryRoutes, openView } from './demoApp'
 
 // A click into the empty page below the last line puts the cursor at the end
 // of the document, as Docs and Word do. The editable element ends with the
@@ -16,8 +16,7 @@ test('a click below the last line places the cursor at the end of the document',
   await page.goto('/', { waitUntil: 'domcontentloaded' })
   await enableDemoMode(page)
 
-  const navigation = page.getByRole('navigation', { name: 'Ansichten' })
-  await navigation.getByRole('button', { exact: true, name: 'Editor' }).click()
+  await openView(page, 'Editor')
   const textbox = page.getByRole('textbox', { name: 'Dokumentinhalt' })
   await expect(textbox).toBeVisible({ timeout: 30_000 })
   await expect(textbox).not.toBeFocused()

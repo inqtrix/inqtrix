@@ -1,0 +1,32 @@
+@layer components {
+  /* The state a thing is in: a dot of 6 px and a word. Grey at rest, green
+     when done, yellow where it needs attention. */
+  .inqtrix-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .inqtrix-state::before {
+    content: "";
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-pill);
+    background: var(--muted-foreground);
+  }
+
+  .inqtrix-state[data-state-tone="done"]::before {
+    background: var(--success);
+  }
+
+  .inqtrix-state[data-state-tone="attention"]::before {
+    background: var(--warning);
+  }
+
+  /* What runs carries the brand's colour; it pulses where motion is welcome
+     (below, with the other running marks). */
+  .inqtrix-state[data-state-tone="running"]::before {
+    background: var(--brand);
+  }
+}

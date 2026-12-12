@@ -120,7 +120,6 @@ def _client(llm: LLMProvider, search: Any) -> TestClient:
     app = FastAPI()
     router = create_router()
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),

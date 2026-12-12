@@ -6,20 +6,19 @@
 
 The provider package is the Baukasten surface. Every LLM backend and every search backend is an implementation of one of two ABCs and can be swapped independently. This page lists the built-ins, the contracts they satisfy, and the conventions custom providers must follow.
 
-For the **server/Stack-mode path**, pick a combination purely via `.env` (`INQTRIX_LLM_PROVIDER` × `INQTRIX_SEARCH_PROVIDER`) — copy-paste recipes for every combo are in [Provider recipes](../getting-started/provider-recipes.md). This page is the deeper per-provider reference behind those recipes.
+For the **server/Stack-mode path**, list the LLM providers and pick the search provider purely via `.env` (`INQTRIX_LLM_PROVIDERS` and `INQTRIX_SEARCH_PROVIDER`) — copy-paste recipes for every combo are in [Provider recipes](../getting-started/provider-recipes.md). This page is the deeper per-provider reference behind those recipes.
 
 ## Provider matrix
 
 | Role | Provider class | Module | Backend |
 |------|----------------|--------|---------|
-| LLM | `LiteLLM` | `providers/litellm.py` | Any OpenAI-compatible endpoint |
 | LLM | `AnthropicLLM` | `providers/anthropic.py` | Anthropic Messages API |
 | LLM | `AzureOpenAILLM` | `providers/azure.py` | Azure OpenAI Chat Completions |
 | LLM | `BedrockLLM` | `providers/bedrock.py` | Amazon Bedrock Converse API |
 | Search | `PerplexitySearch` | `providers/perplexity.py` | Perplexity Agent API (TTL cache) |
 | Search | `AzureFoundryWebSearch` | `providers/azure_web_search.py` | Azure Foundry Web Search agent |
 
-All six providers are exported from the top-level `inqtrix` package.
+All five providers are exported from the top-level `inqtrix` package.
 
 Use the matrix as a menu: import one LLM provider and one search provider, construct them with their own credentials and model names, then pass both into `AgentConfig`:
 
@@ -34,7 +33,6 @@ llm = AnthropicLLM(
 )
 search = PerplexitySearch(
     api_key="pplx-...",
-    model="sonar-pro",
 )
 
 agent = ResearchAgent(AgentConfig(llm=llm, search=search))
@@ -46,12 +44,12 @@ The same wiring works for any provider pair in the matrix; only the imports and 
 
 ## Extra headers for an API gateway
 
-Some installations reach a provider through an API gateway that expects headers of its own, for example a subscription key or a routing header. Every LLM and search adapter except `BedrockLLM` takes `default_headers`, and so do `LiteLLMEmbeddings`, `AzureOpenAIEmbeddings` and `CohereRerank`: a mapping of header names to text values that goes with every request of that provider:
+Some installations reach a provider through an API gateway that expects headers of its own, for example a subscription key or a routing header. Every LLM and search adapter except `BedrockLLM` takes `default_headers`, and so do `OpenAICompatibleEmbeddings`, `AzureOpenAIEmbeddings` and `CohereRerank`: a mapping of header names to text values that goes with every request of that provider:
 
 ```python
-llm = LiteLLM(
+llm = AzureOpenAILLM(
     api_key="...",
-    base_url="https://gateway.example.com/v1",
+    base_url="https://gateway.example.com/openai/v1/",
     default_headers={"Ocp-Apim-Subscription-Key": "..."},
 )
 ```
@@ -60,102 +58,22 @@ In server mode one setting per kind of call carries them, so headers meant for a
 
 | Setting | Goes to |
 |---------|---------|
-| `INQTRIX_LLM_EXTRA_HEADERS` | the provider selected by `INQTRIX_LLM_PROVIDER` |
+| `INQTRIX_<PROVIDER>_EXTRA_HEADERS` | that LLM provider of `INQTRIX_LLM_PROVIDERS` (`INQTRIX_AZURE_EXTRA_HEADERS`, `INQTRIX_ANTHROPIC_EXTRA_HEADERS`) |
 | `INQTRIX_SEARCH_EXTRA_HEADERS` | the provider selected by `INQTRIX_SEARCH_PROVIDER` |
-| `INQTRIX_EMBEDDING_EXTRA_HEADERS` | the embedding provider (`INQTRIX_EMBEDDING_PROVIDER`), also when it reuses the LiteLLM gateway |
+| `INQTRIX_EMBEDDING_EXTRA_HEADERS` | the embedding provider (`INQTRIX_EMBEDDING_PROVIDER`), also when it sits behind the same gateway as an LLM provider |
 | `INQTRIX_RERANKER_EXTRA_HEADERS` | the `cohere` reranker; the `llm` reranker calls the LLM provider and ignores it with a WARNING, and so does a start without a reranker (`none`) |
 
 Each holds a JSON object of header names to text values. In a dotenv file single quotes keep the JSON literal:
 
 ```dotenv
-INQTRIX_LLM_EXTRA_HEADERS='{"Ocp-Apim-Subscription-Key": "...", "X-Tenant": "research"}'
+INQTRIX_AZURE_EXTRA_HEADERS='{"Ocp-Apim-Subscription-Key": "...", "X-Tenant": "research"}'
 ```
 
-In a Kubernetes Secret the value is the JSON itself, without the quotes. The values may be secrets, so these settings belong in the secrets file. At startup the log names the headers and never their values. The start stops with an error that names the setting, again without a value, when the text is not a JSON object, a value is not text of visible ASCII characters, spaces or tabs, a value starts or ends with a space or tab, a name is not a valid HTTP header name, a name appears twice (also when two names differ only in case), or a name is one the provider sets itself: `Authorization`, `Proxy-Authorization`, `api-key` and `x-api-key` come from the provider's key setting, and `Host`, `Connection`, `Content-Length`, `Content-Type` and `Transfer-Encoding` from the HTTP client. With `INQTRIX_LLM_PROVIDER=bedrock` a set `INQTRIX_LLM_EXTRA_HEADERS` stops the start too, because boto3 signs the Bedrock calls and sends no extra headers. With the knowledge engine off, a set `INQTRIX_EMBEDDING_EXTRA_HEADERS` or `INQTRIX_RERANKER_EXTRA_HEADERS` is ignored with a WARNING. The settings of the four kinds of call are secrets for `inqtrix-deploy`: in `deploy/.env.stack` it refuses them like any other secret. The headers are fixed for the process; nothing varies them per user or per request.
+In a Kubernetes Secret the value is the JSON itself, without the quotes. The values may be secrets, so these settings belong in the secrets file. At startup the log names the headers and never their values. The start stops with an error that names the setting, again without a value, when the text is not a JSON object, a value is not text of visible ASCII characters, spaces or tabs, a value starts or ends with a space or tab, a name is not a valid HTTP header name, a name appears twice (also when two names differ only in case), or a name is one the provider sets itself: `Authorization`, `Proxy-Authorization`, `api-key` and `x-api-key` come from the provider's key setting, and `Host`, `Connection`, `Content-Length`, `Content-Type` and `Transfer-Encoding` from the HTTP client. A set `INQTRIX_BEDROCK_EXTRA_HEADERS` stops the start too, because boto3 signs the Bedrock calls and sends no extra headers. With the knowledge engine off, a set `INQTRIX_EMBEDDING_EXTRA_HEADERS` or `INQTRIX_RERANKER_EXTRA_HEADERS` is ignored with a WARNING. The settings of the four kinds of call are secrets for `inqtrix-deploy`: in `deploy/.env.stack` it refuses them like any other secret. The headers are fixed for the process; nothing varies them per user or per request. The OpenAI SDK also reads `OPENAI_CUSTOM_HEADERS` from the environment and sends its headers with every call, an `Authorization` line included, past these checks; while it is set, the start stops with an error that names the variable and never its value. Give extra headers through the settings above instead.
 
 ## Reasoning that never arrives
 
 A provider or gateway may accept a reasoning setting and still not reason, for every LLM provider alike. When a model whose card lists the requested effort answers three times in a row at `"medium"` or higher with zero reasoning tokens, Inqtrix logs one WARNING per provider, model and effort and marks those generations WARNING in Langfuse. An answer that reports no reasoning figure at all is not judged. Claude reports no reasoning token count, so its answers are not judged.
-
-## LiteLLM
-
-> File: `src/inqtrix/providers/litellm.py`
-
-### When to use LiteLLM
-
-- You run a LiteLLM proxy that handles routing, retries, and quota for you.
-- You want a single provider that can reach both reasoning models and search-capable models through one endpoint.
-- You are prototyping and want the shortest path to a working setup.
-
-If your backend is **not** OpenAI-shaped, implement `LLMProvider` directly instead. See [Writing a custom provider](../extending/provider.md).
-
-### LiteLLM constructor
-
-```python
-from inqtrix import LiteLLM
-
-
-llm = LiteLLM(
-    api_key="sk-...",
-    base_url="http://localhost:4000/v1",
-    default_model="gpt-4o",
-    classify_model="gpt-4o-mini",
-    claim_extract_model="gpt-4o-mini",
-    evaluate_model="gpt-4o-mini",
-)
-```
-
-| Parameter | Purpose |
-|-----------|---------|
-| `api_key` | Proxy API key; passed straight to the OpenAI SDK. |
-| `base_url` | Proxy URL including `/v1`. Constructor default `http://localhost:4000/v1`. In server mode the `LITELLM_BASE_URL` env default is `http://litellm-proxy:4000/v1`, the Compose service name. |
-| `default_model` | Fallback model used for `reasoning`, `plan`, `answer`. |
-| `classify_model`, `claim_extract_model`, `evaluate_model` | Optional per-role overrides; each falls back to `default_model` when omitted. |
-| `plan_model`, `answer_model`, `direct_chat_model` | Further per-role overrides, same fallback rule as the other role models. |
-| `tier_high_model`, `tier_mid_model`, `tier_fast_model` | Tier routing. Nodes map to a tier via `inqtrix.model_routing.NODE_TIER_ASSIGNMENT`; an empty tier and a per-role override both fall back to `default_model`. |
-| `tier_high_effort`, `tier_mid_effort`, `tier_fast_effort` | Per-tier reasoning effort, resolved per call and forwarded by the adapter. |
-| `default_max_tokens` | Default output-token budget per reasoning call; `64000`. Sent in the request field named by `token_budget_parameter` so the adapter can record an honest token-utilisation ratio. |
-| `token_budget_parameter` | Which request field carries the output-token budget. `"max_tokens"` is the legacy default and works with most LiteLLM proxies. Switch to `"max_completion_tokens"` when targeting OpenAI o-series reasoning models directly. |
-| `default_headers` | Optional headers sent with every request, for example an API gateway's subscription header; server mode: `INQTRIX_LLM_EXTRA_HEADERS`. See [Extra headers](#extra-headers-for-an-api-gateway). |
-
-### Example stack
-
-Library mode:
-
-```python
-from inqtrix import AgentConfig, LiteLLM, PerplexitySearch, ResearchAgent
-
-agent = ResearchAgent(AgentConfig(
-    llm=LiteLLM(api_key="sk-...", base_url="http://localhost:4000/v1",
-                default_model="gpt-4o"),
-    search=PerplexitySearch(api_key="pplx-...",
-                            base_url="https://api.perplexity.ai"),
-    max_rounds=4,
-    confidence_stop=8,
-))
-```
-
-Server mode: `examples/webserver_stacks/litellm_perplexity.py` wires the same Baukasten pair behind the FastAPI server; it reads `LITELLM_BASE_URL` from the environment and routes through the three model tiers instead of a single `default_model`. See [Web server mode](../deployment/webserver-mode.md).
-
-### Response shape expected from the endpoint
-
-The adapter reads the text from any of the standard OpenAI-compatible shapes:
-
-- Non-stream: `choices[0].message.content`.
-- SSE chunk stream encoded as text: `choices[*].delta.content`.
-- Optional token metadata: `usage.prompt_tokens` and `usage.completion_tokens`.
-
-Both plain JSON responses and SSE payloads encoded as a single string are accepted, so proxies that collapse an SSE stream into one blob still work.
-
-### Limitations
-
-- Calls go through the async OpenAI client on the process loop, one client per adapter and event loop, so connections are reused; the sync methods wait for that call, the async twins (`acomplete`, `achat`, ...) await it.
-- Hidden OpenAI SDK retries are disabled. `LiteLLM` retries rate limits (429), transient 408/409/500/502/503/504/529 and SDK timeout/connection errors itself, three attempts in total within the call's deadline, waiting as long as a `Retry-After` asks when that wait ends before the deadline, so attempts are logged and surfaced in live progress. A rate limit that outlasts the attempts escalates to `AgentRateLimited`.
-- Any other 4xx is never retried. One whose structured error code is `content_filter` (the Azure/OpenAI content filter refused the request) is classified as a content refusal of that request (`provider_failure_contract.CONTENT_REFUSAL_CODES`): the whole-document analysis then leaves only the refused window unanalysed and names it, instead of stopping the reading, and knowledge contextualization indexes the refused batch without retrieval context instead of pausing the revision.
-- Anthropic's `thinking` block is not part of this adapter. Reasoning effort is: `tier_high_effort` / `tier_mid_effort` / `tier_fast_effort` are resolved per call and forwarded as the OpenAI-compatible `reasoning_effort` request field. A gateway that cannot honour a graded value rejects the request visibly; one that accepts it and does not reason is reported as described in [Reasoning that never arrives](#reasoning-that-never-arrives). For an explicit thinking budget use `AnthropicLLM` or `BedrockLLM`.
-- Models with OpenAI rules on their card follow the same rules as on Azure: `none` goes out explicitly where the card lists it, a level the model's API cannot send runs at the strongest allowed level below it, and a model whose card says `api="responses"` is called through the gateway's Responses endpoint (`/responses`), see [Models on the Responses API](#models-on-the-responses-api). The gateway must offer that endpoint for those models. The sections of a research report and the turns of the agent kernel send the `verbosity` the card names, see [Verbosity of prose](#verbosity-of-prose).
-- Token-usage metadata is only as good as the upstream proxy: a proxy that strips `usage` from the response will report zeros.
-- An alias with a provider prefix (`azure/gpt-6.1-terra`, `anthropic/claude-opus-4-8`) finds the card of its model. For a model on the Responses API the adapter then calls the gateway's `/responses` endpoint, which the gateway must route. A Claude model behind the gateway shows its card's levels in the picker, `xhigh` and `max` included; the adapter passes the level on as `reasoning_effort`, and whether the gateway maps it for Anthropic is up to the gateway.
 
 ## Anthropic
 
@@ -194,7 +112,7 @@ llm = AnthropicLLM(
 | `effort` | Constructor-level reasoning effort (`"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`), inherited by every call that passes no per-call `reasoning_effort`. |
 | `thinking` | Constructor default, forwarded on every call that passes no per-call `reasoning_effort` (claim extraction included). A per-call `reasoning_effort` of `"none"` turns reasoning off; any graded level (`"low"` … `"max"`, e.g. from `tier_*_effort`) replaces the constructor default with adaptive thinking. If the model does not support thinking, Anthropic rejects the request with a 400. |
 | `default_max_tokens` | Default `max_tokens` budget per call; `64000`. Enables honest token-utilisation logging. |
-| `default_headers` | Optional headers sent with every request; they win over the adapter's own headers of the same name except `x-api-key` and `Content-Type`, and an `anthropic-beta` joins the beta a request sends itself (comma-separated) instead of replacing it. Server mode: `INQTRIX_LLM_EXTRA_HEADERS`. See [Extra headers](#extra-headers-for-an-api-gateway). |
+| `default_headers` | Optional headers sent with every request; they win over the adapter's own headers of the same name except `x-api-key` and `Content-Type`, and an `anthropic-beta` joins the beta a request sends itself (comma-separated) instead of replacing it. Server mode: `INQTRIX_ANTHROPIC_EXTRA_HEADERS`. See [Extra headers](#extra-headers-for-an-api-gateway). |
 
 `AnthropicLLM` takes no constructor timeout. The timeout is per call (`complete(..., timeout=600)`, default `REASONING_TIMEOUT`) and every retry is additionally clamped to the run deadline.
 
@@ -249,7 +167,7 @@ Calls go through one `httpx.AsyncClient` per adapter and event loop on the proce
 
 ### Anthropic example stacks
 
-The intro example under [Provider matrix](#provider-matrix) wires exactly this pair, with `model="sonar-pro"` and the `agent.research(...)` call on top; runnable in `examples/provider_stacks/anthropic_perplexity.py`. Server: `examples/webserver_stacks/anthropic_perplexity.py`.
+The intro example under [Provider matrix](#provider-matrix) wires exactly this pair, with the default search preset and the `agent.research(...)` call on top; runnable in `examples/provider_stacks/anthropic_perplexity.py`. Server: `examples/webserver_stacks/anthropic_perplexity.py`.
 
 ## Azure OpenAI (LLM)
 
@@ -319,7 +237,7 @@ AzureOpenAILLM(
 - `tier_high_effort`, `tier_mid_effort`, `tier_fast_effort` — per-tier reasoning effort, resolved per call and forwarded by the adapter.
 - `token_budget_parameter` — newer deployments expect `"max_completion_tokens"` (default). Switch to `"max_tokens"` only when a specific legacy deployment still requires it — using the wrong one yields a `400 unsupported parameter` from the API.
 - `default_reasoning_effort` — see [Reasoning effort](#reasoning-effort) below.
-- `default_headers` — optional headers sent with every request, for example an API gateway's subscription header; server mode: `INQTRIX_LLM_EXTRA_HEADERS`. See [Extra headers](#extra-headers-for-an-api-gateway).
+- `default_headers` — optional headers sent with every request, for example an API gateway's subscription header; server mode: `INQTRIX_AZURE_EXTRA_HEADERS`. See [Extra headers](#extra-headers-for-an-api-gateway).
 
 ### Reasoning effort
 
@@ -420,7 +338,7 @@ Completions a model reasons afresh in each turn.
   turn they get back, also across the notes the agent adds as user messages
   during a run (skills, hints, corrections). That keeps their line of thought
   and costs input tokens; Inqtrix leaves the model's default as it is.
-- Reasoning goes back only to the backend that wrote it. A LiteLLM alias that
+- Reasoning goes back only to the backend that wrote it. A gateway alias that
   spreads one Responses model over several Azure resources may hand a turn's
   reasoning to another resource, which can refuse it; keep such an alias on one
   resource.
@@ -457,13 +375,12 @@ Responses API.
   calls that ask for the card's level, the card's level goes out.
 - A card without a level changes nothing about a request.
 - The resolution of a node shows the level it asks for (`verbosity` next to
-  `model` and `effort` on `/health`, on `/v1/stacks` and in the
+  `model` and `effort` on `/v1/stacks` and in the
   `inqtrix.node.model_resolution` event). The trace of a call shows what its
   request carried (`inqtrix.request.verbosity.sent`).
 - When a report falls back to another model after a provider error, its sections
   ask for the level of that model's card. The resolution keeps naming the routed
   model and its level; the trace of each call shows what went out.
-- `LiteLLM` follows the same rule for the models whose card names a level.
 
 ### Errors
 
@@ -474,7 +391,7 @@ Responses API.
 
 SDK retries are disabled for LLM calls. The provider retries rate limits (429), transient 408/409/500/502/503/504/529 and SDK timeout/connection errors itself, three attempts in total within the call's deadline, waiting as long as a `Retry-After` asks when that wait ends before the deadline, so attempts are visible in logs and live progress.
 
-Calls go through the async OpenAI client on the process loop, one client per adapter and event loop, so connections are reused; the sync methods (`complete`, `chat`, ...) wait for that call, the async twins (`acomplete`, `achat`, ...) await it.
+Calls go through the async OpenAI client on the process loop, one client per adapter and event loop, so connections are reused; the sync methods (`complete`, `chat`, ...) wait for that call, the async twins (`acomplete`, `achat`, ...) await it. The OpenAI SDK runs on `httpx2` since openai 3.x and trusts the operating system's certificate store. `SSL_CERT_FILE` or `SSL_CERT_DIR` replace that store for its calls: the bundle they name holds the private certificate authority and every public root the calls still need. A `proxy_url` builds the SDK's `httpx2` client with that proxy.
 
 ## Amazon Bedrock
 

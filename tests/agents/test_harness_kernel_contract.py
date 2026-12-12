@@ -27,6 +27,7 @@ from inqtrix.agents.kernel.middleware import (
     KernelToolBudgetMiddleware,
 )
 from inqtrix.providers.base import ChatTurn, LLMProvider, ToolCallRequest
+from tests._process_loop import AwaitedRunnable, run_on_configured_loop
 
 
 class _ScriptedProvider(LLMProvider):
@@ -50,6 +51,10 @@ class _ScriptedProvider(LLMProvider):
         if not self._turns:
             raise AssertionError("scripted provider ran out of turns")
         return self._turns.pop(0)
+
+    async def achat(self, messages, **kwargs):  # type: ignore[override]
+        """The awaited call of the kernel: :meth:`chat` on the loop, with the keywords a sync twin passes on."""
+        return self.chat(messages, **{name: value for name, value in kwargs.items() if value is not None})
 
 
 def _text_turn(text: str) -> ChatTurn:
@@ -100,6 +105,29 @@ def _user_input(question: str) -> dict:
     return {"messages": [{"role": "user", "content": question}]}
 
 
+def _kernel(*args, **kwargs) -> AwaitedRunnable:
+    """The kernel's compiled graph, driven awaited as a run drives it."""
+    return AwaitedRunnable(build_kernel_agent(*args, **kwargs))
+
+
+class _NoSegment:
+    """The host of a graph that runs without a segment: no skill is pinned, so every turn hook passes."""
+
+    def context(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(skills=None, pins=SimpleNamespace(skill_revisions={}))
+
+
+def _declared_turn_middleware() -> list:
+    """The nodes the composition root adds before every model turn, from every declared plugin's hook."""
+    from inqtrix.agents.prompts import HARNESS_NOTE_PREFIX
+    from inqtrix.harness.runtime import build_turn_middleware
+    from tests._catalog import declared_catalog
+
+    return build_turn_middleware(declared_catalog(), _NoSegment(), note_prefix=HARNESS_NOTE_PREFIX)
+
+
 def test_supersteps_per_tool_turn_is_pinned():
     """Derives ``_SUPERSTEPS_PER_TOOL_TURN`` by measuring the compiled graph.
 
@@ -121,7 +149,7 @@ def test_supersteps_per_tool_turn_is_pinned():
         _SCHNELL_TOOL_TURNS,
         _SUPERSTEPS_PER_TOOL_TURN,
     )
-    from inqtrix.agents.kernel.policy import interrupt_config_for
+    from tests._catalog import gate_table
 
     def _min_limit(tool_turns: int) -> int:
         for limit in range(1, 40):
@@ -134,16 +162,17 @@ def test_supersteps_per_tool_turn_is_pinned():
                 ]
                 + [_text_turn("Fertig.")]
             )
-            agent = build_kernel_agent(
-                build_tool_chat_model(provider),
+            agent = _kernel(
+                build_tool_chat_model(provider.achat),
                 tools=[echo_tool],
                 system_prompt="Test.",
                 # echo_tool itself is ungated in balanced — the probe
                 # measures the per-turn node cost, not an interrupt.
-                interrupt_on=interrupt_config_for("balanced"),
+                interrupt_on=gate_table("balanced"),
                 checkpointer=MemorySaver(),
                 max_tool_calls=30,
                 context_keep_messages=20,
+                turn_middleware=_declared_turn_middleware(),
             )
             try:
                 agent.invoke(
@@ -207,6 +236,62 @@ def test_supersteps_per_tool_turn_is_pinned():
     )
 
 
+def test_an_approval_costs_the_run_no_super_steps(monkeypatch):
+    """A run's step limit counts the checkpoint's step coordinate across its segments, so a turn
+    that parks for an approval and resumes must end where the same turn ends without one; an
+    approval that cost steps would shrink the published turn budget of every run that asks for
+    one. Measured through the kernel's own resume path, at the end of each run's thread."""
+    import time
+
+    from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm, _checkpointed_steps
+    from tests.agents.test_kernel_prompt_events import ScriptedToolLLM, make_client, wait_status
+
+    ended_at: list[int] = []
+    close = KernelAgentAlgorithm._close_thread
+
+    async def measured_close(self, deps, graph, state_config, *, role):
+        ended_at.append(_checkpointed_steps(await graph.aget_state(state_config)))
+        await close(self, deps, graph, state_config, role=role)
+
+    monkeypatch.setattr(KernelAgentAlgorithm, "_close_thread", measured_close)
+
+    def run(autonomy: str) -> None:
+        search = ToolCallRequest(id="c_search", name="web_instant", arguments={"query": "aktuelle Quelle"})
+        llm = ScriptedToolLLM(
+            [
+                ChatTurn(text="", tool_calls=(search,), finish_reason="tool_calls", model="high-model",
+                         prompt_tokens=10, completion_tokens=5, raw=None),
+                ChatTurn(text="Mit Quelle beantwortet.", tool_calls=(), finish_reason="stop", model="high-model",
+                         prompt_tokens=10, completion_tokens=5, raw=None),
+            ]
+        )
+        client = make_client(llm)
+        ended = len(ended_at)
+        with client:
+            run_id = client.post(
+                "/v1/runs",
+                json={"question": "Suche bitte die aktuelle Quelle.", "mode": "agent_kernel", "autonomy": autonomy},
+            ).json()["run_id"]
+            if autonomy == "strict":
+                wait_status(client, run_id, {"waiting_for_approval"})
+                (approval,) = client.get(f"/v1/runs/{run_id}/approvals").json()["data"]
+                decided = client.post(
+                    f"/v1/runs/{run_id}/approvals/{approval['approval_id']}", json={"decision": "approve"}
+                )
+                assert decided.status_code == 200, decided.text
+            wait_status(client, run_id, {"completed"})
+            deadline = time.monotonic() + 10
+            while len(ended_at) == ended:
+                assert time.monotonic() < deadline, "the run's thread never ended"
+                time.sleep(0.01)
+
+    run("autonomous")
+    run("strict")
+    plain, approved = ended_at
+    assert plain > 0
+    assert approved == plain, f"an approval cost the run {approved - plain} super-step(s)"
+
+
 def test_the_schnell_tier_stays_bounded_at_twelve_model_calls():
     from types import SimpleNamespace
 
@@ -231,8 +316,8 @@ def test_the_schnell_tier_stays_bounded_at_twelve_model_calls():
 def test_a_caller_without_its_own_limit_gets_the_generous_default():
     """A kernel run prices its own ceiling. Any other caller relies on the 9 999
     steps ``create_agent`` sets; LangGraph's own 25 would stop it after three turns."""
-    agent = build_kernel_agent(
-        build_tool_chat_model(_ScriptedProvider([])), tools=[echo_tool], system_prompt="Test."
+    agent = _kernel(
+        build_tool_chat_model(_ScriptedProvider([]).achat), tools=[echo_tool], system_prompt="Test."
     )
 
     assert agent.config["recursion_limit"] == 9_999
@@ -240,8 +325,8 @@ def test_a_caller_without_its_own_limit_gets_the_generous_default():
 
 def test_kernel_toolset_is_inqtrix_tools_plus_todos_only():
     provider = _ScriptedProvider([_text_turn("Fertig.")])
-    agent = build_kernel_agent(
-        build_tool_chat_model(provider),
+    agent = _kernel(
+        build_tool_chat_model(provider.achat),
         tools=[echo_tool],
         system_prompt="Test.",
     )
@@ -264,16 +349,16 @@ def test_todos_survive_checkpoint_and_rebuilt_agent():
     ])
     saver = MemorySaver()
     config = {"configurable": {"thread_id": "todo-checkpoint"}}
-    first = build_kernel_agent(
-        build_tool_chat_model(provider),
+    first = _kernel(
+        build_tool_chat_model(provider.achat),
         tools=[echo_tool],
         system_prompt="Test.",
         checkpointer=saver,
         max_tool_calls=1,
     )
     first.invoke(_user_input("Track the task."), config=config)
-    rebuilt = build_kernel_agent(
-        build_tool_chat_model(_ScriptedProvider([])),
+    rebuilt = _kernel(
+        build_tool_chat_model(_ScriptedProvider([]).achat),
         tools=[echo_tool],
         system_prompt="Test.",
         checkpointer=saver,
@@ -294,8 +379,8 @@ def test_a_tool_the_kernel_does_not_offer_cannot_execute():
         _tool_call_turn("call_unoffered", "read_file", {"file_path": "/secret"}),
         _text_turn("Access refused."),
     ])
-    agent = build_kernel_agent(
-        build_tool_chat_model(provider), tools=[echo_tool], system_prompt="Test."
+    agent = _kernel(
+        build_tool_chat_model(provider.achat), tools=[echo_tool], system_prompt="Test."
     )
     state = agent.invoke(_user_input("Read the file."))
     replies = [m for m in state["messages"] if m.type == "tool"]
@@ -315,7 +400,7 @@ def test_kernel_tool_budget_allows_30_and_rejects_31() -> None:
             for index in range(30)
         ],
     )
-    assert middleware.after_model({"messages": [allowed]}, None) is None
+    assert run_on_configured_loop(middleware.aafter_model({"messages": [allowed]}, None)) is None
 
     overflow = AIMessage(
         content="",
@@ -325,7 +410,7 @@ def test_kernel_tool_budget_allows_30_and_rejects_31() -> None:
         ],
     )
     with pytest.raises(KernelToolBudgetExceeded) as raised:
-        middleware.after_model({"messages": [overflow]}, None)
+        run_on_configured_loop(middleware.aafter_model({"messages": [overflow]}, None))
     assert raised.value.attempted == 31
     assert raised.value.batch_size == 31
 
@@ -355,8 +440,8 @@ def test_kernel_tool_budget_rejects_whole_overflowing_batch() -> None:
             )
         ]
     )
-    agent = build_kernel_agent(
-        build_tool_chat_model(provider),
+    agent = _kernel(
+        build_tool_chat_model(provider.achat),
         tools=[recording_tool],
         system_prompt="Test.",
         max_tool_calls=1,
@@ -374,8 +459,8 @@ def test_hitl_interrupt_payload_shape_is_frozen():
             _text_turn("Fertig."),
         ]
     )
-    agent = build_kernel_agent(
-        build_tool_chat_model(provider),
+    agent = _kernel(
+        build_tool_chat_model(provider.achat),
         tools=[echo_tool],
         system_prompt="Test.",
         interrupt_on={"echo_tool": True},
@@ -414,8 +499,8 @@ def test_resume_approve_across_rebuilt_agent_executes_tool():
     provider = _ScriptedProvider(
         [_tool_call_turn("call_gate2", "echo_tool", {"text": "weiter"})]
     )
-    first = build_kernel_agent(
-        build_tool_chat_model(provider),
+    first = _kernel(
+        build_tool_chat_model(provider.achat),
         tools=[echo_tool],
         system_prompt="Test.",
         interrupt_on={"echo_tool": True},
@@ -433,8 +518,8 @@ def test_resume_approve_across_rebuilt_agent_executes_tool():
     # A parked run resumes in ANOTHER worker: fresh compiled graph over
     # the shared checkpointer, resume decisions rebuilt from control rows.
     resume_provider = _ScriptedProvider([_text_turn("Erledigt.")])
-    second = build_kernel_agent(
-        build_tool_chat_model(resume_provider),
+    second = _kernel(
+        build_tool_chat_model(resume_provider.achat),
         tools=[echo_tool],
         system_prompt="Test.",
         interrupt_on={"echo_tool": True},
@@ -475,8 +560,8 @@ def test_interrupt_id_is_stable_across_reentry_and_rebuild():
     provider = _ScriptedProvider(
         [_tool_call_turn("call_gate9", "echo_tool", {"text": "x"})]
     )
-    first = build_kernel_agent(
-        build_tool_chat_model(provider),
+    first = _kernel(
+        build_tool_chat_model(provider.achat),
         tools=[echo_tool],
         system_prompt="Test.",
         interrupt_on={"echo_tool": True},
@@ -491,8 +576,8 @@ def test_interrupt_id_is_stable_across_reentry_and_rebuild():
         for item in update["__interrupt__"]
     ]
 
-    rebuilt = build_kernel_agent(
-        build_tool_chat_model(_ScriptedProvider([])),
+    rebuilt = _kernel(
+        build_tool_chat_model(_ScriptedProvider([]).achat),
         tools=[echo_tool],
         system_prompt="Test.",
         interrupt_on={"echo_tool": True},
@@ -532,8 +617,8 @@ def test_resume_reject_skips_tool_and_continues():
             _text_turn("Verstanden, ohne Tool beantwortet."),
         ]
     )
-    agent = build_kernel_agent(
-        build_tool_chat_model(provider),
+    agent = _kernel(
+        build_tool_chat_model(provider.achat),
         tools=[gated_tool],
         system_prompt="Test.",
         interrupt_on={"gated_tool": True},
@@ -567,8 +652,8 @@ def test_the_kernel_compacts_with_its_own_middleware_only():
     """
     from inqtrix.agents.kernel.compaction import COMPACTION_STATE
 
-    agent = build_kernel_agent(
-        build_tool_chat_model(_ScriptedProvider([_text_turn("Done.")])),
+    agent = _kernel(
+        build_tool_chat_model(_ScriptedProvider([_text_turn("Done.")]).achat),
         tools=[echo_tool],
         system_prompt="Test.",
         context_keep_messages=1,

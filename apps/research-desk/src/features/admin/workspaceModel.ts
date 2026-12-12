@@ -19,6 +19,14 @@ export function wouldOrphanLastOwner(
   return owners.length === 1 && owners[0]?.user_id === userId
 }
 
+/** The members in the order their list shows them: by the name a row shows,
+ * so a person stands where one looks for them whatever order the server or
+ * the last change left. */
+export function sortMembers(members: ReadonlyArray<WorkspaceMember>): WorkspaceMember[] {
+  const shown = (member: WorkspaceMember) => member.display_name ?? member.email ?? member.user_id
+  return [...members].sort((a, b) => shown(a).localeCompare(shown(b)) || a.user_id.localeCompare(b.user_id))
+}
+
 /**
  * The add-member typeahead candidate pool: users not yet in the workspace that
  * match *query* (a case-insensitive substring of display name, email, or id),

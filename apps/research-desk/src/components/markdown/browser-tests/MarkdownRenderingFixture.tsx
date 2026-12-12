@@ -1,4 +1,4 @@
-import { StrictMode, useEffect } from 'react'
+import { StrictMode, useEffect, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
 
 import { AppProviders } from '@/app/AppProviders'
@@ -6,6 +6,7 @@ import { MarkdownRenderer, type MarkdownRendererVariant } from '@/components/mar
 import renderingStandard from '@/features/project/demoContent/chat-history/chat-rendering-standard.md?raw'
 import { parseChatThread } from '@/features/project/markdown'
 import { useTheme, type ContrastMode, type ThemeMode, type ThemePreset } from '@/theme/ThemeProvider'
+import { isThemePreset } from '@/theme/themes'
 import '@/styles/globals.css'
 import 'katex/dist/katex.min.css'
 
@@ -19,6 +20,8 @@ import { readmeArchitectureMarkdown } from './readmeDocument'
  * `preset=petrol|standard|slate|graphite|sage`, and `extra=directive` to append
  * one diagram that tries to restyle itself through an init directive.
  * `sample=readme-architecture` renders the actual repository architecture.
+ * `switch=1` adds buttons that change the theme, the colour scheme and the
+ * contrast while the sample is shown.
  */
 const parameters = new URLSearchParams(window.location.search)
 const isReadme = parameters.get('sample') === 'readme-architecture'
@@ -26,9 +29,7 @@ const variant: MarkdownRendererVariant = parameters.get('variant') === 'report' 
 const theme: ThemeMode = parameters.get('theme') === 'dark' ? 'dark' : 'light'
 const contrast: ContrastMode = parameters.get('contrast') === 'high' ? 'high' : 'standard'
 const presetParameter = parameters.get('preset')
-const preset: ThemePreset = presetParameter === 'petrol' || presetParameter === 'slate' || presetParameter === 'graphite' || presetParameter === 'sage'
-  ? presetParameter
-  : 'standard'
+const preset: ThemePreset = isThemePreset(presetParameter) ? presetParameter : 'standard'
 
 const DIRECTIVE_DIAGRAM = [
   '',
@@ -51,12 +52,31 @@ const markdown = parameters.get('extra') === 'directive'
 
 function ApplyTheme() {
   const { setContrastMode, setPreset, setTheme } = useTheme()
+  // The look of the address is set once. The setters are made anew with
+  // every change of the look, so without this the page would set it back
+  // after every press of a button of `switch=1`.
+  const applied = useRef(false)
   useEffect(() => {
+    if (applied.current) return
+    applied.current = true
     setTheme(theme)
     setPreset(preset)
     setContrastMode(contrast)
   }, [setContrastMode, setPreset, setTheme])
   return null
+}
+
+/** Changes what the app lets a person change about the look, while the
+ * diagrams are shown. */
+function SwitchLook() {
+  const { setContrastMode, setPreset, setTheme } = useTheme()
+  return (
+    <div className="mb-4 flex gap-2" data-fixture-switch="">
+      <button data-fixture-set="theme:dark" onClick={() => setTheme('dark')} type="button">dunkel</button>
+      <button data-fixture-set="preset:sage" onClick={() => setPreset('sage')} type="button">Salbei</button>
+      <button data-fixture-set="contrast:high" onClick={() => setContrastMode('high')} type="button">Kontrast</button>
+    </div>
+  )
 }
 
 function MarkdownRenderingFixture() {
@@ -67,6 +87,7 @@ function MarkdownRenderingFixture() {
       data-fixture-sample={isReadme ? 'readme-architecture' : 'rendering-standard'}
     >
       <ApplyTheme />
+      {parameters.get('switch') === '1' ? <SwitchLook /> : null}
       {/* The same wrappers the product uses: the chat bubble column and the
           report body. Neither sets the reading-scale class — the renderer does. */}
       <div

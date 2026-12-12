@@ -8,7 +8,6 @@ implementations reproduce the exact behaviour of the original monolithic
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -27,71 +26,30 @@ if TYPE_CHECKING:
     from inqtrix.providers.base import LLMProvider
     from inqtrix.settings import AgentSettings
 
-_log = logging.getLogger(__name__)
 
-
-def resolve_claim_extract_model(
-    llm: "LLMProvider | None",
-    fallback: str = "",
-) -> str:
+def resolve_claim_extract_model(llm: "LLMProvider | None") -> str:
     """Resolve the claim-extraction model name from the LLM provider.
 
-    The default claim extractor must use the model name that the LLM
-    provider was constructed with, not a globally configured
-    ``Settings.models`` value. The two diverge whenever a webserver-stack
-    example builds a ``ProviderContext`` explicitly while the ``Settings``
-    block is left at its LiteLLM-flavoured defaults.
-
-    Resolution order:
-
-    1. ``llm.models.effective_claim_extract_model`` when the provider exposes
-       a ``models`` attribute and that attribute carries a non-empty
-       ``effective_claim_extract_model``.
-    2. ``llm.models.reasoning_model`` when the provider has ``models``
-       but no explicit claim-extraction model.
-    3. ``fallback`` otherwise; emits a ``log.warning`` so the operator
-       sees the bypassed constructor configuration rather than a
-       silent drift.
+    The default claim extractor must use the model name the LLM provider
+    was constructed with (constructor-first): the provider's
+    ``models.effective_claim_extract_model``, else its
+    ``models.reasoning_model``.
 
     Args:
         llm: The LLM provider that the strategy will dispatch through.
-            ``None`` short-circuits to the fallback path (and warning if
-            ``fallback`` is non-empty).
-        fallback: Last-resort model name (typically
-            ``settings.models.effective_claim_extract_model``). Used only
-            when neither resolution step above succeeds.
 
     Returns:
-        The resolved model name; may be empty when both the provider
-        and the fallback have nothing to offer.
+        The resolved model name; empty when the provider (or ``None``)
+        carries no ``models`` with a name, and the extractor then uses the
+        provider's own default.
     """
-    if llm is None:
-        if fallback:
-            _log.warning(
-                "resolve_claim_extract_model: llm=None; falling back to settings.models"
-                " for claim_extract_model=%r. Constructor-First prefers a provider with"
-                " a models attribute.",
-                fallback,
-            )
-        return fallback
     provider_models = getattr(llm, "models", None)
-    if provider_models is not None:
-        resolved = (
-            getattr(provider_models, "effective_claim_extract_model", "")
-            or getattr(provider_models, "reasoning_model", "")
-        )
-        if resolved:
-            return resolved
-    if fallback:
-        _log.warning(
-            "resolve_claim_extract_model: provider %s has no resolvable "
-            "models.effective_claim_extract_model; falling back to settings.models for "
-            "claim_extract_model=%r. Constructor-First requires provider-owned "
-            "configuration; consider adding a models property to the provider.",
-            type(llm).__name__,
-            fallback,
-        )
-    return fallback
+    if provider_models is None:
+        return ""
+    return (
+        getattr(provider_models, "effective_claim_extract_model", "")
+        or getattr(provider_models, "reasoning_model", "")
+    )
 
 
 @dataclass

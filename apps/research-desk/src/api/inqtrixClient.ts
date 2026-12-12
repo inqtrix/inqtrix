@@ -8,12 +8,12 @@ import type {
   PromptTemplatePayload,
 } from '@/features/promptLibrary/templateSync'
 import type {
+  ImportedSkill,
   SkillInfo,
   SkillPayload,
 } from '@/features/skills/skillLibrary'
 import type {
   QuotaAdminSnapshot,
-  WorkspaceMembership,
 } from '@/features/quota/admin'
 import type { QuotaDimensionUsage } from '@/features/quota/model'
 import type {
@@ -52,8 +52,6 @@ import type {
   KnowledgeDocumentInfo,
   KnowledgeDocumentText,
   KnowledgeSearchResponse,
-  NodeModelResolution,
-  ResearchRunMode,
   ResearchRunEvent,
   ResearchRunResult,
   ResearchRunSummary,
@@ -80,51 +78,6 @@ type StreamRunEventsOptions = ClientOptions & {
   onEvent: (event: ResearchRunEvent) => void
 }
 
-export type ChatCompletionMessage = {
-  content: string
-  role: 'assistant' | 'system' | 'user'
-}
-
-export type ChatCompletionRequest = {
-  agentOverrides?: AgentOverrides
-  /** Keep the turn's content out of the server's traces (incognito chat). */
-  incognito?: boolean
-  includeProgress?: boolean
-  /** Knowledge-retrieval scope; only meaningful with `mode: 'knowledge'`. */
-  knowledgeFilters?: KnowledgeChatFilters
-  messages: ChatCompletionMessage[]
-  mode?: ResearchRunMode
-  model?: string
-  stack?: string
-  stream?: boolean
-  /** Interface language of a `mode: 'knowledge'` ask: the answer language
-   * where the question leaves its own language open. */
-  uiLanguage?: 'de' | 'en'
-}
-
-export type ChatCompletionResponse = {
-  choices: Array<{
-    finish_reason?: string | null
-    index: number
-    message: {
-      content: string
-      role: 'assistant'
-    }
-  }>
-  created: number
-  id: string
-  inqtrix?: {
-    model_resolution?: NodeModelResolution
-  }
-  model: string
-  object: 'chat.completion'
-  usage?: {
-    completion_tokens: number
-    prompt_tokens: number
-    total_tokens: number
-  }
-}
-
 export type TextImprovementContext = 'chat_input' | 'prompt_template'
 
 export type TextImprovementRequest = {
@@ -143,28 +96,7 @@ export type TextImprovementResponse = {
   warnings: string[]
 }
 
-type ChatCompletionChunk = {
-  choices?: Array<{
-    delta?: {
-      content?: string
-      role?: 'assistant'
-    }
-    finish_reason?: string | null
-    index?: number
-  }>
-  inqtrix?: {
-    model_resolution?: NodeModelResolution
-  }
-}
-
-type StreamChatCompletionOptions = ClientOptions & {
-  onDone?: () => void
-  onDelta: (delta: string) => void
-  onModelResolution?: (resolution: NodeModelResolution) => void
-}
-
 const DEFAULT_BASE_URL = import.meta.env.VITE_INQTRIX_API_BASE_URL ?? ''
-const CHAT_MODEL_NAME = 'research-agent'
 const EXPECTED_USER_ID_HEADER = 'X-Inqtrix-Expected-User-Id'
 
 let expectedUserIdentity: string | null = null
@@ -237,14 +169,6 @@ export async function fetchCapabilities(options: ClientOptions = {}) {
 export async function fetchQuotaUsage(options: ClientOptions = {}) {
   const payload = await requestJson<{ data: QuotaDimensionUsage[] }>(
     '/v1/quota/usage',
-    options,
-  )
-  return payload.data
-}
-
-export async function listWorkspaces(options: ClientOptions = {}) {
-  const payload = await requestJson<{ data: WorkspaceMembership[] }>(
-    '/v1/workspaces',
     options,
   )
   return payload.data
@@ -538,16 +462,6 @@ export async function uploadServerFile(
   return (await response.json()) as ServerBoundFileUpload
 }
 
-export async function getUploadOperation(
-  operationId: string,
-  options: ClientOptions = {},
-) {
-  return requestJson<ServerUploadOperation>(
-    `/v1/uploads/${encodeURIComponent(operationId)}`,
-    options,
-  )
-}
-
 export async function listUploadOperations(options: ClientOptions = {}) {
   return requestJson<{ data: ServerUploadOperation[]; object: 'list' }>(
     '/v1/uploads',
@@ -574,46 +488,7 @@ export async function fetchServerFileInfo(
   return requestJson<ServerFileInfo>(`/v1/files/${fileId}`, options)
 }
 
-/**
- * Ingest a registered server file into a knowledge collection — the
- * server fetches, parses (MarkItDown by default) and indexes it.
- */
-export async function ingestKnowledgeFile(
-  collectionId: string,
-  payload: { fileId: string; metadata?: Record<string, unknown>; title?: string },
-  options: ClientOptions = {},
-) {
-  return requestJson<KnowledgeDocumentInfo>(
-    `/v1/knowledge/collections/${collectionId}/documents`,
-    {
-      ...options,
-      body: {
-        file_id: payload.fileId,
-        metadata: payload.metadata,
-        title: payload.title,
-      },
-      method: 'POST',
-    },
-  )
-}
-
-export async function addKnowledgeDocument(
-  collectionId: string,
-  document: { metadata?: Record<string, unknown>; text: string; title: string },
-  options: ClientOptions = {},
-) {
-  return requestJson<KnowledgeDocumentInfo>(
-    `/v1/knowledge/collections/${collectionId}/documents`,
-    {
-      ...options,
-      body: document,
-      method: 'POST',
-    },
-  )
-}
-
-/** Synchronous retrieval search (`POST /v1/knowledge/search`) — the
- * "Finden" mode of the knowledge workspace. */
+/** Synchronous retrieval search (`POST /v1/knowledge/search`). */
 export async function searchKnowledge(
   request: { query: string; collectionIds?: string[]; topK?: number },
   options: ClientOptions = {},
@@ -768,7 +643,7 @@ export async function importSkillMarkdown(
   markdown: string,
   options: ClientOptions = {},
 ) {
-  return requestJson<SkillInfo>('/v1/skills/import', {
+  return requestJson<ImportedSkill>('/v1/skills/import', {
     ...options,
     body: { markdown },
     method: 'POST',
@@ -841,14 +716,6 @@ function editorDocumentListQuery(options: EditorDocumentListOptions): string {
   return query ? `?${query}` : ''
 }
 
-/** One keyset page of the caller's chat threads (newest first). */
-export async function listChatThreads(options: PageOptions = {}) {
-  return requestJson<{ data: ServerChatThread[]; next_cursor: string | null }>(
-    `/v1/chat/threads${pageQuery(options)}`,
-    options,
-  )
-}
-
 /** Create or idempotently update one thread (the autosave upsert). */
 export async function saveChatThread(
   threadId: string,
@@ -873,28 +740,6 @@ export async function saveChatThread(
   })
 }
 
-/** Delete one thread and its messages (owner-only; idempotent). */
-export async function deleteChatThread(
-  threadId: string,
-  options: ClientOptions = {},
-) {
-  await request(`/v1/chat/threads/${threadId}`, {
-    ...options,
-    method: 'DELETE',
-  })
-}
-
-/** One keyset page of a thread's messages (newest first). */
-export async function listChatMessages(
-  threadId: string,
-  options: PageOptions = {},
-) {
-  return requestJson<{ data: ServerChatMessage[]; next_cursor: string | null }>(
-    `/v1/chat/threads/${threadId}/messages${pageQuery(options)}`,
-    options,
-  )
-}
-
 /** Append/idempotently upsert messages into a thread. */
 export async function appendChatMessages(
   threadId: string,
@@ -913,28 +758,6 @@ export async function appendChatMessages(
   )
 }
 
-/** Delete one message from a thread (edit access; idempotent — a missing
- * message is a quiet 204, so an autosave re-issue never wedges the loop). */
-export async function deleteChatMessage(
-  threadId: string,
-  messageId: string,
-  options: ClientOptions = {},
-) {
-  await request(`/v1/chat/threads/${threadId}/messages/${messageId}`, {
-    ...options,
-    method: 'DELETE',
-  })
-}
-
-/** All of the caller's chat-thread groups (newest first). */
-export async function listChatThreadGroups(options: ClientOptions = {}) {
-  const payload = await requestJson<{ data: ServerChatThreadGroup[] }>(
-    '/v1/chat/thread-groups',
-    options,
-  )
-  return payload.data
-}
-
 /** Create or idempotently update one thread group. */
 export async function saveChatThreadGroup(
   groupId: string,
@@ -945,121 +768,6 @@ export async function saveChatThreadGroup(
     `/v1/chat/thread-groups/${groupId}`,
     { ...options, body: payload, method: 'PUT' },
   )
-}
-
-/** Delete one thread group (its threads orphan to ungrouped). */
-export async function deleteChatThreadGroup(
-  groupId: string,
-  options: ClientOptions = {},
-) {
-  await request(`/v1/chat/thread-groups/${groupId}`, {
-    ...options,
-    method: 'DELETE',
-  })
-}
-
-// --- Knowledge-session persistence ---------------------------------------
-
-export type ServerKnowledgeSession = {
-  id: string
-  title: string
-  group_id: string | null
-  created_at: number
-  updated_at: number
-  items_json?: string | null
-  lifecycle_status?: 'active' | 'deleting' | 'delete_failed'
-  deletion_operation_id?: string | null
-  deletion_stage?: string | null
-  deletion_error?: string | null
-}
-
-export type ServerKnowledgeSessionGroup = {
-  id: string
-  title: string
-  created_at: number
-  updated_at: number
-}
-
-export async function listKnowledgeSessions(options: ClientOptions = {}) {
-  const payload = await requestJson<{ data: ServerKnowledgeSession[] }>(
-    '/v1/knowledge-sessions',
-    options,
-  )
-  return payload.data
-}
-
-export async function getKnowledgeSession(
-  sessionId: string,
-  options: ClientOptions = {},
-) {
-  return requestJson<ServerKnowledgeSession>(
-    `/v1/knowledge-sessions/${sessionId}`,
-    options,
-  )
-}
-
-export async function saveKnowledgeSession(
-  sessionId: string,
-  payload: {
-    title: string
-    items_json: string
-    group_id: string | null
-    created_at: number
-    updated_at: number
-  },
-  options: ClientOptions = {},
-) {
-  return requestJson<ServerKnowledgeSession>(`/v1/knowledge-sessions/${sessionId}`, {
-    ...options,
-    body: payload,
-    method: 'PUT',
-  })
-}
-
-export async function listKnowledgeSessionGroups(options: ClientOptions = {}) {
-  const payload = await requestJson<{ data: ServerKnowledgeSessionGroup[] }>(
-    '/v1/knowledge-session-groups',
-    options,
-  )
-  return payload.data
-}
-
-export async function saveKnowledgeSessionGroup(
-  groupId: string,
-  payload: {
-    title: string
-    created_at: number
-    updated_at: number
-  },
-  options: ClientOptions = {},
-) {
-  return requestJson<ServerKnowledgeSessionGroup>(`/v1/knowledge-session-groups/${groupId}`, {
-    ...options,
-    body: payload,
-    method: 'PUT',
-  })
-}
-
-export async function deleteKnowledgeSessionGroup(
-  groupId: string,
-  options: ClientOptions = {},
-) {
-  await request(`/v1/knowledge-session-groups/${groupId}`, {
-    ...options,
-    method: 'DELETE',
-  })
-}
-
-export async function deleteKnowledgeSession(
-  sessionId: string,
-  options: ClientOptions = {},
-) {
-  const response = await request(`/v1/knowledge-sessions/${sessionId}`, {
-    ...options,
-    method: 'DELETE',
-  })
-  if (response.status === 204) return null
-  return (await response.json()) as ServerDeletionOperation
 }
 
 // --- Editor-history persistence (project tier) -----------------------------
@@ -2361,9 +2069,8 @@ export async function deleteVectorIndex(
 //
 // A single per-user settings row (theme/locale/contrast/bubble tone). NOT project data and
 // NOT part of the project import — it follows the user across devices. GET
-// returns 404 when the user has never saved; getAccountPreferences maps that
-// to null so the caller keeps its own default (the defaults are a frontend
-// SSOT, never fabricated server-side).
+// returns null when the user has never saved, so the caller keeps its own
+// default (the defaults are a frontend SSOT, never fabricated server-side).
 
 /** Account preferences as the server stores them.
  *
@@ -2382,6 +2089,7 @@ export type ServerAccountPreferences = {
   agent_model_tier?: string
   last_research_profile?: string
   last_agent_tier?: string
+  model_provider?: string
   updated_at: number
 }
 
@@ -2401,19 +2109,15 @@ export type AccountPreferencesPayload = {
   agent_model_tier: string
   last_research_profile: string
   last_agent_tier: string
+  model_provider: string
   updated_at: number
 }
 
-/** The caller's account preferences, or null when never saved (HTTP 404). */
+/** The caller's account preferences, or null when never saved. */
 export async function getAccountPreferences(
   options: ClientOptions = {},
 ): Promise<ServerAccountPreferences | null> {
-  try {
-    return await requestJson<ServerAccountPreferences>('/v1/account/preferences', options)
-  } catch (error) {
-    if (hasHttpStatus(error, 404)) return null
-    throw error
-  }
+  return requestJson<ServerAccountPreferences | null>('/v1/account/preferences', options)
 }
 
 /** Create or idempotently update the caller's account preferences. */
@@ -2705,10 +2409,10 @@ export async function createResearchRun(
       session_id: request.sessionId,
       incognito: request.incognito ? true : undefined,
       ui_language: request.uiLanguage,
+      time_zone: request.timeZone,
       document_id: request.documentId,
       response_form: request.responseForm,
       skill_ids: request.skillIds,
-      tool_directives: request.toolDirectives,
       source_policy: request.sourcePolicy,
       canvas_context: request.canvasContext
         ? {
@@ -3309,17 +3013,6 @@ export async function submitAgentRunFeedback(
   )
 }
 
-export async function createChatCompletion(
-  chatRequest: ChatCompletionRequest,
-  options: ClientOptions = {},
-) {
-  return requestJson<ChatCompletionResponse>('/v1/chat/completions', {
-    ...options,
-    method: 'POST',
-    body: serializeChatCompletionRequest(chatRequest, false),
-  })
-}
-
 export async function improveText(
   textRequest: TextImprovementRequest,
   options: ClientOptions = {},
@@ -3451,69 +3144,6 @@ export async function instructEditorDocument(
       workspace_id: options.workspaceId,
     },
   })
-}
-
-export async function streamChatCompletion(
-  chatRequest: ChatCompletionRequest,
-  options: StreamChatCompletionOptions,
-) {
-  const response = await request('/v1/chat/completions', {
-    ...options,
-    method: 'POST',
-    body: serializeChatCompletionRequest(chatRequest, true),
-  })
-  if (!response.body) {
-    throw readableRequestError({
-      serverMessage: 'Inqtrix chat stream did not return a response body.',
-      type: 'stream_unavailable',
-    })
-  }
-  const contentType = response.headers.get('content-type') ?? ''
-  if (!contentType.includes('text/event-stream')) {
-    throw readableRequestError({
-      serverMessage: 'Inqtrix chat streaming is not available for this response.',
-      type: 'stream_unavailable',
-    })
-  }
-
-  const reader = response.body
-    .pipeThrough(new TextDecoderStream())
-    .getReader()
-  let buffer = ''
-  let doneEmitted = false
-
-  function emitDone() {
-    if (doneEmitted) return
-    doneEmitted = true
-    options.onDone?.()
-  }
-
-  for (;;) {
-    const { value, done } = await readStream(reader, options.signal)
-    if (done) break
-    buffer += value
-    const frames = buffer.split('\n\n')
-    buffer = frames.pop() ?? ''
-
-    for (const frame of frames) {
-      const data = parseSseData(frame)
-      if (!data) continue
-      if (data === '[DONE]') {
-        emitDone()
-        return
-      }
-
-      const chunk = JSON.parse(data) as ChatCompletionChunk
-      const modelResolution = chunk.inqtrix?.model_resolution
-      if (modelResolution) options.onModelResolution?.(modelResolution)
-      const choice = chunk.choices?.[0]
-      const delta = choice?.delta?.content
-      if (delta) options.onDelta(delta)
-      if (choice?.finish_reason) emitDone()
-    }
-  }
-
-  emitDone()
 }
 
 export type ServerSentEventMetadata = {
@@ -4012,7 +3642,7 @@ export type AuthConfig = {
   auth_required: boolean
   login_methods: AuthLoginMethod[]
   provider_name: string | null
-  registration: { self_service: boolean; needs_owner: boolean }
+  registration: { needs_owner: boolean }
   pat_available: boolean
   supports_logout: boolean
   csrf_required: boolean
@@ -4778,20 +4408,3 @@ function serializeKnowledgeFilters(filters?: KnowledgeChatFilters) {
   }
 }
 
-function serializeChatCompletionRequest(
-  request: ChatCompletionRequest,
-  stream: boolean,
-) {
-  return {
-    ...(request.incognito ? { incognito: true } : {}),
-    include_progress: request.includeProgress ?? false,
-    knowledge_filters: serializeKnowledgeFilters(request.knowledgeFilters),
-    messages: request.messages,
-    mode: request.mode ?? 'direct_llm',
-    model: request.model ?? CHAT_MODEL_NAME,
-    stack: request.stack,
-    stream,
-    ui_language: request.uiLanguage,
-    agent_overrides: serializeOverrides(request.agentOverrides),
-  }
-}

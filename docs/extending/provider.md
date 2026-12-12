@@ -120,7 +120,7 @@ class CustomWebSearch(SearchProvider):
 
 ### Add a `search_model` property
 
-`SearchProvider.search_model` has a loud default (`"<ClassName>(unknown)"`) so `/health` and `/v1/stacks` stay useful even for external subclasses. Override it to name the backend (see the built-in providers in [Providers overview](../configuration/providers.md)):
+`SearchProvider.search_model` has a loud default (`"<ClassName>(unknown)"`) so `/v1/stacks` stays useful even for external subclasses. Override it to name the backend (see the built-in providers in [Providers overview](../configuration/providers.md)):
 
 ```python
 @property
@@ -217,7 +217,7 @@ The default answer is `False`, so a provider written without the parameter, like
 
 ### Exposing a `.models` property
 
-`ResearchAgent` expects the provider to tell the strategies layer which model each role resolves to. If your adapter exposes the `ModelSettings`-shaped `.models` property, the strategies consume it directly. If not, `ResearchAgent` wraps the provider with default `ModelSettings` from the environment (legacy safety net); however, that path can misreport model names on non-LiteLLM stacks. Provide `.models` explicitly.
+`ResearchAgent` expects the provider to tell the strategies layer which model each role resolves to. If your adapter exposes the `ModelSettings`-shaped `.models` property, the strategies consume it directly. If not, `ResearchAgent` wraps the provider with empty model names, so every role runs on the adapter's own default model. Provide `.models` explicitly.
 
 Every LLM implementation exposes `.models` — a `ModelSettings`-shaped object that captures the model names chosen at construction time. Code that needs to know which model a given role resolves to reads it **constructor-first**:
 
@@ -270,7 +270,7 @@ class MyLLM(LLMProvider):
         return StructuredLLMResponse(parsed=parsed, model=model or "", schema_name=schema_name)
 ```
 
-### Direct Anthropic example (no LiteLLM)
+### Direct Anthropic example
 
 ```python
 import os

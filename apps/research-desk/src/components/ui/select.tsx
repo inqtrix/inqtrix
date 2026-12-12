@@ -14,10 +14,12 @@ const SelectValue = SelectPrimitive.Value
 
 type SelectTriggerDensity = 'default' | 'toolbar' | 'table'
 
+/** A select is as high as the controls beside it: 30 px in the content,
+ * 26 px in a toolbar row and in a table row. */
 const selectTriggerDensityClasses: Record<SelectTriggerDensity, string> = {
-  default: 'h-9 px-3 py-2 text-sm shadow-sm',
-  toolbar: 'h-8 px-2.5 py-1 text-xs shadow-sm',
-  table: 'h-7 px-2 py-1 text-xs shadow-none [&>svg]:size-3.5',
+  default: 'h-control px-2.5 t-list-regular',
+  toolbar: 'h-control-sm px-2 t-meta',
+  table: 'h-control-sm px-2 t-meta [&>svg]:size-3.5',
 }
 
 type SelectTriggerProps = React.ComponentPropsWithoutRef<
@@ -33,7 +35,7 @@ const SelectTrigger = React.forwardRef<
   <SelectPrimitive.Trigger
     ref={ref}
     className={cn(
-      "flex w-full items-center justify-between whitespace-nowrap rounded-md border border-input bg-transparent ring-offset-background data-[placeholder]:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50 [&>span]:line-clamp-1",
+      "flex w-full items-center justify-between gap-1.5 whitespace-nowrap rounded-md border border-input bg-card transition-[border-color,box-shadow] data-[placeholder]:text-muted-foreground focus:border-ring focus:outline-none focus:ring-[3px] focus:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-50 [&>span]:line-clamp-1",
       selectTriggerDensityClasses[density],
       className
     )}
@@ -41,7 +43,7 @@ const SelectTrigger = React.forwardRef<
   >
     {children}
     <SelectPrimitive.Icon asChild>
-      <ChevronDown className="h-4 w-4 opacity-50" />
+      <ChevronDown className="icon-md shrink-0 text-muted-foreground" />
     </SelectPrimitive.Icon>
   </SelectPrimitive.Trigger>
 ))
@@ -90,7 +92,7 @@ const SelectContent = React.forwardRef<
     <SelectPrimitive.Content
       ref={ref}
       className={cn(
-        "relative z-50 max-h-[--radix-select-content-available-height] min-w-[8rem] overflow-y-auto overflow-x-hidden rounded-md border bg-popover text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 origin-[--radix-select-content-transform-origin]",
+        "relative z-(--layer-overlay) max-h-[--radix-select-content-available-height] min-w-[8rem] overflow-y-auto overflow-x-hidden inqtrix-menu-surface inqtrix-pop origin-[--radix-select-content-transform-origin]",
         position === "popper" &&
           "data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1",
         className
@@ -120,7 +122,7 @@ const SelectLabel = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <SelectPrimitive.Label
     ref={ref}
-    className={cn("px-2 py-1.5 text-sm font-semibold", className)}
+    className={cn("px-2 py-1 t-caption text-muted-foreground", className)}
     {...props}
   />
 ))
@@ -133,7 +135,7 @@ const SelectItem = React.forwardRef<
   <SelectPrimitive.Item
     ref={ref}
     className={cn(
-      "relative flex w-full cursor-default select-none items-center rounded-sm py-1.5 pl-2 pr-8 text-sm outline-none focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+      "relative flex min-h-control-sm w-full cursor-default select-none items-center rounded-sm py-1 pl-2 pr-8 t-list-regular outline-none focus:bg-accent data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
       className
     )}
     {...props}

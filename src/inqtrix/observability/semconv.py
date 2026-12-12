@@ -44,6 +44,13 @@ processor, server v3.224):
 
 from __future__ import annotations
 
+# The kernel cannot import this module, so the names one operation call writes on
+# its span live in the operation contract; this catalog takes them from there.
+from inqtrix.harness.contracts.telemetry import (
+    INQTRIX_TOOL_CAPABILITY as INQTRIX_TOOL_CAPABILITY,
+    INQTRIX_TOOL_FAILURE_CODE as INQTRIX_TOOL_FAILURE_CODE,
+)
+
 INQTRIX_MODEL_FAILURE_REASON = "inqtrix.model.failure_reason"
 """Stable execution failure reason on a rejected model generation."""
 
@@ -106,6 +113,9 @@ LANGFUSE_SESSION_ID = "langfuse.session.id"
 LANGFUSE_OBSERVATION_TYPE = "langfuse.observation.type"
 LANGFUSE_OBSERVATION_INPUT = "langfuse.observation.input"
 LANGFUSE_OBSERVATION_OUTPUT = "langfuse.observation.output"
+# The trace's own input and output, for Langfuse 3; Langfuse 4 reads the root observation's.
+LANGFUSE_TRACE_INPUT = "langfuse.trace.input"
+LANGFUSE_TRACE_OUTPUT = "langfuse.trace.output"
 LANGFUSE_OBSERVATION_LEVEL = "langfuse.observation.level"
 LANGFUSE_OBSERVATION_STATUS_MESSAGE = "langfuse.observation.status_message"
 LANGFUSE_OBSERVATION_METADATA_PREFIX = "langfuse.observation.metadata."
@@ -152,6 +162,19 @@ OUTCOME_BUDGET_EXCEEDED = "budget_exceeded"
 OUTCOME_ERROR = "error"
 STATUS_MESSAGE_ERROR_STATUS = "error_status"
 """Status message of a tool result whose ToolMessage status is ``error``."""
+INQTRIX_WAITING_FOR = "inqtrix.waiting_for"
+"""On a run span whose outcome is ``parked``: the status the run waits in, such as
+``waiting_for_approval``."""
+INQTRIX_APPROVAL_ID = "inqtrix.approval.id"
+"""On a run span: the tool approval the segment parked on, or the one it resumed from."""
+INQTRIX_APPROVAL_DECISION = "inqtrix.approval.decision"
+"""On the run span of a resumed segment: how the approval was decided (``approve``,
+``reject``, ``edit``)."""
+INQTRIX_APPROVAL_TOOLS = "inqtrix.approval.tools"
+"""On the run span of a resumed segment: the tools the decided card asked about, in its order."""
+INQTRIX_APPROVAL_DECIDED_AT = "inqtrix.approval.decided_at"
+"""On the run span of a resumed segment: when the approval was decided, ISO 8601 in UTC
+to the second."""
 STATUS_MESSAGE_TOKEN_BUDGET_EXCEEDED = "token_budget_exceeded"
 INQTRIX_STREAMED = "inqtrix.streamed"
 INQTRIX_INCOGNITO = "inqtrix.incognito"
@@ -164,9 +187,12 @@ INQTRIX_PURPOSE = "inqtrix.purpose"
 ...). Bound through :func:`inqtrix.observability.context.bind_purpose`
 at the few provider-boundary sites, read by the tracing wrappers, and
 mirrored into the filterable Langfuse metadata namespace."""
+INQTRIX_COUNTED_INPUT_TOKENS = "inqtrix.context.counted_input_tokens"
+"""On a model call of the agent kernel: the kernel's own count of the call's input,
+on which it compacts. The input the provider reports stands beside it; the
+difference is what the count does not see. Bound through
+:func:`inqtrix.observability.context.bind_counted_input`."""
 INQTRIX_STEP = "inqtrix.step"
-INQTRIX_TOOL_CAPABILITY = "inqtrix.tool.capability"
-INQTRIX_TOOL_FAILURE_CODE = "inqtrix.tool.failure_code"
 INQTRIX_TOOL_RESULT_UNREADABLE = "inqtrix.tool.result_unreadable"
 """Set on a tool span whose result carried no ToolMessage for its call, so
 the span records no outcome instead of a guessed one."""
@@ -177,9 +203,9 @@ INQTRIX_KNOWLEDGE_SCOPE = "inqtrix.knowledge.scope"
 is ``pinned`` (a concrete collection set, listed as ids with their count)
 or ``unbounded`` (an unscoped principal searching its whole tenant — no
 ids, no count, never a misleading zero). Opaque ids, not content — set on
-the capability span under the tool observation regardless of the
-content-capture policy, so a trace shows WHICH collections a run searched
-even when queries are not captured."""
+the span the search runs in (the tool observation of the model's search
+tool) regardless of the content-capture policy, so a trace shows WHICH
+collections a run searched even when queries are not captured."""
 INQTRIX_JUDGE_MARKER = "inqtrix.judge.marker"
 INQTRIX_STOP_REASON = "inqtrix.stop_reason"
 INQTRIX_ANSWER_CONTRACT = "inqtrix.answer_contract"
@@ -252,6 +278,13 @@ INQTRIX_TOOL_CHOICE = "inqtrix.request.tool_choice"
 turns, which must end with their typed result call); absent when the
 model was free to answer in text."""
 INQTRIX_SCHEMA_NAME = "inqtrix.request.schema_name"
+INQTRIX_REQUEST_SCHEMA_SHA256 = "inqtrix.request.schema.sha256"
+"""SHA-256 of the JSON schema a structured call asked for (canonical JSON), as the adapter took it:
+equal schemas, equal value. The adapter's own form of the schema follows from it."""
+INQTRIX_REQUEST_TOOLS = "inqtrix.request.tools"
+"""The names of the tools a chat turn offered, in the order sent; absent for a turn without tools."""
+INQTRIX_REQUEST_TOOLS_SHA256 = "inqtrix.request.tools.sha256"
+"""SHA-256 of the offered tool schemas as sent (canonical JSON): equal schemas, equal value."""
 INQTRIX_RESPONSE_RAW = "inqtrix.response.raw"
 INQTRIX_TOOL_CALL_COUNT = "inqtrix.response.tool_call_count"
 INQTRIX_SEARCH_PROVIDER = "inqtrix.search.provider"

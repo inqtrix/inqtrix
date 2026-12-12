@@ -8,12 +8,9 @@ import { DEFAULT_PANEL_LAYOUT } from '@/features/project/panelLayout'
 import { createEmptyProjectState } from '@/features/project/seedProject'
 import type {
   ChatRuleRecord,
-  ChatThreadRecord,
   EditorDocumentRecord,
   EditorFolderRecord,
   FileAssetRecord,
-  KnowledgeSessionGroupRecord,
-  KnowledgeSessionRecord,
   KnowledgeThreadItemRecord,
   ProjectState,
   ResearchRunRecord,
@@ -32,7 +29,6 @@ import { researchDeskReducer, visibleResearchJobs, type ResearchDeskAction } fro
 import { projectResearchJobs, researchRunToJob } from '@/features/project/selectors'
 import { runFailureText } from '@/lib/runFailure'
 import { translations } from '@/i18n/translations'
-import { jobFilterOptions, JOB_FILTERS } from './jobFilters'
 
 function makeRunEvent(overrides: Partial<ResearchRunEvent> = {}): ResearchRunEvent {
   return {
@@ -214,34 +210,6 @@ function makeRule(id: string, label: string, overrides: Partial<ChatRuleRecord> 
     id,
     label,
     title: `${label} prompt`,
-    updatedAt: '2026-01-01T00:00:00.000Z',
-    ...overrides,
-  }
-}
-
-function makeKnowledgeSession(
-  id: string,
-  title: string,
-  overrides: Partial<KnowledgeSessionRecord> = {},
-): KnowledgeSessionRecord {
-  return {
-    createdAt: '2026-01-01T00:00:00.000Z',
-    id,
-    title,
-    updatedAt: '2026-01-01T00:00:00.000Z',
-    ...overrides,
-  }
-}
-
-function makeKnowledgeGroup(
-  id: string,
-  title: string,
-  overrides: Partial<KnowledgeSessionGroupRecord> = {},
-): KnowledgeSessionGroupRecord {
-  return {
-    createdAt: '2026-01-01T00:00:00.000Z',
-    id,
-    title,
     updatedAt: '2026-01-01T00:00:00.000Z',
     ...overrides,
   }
@@ -518,19 +486,6 @@ describe('authoritative run replacement', () => {
   })
 })
 
-function makeChatThread(id: string, title: string, overrides: Partial<ChatThreadRecord> = {}): ChatThreadRecord {
-  return {
-    createdAt: '2026-01-01T00:00:00.000Z',
-    id,
-    messages: [],
-    preview: 'Preview',
-    source: 'mock',
-    title,
-    updatedAt: '2026-01-01T00:00:00.000Z',
-    ...overrides,
-  }
-}
-
 function makeEditorFolder(id: string, title: string, overrides: Partial<EditorFolderRecord> = {}): EditorFolderRecord {
   return {
     createdAt: '2026-01-01T00:00:00.000Z',
@@ -603,47 +558,11 @@ describe('mergeRunSummary', () => {
 })
 
 describe('ui visibility reducer actions', () => {
-  it('hides and shows the chat history panel', () => {
-    const hidden = researchDeskReducer(createEmptyProjectState(), {
-      isVisible: false,
-      type: 'setChatHistoryVisible',
-    })
-    expect(hidden.ui.isChatHistoryVisible).toBe(false)
-    const shown = researchDeskReducer(hidden, {
-      isVisible: true,
-      type: 'setChatHistoryVisible',
-    })
-    expect(shown.ui.isChatHistoryVisible).toBe(true)
-  })
-
-  it('marks the project dirty for every collapsible-panel toggle (durable persistence)', () => {
-    // Each collapse flag is a persisted ui/editorUi field; a pure toggle must
-    // dirty the project so it is saved/pushed and survives reload. A revert that
-    // drops dirty:true from any of these would otherwise pass silently.
-    const collapseActions = [
-      'setChatHistoryVisible',
-      'setKnowledgeHistoryVisible',
-      'setReportVisible',
-      'setEditorTreeVisible',
-      'setEditorCommentPanelVisible',
-    ] as const
-    for (const type of collapseActions) {
-      const next = researchDeskReducer(createEmptyProjectState(), { isVisible: false, type })
-      expect(next.dirty, `${type} must dirty the project`).toBe(true)
-    }
-  })
-
-  it('hides and shows the knowledge history panel', () => {
-    const hidden = researchDeskReducer(createEmptyProjectState(), {
-      isVisible: false,
-      type: 'setKnowledgeHistoryVisible',
-    })
-    expect(hidden.ui.isKnowledgeHistoryVisible).toBe(false)
-    const shown = researchDeskReducer(hidden, {
-      isVisible: true,
-      type: 'setKnowledgeHistoryVisible',
-    })
-    expect(shown.ui.isKnowledgeHistoryVisible).toBe(true)
+  it('marks the project dirty when the comment panel of the Editor is toggled (durable persistence)', () => {
+    // The collapse flag is a persisted editorUi field; a pure toggle must
+    // dirty the project so it is saved and survives reload.
+    const next = researchDeskReducer(createEmptyProjectState(), { isVisible: false, type: 'setEditorCommentPanelVisible' })
+    expect(next.dirty).toBe(true)
   })
 
   it('persists clamped resizable panel sizes', () => {
@@ -705,55 +624,49 @@ describe('api run summary reducer actions', () => {
 })
 
 describe('pinned explorer reducer actions', () => {
-  it('toggles pinned chat threads, knowledge sessions and editor documents', () => {
+  it('toggles a pinned editor document', () => {
     const base = createEmptyProjectState()
-    const sessionId = base.selectedKnowledgeSessionId as string
     const seeded = {
       ...base,
-      chatThreadOrder: ['ct-1'],
-      chatThreads: { 'ct-1': makeChatThread('ct-1', 'Chat') },
       editorDocumentOrder: ['doc-1'],
       editorDocuments: { 'doc-1': makeEditorDocument('doc-1', 'Doc') },
     }
-
-    const withChatPin = researchDeskReducer(seeded, {
-      threadId: 'ct-1',
-      type: 'togglePinnedChatThread',
-    })
-    const withKnowledgePin = researchDeskReducer(withChatPin, {
-      sessionId,
-      type: 'togglePinnedKnowledgeSession',
-    })
-    const withDocumentPin = researchDeskReducer(withKnowledgePin, {
-      documentId: 'doc-1',
-      type: 'togglePinnedEditorDocument',
-    })
-
-    expect(withDocumentPin.ui.pinnedExplorer.chatThreadIds).toEqual(['ct-1'])
-    expect(withDocumentPin.ui.pinnedExplorer.knowledgeSessionIds).toEqual([sessionId])
-    expect(withDocumentPin.ui.pinnedExplorer.editorDocumentIds).toEqual(['doc-1'])
-    expect(withDocumentPin.dirty).toBe(true)
-
-    const unpinned = researchDeskReducer(withDocumentPin, {
-      threadId: 'ct-1',
-      type: 'togglePinnedChatThread',
-    })
-    expect(unpinned.ui.pinnedExplorer.chatThreadIds).toEqual([])
+    const pinned = researchDeskReducer(seeded, { documentId: 'doc-1', type: 'togglePinnedEditorDocument' })
+    expect(pinned.ui.pinnedExplorer.editorDocumentIds).toEqual(['doc-1'])
+    expect(pinned.dirty).toBe(true)
+    const unpinned = researchDeskReducer(pinned, { documentId: 'doc-1', type: 'togglePinnedEditorDocument' })
+    expect(unpinned.ui.pinnedExplorer.editorDocumentIds).toEqual([])
   })
 
   it('appends new pins so the first pin stays on top (FIFO pin order)', () => {
     const base = createEmptyProjectState()
     const seeded = {
       ...base,
-      chatThreadOrder: ['ct-1', 'ct-2'],
-      chatThreads: {
-        'ct-1': makeChatThread('ct-1', 'First'),
-        'ct-2': makeChatThread('ct-2', 'Second'),
+      editorDocumentOrder: ['doc-1', 'doc-2'],
+      editorDocuments: {
+        'doc-1': makeEditorDocument('doc-1', 'First'),
+        'doc-2': makeEditorDocument('doc-2', 'Second'),
       },
     }
-    const one = researchDeskReducer(seeded, { threadId: 'ct-1', type: 'togglePinnedChatThread' })
-    const two = researchDeskReducer(one, { threadId: 'ct-2', type: 'togglePinnedChatThread' })
-    expect(two.ui.pinnedExplorer.chatThreadIds).toEqual(['ct-1', 'ct-2'])
+    const one = researchDeskReducer(seeded, { documentId: 'doc-1', type: 'togglePinnedEditorDocument' })
+    const two = researchDeskReducer(one, { documentId: 'doc-2', type: 'togglePinnedEditorDocument' })
+    expect(two.ui.pinnedExplorer.editorDocumentIds).toEqual(['doc-1', 'doc-2'])
+  })
+
+  it('removes the pin of a deleted editor document', () => {
+    const base = createEmptyProjectState()
+    const seeded = {
+      ...base,
+      editorDocumentOrder: ['doc-1'],
+      editorDocuments: { 'doc-1': makeEditorDocument('doc-1', 'Doc') },
+      editorUi: { ...base.editorUi, activeDocumentId: 'doc-1', openDocumentIds: ['doc-1'] },
+      ui: {
+        ...base.ui,
+        pinnedExplorer: { ...base.ui.pinnedExplorer, editorDocumentIds: ['doc-1'] },
+      },
+    }
+    const withoutDocument = researchDeskReducer(seeded, { documentId: 'doc-1', type: 'deleteEditorDocument' })
+    expect(withoutDocument.ui.pinnedExplorer.editorDocumentIds).toEqual([])
   })
 
   it('setExplorerSortMode switches one desk and marks the project dirty', () => {
@@ -781,34 +694,6 @@ describe('pinned explorer reducer actions', () => {
     expect(next.chatThreadGroupOrder).toEqual(['cg-2', 'cg-1'])
     expect(next.ui.explorerSort.chat).toBe('manual')
     expect(next.dirty).toBe(true)
-  })
-
-  it('drop index anchors against unpinned rows only (pinned rows render lifted)', () => {
-    const base = createEmptyProjectState()
-    const seeded = {
-      ...base,
-      chatThreadOrder: ['ct-p', 'ct-x', 'ct-y', 'ct-z', 'ct-w'],
-      chatThreads: {
-        'ct-p': makeChatThread('ct-p', 'Pinned'),
-        'ct-w': makeChatThread('ct-w', 'Dragged'),
-        'ct-x': makeChatThread('ct-x', 'X'),
-        'ct-y': makeChatThread('ct-y', 'Y'),
-        'ct-z': makeChatThread('ct-z', 'Z'),
-      },
-      ui: {
-        ...base.ui,
-        pinnedExplorer: { ...base.ui.pinnedExplorer, chatThreadIds: ['ct-p'] },
-      },
-    }
-    // Visible unpinned section is x, y, z — dropping at index 1 must land
-    // BEFORE y (the pinned row p is lifted out and never counted).
-    const next = researchDeskReducer(seeded, {
-      groupId: null,
-      targetIndex: 1,
-      threadId: 'ct-w',
-      type: 'moveChatThreadToGroup',
-    })
-    expect(next.chatThreadOrder).toEqual(['ct-p', 'ct-x', 'ct-w', 'ct-y', 'ct-z'])
   })
 
   it('agent drag: positional move into a folder respects pinned exclusion and adopt covers agent', () => {
@@ -909,258 +794,9 @@ describe('pinned explorer reducer actions', () => {
     expect(next).toBe(seeded)
   })
 
-  it('removes stale pins when pinned entries are deleted', () => {
-    const base = createEmptyProjectState()
-    const sessionId = base.selectedKnowledgeSessionId as string
-    const seeded = {
-      ...base,
-      chatThreadOrder: ['ct-1'],
-      chatThreads: { 'ct-1': makeChatThread('ct-1', 'Chat') },
-      editorDocumentOrder: ['doc-1'],
-      editorDocuments: { 'doc-1': makeEditorDocument('doc-1', 'Doc') },
-      editorUi: { ...base.editorUi, activeDocumentId: 'doc-1', openDocumentIds: ['doc-1'] },
-      ui: {
-        ...base.ui,
-        pinnedExplorer: {
-          chatThreadIds: ['ct-1'],
-          editorDocumentIds: ['doc-1'],
-          knowledgeSessionIds: [sessionId],
-          agentSessionIds: [],
-        },
-        selectedChatThreadId: 'ct-1',
-      },
-    }
-
-    const withoutChat = researchDeskReducer(seeded, {
-      threadId: 'ct-1',
-      type: 'deleteChatThread',
-    })
-    const withoutKnowledge = researchDeskReducer(withoutChat, {
-      sessionId,
-      type: 'deleteKnowledgeSession',
-    })
-    const withoutDocument = researchDeskReducer(withoutKnowledge, {
-      documentId: 'doc-1',
-      type: 'deleteEditorDocument',
-    })
-
-    expect(withoutDocument.ui.pinnedExplorer).toEqual({
-      chatThreadIds: [],
-      editorDocumentIds: [],
-      knowledgeSessionIds: [],
-      agentSessionIds: [],
-    })
-  })
 })
 
 describe('knowledge session reducer actions', () => {
-  it('creates, selects, and renames knowledge sessions', () => {
-    const base = createEmptyProjectState()
-    const created = researchDeskReducer(base, {
-      session: makeKnowledgeSession('ks-2', 'Client review'),
-      type: 'createKnowledgeSession',
-    })
-    expect(created.selectedKnowledgeSessionId).toBe('ks-2')
-    expect(created.knowledgeSessionOrder[0]).toBe('ks-2')
-
-    const renamed = researchDeskReducer(created, {
-      sessionId: 'ks-2',
-      title: 'Board memo',
-      type: 'renameKnowledgeSession',
-    })
-    expect(renamed.knowledgeSessions['ks-2'].title).toBe('Board memo')
-
-    const selected = researchDeskReducer(renamed, {
-      sessionId: base.selectedKnowledgeSessionId as string,
-      type: 'selectKnowledgeSession',
-    })
-    expect(selected.selectedKnowledgeSessionId).toBe(base.selectedKnowledgeSessionId)
-  })
-
-  it('keeps questions scoped to their knowledge session and removes them on delete', () => {
-    const base = createEmptyProjectState()
-    const defaultSessionId = base.selectedKnowledgeSessionId as string
-    const withSecondSession = researchDeskReducer(base, {
-      session: makeKnowledgeSession('ks-2', 'New session'),
-      type: 'createKnowledgeSession',
-    })
-    const withDefaultItem = researchDeskReducer(withSecondSession, {
-      item: makeKnowledgeItem('ki-1', defaultSessionId),
-      type: 'startKnowledgeAsk',
-    })
-    const withSecondItem = researchDeskReducer(withDefaultItem, {
-      item: makeKnowledgeItem('ki-2', 'ks-2', { question: 'Wie ist Artikel 6 belegt?' }),
-      type: 'startKnowledgeAsk',
-    })
-
-    expect(withSecondItem.knowledgeItems['ki-1'].sessionId).toBe(defaultSessionId)
-    expect(withSecondItem.knowledgeItems['ki-2'].sessionId).toBe('ks-2')
-    expect(withSecondItem.knowledgeSessions['ks-2'].title).toBe('Wie ist Artikel 6 belegt?')
-
-    const deleted = researchDeskReducer(withSecondItem, {
-      sessionId: 'ks-2',
-      type: 'deleteKnowledgeSession',
-    })
-    expect(deleted.knowledgeSessions['ks-2']).toBeUndefined()
-    expect(deleted.knowledgeItems['ki-2']).toBeUndefined()
-    expect(deleted.knowledgeItems['ki-1']).toBeDefined()
-    expect(deleted.selectedKnowledgeSessionId).toBe(defaultSessionId)
-  })
-
-  it('deletes selected knowledge Q&A entries and touches their sessions', () => {
-    const base = createEmptyProjectState()
-    const defaultSessionId = base.selectedKnowledgeSessionId as string
-    const seeded = {
-      ...base,
-      knowledgeItemOrder: ['ki-1', 'ki-2'],
-      knowledgeItems: {
-        'ki-1': makeKnowledgeItem('ki-1', defaultSessionId),
-        'ki-2': makeKnowledgeItem('ki-2', defaultSessionId, { question: 'Second question' }),
-      },
-      knowledgeSessions: {
-        ...base.knowledgeSessions,
-        [defaultSessionId]: { ...base.knowledgeSessions[defaultSessionId], updatedAt: '2026-01-01T00:00:00.000Z' },
-      },
-    }
-
-    const deleted = researchDeskReducer(seeded, {
-      itemIds: ['ki-1'],
-      type: 'deleteKnowledgeItems',
-    })
-
-    expect(deleted.knowledgeItemOrder).toEqual(['ki-2'])
-    expect(deleted.knowledgeItems['ki-1']).toBeUndefined()
-    expect(deleted.knowledgeItems['ki-2']).toBeDefined()
-    expect(deleted.knowledgeSessions[defaultSessionId].updatedAt).not.toBe('2026-01-01T00:00:00.000Z')
-    expect(deleted.dirty).toBe(true)
-  })
-
-  it('clears one knowledge session without removing sibling session entries', () => {
-    const base = createEmptyProjectState()
-    const defaultSessionId = base.selectedKnowledgeSessionId as string
-    const seeded = {
-      ...base,
-      knowledgeItemOrder: ['ki-1', 'ki-2'],
-      knowledgeItems: {
-        'ki-1': makeKnowledgeItem('ki-1', defaultSessionId),
-        'ki-2': makeKnowledgeItem('ki-2', 'ks-2'),
-      },
-      knowledgeSessionOrder: [defaultSessionId, 'ks-2'],
-      knowledgeSessions: {
-        ...base.knowledgeSessions,
-        [defaultSessionId]: { ...base.knowledgeSessions[defaultSessionId], updatedAt: '2026-01-01T00:00:00.000Z' },
-        'ks-2': makeKnowledgeSession('ks-2', 'Second'),
-      },
-    }
-
-    const cleared = researchDeskReducer(seeded, {
-      sessionId: defaultSessionId,
-      type: 'clearKnowledgeSession',
-    })
-
-    expect(cleared.knowledgeItemOrder).toEqual(['ki-2'])
-    expect(cleared.knowledgeItems['ki-1']).toBeUndefined()
-    expect(cleared.knowledgeItems['ki-2']).toBeDefined()
-    expect(cleared.knowledgeSessions[defaultSessionId]).toBeDefined()
-    expect(cleared.knowledgeSessions[defaultSessionId].updatedAt).not.toBe('2026-01-01T00:00:00.000Z')
-    expect(cleared.selectedKnowledgeSessionId).toBe(defaultSessionId)
-    expect(cleared.dirty).toBe(true)
-  })
-
-  it('restarts a knowledge ask in place and clears the previous answer payload', () => {
-    const base = createEmptyProjectState()
-    const defaultSessionId = base.selectedKnowledgeSessionId as string
-    const seeded = {
-      ...base,
-      knowledgeItemOrder: ['ki-1'],
-      knowledgeItems: {
-        'ki-1': makeKnowledgeItem('ki-1', defaultSessionId, {
-          answer: {
-            answerMarkdown: 'Old answer',
-            degradedStages: [],
-            retrievalDegradations: [],
-            references: [],
-            refusal: false,
-            quotes: [],
-          },
-          collectionIds: ['collection-old'],
-          completedAt: '2026-01-03T00:00:00.000Z',
-          error: 'old error',
-          status: 'completed',
-          topK: 5,
-        }),
-      },
-    }
-
-    const restarted = researchDeskReducer(seeded, {
-      item: makeKnowledgeItem('ki-new', defaultSessionId, {
-        collectionIds: ['collection-new'],
-        collectionTitles: ['EU Recht', 'AI Act'],
-        createdAt: '2026-01-04T00:00:00.000Z',
-        question: 'Updated question',
-        requestedProfile: 'tief',
-        runId: 'run-new',
-        topK: null,
-      }),
-      replacedItemId: 'ki-1',
-      type: 'restartKnowledgeAsk',
-    })
-
-    expect(restarted.knowledgeItemOrder).toEqual(['ki-1'])
-    expect(restarted.knowledgeItems['ki-1']).toMatchObject({
-      collectionIds: ['collection-new'],
-      collectionTitles: ['EU Recht', 'AI Act'],
-      createdAt: '2026-01-04T00:00:00.000Z',
-      id: 'ki-1',
-      progress: { steps: [] },
-      question: 'Updated question',
-      requestedProfile: 'tief',
-      runId: 'run-new',
-      sessionId: defaultSessionId,
-      status: 'running',
-      topK: null,
-    })
-    expect(restarted.knowledgeItems['ki-1'].answer).toBeUndefined()
-    expect(restarted.knowledgeItems['ki-1'].completedAt).toBeUndefined()
-    expect(restarted.knowledgeItems['ki-1'].error).toBeUndefined()
-    expect(restarted.knowledgeSessions[defaultSessionId].updatedAt).toBe('2026-01-04T00:00:00.000Z')
-    expect(restarted.dirty).toBe(true)
-  })
-
-  it('sets completedAt when a knowledge item completes', () => {
-    const base = createEmptyProjectState()
-    const defaultSessionId = base.selectedKnowledgeSessionId as string
-    const seeded = {
-      ...base,
-      knowledgeItemOrder: ['ki-1'],
-      knowledgeItems: {
-        'ki-1': makeKnowledgeItem('ki-1', defaultSessionId, {
-          progress: {
-            steps: [{ facts: {}, id: 'answer', kind: 'answer', status: 'running' }],
-          },
-        }),
-      },
-    }
-
-    const completed = researchDeskReducer(seeded, {
-      answer: {
-        answerMarkdown: 'Fresh answer',
-        degradedStages: [],
-        retrievalDegradations: [],
-        references: [],
-        refusal: false,
-        quotes: [],
-      },
-      runId: 'run-ki-1',
-      type: 'completeKnowledgeItem',
-    })
-
-    expect(completed.knowledgeItems['ki-1'].status).toBe('completed')
-    expect(completed.knowledgeItems['ki-1'].completedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/)
-    expect(completed.knowledgeItems['ki-1'].progress.steps[0].status).toBe('done')
-    expect(completed.knowledgeSessions[defaultSessionId].updatedAt).toBe(completed.knowledgeItems['ki-1'].completedAt)
-    expect(completed.dirty).toBe(true)
-  })
 
   it('leaves a completed ask and its session as they are when the same result arrives again', () => {
     // Every refresh pulse reloads finished results. Attaching one again must
@@ -1371,375 +1007,6 @@ describe('knowledge session reducer actions', () => {
     expect(cancelled.knowledgeSessions[defaultSessionId].updatedAt).not.toBe('2026-01-01T00:00:00.000Z')
   })
 
-  it('deletes the last remaining session, leaving an empty state', () => {
-    const base = createEmptyProjectState()
-    const onlyId = base.selectedKnowledgeSessionId as string
-    expect(base.knowledgeSessionOrder).toEqual([onlyId])
-
-    const deleted = researchDeskReducer(base, {
-      sessionId: onlyId,
-      type: 'deleteKnowledgeSession',
-    })
-
-    // The last session is deletable — no minimum-count guard — and the next
-    // ask creates a fresh one.
-    expect(deleted.knowledgeSessions[onlyId]).toBeUndefined()
-    expect(deleted.knowledgeSessionOrder).toEqual([])
-    expect(deleted.selectedKnowledgeSessionId).toBeNull()
-  })
-
-  it('prunes the pristine bootstrap default on an empty-server hydrate', () => {
-    const base = createEmptyProjectState()
-    const defaultId = base.selectedKnowledgeSessionId as string
-
-    const pruned = researchDeskReducer(base, {
-      serverIds: [],
-      type: 'pruneLocalPlaceholderKnowledgeSessions',
-    })
-
-    // No phantom "Neue Sitzung" lingers (and so none gets re-synced as a ghost).
-    expect(pruned.knowledgeSessions[defaultId]).toBeUndefined()
-    expect(pruned.knowledgeSessionOrder).toEqual([])
-    expect(pruned.selectedKnowledgeSessionId).toBeNull()
-  })
-
-  it('keeps a renamed empty bootstrap session on an empty-server hydrate', () => {
-    const base = createEmptyProjectState()
-    const defaultId = base.selectedKnowledgeSessionId as string
-    const renamed = researchDeskReducer(base, {
-      sessionId: defaultId,
-      title: 'Test',
-      type: 'renameKnowledgeSession',
-    })
-
-    const pruned = researchDeskReducer(renamed, {
-      serverIds: [],
-      type: 'pruneLocalPlaceholderKnowledgeSessions',
-    })
-
-    expect(pruned.knowledgeSessions[defaultId]?.title).toBe('Test')
-    expect(pruned.knowledgeSessionOrder).toEqual([defaultId])
-  })
-
-  it('keeps a user-created empty session on an empty-server hydrate', () => {
-    const base = createEmptyProjectState()
-    const defaultId = base.selectedKnowledgeSessionId as string
-    const created = researchDeskReducer(base, {
-      session: makeKnowledgeSession('ks-2', 'Test'),
-      type: 'createKnowledgeSession',
-    })
-
-    const pruned = researchDeskReducer(created, {
-      serverIds: [],
-      type: 'pruneLocalPlaceholderKnowledgeSessions',
-    })
-
-    expect(pruned.knowledgeSessions[defaultId]).toBeUndefined()
-    expect(pruned.knowledgeSessions['ks-2']?.title).toBe('Test')
-    expect(pruned.knowledgeSessionOrder).toEqual(['ks-2'])
-    expect(pruned.selectedKnowledgeSessionId).toBe('ks-2')
-  })
-
-  it('keeps a placeholder session that has local items pending sync', () => {
-    const base = createEmptyProjectState()
-    const defaultId = base.selectedKnowledgeSessionId as string
-    const withItem = researchDeskReducer(base, {
-      item: makeKnowledgeItem('ki-1', defaultId),
-      type: 'startKnowledgeAsk',
-    })
-
-    const pruned = researchDeskReducer(withItem, {
-      serverIds: [],
-      type: 'pruneLocalPlaceholderKnowledgeSessions',
-    })
-
-    expect(pruned.knowledgeSessions[defaultId]).toBeDefined()
-  })
-
-  it('hydrates server knowledge groups and session memberships', () => {
-    const base = createEmptyProjectState()
-    const withGroup = researchDeskReducer(base, {
-      groups: [makeKnowledgeGroup('kg-1', 'Folder')],
-      type: 'upsertServerKnowledgeSessionGroups',
-    })
-    const withSession = researchDeskReducer(withGroup, {
-      memberships: { 'ks-server': 'kg-1' },
-      sessions: [
-        makeKnowledgeSession('ks-server', 'Server session', {
-          updatedAt: '2026-01-03T00:00:00.000Z',
-        }),
-      ],
-      type: 'upsertServerKnowledgeSessions',
-    })
-
-    expect(withSession.dirty).toBe(base.dirty)
-    expect(withSession.knowledgeSessionGroupOrder[0]).toBe('kg-1')
-    expect(withSession.knowledgeSessionGroups['kg-1']?.title).toBe('Folder')
-    expect(withSession.knowledgeSessions['ks-server']?.title).toBe('Server session')
-    expect(withSession.knowledgeSessionGroupMemberships['ks-server']).toBe('kg-1')
-  })
-
-  it('keeps a server-known session even when its items are not loaded yet', () => {
-    const base = createEmptyProjectState()
-    const defaultId = base.selectedKnowledgeSessionId as string
-
-    const pruned = researchDeskReducer(base, {
-      serverIds: [defaultId],
-      type: 'pruneLocalPlaceholderKnowledgeSessions',
-    })
-
-    expect(pruned.knowledgeSessions[defaultId]).toBeDefined()
-    expect(pruned.knowledgeSessionOrder).toEqual([defaultId])
-  })
-
-  it('does not overwrite a custom empty-session title on first ask', () => {
-    const withSession = researchDeskReducer(createEmptyProjectState(), {
-      session: makeKnowledgeSession('ks-2', 'Client A'),
-      type: 'createKnowledgeSession',
-    })
-    const next = researchDeskReducer(withSession, {
-      item: makeKnowledgeItem('ki-1', 'ks-2', { question: 'Welche Risiken gibt es?' }),
-      type: 'startKnowledgeAsk',
-    })
-    expect(next.knowledgeSessions['ks-2'].title).toBe('Client A')
-  })
-
-  it('moves knowledge sessions into folders and clears memberships when a folder is deleted', () => {
-    const base = createEmptyProjectState()
-    const defaultSessionId = base.selectedKnowledgeSessionId as string
-    const withFolder = researchDeskReducer(base, {
-      title: 'Client files',
-      type: 'createKnowledgeSessionGroup',
-    })
-    const groupId = withFolder.knowledgeSessionGroupOrder[0]
-    const withSecondSession = researchDeskReducer(withFolder, {
-      session: makeKnowledgeSession('ks-2', 'Evidence review'),
-      type: 'createKnowledgeSession',
-    })
-    const movedSecond = researchDeskReducer(withSecondSession, {
-      groupId,
-      sessionId: 'ks-2',
-      targetIndex: 0,
-      type: 'moveKnowledgeSessionToGroup',
-    })
-    const movedDefault = researchDeskReducer(movedSecond, {
-      groupId,
-      sessionId: defaultSessionId,
-      targetIndex: 0,
-      type: 'moveKnowledgeSessionToGroup',
-    })
-
-    expect(movedDefault.knowledgeSessionGroupMemberships['ks-2']).toBe(groupId)
-    expect(movedDefault.knowledgeSessionGroupMemberships[defaultSessionId]).toBe(groupId)
-    expect(movedDefault.knowledgeSessionOrder.slice(0, 2)).toEqual([defaultSessionId, 'ks-2'])
-
-    const deletedFolder = researchDeskReducer(movedDefault, {
-      groupId,
-      type: 'deleteKnowledgeSessionGroup',
-    })
-
-    expect(deletedFolder.knowledgeSessionGroups[groupId]).toBeUndefined()
-    expect(deletedFolder.knowledgeSessionGroupMemberships['ks-2']).toBeUndefined()
-    expect(deletedFolder.knowledgeSessions['ks-2']).toBeDefined()
-    expect(deletedFolder.knowledgeSessions[defaultSessionId]).toBeDefined()
-  })
-
-  it('reorders knowledge session folders', () => {
-    const withFirstFolder = researchDeskReducer(createEmptyProjectState(), {
-      title: 'First',
-      type: 'createKnowledgeSessionGroup',
-    })
-    const firstGroupId = withFirstFolder.knowledgeSessionGroupOrder[0]
-    const withSecondFolder = researchDeskReducer(withFirstFolder, {
-      title: 'Second',
-      type: 'createKnowledgeSessionGroup',
-    })
-    const secondGroupId = withSecondFolder.knowledgeSessionGroupOrder[0]
-
-    const reordered = researchDeskReducer(withSecondFolder, {
-      groupId: firstGroupId,
-      targetIndex: 0,
-      type: 'moveKnowledgeSessionGroup',
-    })
-
-    expect(withSecondFolder.knowledgeSessionGroupOrder).toEqual([secondGroupId, firstGroupId])
-    expect(reordered.knowledgeSessionGroupOrder).toEqual([firstGroupId, secondGroupId])
-  })
-})
-
-describe('chat folder reducer actions', () => {
-  it('creates a localized empty chat without synthetic conversation history', () => {
-    const next = researchDeskReducer(createEmptyProjectState(), {
-      preview: 'Bereit für eine freie Frage.',
-      title: 'Neuer Chat',
-      type: 'createChatThread',
-    })
-    const threadId = next.ui.selectedChatThreadId
-    const thread = threadId ? next.chatThreads[threadId] : undefined
-
-    expect(thread).toMatchObject({
-      messages: [],
-      preview: 'Bereit für eine freie Frage.',
-      title: 'Neuer Chat',
-    })
-  })
-
-  it('starts a new chat on the account preference, not on the previous pick', () => {
-    let state = createEmptyProjectState()
-    // The user switched this chat to a strong model...
-    state = researchDeskReducer(state, {
-      model: 'claude-opus-4-8',
-      type: 'setSelectedChatModel',
-    })
-    expect(state.ui.selectedChatModel).toBe('claude-opus-4-8')
-
-    // ...opening a NEW chat must not carry that over; it starts on the
-    // preference the user configured in Settings.
-    state = researchDeskReducer(state, {
-      modelTier: 'fast',
-      preview: 'Bereit.',
-      title: 'Neuer Chat',
-      type: 'createChatThread',
-    })
-    expect(state.ui.selectedChatModelTier).toBe('fast')
-    // Exclusivity: a tier clears the explicit model and its effort.
-    expect(state.ui.selectedChatModel).toBeNull()
-    expect(state.ui.selectedChatEffort).toBeNull()
-  })
-
-  it('a new chat without a preference falls back to the server default', () => {
-    const state = researchDeskReducer(createEmptyProjectState(), {
-      preview: 'Bereit.',
-      title: 'Neuer Chat',
-      type: 'createChatThread',
-    })
-    // null is what the picker shows as its server-default entry — never an
-    // invented tier.
-    expect(state.ui.selectedChatModelTier).toBeNull()
-  })
-
-  it('a new chat never touches the agent selection', () => {
-    // An agent run fans out over several thinking nodes while a chat answer is
-    // a single call. Opening a chat must not move agent spend.
-    let state = researchDeskReducer(createEmptyProjectState(), {
-      tier: 'high',
-      type: 'setSelectedAgentModelTier',
-    })
-    state = researchDeskReducer(state, {
-      modelTier: 'fast',
-      preview: 'Bereit.',
-      title: 'Neuer Chat',
-      type: 'createChatThread',
-    })
-    expect(state.ui.selectedChatModelTier).toBe('fast')
-    expect(state.ui.selectedAgentModelTier).toBe('high')
-  })
-
-  it('uses the active UI language when a conversation is cleared', () => {
-    const base = createEmptyProjectState()
-    const thread = makeChatThread('ct-1', 'Frage', {
-      messages: [{
-        contentMarkdown: 'Was ist neu?',
-        createdAt: '2026-01-01T00:00:01.000Z',
-        id: 'cm-1',
-        role: 'user',
-      }],
-      preview: 'Was ist neu?',
-    })
-    const cleared = researchDeskReducer({
-      ...base,
-      chatThreadOrder: [thread.id],
-      chatThreads: { [thread.id]: thread },
-    }, {
-      emptyPreview: 'Bereit für eine freie Frage.',
-      threadId: thread.id,
-      type: 'clearChatThread',
-    })
-
-    expect(cleared.chatThreads[thread.id]).toMatchObject({
-      messages: [],
-      preview: 'Bereit für eine freie Frage.',
-      title: 'Frage',
-    })
-  })
-
-  it('uses the active UI language when every selected message is deleted', () => {
-    const base = createEmptyProjectState()
-    const thread = makeChatThread('ct-1', 'Question', {
-      messages: [{
-        contentMarkdown: 'What changed?',
-        createdAt: '2026-01-01T00:00:01.000Z',
-        id: 'cm-1',
-        role: 'user',
-      }],
-      preview: 'What changed?',
-    })
-    const cleared = researchDeskReducer({
-      ...base,
-      chatThreadOrder: [thread.id],
-      chatThreads: { [thread.id]: thread },
-    }, {
-      emptyPreview: 'Ready for an open question.',
-      messageIds: ['cm-1'],
-      threadId: thread.id,
-      type: 'deleteChatMessages',
-    })
-
-    expect(cleared.chatThreads[thread.id]).toMatchObject({
-      messages: [],
-      preview: 'Ready for an open question.',
-      title: 'Question',
-    })
-  })
-
-  it('creates a chat thread inside the requested folder', () => {
-    const withFolder = researchDeskReducer(createEmptyProjectState(), {
-      title: 'Folder',
-      type: 'createChatThreadGroup',
-    })
-    const groupId = withFolder.chatThreadGroupOrder[0]
-
-    const next = researchDeskReducer(withFolder, {
-      groupId,
-      preview: 'Ready for an open question.',
-      title: 'New chat',
-      type: 'createChatThread',
-    })
-    const threadId = next.ui.selectedChatThreadId
-
-    expect(threadId).toBeTruthy()
-    expect(next.chatThreadGroupMemberships[threadId as string]).toBe(groupId)
-    expect(next.chatThreadOrder[0]).toBe(threadId)
-    expect(next.dirty).toBe(true)
-  })
-
-  it('dissolves a deleted chat folder while keeping its threads', () => {
-    const base = createEmptyProjectState()
-    const seeded = {
-      ...base,
-      chatThreadGroupMemberships: { 'ct-1': 'cg-1' },
-      chatThreadGroupOrder: ['cg-1'],
-      chatThreadGroups: {
-        'cg-1': {
-          createdAt: '2026-01-01T00:00:00.000Z',
-          id: 'cg-1',
-          title: 'Folder',
-          updatedAt: '2026-01-01T00:00:00.000Z',
-        },
-      },
-      chatThreadOrder: ['ct-1'],
-      chatThreads: { 'ct-1': makeChatThread('ct-1', 'Chat') },
-    }
-
-    const next = researchDeskReducer(seeded, {
-      groupId: 'cg-1',
-      type: 'deleteChatThreadGroup',
-    })
-
-    expect(next.chatThreadGroups['cg-1']).toBeUndefined()
-    expect(next.chatThreadGroupMemberships['ct-1']).toBeUndefined()
-    expect(next.chatThreads['ct-1']).toBeDefined()
-  })
 })
 
 describe('editor folder reducer actions', () => {
@@ -2069,24 +1336,6 @@ describe('file-asset reducer actions', () => {
     expect(next.dirty).toBe(true)
   })
 
-  it('completing an upload persists serverFileId and settles the transient state', () => {
-    const seeded = researchDeskReducer(createEmptyProjectState(), {
-      assets: [makeAsset('f1', 'alpha', { uploadPending: true })],
-      type: 'ingestFileAssets',
-    })
-    const clean = { ...seeded, dirty: false }
-    const next = researchDeskReducer(clean, {
-      assetId: 'f1',
-      serverFileId: 'fl_new',
-      type: 'completeFileAssetUpload',
-    })
-    expect(next.fileAssets.f1.serverFileId).toBe('fl_new')
-    expect(next.fileAssets.f1.uploadPending).toBe(false)
-    expect(next.fileAssets.f1.uploadError).toBeNull()
-    expect(next.dirty).toBe(true) // serverFileId is persisted data
-    expect(next.fileAssets.f1.updatedAt).not.toBe(seeded.fileAssets.f1.updatedAt)
-  })
-
   it('a failed upload keeps a transient error badge and a persisted warning', () => {
     const seeded = researchDeskReducer(createEmptyProjectState(), {
       assets: [makeAsset('f1', 'alpha', { uploadPending: true })],
@@ -2109,27 +1358,6 @@ describe('file-asset reducer actions', () => {
       type: 'failFileAssetUpload',
     })
     expect(again.fileAssets.f1.parseWarning).toBe(next.fileAssets.f1.parseWarning)
-  })
-
-  it('a successful retry retracts the persisted upload-failure warning', () => {
-    const seeded = researchDeskReducer(createEmptyProjectState(), {
-      assets: [makeAsset('f1', 'alpha', { parseWarning: 'Nur ein Teil wurde verarbeitet.', uploadPending: true })],
-      type: 'ingestFileAssets',
-    })
-    const failed = researchDeskReducer(seeded, {
-      assetId: 'f1',
-      message: 'Server-Upload fehlgeschlagen (503) — Datei bleibt lokal.',
-      type: 'failFileAssetUpload',
-    })
-    expect(failed.fileAssets.f1.parseWarning).toContain('fehlgeschlagen')
-    const retried = researchDeskReducer(failed, {
-      assetId: 'f1',
-      serverFileId: 'fl_retry',
-      type: 'completeFileAssetUpload',
-    })
-    // The "Datei bleibt lokal" claim is retracted; unrelated warnings stay.
-    expect(retried.fileAssets.f1.parseWarning).toBe('Nur ein Teil wurde verarbeitet.')
-    expect(retried.fileAssets.f1.serverFileId).toBe('fl_retry')
   })
 
   it('settles a deferred client parse onto a placeholder row', () => {
@@ -2308,20 +1536,6 @@ describe('file-asset reducer actions', () => {
     expect(next.fileAssets.f1.groupId).toBeNull()
   })
 
-  it('deletes an asset and strips its pending chat reference', () => {
-    const seeded = researchDeskReducer(createEmptyProjectState(), {
-      assets: [makeAsset('f1', 'alpha')],
-      type: 'ingestFileAssets',
-    })
-    const withRef = {
-      ...seeded,
-      ui: { ...seeded.ui, pendingChatAttachmentRefs: [{ fileId: 'f1', kind: 'file-asset' as const }] },
-    }
-    const next = researchDeskReducer(withRef, { fileId: 'f1', type: 'deleteFileAsset' })
-    expect(next.fileAssets.f1).toBeUndefined()
-    expect(next.fileAssetOrder).not.toContain('f1')
-    expect(next.ui.pendingChatAttachmentRefs).toEqual([])
-  })
 })
 
 describe('file-group reducer actions', () => {
@@ -2511,61 +1725,6 @@ describe('legacy resource identity migration', () => {
     ).toHaveLength(1)
   })
 
-  it('rekeys a knowledge session and every item, membership, selection, and pin', () => {
-    const base = createEmptyProjectState()
-    const originalId = base.selectedKnowledgeSessionId!
-    const legacyId = 'knowledge-session-default'
-    const session = base.knowledgeSessions[originalId]
-    const state = {
-      ...base,
-      knowledgeItemOrder: ['ki-1'],
-      knowledgeItems: { 'ki-1': makeKnowledgeItem('ki-1', legacyId) },
-      knowledgeSessionGroupMemberships: { [legacyId]: 'kg-1' },
-      knowledgeSessionOrder: [legacyId],
-      knowledgeSessions: { [legacyId]: { ...session, id: legacyId } },
-      selectedKnowledgeSessionId: legacyId,
-      ui: {
-        ...base.ui,
-        pinnedExplorer: {
-          ...base.ui.pinnedExplorer,
-          knowledgeSessionIds: [legacyId],
-        },
-      },
-    }
-
-    const migrated = researchDeskReducer(state, {
-      replacements: { [legacyId]: 'ks-new' },
-      type: 'rekeyKnowledgeSessionIds',
-    })
-
-    expect(migrated.knowledgeSessions[legacyId]).toBeUndefined()
-    expect(migrated.knowledgeSessions['ks-new']?.id).toBe('ks-new')
-    expect(migrated.knowledgeItems['ki-1'].sessionId).toBe('ks-new')
-    expect(migrated.knowledgeSessionGroupMemberships).toEqual({ 'ks-new': 'kg-1' })
-    expect(migrated.selectedKnowledgeSessionId).toBe('ks-new')
-    expect(migrated.ui.pinnedExplorer.knowledgeSessionIds).toEqual(['ks-new'])
-    expect(migrated.dirty).toBe(true)
-  })
-})
-
-describe('chat exchange ordering', () => {
-  it('places the assistant after the user without relying on message ids', () => {
-    const next = researchDeskReducer(createEmptyProjectState(), {
-      assistantMessageId: 'a-before-u-lexically',
-      contentMarkdown: 'Question',
-      createdAt: '2026-01-03T00:00:00.000Z',
-      threadId: 'thread-order',
-      type: 'startChatExchange',
-      userMessageId: 'z-user',
-    })
-
-    const [userMessage, assistantMessage] =
-      next.chatThreads['thread-order'].messages
-    expect(userMessage.role).toBe('user')
-    expect(userMessage.createdAt).toBe('2026-01-03T00:00:00.000Z')
-    expect(assistantMessage.role).toBe('assistant')
-    expect(assistantMessage.createdAt > userMessage.createdAt).toBe(true)
-  })
 })
 
 describe('chat rule reducer actions', () => {
@@ -2603,69 +1762,6 @@ describe('chat rule reducer actions', () => {
     ])
   })
 
-  it('stores rendered context-pack content on chat attachments', () => {
-    const base = createEmptyProjectState()
-    const seeded = {
-      ...base,
-      chatRuleOrder: ['r1'],
-      chatRules: {
-        r1: makeRule('r1', 'profile', {
-          category: 'context',
-          contentMarkdown: 'Apply the profile.\n{{context}}',
-          linkedContextRefs: [{ fileId: 'f1', kind: 'file-asset' }],
-        }),
-      },
-      fileAssetOrder: ['f1'],
-      fileAssets: {
-        f1: makeAsset('f1', 'alpha', { extractedText: 'Original profile content.' }),
-      },
-    }
-
-    const next = researchDeskReducer(seeded, {
-      assistantMessageId: 'a1',
-      attachmentRefs: [{ kind: 'chat-rule', ruleId: 'r1' }],
-      contentMarkdown: 'Use @rules:profile',
-      createdAt: '2026-01-03T00:00:00.000Z',
-      threadId: 'thread-1',
-      type: 'startChatExchange',
-      userMessageId: 'u1',
-    })
-
-    const attachment = next.chatThreads['thread-1'].messages[0].attachments?.[0]
-    expect(attachment).toMatchObject({ kind: 'chat-rule', label: 'profile' })
-    expect(attachment?.contentMarkdown).toContain('Apply the profile.')
-    expect(attachment?.contentMarkdown).toContain('Original profile content.')
-    expect(attachment?.contentMarkdown).not.toContain('{{context}}')
-  })
-})
-
-describe('reorderChatContextInDraft', () => {
-  function withPending(ruleIds: string[]) {
-    const base = createEmptyProjectState()
-    return {
-      ...base,
-      ui: {
-        ...base.ui,
-        pendingChatAttachmentRefs: ruleIds.map((ruleId) => ({ kind: 'chat-rule' as const, ruleId })),
-      },
-    }
-  }
-
-  it('moves a pending ref to a new index', () => {
-    const next = researchDeskReducer(withPending(['a', 'b', 'c']), {
-      fromIndex: 0,
-      toIndex: 2,
-      type: 'reorderChatContextInDraft',
-    })
-    expect(next.ui.pendingChatAttachmentRefs.map((ref) => (ref as { ruleId: string }).ruleId)).toEqual(['b', 'c', 'a'])
-    expect(next.dirty).toBe(true)
-  })
-
-  it('ignores no-op and out-of-bounds reorders', () => {
-    const seeded = withPending(['a', 'b'])
-    expect(researchDeskReducer(seeded, { fromIndex: 0, toIndex: 0, type: 'reorderChatContextInDraft' })).toBe(seeded)
-    expect(researchDeskReducer(seeded, { fromIndex: 0, toIndex: 5, type: 'reorderChatContextInDraft' })).toBe(seeded)
-  })
 })
 
 describe('vector index reducer actions', () => {
@@ -3241,14 +2337,6 @@ describe('vector index reducer actions', () => {
     expect(state.vectorIndexes[id].lastError).toBeNull()
     state = researchDeskReducer(state, { indexId: id, type: 'completeVectorIndexReindex' })
     expect(state.vectorIndexes[id].serverCollectionId).toBe('kc_cleanup_pending')
-  })
-
-  it('deleting a file drops it from every index membership', () => {
-    let state = researchDeskReducer(withAssets('a', 'b'), { fileIds: ['a', 'b'], title: 'X', type: 'createVectorIndex' })
-    const id = state.vectorIndexOrder[0]
-    state = researchDeskReducer(state, { fileId: 'a', type: 'deleteFileAsset' })
-    expect(state.fileAssets.a).toBeUndefined()
-    expect(state.vectorIndexes[id].members.map((member) => member.fileId)).toEqual(['b'])
   })
 
   it('applies terminal aggregate deletion only to the exact owned lifecycle', () => {
@@ -5119,39 +4207,6 @@ describe('durable session deletion projection', () => {
     })).toBe(deleting)
   })
 
-  it('lets a server tombstone override a newer local Knowledge session', () => {
-    const base = createEmptyProjectState()
-    const local = makeKnowledgeSession('ks-delete', 'Local', {
-      updatedAt: '2026-07-10T11:00:00.000Z',
-    })
-    const withLocal = researchDeskReducer(base, {
-      session: local,
-      type: 'createKnowledgeSession',
-    })
-    const projected = researchDeskReducer(withLocal, {
-      memberships: { 'ks-delete': null },
-      sessions: [{
-        ...local,
-        deletion: {
-          error: 'dependency unavailable',
-          operationId: 'del_knowledge',
-          stage: 'delete_failed',
-          status: 'delete_failed',
-        },
-        updatedAt: '2026-07-10T10:00:00.000Z',
-      }],
-      type: 'upsertServerKnowledgeSessions',
-    })
-
-    expect(projected.knowledgeSessions['ks-delete'].deletion).toEqual({
-      error: 'dependency unavailable',
-      operationId: 'del_knowledge',
-      stage: 'delete_failed',
-      status: 'delete_failed',
-    })
-    expect(projected.selectedKnowledgeSessionId).not.toBe('ks-delete')
-  })
-
   it.each([
     ['in a session', 's-gate', 's-gate'],
     ['without a session (keyed by its run)', undefined, 'r-gate'],
@@ -5199,29 +4254,6 @@ describe('durable session deletion projection', () => {
     }
   })
 
-  it('rejects stale Knowledge session and item hydration after completion', () => {
-    const session = makeKnowledgeSession('ks-terminal', 'Deleted')
-    let state = researchDeskReducer(createEmptyProjectState(), {
-      session,
-      type: 'createKnowledgeSession',
-    })
-    state = researchDeskReducer(state, {
-      operationId: 'del_knowledge_terminal',
-      sessionId: session.id,
-      type: 'deleteKnowledgeSession',
-    })
-    const replayed = researchDeskReducer(state, {
-      memberships: { [session.id]: null },
-      sessions: [session],
-      type: 'upsertServerKnowledgeSessions',
-    })
-    expect(replayed.knowledgeSessions[session.id]).toBeUndefined()
-    expect(researchDeskReducer(replayed, {
-      items: [],
-      sessionId: session.id,
-      type: 'setServerKnowledgeSessionItems',
-    })).toBe(replayed)
-  })
 })
 
 describe('agent model selection actions', () => {
@@ -5462,135 +4494,6 @@ describe('agent model stickiness survives the server hydrate', () => {
   })
 })
 
-describe('chat thread model stickiness (thread-scoped)', () => {
-  function withThread() {
-    let state = researchDeskReducer(createEmptyProjectState(), {
-      preview: 'Bereit.',
-      title: 'A',
-      type: 'createChatThread',
-    })
-    // createChatThread selects the new thread; activeView starts as 'chat'?
-    // The empty state's activeView is whatever seedProject sets — force chat
-    // so the write-through gate is open like in the real surface.
-    state = { ...state, ui: { ...state.ui, activeView: 'chat' as const } }
-    return state
-  }
-
-  it('writes a user pick onto the active thread and bumps updatedAt', () => {
-    let state = withThread()
-    const threadId = state.ui.selectedChatThreadId as string
-    const stamp = state.chatThreads[threadId].updatedAt
-    state = researchDeskReducer(state, { model: 'gpt-5.4-nano', type: 'setSelectedChatModel' })
-    expect(state.chatThreads[threadId].modelSelection).toEqual({
-      effort: null,
-      model: 'gpt-5.4-nano',
-      tier: null,
-    })
-    expect(state.chatThreads[threadId].updatedAt >= stamp).toBe(true)
-    // Unchanged pick must not bump again (autosave would loop).
-    const bumped = state.chatThreads[threadId].updatedAt
-    state = researchDeskReducer(state, { model: 'gpt-5.4-nano', type: 'setSelectedChatModel' })
-    expect(state.chatThreads[threadId].updatedAt).toBe(bumped)
-  })
-
-  it('an editor-view pick never touches the thread', () => {
-    let state = withThread()
-    const threadId = state.ui.selectedChatThreadId as string
-    state = { ...state, ui: { ...state.ui, activeView: 'editor' as const } }
-    state = researchDeskReducer(state, { model: 'claude-opus-4-8', type: 'setSelectedChatModel' })
-    expect(state.chatThreads[threadId].modelSelection).toBeUndefined()
-    // The editor view still writes the shared chat pick in `ui`; this
-    // coupling is temporary until the editor view keeps its own pick.
-    expect(state.ui.selectedChatModel).toBe('claude-opus-4-8')
-  })
-
-  it('restores the thread pick when switching back', () => {
-    let state = withThread()
-    const threadA = state.ui.selectedChatThreadId as string
-    state = researchDeskReducer(state, { tier: 'fast', type: 'setSelectedChatModelTier' })
-    state = researchDeskReducer(state, {
-      preview: 'Bereit.',
-      title: 'B',
-      type: 'createChatThread',
-    })
-    expect(state.ui.selectedChatModelTier).toBeNull()
-    state = researchDeskReducer(state, { threadId: threadA, type: 'selectChatThread' })
-    expect(state.ui.selectedChatModelTier).toBe('fast')
-  })
-
-  it('seeding stays ui-only and yields to a pick', () => {
-    let state = withThread()
-    const threadId = state.ui.selectedChatThreadId as string
-    const stamp = state.chatThreads[threadId].updatedAt
-    state = researchDeskReducer(state, { tier: 'high', type: 'seedChatModelTierFromPreference' })
-    expect(state.ui.selectedChatModelTier).toBe('high')
-    expect(state.chatThreads[threadId].modelSelection).toBeUndefined()
-    expect(state.chatThreads[threadId].updatedAt).toBe(stamp)
-    state = researchDeskReducer(state, { tier: 'fast', type: 'setSelectedChatModelTier' })
-    state = researchDeskReducer(state, { tier: 'high', type: 'seedChatModelTierFromPreference' })
-    expect(state.ui.selectedChatModelTier).toBe('fast')
-  })
-
-  it('hydrate restores the stored pick and fills an untouched ui', () => {
-    let state = researchDeskReducer(createEmptyProjectState(), {
-      append: false,
-      memberships: {},
-      threads: [{
-        createdAt: '2026-08-07T10:00:00.000Z',
-        id: 'ct_srv',
-        messages: [],
-        modelSelection: { model: null, tier: 'fast', effort: null },
-        preview: '',
-        source: 'api' as const,
-        title: 'Srv',
-        updatedAt: '2026-08-07T10:00:00.000Z',
-      }],
-      type: 'upsertServerChatThreads',
-    })
-    expect(state.chatThreads['ct_srv'].modelSelection).toEqual({
-      model: null, tier: 'fast', effort: null,
-    })
-    // A NEWER server row replaces the stored pick — the merge must copy the
-    // field, not keep the stale local one.
-    state = researchDeskReducer(state, {
-      append: false,
-      memberships: {},
-      threads: [{
-        createdAt: '2026-08-07T10:00:00.000Z',
-        id: 'ct_srv',
-        messages: [],
-        modelSelection: { model: null, tier: 'high', effort: null },
-        preview: '',
-        source: 'api' as const,
-        title: 'Srv',
-        updatedAt: '2026-08-07T10:00:01.000Z',
-      }],
-      type: 'upsertServerChatThreads',
-    })
-    expect(state.chatThreads['ct_srv'].modelSelection).toEqual({
-      model: null, tier: 'high', effort: null,
-    })
-    // Untouched ui of the selected thread fills from the arriving row.
-    state = { ...state, ui: { ...state.ui, selectedChatThreadId: 'ct_srv' } }
-    state = researchDeskReducer(state, {
-      append: false,
-      memberships: {},
-      threads: [{
-        createdAt: '2026-08-07T10:00:00.000Z',
-        id: 'ct_srv',
-        messages: [],
-        modelSelection: { model: null, tier: 'high', effort: null },
-        preview: '',
-        source: 'api' as const,
-        title: 'Srv',
-        updatedAt: '2026-08-07T10:00:02.000Z',
-      }],
-      type: 'upsertServerChatThreads',
-    })
-    expect(state.ui.selectedChatModelTier).toBe('high')
-  })
-})
-
 describe('appendApiRunEvents (history batch)', () => {
   function seededWithRun() {
     const run = fromRunSummary(makeRunSummary({ run_id: 'run-batch' }), 'test-stack')
@@ -5687,41 +4590,6 @@ describe('markApiRunUnavailable', () => {
   })
 })
 
-describe('markApiRunUnavailable for knowledge asks', () => {
-  it('settles the thread item terminally instead of spinning forever', () => {
-    // Knowledge runs never live in researchRuns: without this branch the
-    // dispatch was a no-op, the item claimed "running" forever, the ask
-    // gate stayed blocked, and cancel also 404s -- no path out.
-    const base = createEmptyProjectState()
-    const withItem = researchDeskReducer(base, {
-      item: makeKnowledgeItem('ki-gone', base.selectedKnowledgeSessionId as string),
-      type: 'startKnowledgeAsk',
-    })
-    const next = researchDeskReducer(withItem, {
-      runId: 'run-ki-gone',
-      type: 'markApiRunUnavailable',
-    })
-    const item = next.knowledgeItems['ki-gone']
-    expect(item.status).toBe('failed')
-    expect(item.error).toBe('Dieser Lauf ist nicht mehr verfügbar.')
-  })
-
-  it('never demotes a completed item', () => {
-    const base = createEmptyProjectState()
-    const withItem = researchDeskReducer(base, {
-      item: makeKnowledgeItem('ki-done', base.selectedKnowledgeSessionId as string, {
-        status: 'completed',
-      }),
-      type: 'startKnowledgeAsk',
-    })
-    const next = researchDeskReducer(withItem, {
-      runId: 'run-ki-done',
-      type: 'markApiRunUnavailable',
-    })
-    expect(next.knowledgeItems['ki-done'].status).toBe('completed')
-  })
-})
-
 describe('unavailable runs and the status buckets', () => {
   it('drops out of the running bucket but stays under all', () => {
     // The card visibly retracts its last status (calm lock): the COUNT
@@ -5744,26 +4612,6 @@ describe('unavailable runs and the status buckets', () => {
     expect(visibleResearchJobs(jobs, 'running')).toHaveLength(0)
   })
 
-  it('is not selected under a filter whose list does not show it', () => {
-    // The selection asks the same rule as the list: a selected card that
-    // the filtered list hides would leave the detail pane on a run the
-    // user cannot see.
-    const locked = {
-      ...fromRunSummary(makeRunSummary({ run_id: 'run-lock', status: 'running' }), 'test-stack'),
-      unavailable: true,
-    }
-    const live = fromRunSummary(makeRunSummary({ run_id: 'run-live', status: 'running' }), 'test-stack')
-    const state = {
-      ...createEmptyProjectState(),
-      researchRunOrder: [locked.runId, live.runId],
-      researchRuns: { [locked.runId]: locked, [live.runId]: live },
-    }
-    const filtered = researchDeskReducer(
-      { ...state, ui: { ...state.ui, selectedJobId: locked.runId } },
-      { filter: 'running', type: 'setActiveFilter' },
-    )
-    expect(filtered.ui.selectedJobId).toBe(live.runId)
-  })
 })
 
 /**
@@ -6180,17 +5028,74 @@ describe('a run that fails inside its first round', () => {
     expect(runFailureText(job.error ?? '', translations.en, job.errorCode)).toContain('busy')
   })
 
-  it('offers a failed filter whose count is exactly what it shows', () => {
-    const jobs = [
-      { ...researchRunToJob(fromRunSummary(makeRunSummary({ run_id: 'run-a', status: 'failed' }), 'test-stack'), 'de') },
-      { ...researchRunToJob(fromRunSummary(makeRunSummary({ run_id: 'run-b', status: 'completed' }), 'test-stack'), 'de') },
-      { ...researchRunToJob(fromRunSummary(makeRunSummary({ run_id: 'run-c', status: 'cancelled' }), 'test-stack'), 'de'), unavailable: true },
-    ]
-    const options = jobFilterOptions(jobs, translations.de.home.tabs)
-    expect(options.find((option) => option.key === 'failed')).toEqual({ count: 1, key: 'failed', label: 'Fehlgeschlagen' })
-    for (const key of JOB_FILTERS) {
-      const option = options.find((candidate) => candidate.key === key)
-      expect(option?.count).toBe(visibleResearchJobs(jobs, key).length)
-    }
+})
+
+describe('server sync opt-in', () => {
+  it('setServerSyncEnabled flips the opt-in AND dirties (so it persists)', () => {
+    const base = createEmptyProjectState()
+    expect(base.serverSyncEnabled).toBe(false)
+    const next = researchDeskReducer(base, { enabled: true, type: 'setServerSyncEnabled' })
+    expect(next.serverSyncEnabled).toBe(true)
+    expect(next.dirty).toBe(true)
+  })
+})
+
+// The model picks of the Editor's assistant; they live in `ui` only.
+describe('model picks of the Editor', () => {
+  it('a tier pick clears the explicit model and its effort, and dirties the project', () => {
+    let state = researchDeskReducer(createEmptyProjectState(), { model: 'claude-opus-4-8', type: 'setSelectedChatModel' })
+    state = researchDeskReducer(state, { effort: 'high', type: 'setSelectedChatEffort' })
+    expect(state.ui.selectedChatEffort).toBe('high')
+    state = researchDeskReducer({ ...state, dirty: false }, { tier: 'fast', type: 'setSelectedChatModelTier' })
+    expect(state.ui.selectedChatModelTier).toBe('fast')
+    expect(state.ui.selectedChatModel).toBeNull()
+    expect(state.ui.selectedChatEffort).toBeNull()
+    expect(state.dirty).toBe(true)
+  })
+
+  it('a model pick clears the tier and the effort, and dirties the project', () => {
+    let state = researchDeskReducer(createEmptyProjectState(), { tier: 'fast', type: 'setSelectedChatModelTier' })
+    state = researchDeskReducer(state, { effort: 'high', type: 'setSelectedChatEffort' })
+    state = researchDeskReducer({ ...state, dirty: false }, { model: 'claude-opus-4-8', type: 'setSelectedChatModel' })
+    expect(state.ui.selectedChatModel).toBe('claude-opus-4-8')
+    expect(state.ui.selectedChatModelTier).toBeNull()
+    expect(state.ui.selectedChatEffort).toBeNull()
+    expect(state.dirty).toBe(true)
+  })
+
+  it('seeding from the preference stays in ui, leaves the project clean and yields to a pick', () => {
+    const base = { ...createEmptyProjectState(), dirty: false }
+    const seeded = researchDeskReducer(base, { tier: 'high', type: 'seedChatModelTierFromPreference' })
+    expect(seeded.ui.selectedChatModelTier).toBe('high')
+    expect(seeded.dirty).toBe(false)
+    let picked = researchDeskReducer(base, { tier: 'fast', type: 'setSelectedChatModelTier' })
+    picked = researchDeskReducer(picked, { tier: 'high', type: 'seedChatModelTierFromPreference' })
+    expect(picked.ui.selectedChatModelTier).toBe('fast')
+  })
+})
+
+describe('upload of a file asset', () => {
+  it('a successful retry retracts the persisted upload-failure warning', () => {
+    const seeded = researchDeskReducer(createEmptyProjectState(), {
+      assets: [makeAsset('f1', 'alpha', { parseWarning: 'Nur ein Teil wurde verarbeitet.', uploadPending: true })],
+      type: 'ingestFileAssets',
+    })
+    const failed = researchDeskReducer(seeded, {
+      assetId: 'f1',
+      message: 'Server-Upload fehlgeschlagen (503) — Datei bleibt lokal.',
+      type: 'failFileAssetUpload',
+    })
+    expect(failed.fileAssets.f1.parseWarning).toContain('fehlgeschlagen')
+    const retried = researchDeskReducer(failed, {
+      assetId: 'f1',
+      error: null,
+      operationId: 'op-retry',
+      serverFileId: 'fl_retry',
+      status: 'ready',
+      type: 'adoptFileAssetUploadLifecycle',
+    })
+    // The "Datei bleibt lokal" claim is retracted; unrelated warnings stay.
+    expect(retried.fileAssets.f1.parseWarning).toBe('Nur ein Teil wurde verarbeitet.')
+    expect(retried.fileAssets.f1.serverFileId).toBe('fl_retry')
   })
 })

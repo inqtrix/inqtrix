@@ -2,12 +2,16 @@
 
 The gate decides Agent-Desk visibility (features.agent_desk) from
 settings and imports alone; the URL translation feeds the psycopg pool
-that opens lazily on the first agent run. Both had zero test coverage
+that the process opens at its start. Both had zero test coverage
 while being the two ways a deployment silently loses the Agent Desk or
-crashes its first run.
+fails the checkpointer's first connection.
 """
 
 from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator
 
 import pytest
 
@@ -37,8 +41,8 @@ def _memory_settings(**agent_kwargs) -> Settings:
 def test_psycopg_conninfo_strips_asyncpg_only_query_params() -> None:
     # The bundled pgbouncer URL appends prepared_statement_cache_size=0
     # (asyncpg's transaction-pooling mitigation). libpq rejects unknown
-    # URI parameters, so surviving the scheme swap would fail the FIRST
-    # agent run at pool open — while the Agent Desk stays visible.
+    # URI parameters, so surviving the scheme swap would fail the
+    # checkpointer's first connection — while the Agent Desk stays visible.
     url = (
         "postgresql+asyncpg://inqtrix:pw@stack-pgbouncer:6432/inqtrix"
         "?prepared_statement_cache_size=0"
@@ -138,7 +142,6 @@ def test_pool_size_flows_from_settings_to_the_handle() -> None:
     handle = build_checkpointer_handle(settings)
     assert handle is not None
     assert handle.max_connections == 9
-    handle.close()
 
 
 def test_pool_size_rejects_a_nonpositive_value() -> None:
@@ -157,3 +160,90 @@ def test_volatile_handle_declares_zero_server_connections() -> None:
     assert handle is not None
     assert handle.durable is False
     assert handle.max_connections == 0
+
+
+def test_the_postgres_saver_is_built_on_the_loop_that_opens_it(monkeypatch) -> None:
+    """The saver reads the running loop when it is built, so the process owner opens it there."""
+    built: dict[str, object] = {}
+
+    class Pool:
+        def __init__(self, conninfo: str, **kwargs: object) -> None:
+            built["pool"] = kwargs
+
+        async def open(self) -> None:
+            built["opened"] = True
+
+        async def close(self) -> None:
+            built["closed"] = True
+
+    class Saver:
+        def __init__(self, conn: object, *, serde: object = None) -> None:
+            self.loop = asyncio.get_running_loop()
+            self.conn = conn
+
+        @classmethod
+        @contextlib.asynccontextmanager
+        async def from_conn_string(cls, conninfo: str) -> AsyncIterator[Saver]:
+            yield cls(conninfo)
+
+        async def setup(self) -> None:
+            # The pool or the connection of its own the setup ran on.
+            built["set_up"] = "pool" if isinstance(self.conn, Pool) else self.conn
+
+    # The saver first: importing the library subscripts the real pool class.
+    monkeypatch.setattr("langgraph.checkpoint.postgres.aio.AsyncPostgresSaver", Saver)
+    monkeypatch.setattr("psycopg_pool.AsyncConnectionPool", Pool)
+    handle = build_checkpointer_handle(
+        Settings(
+            server=ServerSettings(public_base_url=""),
+            storage=StorageSettings(
+                backend="postgres",
+                database_url="postgresql+asyncpg://u:p@db:5432/inqtrix",
+            ),
+            auth=AuthSettings(mode="none"),
+            agent_platform=AgentPlatformSettings(checkpointer_pool_size=9),
+        )
+    )
+    assert handle is not None
+    with pytest.raises(RuntimeError, match="not opened"):
+        handle.saver()
+
+    async def open_use_close() -> bool:
+        await handle.aopen()
+        on_this_loop = handle.saver().loop is asyncio.get_running_loop()
+        await handle.aclose()
+        return on_this_loop
+
+    assert asyncio.run(open_use_close())
+    assert built == {
+        "pool": {
+            "min_size": 0,
+            "max_size": 9,
+            "open": False,
+            "kwargs": {"autocommit": True, "prepare_threshold": 0},
+        },
+        "opened": True,
+        "set_up": "postgresql://u:p@db:5432/inqtrix",
+        "closed": True,
+    }
+
+
+def test_strict_thread_delete_on_the_loop_verifies_the_checkpoint_is_absent() -> None:
+    class Saver:
+        def __init__(self) -> None:
+            self.remaining: object = object()
+
+        async def adelete_thread(self, _thread_id: str) -> None:
+            return None
+
+        async def aget_tuple(self, _config):
+            return self.remaining
+
+    handle = CheckpointerHandle(database_url=None)
+    saver = Saver()
+    handle._saver = saver
+    with pytest.raises(RuntimeError, match="checkpoint lineage remains"):
+        asyncio.run(handle.adelete_thread_strict("run_1"))
+
+    saver.remaining = None
+    asyncio.run(handle.adelete_thread_strict("run_1"))

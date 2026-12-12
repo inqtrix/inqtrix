@@ -15,7 +15,8 @@ from inqtrix import settings as settings_module
 from inqtrix.settings import ProviderSettings
 from tests import _hermetic
 from tests._hermetic import (
-    dotenv_probe_after_magika,
+    dotenv_probe_after_load,
+    dotenv_probe_after_parser_imports,
     inqtrix_settings_classes,
     restore_loggers,
     restore_machine_aws_setup,
@@ -30,9 +31,14 @@ def test_no_dependency_loads_a_dotenv_file_into_the_session(tmp_path: Path) -> N
     session = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     without_switch = {name: value for name, value in session.items() if name != "PYTHON_DOTENV_DISABLED"}
 
-    # magika loads a ``.env`` when it is imported; the session switches that off.
-    assert dotenv_probe_after_magika(tmp_path, without_switch) == MARKER
-    assert dotenv_probe_after_magika(tmp_path, session) == ""
+    # Up to magika 1.0.1 an import loaded the first ``.env`` it found into the
+    # process; no dependency may do that, with or without the session's switch.
+    assert dotenv_probe_after_parser_imports(tmp_path, without_switch) == ""
+    assert dotenv_probe_after_parser_imports(tmp_path, session) == ""
+    # The probe sees a load where one happens (the examples load on purpose),
+    # and the session's switch stops it.
+    assert dotenv_probe_after_load(tmp_path, without_switch) == MARKER
+    assert dotenv_probe_after_load(tmp_path, session) == ""
 
 
 def test_the_settings_read_no_dotenv_file_in_the_working_folder(

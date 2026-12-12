@@ -10,6 +10,8 @@ prompt line, child profiles).
 
 from __future__ import annotations
 
+from tests._catalog import declared_tool_names
+
 from types import SimpleNamespace
 from typing import Any
 import logging
@@ -35,6 +37,11 @@ from tests.agents.test_kernel_prompt_events import (
     wait_status,
 )
 from tests.agents.test_review_pass import _fenced, unquoted
+from inqtrix.prompt_language import resolve_answer_language
+from tests._run_bodies import on_lane
+from tests._process_loop import run_on_configured_loop
+from tests.agents._agent_helpers import awaited
+from tests._catalog import kernel_system_prompt
 
 
 @pytest.fixture(autouse=True)
@@ -527,7 +534,7 @@ def test_deep_review_pulls_the_retained_material_and_the_revision_gets_the_named
             handle.complete(payload)
 
         origin = store.submit(workflow_contract=1, question="Garantiebedingungen?", stack_name="default",
-                              work=seed, mode="research", kind="standard")["run_id"]
+                              work=on_lane(seed), mode="research", kind="standard")["run_id"]
         wait_status(client, origin, {"completed"})
         llm._turns = [ChatTurn(text="", tool_calls=(ToolCallRequest(
             id="read_attached", name="read_research_report", arguments={"report_id": origin},
@@ -577,7 +584,7 @@ def _seeded_report(client, payload: dict) -> str:
         handle.complete(payload)
 
     origin = store.submit(workflow_contract=1, question="Garantiebedingungen?", stack_name="default",
-                          work=seed, mode="research", kind="standard")["run_id"]
+                          work=on_lane(seed), mode="research", kind="standard")["run_id"]
     wait_status(client, origin, {"completed"})
     return origin
 
@@ -845,6 +852,31 @@ def test_deep_review_receives_effective_source_policy():
         prompt = llm.structured_calls[0]["prompt"]
         assert '"web": "disabled"' in prompt
         assert '"knowledge": "available"' in prompt
+
+
+def test_the_review_reads_that_the_run_called_no_tool():
+    """An answer "without web search" that called no tool: the review reads
+    the run's record of its calls, so the requirement is checkable, and still
+    reviews the answer from general knowledge."""
+    from inqtrix.agents.kernel.review_pass import REVIEW_EXPECTED_RESULT_KNOWLEDGE
+
+    llm = StructuredScriptedLLM(
+        [_text_turn("2 + 3 = 5.")],
+        [{"complete": True, "grounded": True, "contradictions_named": True, "findings": []}],
+    )
+    client = make_client(llm)
+    with client:
+        run = client.post("/v1/runs", json={
+            "question": "Was ist 2 + 3? Antworte ohne Websuche.",
+            "mode": "agent_kernel",
+            "agent_overrides": {"depth": "deep"},
+        }).json()
+        summary = wait_status(client, run["run_id"], {"completed", "failed"})
+        assert summary["status"] == "completed", summary
+    [review] = llm.structured_calls
+    assert '"scope": "run_tool_use"' in review["prompt"]
+    assert '"tool_calls": {}' in review["prompt"]
+    assert REVIEW_EXPECTED_RESULT_KNOWLEDGE in review["prompt"]
 
 
 FORMAT_QUESTION = "Soll der Bericht als Tabelle oder als Aufzählung kommen?"
@@ -1435,11 +1467,11 @@ def test_normal_run_never_touches_the_review_path():
 
 
 def test_deep_prompt_line_and_user_message_composition():
-    deep = build_kernel_user_message("Auftrag.", depth="deep")
+    deep = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), depth="deep", answer_language=resolve_answer_language("Auftrag."))
     assert "Deep mode" in deep
     assert "run_web_research (thorough)" in deep
     assert not MISSION_WORD.search(deep)
-    normal = build_kernel_user_message("Auftrag.")
+    normal = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), answer_language=resolve_answer_language("Auftrag."))
     assert "Deep mode" not in normal
     assert "Clarify doubtful statements with read_evidence" in deep
     assert "A word-count or format requirement is no research need" in deep
@@ -1450,9 +1482,8 @@ def test_deep_prompt_line_and_user_message_composition():
 def test_tool_discipline_extends_an_existing_memo_instead_of_a_second_copy():
     """A follow-up in a session continues its memo: the doctrine names the
     memo the document to extend, so the kernel writes no second copy."""
-    from inqtrix.agents.prompts import build_agent_kernel_system_prompt
 
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     assert "An existing memo of this session is extended, not duplicated" in prompt
     assert "Read existing evidence with read_evidence" in prompt
     assert not MISSION_WORD.search(prompt.split("Tool discipline", 1)[1].split("\n\n", 1)[0])
@@ -1501,7 +1532,7 @@ def test_deep_verify_reviews_the_documents_of_its_own_run_only():
     algorithm = object.__new__(KernelAgentAlgorithm)
     algorithm._control = CatalogControl()
 
-    canvases = algorithm._current_run_canvases(deps)
+    canvases = run_on_configured_loop(algorithm._current_run_canvases(deps))
 
     assert [c.artifact_id for c in canvases] == ["art_canvas", "art_sess_memo"]
     assert ("run_child_research", "memo") not in listed
@@ -1529,7 +1560,7 @@ def test_deep_canvas_bundle_paginates_beyond_fifty_outputs():
 
     algorithm = object.__new__(KernelAgentAlgorithm)
     algorithm._control = PagedControl()
-    canvases = algorithm._current_run_canvases(_deps_without_children())
+    canvases = run_on_configured_loop(algorithm._current_run_canvases(_deps_without_children()))
 
     assert [item.artifact_id for item in canvases] == [
         f"art_{index}" for index in range(51)
@@ -1590,17 +1621,17 @@ MISSION_WORD = re.compile(r"\bmission|_mission", re.IGNORECASE)
 def test_tier_prompt_sections_spell_out_the_ladder():
     """Gruendlich names its rungs; schnell keeps the chat answer but allows
     a document on explicit request."""
-    gruendlich = build_kernel_user_message("Auftrag.", tier="gruendlich")
+    gruendlich = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="gruendlich", answer_language=resolve_answer_language("Auftrag."))
     assert "Tier: gruendlich (thorough) — the middle of the ladder" in gruendlich
     assert not MISSION_WORD.search(gruendlich)
-    schnell = build_kernel_user_message("Auftrag.", tier="schnell")
+    schnell = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="schnell", answer_language=resolve_answer_language("Auftrag."))
     assert "when the user explicitly asks for a file" in schnell
     assert "middle of the ladder" not in schnell
     # Retained evidence is index-first; the doctrine bounds the reads.
     assert "read it at most once, and only when the question needs it" in schnell
     assert "at most ONE knowledge search" in schnell
     assert "read it at most once" not in gruendlich
-    assert "middle of the ladder" not in build_kernel_user_message("Auftrag.")
+    assert "middle of the ladder" not in build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), answer_language=resolve_answer_language("Auftrag."))
 
 
 TIEF_CANVAS_DEFAULT = "the default output form of this tier is a canvas document"
@@ -1611,20 +1642,20 @@ def test_tief_writes_a_canvas_unless_the_user_chose_a_form():
     and the kernel's message is where that default takes effect: a run
     without a chosen form writes its result as a canvas document, a chosen
     form wins, and the other tiers keep their own defaults."""
-    tief = build_kernel_user_message("Auftrag.", tier="tief", depth="deep")
+    tief = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", answer_language=resolve_answer_language("Auftrag."))
     assert TIEF_CANVAS_DEFAULT in tief
     assert not MISSION_WORD.search(tief)
     chosen_chat = build_kernel_user_message(
-        "Auftrag.", tier="tief", depth="deep", response_form="chat"
+        "Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", response_form="chat", answer_language=resolve_answer_language("Auftrag.")
     )
     assert TIEF_CANVAS_DEFAULT not in chosen_chat
     assert "The user demands the output form chat answer" in chosen_chat
     chosen_canvas = build_kernel_user_message(
-        "Auftrag.", tier="tief", depth="deep", response_form="canvas"
+        "Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", response_form="canvas", answer_language=resolve_answer_language("Auftrag.")
     )
     assert TIEF_CANVAS_DEFAULT not in chosen_canvas
     for tier in ("schnell", "gruendlich", ""):
-        assert TIEF_CANVAS_DEFAULT not in build_kernel_user_message("Auftrag.", tier=tier)
+        assert TIEF_CANVAS_DEFAULT not in build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier=tier, answer_language=resolve_answer_language("Auftrag."))
 
 
 def test_todo_doctrine_puts_write_todos_in_the_same_turn_as_the_work_tool():
@@ -1632,9 +1663,8 @@ def test_todo_doctrine_puts_write_todos_in_the_same_turn_as_the_work_tool():
     ``write_todos`` alone (8 super-steps each). The doctrine says: the
     todo update rides along with the next tool call — several tool calls
     of one turn run in parallel — never as a turn of its own."""
-    from inqtrix.agents.prompts import build_agent_kernel_system_prompt
 
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     assert "in the SAME turn as the next tool call" in prompt
     assert "a turn only for write_todos costs a whole model turn" in prompt
     # Without this rule the model delegates while "Umfang festlegen" stays
@@ -1679,17 +1709,17 @@ def test_an_explicit_output_form_is_the_only_form_rule_the_kernel_states():
     """
     for tier in ("schnell", "gruendlich"):
         for form in ("canvas", "chat"):
-            message = build_kernel_user_message("Auftrag.", tier=tier, response_form=form)
+            message = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier=tier, response_form=form, answer_language=resolve_answer_language("Auftrag."))
             assert "The user demands the output form" in message
             assert "answer in the chat; write a canvas document" not in message
             assert "You write a canvas document when" not in message
     # Without an explicit choice the tier's default stands, in both tiers.
     for form in ("", "auto"):
         assert "answer in the chat; write a canvas document only when" in (
-            build_kernel_user_message("Auftrag.", tier="schnell", response_form=form)
+            build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="schnell", response_form=form, answer_language=resolve_answer_language("Auftrag."))
         )
         assert "You write a canvas document when the user asks" in (
-            build_kernel_user_message("Auftrag.", tier="gruendlich", response_form=form)
+            build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="gruendlich", response_form=form, answer_language=resolve_answer_language("Auftrag."))
         )
 
 
@@ -1702,25 +1732,25 @@ def test_a_skill_pins_the_output_form_after_the_request_and_before_the_tier():
     choice, then the surface an attached skill pins, then the tier's
     default. Each level states only its own line."""
     # The skill's surface replaces the tier's default ...
-    tief_chat = build_kernel_user_message("Auftrag.", tier="tief", depth="deep", skill_form="chat")
+    tief_chat = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", skill_form="chat", answer_language=resolve_answer_language("Auftrag."))
     assert SKILL_CHAT in tief_chat and TIEF_CANVAS_DEFAULT not in tief_chat
-    schnell_canvas = build_kernel_user_message("Auftrag.", tier="schnell", skill_form="canvas")
+    schnell_canvas = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="schnell", skill_form="canvas", answer_language=resolve_answer_language("Auftrag."))
     assert SKILL_CANVAS in schnell_canvas
     assert "answer in the chat; write a canvas document only when" not in schnell_canvas
-    gruendlich_chat = build_kernel_user_message("Auftrag.", tier="gruendlich", skill_form="chat")
+    gruendlich_chat = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="gruendlich", skill_form="chat", answer_language=resolve_answer_language("Auftrag."))
     assert SKILL_CHAT in gruendlich_chat
     assert "You write a canvas document when the user asks" not in gruendlich_chat
-    assert SKILL_CANVAS in build_kernel_user_message("Auftrag.", skill_form="canvas")
+    assert SKILL_CANVAS in build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), skill_form="canvas", answer_language=resolve_answer_language("Auftrag."))
     # ... the user's explicit choice replaces the skill's surface ...
     for form in ("chat", "canvas"):
         chosen = build_kernel_user_message(
-            "Auftrag.", tier="tief", depth="deep", response_form=form, skill_form="chat"
+            "Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", response_form=form, skill_form="chat", answer_language=resolve_answer_language("Auftrag.")
         )
         assert "The user demands the output form" in chosen
         assert SKILL_CHAT not in chosen and TIEF_CANVAS_DEFAULT not in chosen
     # ... and a form of the text names no surface: the tier's default stands.
     for value in ("", "email", "talking_points"):
-        message = build_kernel_user_message("Auftrag.", tier="tief", depth="deep", skill_form=value)
+        message = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", skill_form=value, answer_language=resolve_answer_language("Auftrag."))
         assert TIEF_CANVAS_DEFAULT in message
         assert SKILL_CHAT not in message and SKILL_CANVAS not in message
 
@@ -1739,9 +1769,10 @@ def test_the_kernel_hands_the_attached_skills_surface_to_its_first_message(monke
 
     monkeypatch.setattr(prompts, "build_kernel_user_message", capture)
     algorithm = KernelAgentAlgorithm.__new__(KernelAgentAlgorithm)
-    algorithm._hydrate_session_context = lambda request, deps: None
-    algorithm._hydrate_collection_catalog = lambda deps: None
-    algorithm._skills_context = lambda deps: ""
+    algorithm._tool_catalog = None
+    algorithm._hydrate_session_context = lambda request, deps: awaited(None)
+    algorithm._hydrate_collection_catalog = lambda deps: awaited(None)
+    algorithm._skills_context = lambda deps: awaited("")
     request = SimpleNamespace(
         response_form="", tool_directives=(), canvas_context=None, document_id="",
         report_requirement="", attached_reports=(),
@@ -1752,12 +1783,13 @@ def test_the_kernel_hands_the_attached_skills_surface_to_its_first_message(monke
         ([], ""),
     ):
         deps = SimpleNamespace(
-            question="Auftrag.", session_history="", artifact_registry=(), last_response_form="",
+            question="Auftrag.", answer_language=resolve_answer_language("Auftrag."),
+            session_history="", artifact_registry=(), last_response_form="",
             prior_evidence_count=0, memory_briefing="", autonomy="", depth="", tier="tief",
-            collection_catalog=None, context_sources_available=False, skills=list(skills),
-            attached_skills=tuple(skills),
+            collection_catalog=None, knowledge_scope_explicit=False, context_sources_available=False, skills=list(skills),
+            attached_skills=tuple(skills), time_zone="",
         )
-        assert algorithm._user_message(request, deps) == "message"
+        assert run_on_configured_loop(algorithm._user_message(request, deps)) == "message"
         assert seen[-1] == expected
 
 
@@ -1778,24 +1810,26 @@ def test_a_skill_loaded_mid_run_leaves_the_form_rule_the_review_judges_against(m
 
     monkeypatch.setattr(prompts, "build_kernel_user_message", capture)
     algorithm = KernelAgentAlgorithm.__new__(KernelAgentAlgorithm)
-    algorithm._hydrate_session_context = lambda request, deps: None
-    algorithm._hydrate_collection_catalog = lambda deps: None
-    algorithm._skills_context = lambda deps: ""
+    algorithm._tool_catalog = None
+    algorithm._hydrate_session_context = lambda request, deps: awaited(None)
+    algorithm._hydrate_collection_catalog = lambda deps: awaited(None)
+    algorithm._skills_context = lambda deps: awaited("")
     request = SimpleNamespace(
         response_form="", tool_directives=(), canvas_context=None, document_id="",
         report_requirement="", attached_reports=(),
     )
     attached = SimpleNamespace(deliverable="email")
     deps = SimpleNamespace(
-        question="Auftrag.", session_history="", artifact_registry=(), last_response_form="",
+        question="Auftrag.", answer_language=resolve_answer_language("Auftrag."),
+        session_history="", artifact_registry=(), last_response_form="",
         prior_evidence_count=0, memory_briefing="", autonomy="", depth="", tier="tief",
-        collection_catalog=None, context_sources_available=False,
-        skills=[attached], attached_skills=(attached,),
+        collection_catalog=None, knowledge_scope_explicit=False, context_sources_available=False,
+        skills=[attached], attached_skills=(attached,), time_zone="",
     )
-    algorithm._user_message(request, deps)
+    run_on_configured_loop(algorithm._user_message(request, deps))
     # load_skill activates a skill that pins the canvas during the loop.
     deps.skills.append(SimpleNamespace(deliverable="canvas"))
-    algorithm._user_message(request, deps)
+    run_on_configured_loop(algorithm._user_message(request, deps))
     assert seen == ["", ""]
 
 
@@ -2052,3 +2086,442 @@ def test_a_finding_only_the_providers_summary_could_check_marks_the_answer_witho
     assert [(mark["quote"], mark["reason"]) for mark in record["marks"]] == [
         ("Fünf Jahre Garantie [W1].", "finding"),
     ]
+
+
+# -- scope of a turn on an existing canvas ------------------------------------
+
+
+class _TurnScopeLLM(CanvasReviewLLM):
+    """The review of a turn on a canvas: one finding per quote; the revision
+    rewrites every finding it is given with its replacement."""
+
+    def __init__(self, quotes: tuple[str, ...], replacements: tuple[str, ...]) -> None:
+        super().__init__([], [])
+        self.quotes = quotes
+        self.edits = tuple(
+            {"finding_id": f"finding_{number}", "replacement": replacement}
+            for number, replacement in enumerate(replacements, start=1)
+        )
+
+    def review_verdict(self, prompt: str) -> Any:
+        self.canvas_id = self._canvas_id(prompt)
+        return {
+            "complete": True, "grounded": True, "contradictions_named": False,
+            "findings": [
+                {"target": "artifact", "artifact_id": self.canvas_id,
+                 "finding": f"Stelle {number} genauer fassen.", "kind": "output_requirement",
+                 "quote": quote, "basis_ids": []}
+                for number, quote in enumerate(self.quotes, start=1)
+            ],
+        }
+
+
+TURN_CREATED = "# Alt\n\nSatz eins bleibt.\n\nSatz zwei bleibt."
+TURN_UPDATED = "# Neu\n\nSatz eins bleibt.\n\nSatz zwei bleibt."
+
+
+def _update_turn(artifact_id: str, content: str, *, revision: int, call_id: str) -> ChatTurn:
+    return ChatTurn(
+        text="",
+        tool_calls=(ToolCallRequest(id=call_id, name="write_canvas", arguments={
+            "title": "Canvas", "content_markdown": content,
+            "artifact_id": artifact_id, "expected_revision": revision,
+        }),),
+        finish_reason="tool_calls", model="high-model", prompt_tokens=10, completion_tokens=5,
+        raw=None,
+    )
+
+
+def _created_canvas(client: Any, llm: Any, session_id: str, content: str = TURN_CREATED) -> str:
+    """A first turn without a review creates the canvas, revision 1."""
+    llm._turns = [_canvas_turn(content), _text_turn("Canvas angelegt.")]
+    run_id = client.post("/v1/runs", json={
+        "question": "Lege ein Canvas an.", "mode": "agent_kernel", "autonomy": "autonomous",
+        "session_id": session_id,
+    }).json()["run_id"]
+    assert wait_status(client, run_id, {"completed", "failed"})["status"] == "completed"
+    [canvas] = [
+        item for item in client.get(f"/v1/runs/{run_id}/artifacts").json()["data"]
+        if item["kind"] == "deliverable"
+    ]
+    return canvas["artifact_id"]
+
+
+def _deep_turn(client: Any, session_id: str) -> str:
+    return client.post("/v1/runs", json={
+        "question": "Ändere nur die Überschrift. Lass alles andere unverändert.",
+        "mode": "agent_kernel", "autonomy": "autonomous", "session_id": session_id,
+        "agent_overrides": {"depth": "deep"},
+    }).json()["run_id"]
+
+
+def _turn_outcome(client: Any, run_id: str, artifact_id: str) -> dict[str, Any]:
+    """What a reader of the run sees: the canvas, the findings activity, the
+    outcome record and the review's last narration."""
+    detail = client.get(f"/v1/runs/{run_id}/artifacts/{artifact_id}").json()
+    events = client.get(f"/v1/runs/{run_id}/events", params={"format": "json"}).json()["data"]
+    activities = [item["data"] for item in events if item["type"] == "inqtrix.agent.activity"]
+    [listed] = [item for item in activities if item.get("kind") == "deep_review_findings"]
+    [record] = [item["data"] for item in events if item["type"] == "inqtrix.agent.outcome"]
+    return {
+        "revision": detail["revision"],
+        "content": detail["content_markdown"],
+        "listed": [(entry["quote"], entry.get("marked", False)) for entry in listed["findings"]],
+        "lines": [
+            (line["kind"], line["reasons"]) for line in record["lines"] if line["kind"] == "finding"
+        ],
+        "discarded": [item for item in activities if item.get("kind") == "critic_revision_discarded"],
+        "narration": _final_review_narration(events),
+    }
+
+
+def test_a_targeted_change_keeps_the_rest_of_the_canvas_after_the_review():
+    """The follow-up turn changes only the heading. The review finds the
+    heading and two sentences the turn left alone: the heading is revised,
+    every other byte of the turn's revision stays, and the two findings
+    are listed in place and counted as not applied."""
+    llm = _TurnScopeLLM(
+        ("# Neu", "Satz eins bleibt.", "Satz zwei bleibt."),
+        ("# Neue Überschrift", "Satz eins geändert.", "Satz zwei geändert."),
+    )
+    client = make_client(llm)
+    with client:
+        artifact_id = _created_canvas(client, llm, "sess-turn-scope")
+        llm._turns = [
+            _update_turn(artifact_id, TURN_UPDATED, revision=1, call_id="call_heading"),
+            _text_turn("Nur die Überschrift geändert."),
+        ]
+        run_id = _deep_turn(client, "sess-turn-scope")
+        assert wait_status(client, run_id, {"completed", "failed"})["status"] == "completed"
+        outcome = _turn_outcome(client, run_id, artifact_id)
+    assert outcome["revision"] == 3
+    assert outcome["content"] == TURN_UPDATED.replace("# Neu", "# Neue Überschrift", 1)
+    assert outcome["listed"] == [
+        ("# Neu", False), ("Satz eins bleibt.", True), ("Satz zwei bleibt.", True),
+    ]
+    assert outcome["lines"] == [("finding", ["outside_turn"]), ("finding", ["outside_turn"])]
+    assert "2 Befunde nicht angewendet" in outcome["narration"], outcome["narration"]
+
+
+def test_findings_only_outside_the_turn_leave_the_canvas_as_the_turn_wrote_it():
+    """No finding asks for a revision: no revision call, no new revision,
+    nothing counted as discarded, and both passages listed in place."""
+    llm = _TurnScopeLLM(("Satz eins bleibt.", "Satz zwei bleibt."), ("Eins.", "Zwei."))
+    client = make_client(llm)
+    with client:
+        artifact_id = _created_canvas(client, llm, "sess-turn-outside")
+        llm._turns = [
+            _update_turn(artifact_id, TURN_UPDATED, revision=1, call_id="call_heading"),
+            _text_turn("Nur die Überschrift geändert."),
+        ]
+        run_id = _deep_turn(client, "sess-turn-outside")
+        assert wait_status(client, run_id, {"completed", "failed"})["status"] == "completed"
+        outcome = _turn_outcome(client, run_id, artifact_id)
+    assert "DeepRevisionBundle" not in [call["schema_name"] for call in llm.structured_calls]
+    assert (outcome["revision"], outcome["content"], outcome["discarded"]) == (2, TURN_UPDATED, [])
+    assert outcome["listed"] == [("Satz eins bleibt.", True), ("Satz zwei bleibt.", True)]
+
+
+def test_the_scope_of_a_turn_reaches_back_to_its_first_write():
+    """Two writes in one turn: the heading, then the third paragraph. Both
+    lie inside what the turn changed; the fifth paragraph does not."""
+    created = "# Alt\n\nAbsatz eins.\n\nAbsatz zwei.\n\nAbsatz drei.\n\nAbsatz vier.\n\nAbsatz fünf."
+    heading = created.replace("# Alt", "# Neu", 1)
+    third = heading.replace("Absatz drei.", "Absatz drei geändert.", 1)
+    llm = _TurnScopeLLM(
+        ("# Neu", "Absatz drei geändert.", "Absatz fünf."),
+        ("# Neue Überschrift", "Absatz drei genauer.", "Absatz fünf genauer."),
+    )
+    client = make_client(llm)
+    with client:
+        artifact_id = _created_canvas(client, llm, "sess-turn-two-writes", created)
+        llm._turns = [
+            _update_turn(artifact_id, heading, revision=1, call_id="call_heading"),
+            _update_turn(artifact_id, third, revision=2, call_id="call_third"),
+            _text_turn("Überschrift und dritter Absatz geändert."),
+        ]
+        run_id = _deep_turn(client, "sess-turn-two-writes")
+        assert wait_status(client, run_id, {"completed", "failed"})["status"] == "completed"
+        outcome = _turn_outcome(client, run_id, artifact_id)
+    assert (outcome["revision"], outcome["content"]) == (
+        4, third.replace("# Neu", "# Neue Überschrift", 1).replace(
+            "Absatz drei geändert.", "Absatz drei genauer.", 1
+        ),
+    )
+    assert outcome["lines"] == [("finding", ["outside_turn"])]
+
+
+def test_the_scope_of_a_turn_survives_a_clarification():
+    """The turn writes the heading, parks on a question and resumes: the
+    write of the first segment still belongs to the turn."""
+    llm = _TurnScopeLLM(("# Neu",), ("# Neue Überschrift",))
+    client = make_client(llm)
+    with client:
+        artifact_id = _created_canvas(client, llm, "sess-turn-parked")
+        llm._turns = [
+            _update_turn(artifact_id, TURN_UPDATED, revision=1, call_id="call_heading"),
+            _format_question_turn(),
+            _text_turn("Nur die Überschrift geändert."),
+        ]
+        run_id = _deep_turn(client, "sess-turn-parked")
+        wait_status(client, run_id, {"waiting_for_input"})
+        row = client.get(f"/v1/runs/{run_id}/clarifications").json()["data"][0]
+        answered = client.post(
+            f"/v1/runs/{run_id}/clarifications/{row['clarification_id']}",
+            json={"answers": {"q1": {"option_ids": ["q1_o1"], "text": ""}}},
+        )
+        assert answered.status_code == 200, answered.text
+        assert wait_status(client, run_id, {"completed", "failed"})["status"] == "completed"
+        outcome = _turn_outcome(client, run_id, artifact_id)
+    assert (outcome["revision"], outcome["content"], outcome["lines"]) == (
+        3, TURN_UPDATED.replace("# Neu", "# Neue Überschrift", 1), [],
+    )
+
+
+@pytest.mark.parametrize("existing", [True, False], ids=["existing-canvas", "canvas-of-the-turn"])
+def test_a_canvas_the_person_saved_during_the_turn_is_only_reported(existing, caplog):
+    """The person saves while the turn waits for an answer. Their revision
+    breaks the chain of the turn's writes, so nothing on the canvas is
+    revised, the person's sentence included."""
+    llm = _TurnScopeLLM(("# Neu", "Satz zwei vom Nutzer."), ("# Neue Überschrift", "Satz zwei."))
+    client = make_client(llm)
+    session_id = f"sess-turn-person-{existing}"
+    with client, caplog.at_level("WARNING", logger="inqtrix.agents.kernel.algorithm"):
+        if existing:
+            artifact_id = _created_canvas(client, llm, session_id)
+            llm._turns = [
+                _update_turn(artifact_id, TURN_UPDATED, revision=1, call_id="call_heading"),
+                _format_question_turn(),
+                _text_turn("Nur die Überschrift geändert."),
+            ]
+        else:
+            llm._turns = [
+                _canvas_turn(TURN_UPDATED), _format_question_turn(), _text_turn("Canvas angelegt."),
+            ]
+        run_id = _deep_turn(client, session_id)
+        wait_status(client, run_id, {"waiting_for_input"})
+        if not existing:
+            [canvas] = [
+                item for item in client.get(f"/v1/runs/{run_id}/artifacts").json()["data"]
+                if item["kind"] == "deliverable"
+            ]
+            artifact_id = canvas["artifact_id"]
+        written = client.get(f"/v1/runs/{run_id}/artifacts/{artifact_id}").json()
+        person = TURN_UPDATED.replace("Satz zwei bleibt.", "Satz zwei vom Nutzer.", 1)
+        saved = client.put(f"/v1/runs/{run_id}/artifacts/{artifact_id}", json={
+            "content_markdown": person, "expected_revision": written["revision"],
+        })
+        assert saved.status_code == 200, saved.text
+        row = client.get(f"/v1/runs/{run_id}/clarifications").json()["data"][0]
+        client.post(
+            f"/v1/runs/{run_id}/clarifications/{row['clarification_id']}",
+            json={"answers": {"q1": {"option_ids": ["q1_o1"], "text": ""}}},
+        )
+        assert wait_status(client, run_id, {"completed", "failed"})["status"] == "completed"
+        outcome = _turn_outcome(client, run_id, artifact_id)
+    assert (outcome["revision"], outcome["content"]) == (written["revision"] + 1, person)
+    assert outcome["lines"] == [("finding", ["outside_turn"]), ("finding", ["outside_turn"])]
+    assert f"The review scope of canvas {artifact_id} is not determinable" in caplog.text
+    assert "Satz zwei" not in caplog.text, "the warning names the cause, never text"
+
+
+def test_a_canvas_the_turn_created_carries_no_base(monkeypatch):
+    """A canvas the turn created and wrote alone is revisable anywhere, like
+    the chat answer: the host leaves it out of the scope."""
+    from inqtrix.agents.kernel import algorithm as kernel_algorithm
+
+    subjects: list[Any] = []
+    original = kernel_algorithm.request_review
+
+    def recording(host: Any, subject: Any, **kwargs: Any) -> Any:
+        subjects.append(subject)
+        return original(host, subject, **kwargs)
+
+    monkeypatch.setattr(kernel_algorithm, "request_review", recording)
+    llm = CanvasReviewLLM([_canvas_turn(), _text_turn("Chat bleibt unveraendert.")], [])
+    client = make_client(llm)
+    with client:
+        run = client.post("/v1/runs", json={
+            "question": "Erstelle und pruefe ein Canvas.", "mode": "agent_kernel",
+            "autonomy": "autonomous", "session_id": "sess-turn-new",
+            "agent_overrides": {"depth": "deep"},
+        }).json()
+        assert wait_status(client, run["run_id"], {"completed", "failed"})["status"] == "completed"
+        detail = client.get(f"/v1/runs/{run['run_id']}/artifacts/{llm.canvas_id}").json()
+    # The review role parks the run and enters the review again: each entry
+    # builds the subject anew.
+    assert subjects and all(subject.turn_bases == {} for subject in subjects)
+    assert (detail["revision"], detail["content_markdown"]) == (
+        2, "# Canvas\n\n## Unsicherheit\n\nUnsicherheit fehlt.",
+    )
+
+
+def _revised_canvas(
+    session_id: str, content: str, quote: str, replacement: str
+) -> tuple[str, dict[str, Any]]:
+    """A deep turn whose review rewrites *quote* of the canvas it created
+    with *replacement*: the reviewed text and the stored revision."""
+    llm = _TurnScopeLLM((quote,), (replacement,))
+    llm._turns = [_canvas_turn(content), _text_turn("Canvas angelegt.")]
+    client = make_client(llm)
+    with client:
+        run_id = _deep_turn(client, session_id)
+        assert wait_status(client, run_id, {"completed", "failed"})["status"] == "completed"
+        path = f"/v1/runs/{run_id}/artifacts/{llm.canvas_id}"
+        reviewed = client.get(path, params={"revision": 1}).json()["content_markdown"]
+        stored = client.get(path).json()
+    return reviewed, stored
+
+
+def test_an_edit_changes_no_byte_outside_its_passage():
+    """An edit that opens a code span: its backtick pairs with the next one
+    of the line, so a masked amount after the edit now stands in code. The
+    stored revision still differs from the reviewed one only inside the
+    edited passage."""
+    from inqtrix.markdown_text import markdown_pieces
+
+    reviewed, stored = _revised_canvas(
+        "sess-turn-splice", "# Canvas\n\nSatz A. Preis $5 und `x` Ende.", "Satz A.", "Satz `A.",
+    )
+    edited = reviewed.replace("Satz A.", "Satz `A.", 1)
+    # The probe reads what it claims: the masked amount stands in prose in
+    # the reviewed revision and inside a code span once the edit is in.
+    assert "\\$5" in reviewed
+    assert any(
+        kind == "code_span" and "\\$5" in piece and piece.startswith("`A.")
+        for kind, piece in markdown_pieces(edited)
+    )
+    assert (stored["revision"], stored["content_markdown"]) == (2, edited)
+
+
+def test_an_amount_a_replacement_names_in_prose_is_masked():
+    """A replacement is writer text: an amount it names in prose is masked
+    as the writer masks it."""
+    _reviewed, stored = _revised_canvas(
+        "sess-turn-boundary", "# Canvas\n\nSatz A.\n\nSatz B.", "Satz A.", "Satz A kostet $5.",
+    )
+    assert (stored["revision"], stored["content_markdown"]) == (
+        2, "# Canvas\n\nSatz A kostet \\$5.\n\nSatz B.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("content", "quote", "replacement", "expected"),
+    [
+        pytest.param(
+            "# Canvas\n\n```bash\necho $HOME\n```\n\nSatz B.",
+            "echo $HOME",
+            "echo $USER",
+            "# Canvas\n\n```bash\necho $USER\n```\n\nSatz B.",
+            id="code-line",
+        ),
+        pytest.param(
+            "# Canvas\n\nRufe `echo $HOME` auf.\n\nSatz B.",
+            "echo $HOME",
+            "echo $USER",
+            "# Canvas\n\nRufe `echo $USER` auf.\n\nSatz B.",
+            id="code-span",
+        ),
+    ],
+)
+def test_a_dollar_a_replacement_writes_in_code_stays_as_written(
+    content: str, quote: str, replacement: str, expected: str
+):
+    """The masking reads a replacement where it stands: in a code line of a
+    fence or in a code span a dollar sign is code, not an amount."""
+    from inqtrix.markdown_text import markdown_pieces
+
+    reviewed, stored = _revised_canvas(
+        f"sess-turn-code-{len(content)}", content, quote, replacement,
+    )
+    # The probe reads what it claims: the replaced passage is code in the
+    # reviewed revision, and alone the replacement would read as an amount.
+    assert reviewed == content
+    assert all(kind != "lone_dollar" for kind, _piece in markdown_pieces(reviewed))
+    assert ("lone_dollar", "$") in markdown_pieces(replacement)
+    assert (stored["revision"], stored["content_markdown"]) == (2, expected)
+
+
+# -- one answer-language decision per run ------------------------------------
+
+
+def _segment_decisions(monkeypatch) -> list[tuple[bool, Any]]:
+    """Each kernel segment's language decision: whether it is a role run, and the decision."""
+    from inqtrix.agents.kernel import algorithm as kernel_algorithm
+
+    seen: list[tuple[bool, Any]] = []
+    original = kernel_algorithm.KernelAgentAlgorithm._build_deps
+
+    async def recording(self, run_id, llm, context, request, **kwargs):
+        deps = await original(self, run_id, llm, context, request, **kwargs)
+        seen.append((request.handover is not None, deps.answer_language))
+        return deps
+
+    monkeypatch.setattr(kernel_algorithm.KernelAgentAlgorithm, "_build_deps", recording)
+    return seen
+
+
+def _first_user_message(call: dict[str, Any]) -> str:
+    return next(str(item.get("content") or "") for item in call["messages"] if item.get("role") == "user")
+
+
+@pytest.mark.parametrize(("ui", "decided", "opening", "narration"), [
+    ("de", ("de", "ui"), "Antworte in der Sprache der Frage", "Verifikations-Durchlauf"),
+    ("", (None, "unresolved"), "ALWAYS respond in the language of the user's question", "Verification pass"),
+])
+def test_a_question_that_leaves_its_language_open_is_decided_once_for_the_whole_run(
+    monkeypatch, ui, decided, opening, narration,
+):
+    """One decision, from the question and the interface language, reaches
+    every writer of the run: its first turn, the review role through the
+    handover (the role decides from it, never from its English goal) and the
+    server's own review line."""
+    from inqtrix.prompt_language import AnswerLanguage
+
+    seen = _segment_decisions(monkeypatch)
+    llm = StructuredScriptedLLM(
+        [_text_turn("Kapitel 3 regelt die Fristen.")],
+        [{"complete": True, "grounded": True, "contradictions_named": True, "findings": []}],
+    )
+    client = make_client(llm)
+    with client:
+        created = client.post("/v1/runs", json={
+            "question": "Fasse Kapitel 3 zusammen.", "mode": "agent_kernel",
+            "autonomy": "autonomous", "agent_overrides": {"depth": "deep"},
+            **({"ui_language": ui} if ui else {}),
+        })
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run_id"]
+        assert wait_status(client, run_id, {"completed", "failed"})["status"] == "completed"
+        events = client.get(f"/v1/runs/{run_id}/events", params={"format": "json"}).json()["data"]
+    decision = AnswerLanguage(*decided)
+    assert sorted({role for role, _decision in seen}) == [False, True], "the run and its review role"
+    assert {found for _role, found in seen} == {decision}
+    role_calls = [
+        call for call in llm.chat_calls
+        if REVIEW_RESULT_CALL in [tool["function"]["name"] for tool in call["tools"] or []]
+    ]
+    assert _first_user_message(llm.chat_calls[0]).startswith(opening)
+    assert role_calls and _first_user_message(role_calls[0]).startswith(opening)
+    assert _final_review_narration(events).startswith(narration)
+
+
+@pytest.mark.parametrize(("ui", "summary"), [("de", "Ohne Prüfung (Stufe)"), ("", "No review (tier)")])
+def test_a_run_that_owes_no_review_speaks_its_decided_language(ui, summary):
+    """The tier skips the review; the record says so in the language the run
+    decided, the interface language where the question leaves it open."""
+    llm = StructuredScriptedLLM([_text_turn("Kapitel 3 regelt die Fristen.")], [])
+    client = make_client(llm)
+    with client:
+        created = client.post("/v1/runs", json={
+            "question": "Fasse Kapitel 3 zusammen.", "mode": "agent_kernel",
+            "autonomy": "autonomous", "agent_overrides": {"agent_tier": "schnell"},
+            **({"ui_language": ui} if ui else {}),
+        })
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run_id"]
+        assert wait_status(client, run_id, {"completed", "failed"})["status"] == "completed"
+        events = client.get(f"/v1/runs/{run_id}/events", params={"format": "json"}).json()["data"]
+    [record] = [item["data"] for item in events if item["type"] == "inqtrix.agent.outcome"]
+    assert record["summary"].startswith(summary), record["summary"]
+    assert llm.structured_calls == []

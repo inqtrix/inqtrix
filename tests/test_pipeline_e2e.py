@@ -18,7 +18,7 @@ import re
 
 import pytest
 
-from inqtrix.core.results import WebRecency
+from inqtrix.harness.contracts.evidence import WebRecency
 from inqtrix.evidence import assemble_evidence_records
 from inqtrix.exceptions import AzureOpenAIAPIError
 from inqtrix.graph import run

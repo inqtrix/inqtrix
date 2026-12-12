@@ -30,11 +30,12 @@ remains directly editable and references the password instead of repeating it:
 INQTRIX_ENV_FILE=deploy/.env.stack
 INQTRIX_SECRETS_FILE=deploy/.env.stack.secrets
 INQTRIX_DATABASE_URL=postgresql+asyncpg://inqtrix:${INQTRIX_PG_PASSWORD}@postgres:5432/inqtrix
-INQTRIX_LLM_PROVIDER=litellm
-LITELLM_BASE_URL=http://litellm-proxy:4000/v1
+INQTRIX_LLM_PROVIDERS=azure
+AZURE_OPENAI_ENDPOINT=https://your-resource.openai.azure.com/
+INQTRIX_AZURE_HIGH_MODEL=gpt-6.1-terra
+INQTRIX_AZURE_MID_MODEL=gpt-6.1-terra
+INQTRIX_AZURE_FAST_MODEL=gpt-6-luna
 INQTRIX_SEARCH_PROVIDER=perplexity
-REASONING_MODEL=gpt-4o
-SEARCH_MODEL=perplexity-sonar-pro-agent
 ```
 
 Put only credentials in `deploy/.env.stack.secrets`:
@@ -43,13 +44,13 @@ Put only credentials in `deploy/.env.stack.secrets`:
 INQTRIX_PG_PASSWORD=replace-with-url-safe-random-value
 INQTRIX_SESSION_SECRET=replace-with-independent-random-value
 INQTRIX_PAT_PEPPER=replace-with-another-independent-random-value
-LITELLM_API_KEY=sk-...
+AZURE_OPENAI_API_KEY=...
 PERPLEXITY_API_KEY=pplx-...
 ```
 
-To run Azure, Anthropic, or Bedrock instead, change the same pair using
-[Provider recipes](provider-recipes.md). No script derives a URL or creates a
-third runtime file.
+To run Anthropic or Bedrock instead, or several providers side by side,
+change the same pair using [Provider recipes](provider-recipes.md). No script
+derives a URL or creates a third runtime file.
 
 The committed stack example also exposes the shared long-operation policy used
 by API and worker containers. Keep these values aligned unless you intentionally
@@ -158,7 +159,8 @@ keep the loopback bind and terminate TLS at a reverse proxy as described in
 ## 4. Verify
 
 ```bash
-curl http://localhost:8080/health          # status, llm/search provider + models
+curl http://localhost:8080/health          # status, llm/search provider readiness
+curl http://localhost:8080/v1/stacks       # every LLM provider with its models
 curl http://localhost:8080/v1/capabilities # which features are on (knowledge, files, sharing, ...)
 ```
 

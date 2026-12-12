@@ -16,11 +16,9 @@ from inqtrix.agents.artifact_lines import (
     count_line_changes,
 )
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.control_ports import (
-    ArtifactBatchRevision,
-    ArtifactRecord,
-    artifact_event_payload,
-)
+from inqtrix.harness.contracts.ports import ArtifactBatchRevision
+from inqtrix.harness.contracts.events import artifact_event_payload
+from inqtrix.harness.contracts.ports import ArtifactRecord
 
 
 # -- counter ---------------------------------------------------------------

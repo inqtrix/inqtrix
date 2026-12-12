@@ -252,7 +252,7 @@ export function runSettingsSummary(
   )
   if (execution.sourcePolicy.knowledge === 'available') {
     const searches = countLabel(
-      knowledgeSearchTotal(execution).searches,
+      knowledgeSearchTotal(execution, run.children).searches,
       t.agent.timeline.recapKnowledgeSearchOne,
       t.agent.timeline.recapKnowledgeSearches,
     )
@@ -302,7 +302,9 @@ export function webSearchTotals(
 }
 
 /**
- * The searches of the knowledge base a run ran. The counter of source uses
+ * The searches of the knowledge base a run ran: its own and those of its
+ * knowledge subtasks, each from the child's typed snapshot, as
+ * :func:`webSearchTotals` counts the research. The counter of source uses
  * takes a document read like a search, so it is no count of them; the run
  * reports its searches beside it. `recorded` is false for a snapshot that
  * carries no such count (a mission, a run from before the count): its
@@ -310,10 +312,16 @@ export function webSearchTotals(
  */
 export function knowledgeSearchTotal(
   execution: Pick<AgentExecutionSnapshot, 'knowledgeSearches' | 'toolUseCounts'>,
+  children: AgentRunRecord['children'] | undefined,
 ): { recorded: boolean; searches: number } {
-  return execution.knowledgeSearches === null
-    ? { recorded: false, searches: execution.toolUseCounts.knowledge }
-    : { recorded: true, searches: execution.knowledgeSearches }
+  if (execution.knowledgeSearches === null) {
+    return { recorded: false, searches: execution.toolUseCounts.knowledge }
+  }
+  const delegated = Object.values(children ?? {}).reduce(
+    (total, child) => total + Math.max(0, child.snapshot?.knowledge_queries ?? 0),
+    0,
+  )
+  return { recorded: true, searches: execution.knowledgeSearches + delegated }
 }
 
 /** The web part of the settings line (:func:`webSearchTotals` in its words). */
@@ -382,15 +390,16 @@ export function webUseRow(
 /**
  * The overview's "knowledge used" row, or `null` where the run did not use
  * the knowledge base (:func:`knowledgeSearchTotal`). A run that used it and
- * searched nothing itself says exactly that: it read documents, or its
- * subtasks asked the project knowledge, and a row of "0 searches" under
- * "used" would read as a contradiction.
+ * searched nothing, itself or through its subtasks, says exactly that: it
+ * read documents, and a row of "0 searches" under "used" would read as a
+ * contradiction.
  */
 export function knowledgeUseRow(
   execution: Pick<AgentExecutionSnapshot, 'knowledgeSearches' | 'toolUseCounts'>,
+  children: AgentRunRecord['children'] | undefined,
   t: TranslationDictionary,
 ): SourceUseRow | null {
-  const { recorded, searches } = knowledgeSearchTotal(execution)
+  const { recorded, searches } = knowledgeSearchTotal(execution, children)
   const o = t.agent.overview
   if (searches > 0) {
     return { value: countLabel(searches, o.toolUseCountOne, o.toolUseCount) }

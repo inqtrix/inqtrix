@@ -172,7 +172,7 @@ function ClaimNoteCard({
   return createPortal(
     <div
       aria-hidden="true"
-      className="fixed z-50 rounded-lg border border-border bg-popover px-3 py-2 t-meta-sm text-popover-foreground shadow-lg"
+      className="fixed z-(--layer-overlay) inqtrix-menu-surface px-3 py-2 t-meta-sm"
       data-side={place?.side}
       data-testid="agent-claim-note-card"
       ref={ref}

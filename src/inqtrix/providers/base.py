@@ -6,7 +6,7 @@ the :class:`_NonFatalNoticeMixin` for thread-safe fallback notices, the
 :class:`ConfiguredLLMProvider` adapter, and the :class:`ProviderContext`
 container.
 
-All concrete provider implementations (LiteLLM, Anthropic, Bedrock, etc.)
+All concrete provider implementations (Anthropic, Azure, Bedrock, etc.)
 import their base contracts and shared utilities from this module.
 """
 
@@ -267,9 +267,10 @@ def provider_cancel_scope(
     """Bind one run-cancellation probe to the current execution context.
 
     Providers consult the probe before every retry attempt, while
-    sleeping between attempts and, ten times a second, while a sync face
+    sleeping between attempts and ten times a second while a sync face
     waits for its call, which then ends the waiting request: a cancelled
-    run stops at once instead of serving the full retry ladder. The
+    run stops at once instead of serving the full retry ladder. An
+    awaited call stops through the cancel of its task instead. The
     binding follows execution-context copies and keeps provider signatures
     unchanged, including async model adapters that execute synchronous
     providers in an executor.
@@ -319,7 +320,8 @@ def _check_provider_cancel(*, label: str = "Provider call") -> None:
 
     Args:
         label: Operation label used in the log line and exception message
-            so the abandoned call is identifiable in run diagnostics.
+            so the abandoned call is identifiable in run diagnostics. The
+            line is INFO: a stop is an ordinary end of a run, no warning.
 
     Raises:
         AgentCancelled: When a probe is bound and reports cancellation.
@@ -328,7 +330,7 @@ def _check_provider_cancel(*, label: str = "Provider call") -> None:
     """
     if not _provider_cancel_requested():
         return
-    log.warning(
+    log.info(
         "%s abandoned after run cancellation was requested.", label
     )
     raise AgentCancelled(
@@ -743,8 +745,12 @@ def _retry_delay_seconds(
     return base * random.uniform(*_JITTER_RANGE)
 
 
-def _sdk_error_status_code(exc: BaseException) -> int | None:
-    """Extract an HTTP status code from a provider exception (an SDK status error or httpx's)."""
+def sdk_error_status_code(exc: BaseException) -> int | None:
+    """Extract an HTTP status code from a provider exception (an SDK status error or httpx's).
+
+    Public because the answer step names the status of a failed call to its
+    reader (:func:`inqtrix.nodes._provider_failure_status`).
+    """
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
         return status
@@ -755,7 +761,7 @@ def _sdk_error_status_code(exc: BaseException) -> int | None:
 
 def _sdk_error_code(exc: BaseException) -> str:
     """Return a compact retry reason for a provider exception."""
-    status = _sdk_error_status_code(exc)
+    status = sdk_error_status_code(exc)
     if status is not None:
         return f"HTTP {status}"
     return type(exc).__name__
@@ -784,7 +790,7 @@ def sdk_retry_after(exc: BaseException) -> str | None:
 def _is_sdk_rate_limit(exc: BaseException) -> bool:
     """Return whether a provider exception is a 429 / rate limit."""
     return (
-        _sdk_error_status_code(exc) == 429
+        sdk_error_status_code(exc) == 429
         or type(exc).__name__ == "RateLimitError"
     )
 
@@ -796,7 +802,7 @@ def _is_retryable_sdk_error(exc: BaseException) -> bool:
     themselves get it unwrapped, where the SDKs wrap it in their connection
     and timeout errors.
     """
-    status = _sdk_error_status_code(exc)
+    status = sdk_error_status_code(exc)
     if status is not None:
         return status in _RETRYABLE_SDK_STATUS_CODES
     return type(exc).__name__ in _RETRYABLE_SDK_ERROR_TYPES or isinstance(exc, httpx.TransportError)
@@ -831,7 +837,7 @@ def _plan_retry(
     """
     if budget is not None and not budget.remaining:
         return None
-    status_code = _sdk_error_status_code(exc)
+    status_code = sdk_error_status_code(exc)
     if _is_sdk_rate_limit(exc):
         max_attempts = _SDK_RATE_LIMIT_MAX_RETRIES + 1
         if attempt >= max_attempts:
@@ -1196,7 +1202,7 @@ def chat_turn_from_openai_response(
 ) -> "ChatTurn":
     """Map an OpenAI-SDK chat-completions response to a :class:`ChatTurn`.
 
-    Shared by every OpenAI-compatible provider (LiteLLM, Azure) so the
+    Shared by the OpenAI-compatible providers (Azure) so the
     tool-call parsing rules are defined once and cannot drift:
 
     - tool-call ids pass through verbatim; a missing id is synthesized
@@ -1352,7 +1358,7 @@ def model_capacity_reason(exc: object) -> ModelCapacityReason | None:
     """
     if isinstance(exc, AgentModelCapacityError):
         return exc.reason
-    status = _sdk_error_status_code(exc)
+    status = sdk_error_status_code(exc)
     if status is not None and status not in {400, 413, 422}:
         return None
     body = getattr(exc, "body", None)
@@ -2472,14 +2478,13 @@ class SearchProvider(ABC):
     def search_model(self) -> str:
         """Operator-friendly identifier of the search backend in use.
 
-        Surfaces in the ``GET /health`` payload and in the
-        ``GET /v1/stacks`` discovery response so an operator (or a UI
-        rendering stack chips) can verify which engine each request
-        actually routes through. Subclasses MUST override; the default
+        Surfaces in the ``GET /v1/stacks`` discovery response so an
+        operator (or a UI rendering stack chips) can verify which engine
+        each request actually routes through. Subclasses MUST override; the default
         returns ``"<ClassName>(unknown)"`` to make a missing override
-        loud rather than silently leaking the global
-        ``Settings.models.search_model`` default. The loud default keeps
-        fallbacks visible: otherwise the health endpoint could report a
+        loud rather than silently leaking the configured
+        ``SEARCH_MODEL`` default. The loud default keeps
+        fallbacks visible: otherwise the discovery could report a
         search model name that belongs to a different provider stack.
 
         Returns:
@@ -3127,6 +3132,19 @@ def with_untrusted_content_rule_provider(provider: LLMProvider) -> LLMProvider:
             return provider
         link = link.__dict__.get("_provider") if hasattr(link, "__dict__") else None
     return UntrustedContentRuleProvider(provider)
+
+async def close_loop_client(clients: Any) -> None:
+    """Close the client an adapter built on the running loop; the next call builds a new one.
+
+    httpx clients close with ``aclose``, the OpenAI and Perplexity SDK clients with
+    ``close``. A serving process calls it once at shutdown.
+    """
+    import asyncio
+
+    client = clients.pop(asyncio.get_running_loop(), None)
+    if client is not None:
+        await (client.aclose() if hasattr(client, "aclose") else client.close())
+
 
 # =========================================================
 # ProviderContext

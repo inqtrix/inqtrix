@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests._workflows import workflow_of
+
 import asyncio
 import uuid
 
@@ -21,6 +23,8 @@ from inqtrix.usage.models import (
     usage_cost_usd,
 )
 from inqtrix.usage.recorder import UsageRecorder
+from inqtrix import aio
+from inqtrix.harness.contracts.segments import CancelSignal
 
 USER = uuid.uuid4()
 
@@ -266,7 +270,6 @@ def test_ledger_matches_quota_booking_per_run(monkeypatch):
     the quota booking — both read the SAME provider-reported numbers,
     one per call (ledger) and one aggregated at run end (quota)."""
     import asyncio
-    import threading
     from types import SimpleNamespace
 
     from inqtrix.observability.context import clear_usage_subject
@@ -286,7 +289,7 @@ def test_ledger_matches_quota_booking_per_run(monkeypatch):
 
     class _LedgerRunAlgorithm:
         def run(self, _request, *, runtime, context):
-            from inqtrix.core.results import AgentResult
+            from inqtrix.harness.contracts.results import RunResult
 
             del runtime
             prompt = completion = 0
@@ -294,7 +297,7 @@ def test_ledger_matches_quota_booking_per_run(monkeypatch):
                 response = context.providers.llm.complete_with_metadata("q")
                 prompt += response.prompt_tokens
                 completion += response.completion_tokens
-            return AgentResult(
+            return RunResult(
                 answer="Done",
                 raw={
                     "answer": "Done",
@@ -306,29 +309,30 @@ def test_ledger_matches_quota_booking_per_run(monkeypatch):
                 },
             )
 
-        def capabilities(self):
-            return {"terminal_node": "answer"}
 
     class _DoneHandle:
         run_id = "run-ledger-consistency"
         parked = False
 
         def __init__(self) -> None:
-            self.cancel_event = threading.Event()
+            self.cancel_event = CancelSignal()
 
         def emit(self, _event_type, _payload) -> None:
             return
 
+        async def aemit(self, event_type, payload=None):
+            self.emit(event_type, payload)
+
         def wait(self, _status) -> None:
             return
 
-        def emit_answer(self, _answer) -> None:
+        async def emit_answer(self, _answer) -> None:
             return
 
-        def total_elapsed_seconds(self) -> float:
+        async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        def complete(self, result, snapshot=None) -> None:
+        async def complete(self, result, snapshot=None) -> None:
             self.result = result
 
     quota_service = QuotaService(
@@ -344,9 +348,9 @@ def test_ledger_matches_quota_booking_per_run(monkeypatch):
 
     log_tokens = bind_log_context(run_id="run-ledger-consistency")
     try:
-        execute_run_request(
+        aio.call_from_thread(execute_run_request(
             _DoneHandle(),
-            algorithm=_LedgerRunAlgorithm(),
+            workflow=workflow_of(_LedgerRunAlgorithm()),
             run_request=SimpleNamespace(mode="research"),
             resolved=SimpleNamespace(
                 providers=SimpleNamespace(llm=llm),
@@ -362,7 +366,7 @@ def test_ledger_matches_quota_booking_per_run(monkeypatch):
             quota_service=quota_service,
             quota_subject=subject,
             workspace_id="ws-9",
-        )
+        ))
     finally:
         clear_usage_subject()
         reset_log_context(log_tokens)
@@ -637,7 +641,8 @@ def test_usage_read_surface_is_mounted_by_create_app():
     from inqtrix.server.app import create_app
     from inqtrix.settings import (
         AuthSettings,
-        ModelSettings,
+        AzureProfileSettings,
+        ProviderSettings,
         ServerSettings,
         Settings,
     )
@@ -651,11 +656,21 @@ def test_usage_read_surface_is_mounted_by_create_app():
                 pseudonym_pepper="pepper" * 6,
                 oidc_insecure_dev_cookies=True,
             ),
-            models=ModelSettings(),
             server=ServerSettings(),
+            providers=ProviderSettings(
+                llm_providers=["azure"],
+                azure_openai_endpoint="http://127.0.0.1:9",
+                azure_openai_api_key="test-key",
+            ),
+            azure_profile=AzureProfileSettings(
+                high_model="gpt-6.1-terra", mid_model="gpt-6.1-terra", fast_model="gpt-6-luna"
+            ),
         )
     )
-    paths = {getattr(route, "path", "") for route in app.routes}
+    from fastapi.routing import iter_route_contexts
+
+    # The routes are a tree with the included routers as nodes.
+    paths = {context.path for context in iter_route_contexts(app.routes)}
 
     assert "/v1/usage" in paths
     assert "/v1/admin/usage" in paths

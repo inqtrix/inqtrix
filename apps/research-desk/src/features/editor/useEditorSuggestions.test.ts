@@ -481,7 +481,7 @@ describe('editor AI collaboration access', () => {
       'write',
       'de',
     )).toBe(
-      'Speichern Sie die lokale Recovery-Kopie zuerst als neues Dokument, bevor Sie KI-Funktionen verwenden.',
+      'Speichere die lokale Recovery-Kopie zuerst als neues Dokument, bevor du KI-Funktionen verwendest.',
     )
     // Preserved local suggestions remain actionable; no collaboration
     // publication surface exists on a recovery copy.
@@ -1002,7 +1002,7 @@ describe('a refused publication into the shared document', () => {
     })
 
     expect(collaborationPublicationErrorMessage(error, 'de')).toBe(
-      'Das gemeinsame Dokument hat sich inzwischen geändert. Versuchen Sie es erneut.',
+      'Das gemeinsame Dokument hat sich inzwischen geändert. Versuch es erneut.',
     )
   })
 

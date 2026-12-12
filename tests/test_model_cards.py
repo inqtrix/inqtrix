@@ -78,7 +78,7 @@ def test_bedrock_geographic_and_global_profiles_resolve(bedrock_id: str, card_id
 def test_gpt6_deployments_resolve_with_window_and_price(
     model_id: str, price: tuple[float, float]
 ) -> None:
-    """An Azure deployment named after the model id, and the LiteLLM id, find the GPT-6 card.
+    """An Azure deployment named after the model id, and the gateway id, find the GPT-6 card.
 
     The card sizes the provider's context window and makes the call billable;
     without it the editor falls back to a small window and the tokens stay unpriced.
@@ -116,8 +116,8 @@ def test_haiku_dated_and_bedrock_aliases_resolve() -> None:
     assert resolve_model_card("eu.anthropic.claude-haiku-4-5-20251001-v1:0") is base
 
 
-def test_litellm_prefixed_openai_id_resolves() -> None:
-    """A LiteLLM ``provider/model`` identifier resolves via the alias list."""
+def test_gateway_prefixed_openai_id_resolves() -> None:
+    """A gateway ``provider/model`` identifier resolves via the alias list."""
     assert resolve_model_card("openai/gpt-5.4").id == "gpt-5.4"
 
 

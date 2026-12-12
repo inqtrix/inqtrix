@@ -1,7 +1,7 @@
 /**
  * Editor server sync (project-persistence tier).
  *
- * The editor counterpart of useChatHistoryApi, sharing the same shape:
+ * Its shape:
  * hydrate document + folder METADATA on mount, load a document's heavy body
  * AND its comments lazily on open, and a debounced serialized autosave that
  * diffs three collections (documents, folders, comments) via the shared

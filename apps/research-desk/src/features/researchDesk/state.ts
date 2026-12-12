@@ -1,7 +1,5 @@
-import { DEEP_RESEARCH_MAX_ROUNDS } from '@/features/researchRuns/types'
 import type {
   ChatModelTier,
-  CreateResearchRunRequest,
   ResearchRunEvent,
   ResearchRunResult,
   ResearchRunSummary,
@@ -12,25 +10,15 @@ import { adoptVisibleExplorerOrder } from '@/features/project/explorerSort'
 import type { ExplorerSortDesk, ExplorerSortMode } from '@/features/project/explorerSort'
 import type { AutoResumePlan } from '@/features/fileLibrary/indexingTypes'
 import { soonestPlan } from '@/features/fileLibrary/pauseNotice'
-import { renderChatRuleAttachmentContent } from '@/features/project/chatRuleRendering'
 import type {
-  ChatChainStepRecord,
   ChatContextReferenceRecord,
-  ChatMessageRecord,
-  ChatMessageAttachmentRecord,
-  ChatMessageModelResolutionRecord,
-  ChatMessageRequestContextRecord,
   ChatRuleRecord,
-  ChatThreadDeletionState,
-  ChatThreadGroupRecord,
-  ChatThreadRecord,
   EditorCommentOutboxEntry,
   EditorCommentStatus,
   EditorCommentThreadRecord,
   EditorDocumentRecord,
   EditorDocumentRecoveryReason,
   EditorFolderRecord,
-  EditorPanelTab,
   EditorPrivateSuggestionDraftRecord,
   EditorSuggestionGroupRecord,
   EditorSuggestionOrigin,
@@ -44,9 +32,6 @@ import type {
   FileParseStatus,
   IndexingJobLive,
   IndexingMemberLive,
-  KnowledgeAnswerRecord,
-  KnowledgeSessionGroupRecord,
-  KnowledgeSessionRecord,
   KnowledgeThreadItemRecord,
   ProjectConnection,
   ProjectPreferences,
@@ -57,7 +42,6 @@ import type {
   VectorIndexRunHistoryEntry,
   VectorIndexStatus,
 } from '@/features/project/types'
-import { DEFAULT_KNOWLEDGE_SESSION_TITLE } from '@/features/project/knowledgeSessionDefaults'
 import type { SessionDeletionState } from '@/features/project/sessionDeletion'
 import { sessionDeletionFromWire } from '@/features/project/sessionDeletion'
 import { createProjectEntityId as createId } from '@/features/project/entityId'
@@ -68,7 +52,6 @@ import {
   type ProjectPanelLayoutKey,
 } from '@/features/project/panelLayout'
 import {
-  appendRunEventRecord,
   applyRunEvent,
   attachRunResult,
   DEFAULT_EMBED_MODEL_ID,
@@ -93,6 +76,7 @@ import {
   type AgentSessionRecord,
 } from '@/features/agent/model'
 import { agentSessionMetadataFromJson } from '@/features/agent/agentSessionSync'
+import { agentDemoSessions } from '@/features/agent/demoSessions'
 import {
   agentModelSelectionKey,
   DEFAULT_AGENT_SOURCE_POLICY,
@@ -119,7 +103,6 @@ import {
   type CanvasState,
   type CanvasViewDescriptor,
 } from '@/features/canvas/types'
-import { moveItem } from '@/features/composer/reorder'
 import {
   mergeMarkdownRevisions,
   sameMarkdownText,
@@ -153,44 +136,15 @@ export type EditorConflictCopyIdentity = { id: string; title: string }
 /** A document's title and folder as this tab last saw them on the server. */
 export type EditorObservedServerMetadata = { folderId: string | null; title: string }
 
-import { initialSessionTitle, reconcileTitle, titleFromWire, titleWire, type TitleKind, type TitleWire, type TitledRecord } from '@/features/sessionTitle/model'
+import { initialSessionTitle, reconcileTitle, titleFromWire, type TitleKind, type TitleWire, type TitledRecord } from '@/features/sessionTitle/model'
 
 export type ResearchDeskAction =
   | { type: 'restoreSessionTitleDraft'; kind: TitleKind; id: string; title: string; projectEpoch: number }
   | { type: 'requestSessionTitle'; kind: TitleKind; id: string; question: string; language?: string; stack?: string | null }
   | { type: 'reconcileSessionTitle'; kind: TitleKind; id: string; wire: TitleWire; submitted?: TitledRecord; projectEpoch: number }
   | { type: 'finishSessionTitle'; kind: TitleKind; id: string; requestId: string; projectEpoch: number; title: string | null; reason?: string | null; current?: TitleWire }
-  | { ref: ChatContextReferenceRecord; type: 'attachChatContextToDraft' }
-  | { type: 'attachReportToChatDraft'; runId: string }
-  | { type: 'attachReportToNewChat'; runId: string }
   | { type: 'setResearchRunAutocomplete'; runId: string; includeInAutocomplete: boolean }
-  | { ref: ChatContextReferenceRecord; type: 'removeChatContextFromDraft' }
-  | { fromIndex: number; toIndex: number; type: 'reorderChatContextInDraft' }
-  | { type: 'clearChatDraftAttachment' }
-  | {
-    groupId?: string | null
-    /** The account's preferred tier, applied to the fresh thread. Passed in
-     * rather than read here so the reducer stays free of the theme layer. */
-    modelTier?: ChatModelTier | null
-    preview: string
-    title: string
-    type: 'createChatThread'
-  }
-  | { messageId: string; threadId: string; type: 'branchChatThreadFromMessage' }
-  | { type: 'createLocalRun'; request: CreateResearchRunRequest }
-  | { type: 'cancelLocalRun'; runId: string }
-  | { emptyPreview: string; type: 'clearChatThread'; threadId: string }
-  | { emptyPreview: string; messageIds: string[]; threadId: string; type: 'deleteChatMessages' }
-  | { title: string; type: 'createChatThreadGroup' }
   | { ruleId: string; type: 'deleteChatRule' }
-  | { groupId: string; type: 'deleteChatThreadGroup' }
-  | { type: 'deleteChatThread'; threadId: string }
-  | {
-    deletion: ChatThreadDeletionState | null
-    threadId: string
-    type: 'setChatThreadDeletion'
-  }
-  | { threadId: string; type: 'togglePinnedChatThread' }
   | { desk: ExplorerSortDesk; mode: ExplorerSortMode; type: 'setExplorerSortMode' }
   | {
     desk: 'agent' | 'chat' | 'editor' | 'knowledge'
@@ -213,15 +167,12 @@ export type ResearchDeskAction =
   | { documentId: string; type: 'togglePinnedEditorDocument' }
   | { folderId: string; type: 'deleteEditorFolder' }
   | { documentId: string; type: 'openEditorDocument' }
-  | { documentId: string; type: 'closeEditorDocumentTab' }
-  | { documentId: string; type: 'setActiveEditorDocument' }
   | { documentId: string; title: string; type: 'renameEditorDocument' }
   | { folderId: string; title: string; type: 'renameEditorFolder' }
   | { folderId: string; targetIndex: number; type: 'moveEditorFolder' }
   | { documentId: string; folderId: string | null; targetIndex: number; type: 'moveEditorDocumentToFolder' }
   | { comment: EditorCommentThreadRecord; type: 'createEditorComment' }
   | { comment: EditorCommentThreadRecord; type: 'adoptEditorCarrierComment' }
-  | { commentId: string; type: 'resolveEditorComment' }
   | { commentId: string; type: 'deleteEditorComment' }
   | { commentId: string; contentMarkdown: string; type: 'updateEditorCommentText' }
   | { commentId: string; status: EditorCommentStatus; type: 'setEditorCommentStatus' }
@@ -276,9 +227,7 @@ export type ResearchDeskAction =
     }
   | { isVisible: boolean; type: 'setEditorAssistantVisible' }
   | { isVisible: boolean; type: 'setEditorCommentPanelVisible' }
-  | { isVisible: boolean; type: 'setEditorTreeVisible' }
   | { draft: string; type: 'setEditorAssistantDraft' }
-  | { tab: EditorPanelTab; type: 'setEditorPanelTab' }
   | { mode: EditorViewMode; type: 'setEditorViewMode' }
   | { contentMarkdown: string; documentId: string; type: 'setEditorDiffAnchor' }
   | {
@@ -290,7 +239,6 @@ export type ResearchDeskAction =
     }
   | { isVisible: boolean; type: 'setEditorDiffVisible' }
   | { runId: string; type: 'importResearchReportToEditor' }
-  | { contentMarkdown: string; messageId: string; threadId: string; type: 'editChatUserMessage' }
   | { type: 'hydrateProject'; state: ProjectState }
   | {
       type: 'appendApiRunEvent'
@@ -319,6 +267,8 @@ export type ResearchDeskAction =
   | { sessionId: string; sourcePolicy: AgentSourcePolicy; type: 'setAgentSessionSourcePolicy' }
   | { sessionId: string; knowledgeSwitch: AgentKnowledgeSwitch; type: 'setAgentSessionKnowledgeSwitch' }
   | { sessionId: string; title: string; type: 'renameAgentSession' }
+  /** Marks a session as a Deep Research (its first question starts one). */
+  | { sessionId: string; type: 'markAgentSessionDeepResearch' }
   | { operationId?: string | null; sessionId: string; type: 'deleteAgentSession' }
   | { deletion: SessionDeletionState; sessionId: string; type: 'setAgentSessionDeletionState' }
   | { sessionId: string | null; type: 'selectAgentSession' }
@@ -342,7 +292,6 @@ export type ResearchDeskAction =
   | { pinned: boolean; type: 'setAgentCanvasPinned' }
   | { type: 'toggleAgentCanvasFocus' }
   | { type: 'closeAgentCanvas' }
-  | { type: 'toggleAgentSessionsVisible' }
   | {
       type: 'attachApiRunResult'
       result: ResearchRunResult
@@ -360,16 +309,6 @@ export type ResearchDeskAction =
       type: 'adoptImportedApiRun'
     }
   | { summaries: ResearchRunSummary[]; type: 'replaceApiRunSummaries' }
-  | {
-    /** Append new ids to the END of the order (older load-more pages) rather
-     * than prepending (the page-1 hydrate / newest). */
-    append?: boolean
-    memberships: Record<string, string | null>
-    threads: ChatThreadRecord[]
-    type: 'upsertServerChatThreads'
-  }
-  | { messages: ChatMessageRecord[]; threadId: string; type: 'upsertServerChatMessages' }
-  | { groups: ChatThreadGroupRecord[]; type: 'upsertServerChatThreadGroups' }
   | { enabled: boolean; persistLocal?: boolean; type: 'setServerSyncEnabled' }
   | { documents: EditorDocumentRecord[]; type: 'upsertServerEditorDocuments' }
   | {
@@ -451,7 +390,6 @@ export type ResearchDeskAction =
       type: 'copyPendingEditorConflictVersion'
     }
   | { folders: EditorFolderRecord[]; type: 'upsertServerEditorFolders' }
-  | { comments: EditorCommentThreadRecord[]; type: 'upsertServerEditorComments' }
   | {
       comments: EditorCommentThreadRecord[]
       documentId: string
@@ -490,7 +428,6 @@ export type ResearchDeskAction =
       status: FileAssetRecord['uploadStatus']
       type: 'adoptFileAssetUploadLifecycle'
     }
-  | { assetId: string; serverFileId: string; type: 'completeFileAssetUpload' }
   | { assetId: string; message: string; type: 'failFileAssetUpload' }
   | {
       fileIds: string[]
@@ -538,62 +475,10 @@ export type ResearchDeskAction =
       type: 'applyFileAssetClientParse'
     }
   | { indexes: VectorIndexRecord[]; type: 'upsertServerVectorIndexes' }
-  | {
-    assistantMessageId: string
-    contentMarkdown: string
-    createdAt: string
-    attachmentRefs?: ChatContextReferenceRecord[]
-    modelResolution?: ChatMessageModelResolutionRecord
-    requestContext?: ChatMessageRequestContextRecord
-    threadId: string
-    type: 'startChatExchange'
-    titleLanguage?: string
-    titleStack?: string | null
-    userMessageId: string
-  }
-  | {
-    assistantMessageId: string
-    createdAt: string
-    modelResolution?: ChatMessageModelResolutionRecord
-    requestContext?: ChatMessageRequestContextRecord
-    threadId: string
-    type: 'startChatAssistantResponse'
-    userMessageId: string
-  }
-  | {
-    assistantMessageId: string
-    createdAt: string
-    modelResolution?: ChatMessageModelResolutionRecord
-    requestContext?: ChatMessageRequestContextRecord
-    replacedAssistantMessageId: string
-    threadId: string
-    type: 'startChatAssistantRetry'
-  }
-  | {
-    assistantMessageId: string
-    chainTrace?: ChatChainStepRecord[]
-    contentMarkdown: string
-    modelResolution?: ChatMessageModelResolutionRecord
-    threadId: string
-    type: 'setChatAssistantMessageContent'
-  }
   | { type: 'setDemoMode'; enabled: boolean }
   | { type: 'markProjectSaved'; connection: ProjectConnection; preferences?: ProjectPreferences; savedAt: string }
-  | { groupId: string; targetIndex: number; type: 'moveChatThreadGroup' }
-  | { groupId: string | null; targetIndex: number; threadId: string; type: 'moveChatThreadToGroup' }
-  | { groupId: string; title: string; type: 'renameChatThreadGroup' }
-  | { title: string; threadId: string; type: 'renameChatThread' }
-  | { type: 'selectChatThread'; threadId: string }
-  | { type: 'selectJob'; jobId: string }
-  | { type: 'setActiveFilter'; filter: JobFilter }
   | { type: 'setActiveView'; view: AppView }
-  | { type: 'setComposerVisible'; isVisible: boolean }
-  | { type: 'setReportExpanded'; isExpanded: boolean }
-  | { type: 'setReportVisible'; isVisible: boolean }
-  | { type: 'setChatHistoryVisible'; isVisible: boolean }
-  | { type: 'setKnowledgeHistoryVisible'; isVisible: boolean }
   | { key: ProjectPanelLayoutKey; size: number; type: 'setPanelLayoutSize' }
-  | { enabled: boolean; type: 'setChatChainingEnabled' }
   | { type: 'setSelectedChatModelTier'; tier: ChatModelTier | null }
   // Apply the account preference to the working value ONLY — never to the
   // thread (the agent seeding rule; writing it there would look like a user
@@ -611,11 +496,9 @@ export type ResearchDeskAction =
   | { type: 'setSelectedAgentEffort'; effort: string | null }
   | { type: 'setSelectedStack'; stack: string }
   | { rule: ChatRuleRecord; type: 'upsertChatRule' }
-  | { type: 'toggleJob'; jobId: string }
   | { assets: FileAssetRecord[]; type: 'ingestFileAssets' }
   | { fileId: string; label: string; type: 'renameFileAsset' }
   | { fileId: string; groupId: string | null; sectionId: string; type: 'moveFileAsset' }
-  | { fileId: string; type: 'deleteFileAsset' }
   | { fileIds: string[]; type: 'deleteFileAssets' }
   | { fileIds: string[]; groupId: string | null; sectionId: string; type: 'moveFileAssets' }
   | { sectionId: string; title: string; type: 'createFileGroup' }
@@ -646,27 +529,6 @@ export type ResearchDeskAction =
   | { embeddedFileIds?: string[]; skippedFileIds?: string[]; indexId: string; result?: 'cancelled' | 'ok'; serverCollectionId?: string; serverCollectionModel?: string; serverDocumentIds?: Record<string, string>; type: 'completeVectorIndexReindex' }
   | { indexId: string; message: string; serverCollectionId?: string; serverCollectionModel?: string; type: 'markVectorIndexError' }
   | { indexId: string; type: 'markVectorIndexCancelled' }
-  | { title: string; type: 'createKnowledgeSessionGroup' }
-  | { groupId: string; type: 'deleteKnowledgeSessionGroup' }
-  | { groupId: string; targetIndex: number; type: 'moveKnowledgeSessionGroup' }
-  | { groupId: string; title: string; type: 'renameKnowledgeSessionGroup' }
-  | { groupId: string | null; sessionId: string; targetIndex: number; type: 'moveKnowledgeSessionToGroup' }
-  | { session: KnowledgeSessionRecord; type: 'createKnowledgeSession' }
-  | { operationId?: string | null; type: 'deleteKnowledgeSession'; sessionId: string }
-  | { deletion: SessionDeletionState; sessionId: string; type: 'setKnowledgeSessionDeletionState' }
-  | { sessionId: string; type: 'togglePinnedKnowledgeSession' }
-  | { title: string; sessionId: string; type: 'renameKnowledgeSession' }
-  | { type: 'selectKnowledgeSession'; sessionId: string }
-  | { groups: KnowledgeSessionGroupRecord[]; type: 'upsertServerKnowledgeSessionGroups' }
-  | { memberships: Record<string, string | null>; sessions: KnowledgeSessionRecord[]; type: 'upsertServerKnowledgeSessions' }
-  | { replacements: Record<string, string>; type: 'rekeyKnowledgeSessionIds' }
-  | { serverIds: string[]; type: 'pruneLocalPlaceholderKnowledgeSessions' }
-  | { items: KnowledgeThreadItemRecord[]; sessionId: string; type: 'setServerKnowledgeSessionItems' }
-  | { item: KnowledgeThreadItemRecord; type: 'startKnowledgeAsk' }
-  | { itemIds: string[]; type: 'deleteKnowledgeItems' }
-  | { sessionId: string; type: 'clearKnowledgeSession' }
-  | { item: KnowledgeThreadItemRecord; replacedItemId: string; type: 'restartKnowledgeAsk' }
-  | { answer: KnowledgeAnswerRecord; runId: string; type: 'completeKnowledgeItem' }
 
 export function initializeResearchDeskState(): ResearchDeskState {
   return createEmptyProjectState()
@@ -684,6 +546,19 @@ function toggleExplorerPin(ids: readonly string[], id: string) {
 
 function removeExplorerPin(ids: readonly string[], id: string) {
   return ids.filter((currentId) => currentId !== id)
+}
+
+/** The demo project with its conversations as Agent Desk sessions: the
+ * sessions first, then their finished runs through this reducer, the path a
+ * reload of finished runs takes. */
+function withAgentDemoSessions(seed: ResearchDeskState): ResearchDeskState {
+  const { actions, order, sessions } = agentDemoSessions(seed)
+  const withSessions: ResearchDeskState = {
+    ...seed,
+    agentSessionOrder: [...order, ...seed.agentSessionOrder.filter((id) => !sessions[id])],
+    agentSessions: { ...seed.agentSessions, ...sessions },
+  }
+  return actions.reduce(researchDeskReducer, withSessions)
 }
 
 export function researchDeskReducer(
@@ -763,46 +638,8 @@ export function researchDeskReducer(
       fileLibrarySections,
     }
   }
-  if (action.type === 'rekeyKnowledgeSessionIds') {
-    const replacements = Object.entries(action.replacements).filter(
-      ([from, to]) => from !== to && Boolean(state.knowledgeSessions[from]),
-    )
-    if (replacements.length === 0) return state
-    const replaceId = (id: string) => action.replacements[id] ?? id
-    const knowledgeSessions = { ...state.knowledgeSessions }
-    const knowledgeSessionGroupMemberships = { ...state.knowledgeSessionGroupMemberships }
-    for (const [from, to] of replacements) {
-      const session = knowledgeSessions[from]
-      delete knowledgeSessions[from]
-      knowledgeSessions[to] = { ...session, id: to }
-      const groupId = knowledgeSessionGroupMemberships[from]
-      delete knowledgeSessionGroupMemberships[from]
-      knowledgeSessionGroupMemberships[to] = groupId ?? null
-    }
-    return {
-      ...state,
-      dirty: true,
-      knowledgeItems: Object.fromEntries(Object.entries(state.knowledgeItems).map(([id, item]) => [
-        id,
-        { ...item, sessionId: replaceId(item.sessionId) },
-      ])),
-      knowledgeSessionGroupMemberships,
-      knowledgeSessionOrder: state.knowledgeSessionOrder.map(replaceId),
-      knowledgeSessions,
-      selectedKnowledgeSessionId: state.selectedKnowledgeSessionId
-        ? replaceId(state.selectedKnowledgeSessionId)
-        : null,
-      ui: {
-        ...state.ui,
-        pinnedExplorer: {
-          ...state.ui.pinnedExplorer,
-          knowledgeSessionIds: state.ui.pinnedExplorer.knowledgeSessionIds.map(replaceId),
-        },
-      },
-    }
-  }
   if (action.type === 'setDemoMode') {
-    const base = action.enabled ? createSeedProjectState() : createEmptyProjectState()
+    const base = action.enabled ? withAgentDemoSessions(createSeedProjectState()) : createEmptyProjectState()
     return { ...base, projectEpoch: state.projectEpoch + 1 }
   }
   if (action.type === 'setExplorerSortMode') {
@@ -855,20 +692,6 @@ export function researchDeskReducer(
       editorFolderOrder: adoptVisibleExplorerOrder(state.editorFolderOrder, action.folderIds),
     }
   }
-  if (action.type === 'togglePinnedChatThread') {
-    if (!state.chatThreads[action.threadId]) return state
-    return {
-      ...state,
-      dirty: true,
-      ui: {
-        ...state.ui,
-        pinnedExplorer: {
-          ...state.ui.pinnedExplorer,
-          chatThreadIds: toggleExplorerPin(state.ui.pinnedExplorer.chatThreadIds, action.threadId),
-        },
-      },
-    }
-  }
   if (action.type === 'togglePinnedEditorDocument') {
     if (!state.editorDocuments[action.documentId]) return state
     return {
@@ -879,23 +702,6 @@ export function researchDeskReducer(
         pinnedExplorer: {
           ...state.ui.pinnedExplorer,
           editorDocumentIds: toggleExplorerPin(state.ui.pinnedExplorer.editorDocumentIds, action.documentId),
-        },
-      },
-    }
-  }
-  if (action.type === 'togglePinnedKnowledgeSession') {
-    if (!state.knowledgeSessions[action.sessionId]) return state
-    return {
-      ...state,
-      dirty: true,
-      ui: {
-        ...state.ui,
-        pinnedExplorer: {
-          ...state.ui.pinnedExplorer,
-          knowledgeSessionIds: toggleExplorerPin(
-            state.ui.pinnedExplorer.knowledgeSessionIds,
-            action.sessionId,
-          ),
         },
       },
     }
@@ -915,24 +721,6 @@ export function researchDeskReducer(
   if (action.type === 'setActiveView') {
     return { ...state, ui: { ...state.ui, activeView: action.view } }
   }
-  if (action.type === 'setActiveFilter') {
-    const selectedJobId = resolveVisibleSelection(
-      state.researchRunOrder,
-      state.researchRuns,
-      action.filter,
-      state.ui.selectedJobId,
-    )
-
-    return {
-      ...state,
-      ui: {
-        ...state.ui,
-        activeFilter: action.filter,
-        expandedJobId: selectedJobId,
-        selectedJobId,
-      },
-    }
-  }
   if (action.type === 'setSelectedStack') {
     return {
       ...state,
@@ -942,7 +730,7 @@ export function researchDeskReducer(
   }
   if (action.type === 'setSelectedChatModelTier') {
     // Picking a tier (the fallback picker) clears any explicit model choice.
-    return withChatThreadModelSelection(state, {
+    return withChatModelPick(state, {
       ...state.ui,
       selectedChatModelTier: action.tier,
       selectedChatModel: null,
@@ -952,7 +740,7 @@ export function researchDeskReducer(
   if (action.type === 'setSelectedChatModel') {
     // Picking a concrete model clears the tier and resets effort to the
     // model's provider default (the reasoning control re-sets it explicitly).
-    return withChatThreadModelSelection(state, {
+    return withChatModelPick(state, {
       ...state.ui,
       selectedChatModel: action.model,
       selectedChatModelTier: null,
@@ -960,7 +748,7 @@ export function researchDeskReducer(
     })
   }
   if (action.type === 'setSelectedChatEffort') {
-    return withChatThreadModelSelection(state, {
+    return withChatModelPick(state, {
       ...state.ui,
       selectedChatEffort: action.effort,
     })
@@ -970,8 +758,7 @@ export function researchDeskReducer(
       state.ui.selectedChatModelTier !== null
       || state.ui.selectedChatModel !== null
     ) return state
-    // ui only, no dirty: a preference echo is not a project change, and the
-    // thread is deliberately untouched.
+    // ui only, no dirty: a preference echo is not a project change.
     return { ...state, ui: { ...state.ui, selectedChatModelTier: action.tier } }
   }
   if (action.type === 'setSelectedAgentModelTier') {
@@ -1007,28 +794,6 @@ export function researchDeskReducer(
     // session is deliberately untouched.
     return { ...state, ui: { ...state.ui, selectedAgentModelTier: action.tier } }
   }
-  if (action.type === 'setChatChainingEnabled') {
-    return {
-      ...state,
-      dirty: true,
-      ui: { ...state.ui, chatChainingEnabled: action.enabled },
-    }
-  }
-  if (action.type === 'setReportExpanded') {
-    return { ...state, ui: { ...state.ui, isReportExpanded: action.isExpanded } }
-  }
-  if (action.type === 'setReportVisible') {
-    // Collapse state is a persisted ui field (markdown.ts/fileSystem.ts); mark
-    // dirty so a pure toggle is durably saved/pushed and survives reload, like
-    // chatChainingEnabled above (not opportunistically left to the next save).
-    return { ...state, dirty: true, ui: { ...state.ui, isReportVisible: action.isVisible } }
-  }
-  if (action.type === 'setChatHistoryVisible') {
-    return { ...state, dirty: true, ui: { ...state.ui, isChatHistoryVisible: action.isVisible } }
-  }
-  if (action.type === 'setKnowledgeHistoryVisible') {
-    return { ...state, dirty: true, ui: { ...state.ui, isKnowledgeHistoryVisible: action.isVisible } }
-  }
   if (action.type === 'setPanelLayoutSize') {
     const size = clampPanelLayoutSize(action.key, action.size)
     if (state.ui.panelLayout[action.key] === size) return state
@@ -1041,29 +806,6 @@ export function researchDeskReducer(
           ...state.ui.panelLayout,
           [action.key]: size,
         },
-      },
-    }
-  }
-  if (action.type === 'setComposerVisible') {
-    return { ...state, ui: { ...state.ui, isComposerVisible: action.isVisible } }
-  }
-  if (action.type === 'selectJob') {
-    return {
-      ...state,
-      ui: {
-        ...state.ui,
-        expandedJobId: action.jobId,
-        selectedJobId: action.jobId,
-      },
-    }
-  }
-  if (action.type === 'toggleJob') {
-    return {
-      ...state,
-      ui: {
-        ...state.ui,
-        expandedJobId: state.ui.expandedJobId === action.jobId ? null : action.jobId,
-        selectedJobId: action.jobId,
       },
     }
   }
@@ -1195,35 +937,6 @@ export function researchDeskReducer(
           state.editorUi.openDocumentIds,
           action.documentId,
         ),
-      },
-    }
-  }
-  if (action.type === 'setActiveEditorDocument') {
-    if (!state.editorDocuments[action.documentId]) return state
-    return {
-      ...state,
-      editorUi: {
-        ...state.editorUi,
-        activeDocumentId: action.documentId,
-        openDocumentIds: addOpenEditorDocumentId(
-          state.editorUi.openDocumentIds,
-          action.documentId,
-        ),
-      },
-    }
-  }
-  if (action.type === 'closeEditorDocumentTab') {
-    const openDocumentIds = state.editorUi.openDocumentIds.filter((id) => id !== action.documentId)
-    const activeDocumentId = state.editorUi.activeDocumentId === action.documentId
-      ? openDocumentIds[openDocumentIds.length - 1] ?? null
-      : state.editorUi.activeDocumentId
-    return {
-      ...state,
-      editorUi: {
-        ...state.editorUi,
-        activeDocumentId,
-        openDocumentIds,
-        selectedCommentId: activeDocumentId ? state.editorUi.selectedCommentId : null,
       },
     }
   }
@@ -1433,28 +1146,6 @@ export function researchDeskReducer(
         [action.comment.id]: action.comment,
       },
     }
-  }
-  if (action.type === 'resolveEditorComment') {
-    const comment = state.editorComments[action.commentId]
-    if (!comment || comment.status === 'resolved') return state
-    const now = new Date().toISOString()
-    return markEditorCommentOutbox({
-      ...state,
-      dirty: true,
-      editorComments: {
-        ...state.editorComments,
-        [comment.id]: {
-          ...comment,
-          status: 'resolved',
-          updatedAt: now,
-        },
-      },
-      editorSuggestions: retireActiveEditorSuggestionsForComments(
-        state.editorSuggestions,
-        new Set([comment.id]),
-        now,
-      ),
-    }, { ...comment, status: 'resolved', updatedAt: now }, 'upsert')
   }
   if (action.type === 'setEditorCommentStatus') {
     const comment = state.editorComments[action.commentId]
@@ -1709,24 +1400,11 @@ export function researchDeskReducer(
       editorUi: { ...state.editorUi, isCommentPanelVisible: action.isVisible },
     }
   }
-  if (action.type === 'setEditorTreeVisible') {
-    return {
-      ...state,
-      dirty: true,
-      editorUi: { ...state.editorUi, isTreeVisible: action.isVisible },
-    }
-  }
   if (action.type === 'setEditorAssistantDraft') {
     return {
       ...state,
       dirty: true,
       editorUi: { ...state.editorUi, assistantDraft: action.draft },
-    }
-  }
-  if (action.type === 'setEditorPanelTab') {
-    return {
-      ...state,
-      editorUi: { ...state.editorUi, panelTab: action.tab },
     }
   }
   if (action.type === 'setEditorViewMode') {
@@ -1782,29 +1460,6 @@ export function researchDeskReducer(
       },
     }
   }
-  if (action.type === 'createLocalRun') {
-    const run = createLocalResearchRun(
-      action.request,
-      state.localRunCounter,
-      state.ui.selectedStack,
-    )
-    return {
-      ...state,
-      dirty: true,
-      localRunCounter: state.localRunCounter + 1,
-      researchRunOrder: [run.runId, ...state.researchRunOrder],
-      researchRuns: {
-        ...state.researchRuns,
-        [run.runId]: run,
-      },
-      ui: {
-        ...state.ui,
-        activeFilter: 'all',
-        expandedJobId: run.runId,
-        selectedJobId: run.runId,
-      },
-    }
-  }
   if (action.type === 'replaceApiRunSummaries') {
     return replaceApiRunSummaries(state, action.summaries)
   }
@@ -1812,9 +1467,9 @@ export function researchDeskReducer(
     return adoptImportedApiRun(state, action.sourceRunId, action.summary)
   }
   if (action.type === 'upsertApiRunSummary') {
-    // Knowledge-mode runs are owned by the Knowledge thread. Keeping them out of
-    // the global run store prevents deleted/incognito Q&A from reappearing via
-    // run-list hydration or project export.
+    // Knowledge-mode runs were the questions of the knowledge desk, which the
+    // app no longer has; they stay out of the run store, so neither the run
+    // list nor a project export shows them.
     if (action.summary.mode === 'knowledge') return state
     // Agent runs live on the Agent Desk (own record model); child runs are
     // internal to their parent and never surface as standalone cards.
@@ -1835,8 +1490,7 @@ export function researchDeskReducer(
     const researchRunOrder = state.researchRunOrder.includes(run.runId)
       ? state.researchRunOrder
       : [run.runId, ...state.researchRunOrder]
-    // Knowledge-mode runs are surfaced by the Wissen thread, never as
-    // the selected research job (they are filtered from the job list).
+    // A knowledge-mode run never becomes the selected research job.
     const shouldSelect = run.mode !== 'knowledge'
       && (action.select || state.ui.selectedJobId === null)
     const selectedJobId = shouldSelect ? run.runId : state.ui.selectedJobId
@@ -2131,6 +1785,18 @@ export function researchDeskReducer(
       },
     }
   }
+  if (action.type === 'markAgentSessionDeepResearch') {
+    const session = state.agentSessions[action.sessionId]
+    if (!session || session.kind === 'deep-research') return state
+    return {
+      ...state,
+      dirty: true,
+      agentSessions: {
+        ...state.agentSessions,
+        [action.sessionId]: { ...session, kind: 'deep-research', updatedAt: new Date().toISOString() },
+      },
+    }
+  }
   if (action.type === 'setAgentSessionKnowledgeSwitch') {
     const session = state.agentSessions[action.sessionId]
     if (!session) return state
@@ -2417,6 +2083,7 @@ export function researchDeskReducer(
           sourcePolicy: metadata.sourcePolicy,
           knowledgeSwitch: metadata.knowledgeSwitch,
           modelSelection: metadata.modelSelection ?? undefined,
+          ...(metadata.kind ? { kind: metadata.kind } : {}),
           // Only a response that carried items_json proves the stored pick
           // is actually known.
           metadataHydrated: wire.items_json !== undefined,
@@ -2447,6 +2114,8 @@ export function researchDeskReducer(
               : metadata.modelSelection ?? undefined,
           knowledgeSwitch:
             metadata === null ? existing.knowledgeSwitch : metadata.knowledgeSwitch,
+          // A mark, once set, stays: a session never turns back into a conversation.
+          kind: metadata?.kind ?? existing.kind,
           metadataHydrated:
             wire.items_json !== undefined ? true : existing.metadataHydrated,
           persistable: true,
@@ -2573,134 +2242,6 @@ export function researchDeskReducer(
         pinned: false,
       },
     }
-  }
-  if (action.type === 'toggleAgentSessionsVisible') {
-    return {
-      ...state,
-      ui: {
-        ...state.ui,
-        isAgentSessionsVisible: !state.ui.isAgentSessionsVisible,
-      },
-    }
-  }
-  if (action.type === 'upsertServerChatThreads') {
-    // Hydrate thread METADATA from the server. Additive + local-
-    // newer-wins (never clobber unpushed local edits) + NEVER sets dirty
-    // (server-pushed state must not trigger a re-save loop). Messages are
-    // loaded separately on thread open; a freshly hydrated thread starts
-    // with an empty message list.
-    if (action.threads.length === 0) return state
-    const chatThreads = { ...state.chatThreads }
-    const chatThreadGroupMemberships = { ...state.chatThreadGroupMemberships }
-    const newIds: string[] = []
-    for (const incoming of action.threads) {
-      const local = chatThreads[incoming.id]
-      if (local) {
-        if (incoming.updatedAt > local.updatedAt) {
-          chatThreads[incoming.id] = {
-            ...local,
-            title: incoming.title,
-            preview: incoming.preview,
-            source: incoming.source,
-            createdAt: incoming.createdAt,
-            updatedAt: incoming.updatedAt,
-            // Server-newer-wins like the fields above; an absent value on a
-            // newer row means the pick was cleared elsewhere.
-            modelSelection: incoming.modelSelection,
-          }
-          chatThreadGroupMemberships[incoming.id] =
-            action.memberships[incoming.id] ?? null
-        }
-        if (incoming.titleRevision !== undefined
-          && (local.titleRevision !== undefined || incoming.updatedAt >= local.updatedAt)) {
-          chatThreads[incoming.id] = { ...chatThreads[incoming.id], ...reconcileTitle(local, titleWire(incoming)) }
-        }
-      } else {
-        chatThreads[incoming.id] = { ...incoming, messages: [] }
-        chatThreadGroupMemberships[incoming.id] =
-          action.memberships[incoming.id] ?? null
-        newIds.push(incoming.id)
-      }
-    }
-    // Preserve the SERVER's keyset order (created_at desc) within each batch:
-    // newIds already follows action.threads, which the hook fills straight from
-    // the server page. Re-sorting THIS ARRAY by another key would make the
-    // merged list inconsistent across page boundaries -- the server paginates by
-    // created_at, so keeping its order makes chatThreadOrder a faithful prefix
-    // of the canonical pagination across every load-more. DISPLAY recency is a
-    // separate concern: projectChatHistorySections sorts the RENDERED sections
-    // by activity in the automatic modes while this array stays the untouched
-    // pagination prefix. Honest limit: recency is ranked
-    // within the loaded created_at window only -- an old thread that became
-    // active again is not in the window until 'load older' reaches it.
-    // Page-1 / newest hydrate prepends; an older load-more page appends to the
-    // end so the displayed order stays newest-first across paginated loads.
-    const chatThreadOrder = newIds.length === 0
-      ? state.chatThreadOrder
-      : action.append
-        ? [...state.chatThreadOrder, ...newIds]
-        : [...newIds, ...state.chatThreadOrder]
-    // Project a freshly hydrated stored pick into an UNTOUCHED working value
-    // (the agent-hydrate rule): a pick made while the page was loading wins.
-    const activeThread = state.ui.selectedChatThreadId
-      ? chatThreads[state.ui.selectedChatThreadId]
-      : undefined
-    const storedPick = activeThread?.modelSelection
-    const uiUntouched
-      = state.ui.selectedChatModelTier === null && state.ui.selectedChatModel === null
-    const ui = storedPick && uiUntouched
-      ? {
-        ...state.ui,
-        selectedChatEffort: storedPick.effort,
-        selectedChatModel: storedPick.model,
-        selectedChatModelTier: storedPick.tier,
-      }
-      : state.ui
-    return {
-      ...state,
-      chatThreadGroupMemberships,
-      chatThreadOrder,
-      chatThreads,
-      ui,
-    }
-  }
-  if (action.type === 'upsertServerChatMessages') {
-    // Load-on-open: fill a thread's messages from the server, merged by id
-    // and ordered chronologically. Never sets dirty. Preview stays as the
-    // metadata-hydrated value.
-    const thread = state.chatThreads[action.threadId]
-    if (!thread || action.messages.length === 0) return state
-    const byId = new Map(thread.messages.map((message) => [message.id, message]))
-    for (const message of action.messages) byId.set(message.id, message)
-    const messages = [...byId.values()].sort(compareChatMessagesChronologically)
-    return {
-      ...state,
-      chatThreads: {
-        ...state.chatThreads,
-        [action.threadId]: { ...thread, messages },
-      },
-    }
-  }
-  if (action.type === 'upsertServerChatThreadGroups') {
-    if (action.groups.length === 0) return state
-    const chatThreadGroups = { ...state.chatThreadGroups }
-    const newIds: string[] = []
-    for (const incoming of action.groups) {
-      const local = chatThreadGroups[incoming.id]
-      if (local) {
-        if (incoming.updatedAt > local.updatedAt) chatThreadGroups[incoming.id] = incoming
-      } else {
-        chatThreadGroups[incoming.id] = incoming
-        newIds.push(incoming.id)
-      }
-    }
-    const sortedNew = newIds.sort((a, b) =>
-      chatThreadGroups[b].updatedAt.localeCompare(chatThreadGroups[a].updatedAt),
-    )
-    const chatThreadGroupOrder = sortedNew.length > 0
-      ? [...sortedNew, ...state.chatThreadGroupOrder]
-      : state.chatThreadGroupOrder
-    return { ...state, chatThreadGroupOrder, chatThreadGroups }
   }
   if (action.type === 'setServerSyncEnabled') {
     if (state.serverSyncEnabled === action.enabled) return state
@@ -3239,23 +2780,6 @@ export function researchDeskReducer(
       editorSuggestions: suggestionMaps.editorSuggestions,
     }
   }
-  if (action.type === 'upsertServerEditorComments') {
-    // Load-on-open: merge a document's comments from the server, by id,
-    // local-newer-wins, never dirty. (Comments have no order array — the
-    // editor selectors sort them by anchor position.)
-    if (action.comments.length === 0) return state
-    const editorComments = { ...state.editorComments }
-    for (const incoming of action.comments) {
-      const local = editorComments[incoming.id]
-      if (!local || incoming.updatedAt > local.updatedAt) {
-        editorComments[incoming.id] = incoming
-      }
-    }
-    return reconcilePrivateSuggestionDraftRecords(
-      { ...state, editorComments },
-      action.comments,
-    )
-  }
   if (action.type === 'reconcileServerEditorComments') {
     const preserveCommentIds = new Set(action.preserveCommentIds)
     const incomingById = new Map(
@@ -3623,32 +3147,6 @@ export function researchDeskReducer(
       },
     }
   }
-  if (action.type === 'completeFileAssetUpload') {
-    // The original bytes reached the server. serverFileId is persisted
-    // data (enables server parse + knowledge ingestion), so this is a
-    // real edit: bumps updatedAt + dirty. Also settles the transient
-    // upload state and retracts a persisted earlier-failure warning —
-    // "Datei bleibt lokal" is false once the retry succeeded.
-    const asset = state.fileAssets[action.assetId]
-    if (!asset || (asset.lifecycleStatus ?? 'active') !== 'active') return state
-    return {
-      ...state,
-      dirty: true,
-      fileAssets: {
-        ...state.fileAssets,
-        [asset.id]: {
-          ...asset,
-          parseWarning: stripServerUploadFailureWarning(asset.parseWarning),
-          serverFileId: action.serverFileId,
-          serverSynced: true,
-          updatedAt: new Date().toISOString(),
-          uploadError: null,
-          uploadStatus: 'ready',
-          uploadPending: false,
-        },
-      },
-    }
-  }
   if (action.type === 'failFileAssetUpload') {
     // Upload failed: the transient error drives the badge + retry; the
     // persisted trace goes into parseWarning (same wording contract as
@@ -3894,460 +3392,6 @@ export function researchDeskReducer(
       },
     }
   }
-  if (action.type === 'createKnowledgeSession') {
-    const exists = state.knowledgeSessions[action.session.id]
-    return {
-      ...state,
-      dirty: true,
-      knowledgeSessionOrder: exists
-        ? state.knowledgeSessionOrder
-        : [action.session.id, ...state.knowledgeSessionOrder],
-      knowledgeSessions: {
-        ...state.knowledgeSessions,
-        [action.session.id]: action.session,
-      },
-      selectedKnowledgeSessionId: action.session.id,
-    }
-  }
-  if (action.type === 'createKnowledgeSessionGroup') {
-    const now = new Date().toISOString()
-    const group: KnowledgeSessionGroupRecord = {
-      createdAt: now,
-      id: createId('knowledge-session-group'),
-      title: action.title.trim() || 'New folder',
-      updatedAt: now,
-    }
-    return {
-      ...state,
-      dirty: true,
-      knowledgeSessionGroupOrder: [group.id, ...(state.knowledgeSessionGroupOrder ?? [])],
-      knowledgeSessionGroups: {
-        ...(state.knowledgeSessionGroups ?? {}),
-        [group.id]: group,
-      },
-    }
-  }
-  if (action.type === 'renameKnowledgeSessionGroup') {
-    const group = state.knowledgeSessionGroups[action.groupId]
-    const title = action.title.trim()
-    if (!group || !title || group.title === title) return state
-    return {
-      ...state,
-      dirty: true,
-      knowledgeSessionGroups: {
-        ...state.knowledgeSessionGroups,
-        [group.id]: { ...group, title, updatedAt: new Date().toISOString() },
-      },
-    }
-  }
-  if (action.type === 'deleteKnowledgeSessionGroup') {
-    if (!state.knowledgeSessionGroups[action.groupId]) return state
-    const knowledgeSessionGroups = { ...state.knowledgeSessionGroups }
-    delete knowledgeSessionGroups[action.groupId]
-    const knowledgeSessionGroupMemberships = Object.fromEntries(
-      Object.entries(state.knowledgeSessionGroupMemberships ?? {})
-        .filter(([, groupId]) => groupId !== action.groupId),
-    )
-    return {
-      ...state,
-      dirty: true,
-      knowledgeSessionGroupMemberships,
-      knowledgeSessionGroupOrder: (state.knowledgeSessionGroupOrder ?? [])
-        .filter((groupId) => groupId !== action.groupId),
-      knowledgeSessionGroups,
-    }
-  }
-  if (action.type === 'moveKnowledgeSessionGroup') {
-    return moveKnowledgeSessionGroup(state, action.groupId, action.targetIndex)
-  }
-  if (action.type === 'moveKnowledgeSessionToGroup') {
-    return moveKnowledgeSessionToGroup(state, action.sessionId, action.groupId, action.targetIndex)
-  }
-  if (action.type === 'selectKnowledgeSession') {
-    if (!state.knowledgeSessions[action.sessionId]
-      || state.knowledgeSessions[action.sessionId]?.deletion) return state
-    return { ...state, selectedKnowledgeSessionId: action.sessionId }
-  }
-  if (action.type === 'renameKnowledgeSession') {
-    const session = state.knowledgeSessions[action.sessionId]
-    const title = action.title.trim()
-    if (!session || !title || session.title === title) return state
-    return {
-      ...state,
-      dirty: true,
-      knowledgeSessions: {
-        ...state.knowledgeSessions,
-        [session.id]: {
-          ...session,
-          isBootstrapPlaceholder: false,
-          title,
-          updatedAt: new Date().toISOString(),
-        },
-      },
-    }
-  }
-  if (action.type === 'deleteKnowledgeSession') {
-    // The last remaining session is deletable too: the empty state shows the
-    // composer, and the next ask creates a fresh session (startKnowledgeAsk).
-    if (!state.knowledgeSessions[action.sessionId] && !action.operationId) return state
-    const knowledgeSessions = { ...state.knowledgeSessions }
-    delete knowledgeSessions[action.sessionId]
-    const knowledgeSessionOrder = state.knowledgeSessionOrder.filter((id) => id !== action.sessionId)
-    const knowledgeItems = { ...state.knowledgeItems }
-    const knowledgeItemOrder = state.knowledgeItemOrder.filter((itemId) => {
-      const item = knowledgeItems[itemId]
-      const keep = !item || item.sessionId !== action.sessionId
-      if (!keep) delete knowledgeItems[itemId]
-      return keep
-    })
-    const selectedKnowledgeSessionId = state.selectedKnowledgeSessionId === action.sessionId
-      ? knowledgeSessionOrder[0] ?? null
-      : state.selectedKnowledgeSessionId
-    const knowledgeSessionGroupMemberships = { ...(state.knowledgeSessionGroupMemberships ?? {}) }
-    delete knowledgeSessionGroupMemberships[action.sessionId]
-    return {
-      ...state,
-      dirty: true,
-      knowledgeItemOrder,
-      knowledgeItems,
-      knowledgeSessionGroupMemberships,
-      knowledgeSessionOrder,
-      knowledgeSessions,
-      knowledgeSessionDeletionReceipts: action.operationId
-        ? {
-          ...state.knowledgeSessionDeletionReceipts,
-          [action.sessionId]: action.operationId,
-        }
-        : state.knowledgeSessionDeletionReceipts,
-      selectedKnowledgeSessionId,
-      ui: {
-        ...state.ui,
-        pinnedExplorer: {
-          ...state.ui.pinnedExplorer,
-          knowledgeSessionIds: removeExplorerPin(state.ui.pinnedExplorer.knowledgeSessionIds, action.sessionId),
-        },
-      },
-    }
-  }
-  if (action.type === 'setKnowledgeSessionDeletionState') {
-    const session = state.knowledgeSessions[action.sessionId]
-    if (!session) return state
-    const selectedKnowledgeSessionId = state.selectedKnowledgeSessionId === action.sessionId
-      ? state.knowledgeSessionOrder.find((id) => (
-        id !== action.sessionId && !state.knowledgeSessions[id]?.deletion
-      )) ?? null
-      : state.selectedKnowledgeSessionId
-    return {
-      ...state,
-      knowledgeSessions: {
-        ...state.knowledgeSessions,
-        [action.sessionId]: { ...session, deletion: action.deletion },
-      },
-      selectedKnowledgeSessionId,
-    }
-  }
-  if (action.type === 'upsertServerKnowledgeSessionGroups') {
-    if (action.groups.length === 0) return state
-    const knowledgeSessionGroups = { ...state.knowledgeSessionGroups }
-    const newIds: string[] = []
-    for (const incoming of action.groups) {
-      const local = knowledgeSessionGroups[incoming.id]
-      if (local) {
-        if (incoming.updatedAt > local.updatedAt) knowledgeSessionGroups[incoming.id] = incoming
-      } else {
-        knowledgeSessionGroups[incoming.id] = incoming
-        newIds.push(incoming.id)
-      }
-    }
-    const sortedNew = newIds.sort((a, b) =>
-      knowledgeSessionGroups[b].updatedAt.localeCompare(knowledgeSessionGroups[a].updatedAt),
-    )
-    const knowledgeSessionGroupOrder = sortedNew.length > 0
-      ? [...sortedNew, ...state.knowledgeSessionGroupOrder]
-      : state.knowledgeSessionGroupOrder
-    return { ...state, knowledgeSessionGroupOrder, knowledgeSessionGroups }
-  }
-  if (action.type === 'upsertServerKnowledgeSessions') {
-    if (action.sessions.length === 0) return state
-    const knowledgeSessions = { ...state.knowledgeSessions }
-    const knowledgeSessionGroupMemberships = { ...state.knowledgeSessionGroupMemberships }
-    const newIds: string[] = []
-    for (const incoming of action.sessions) {
-      if (state.knowledgeSessionDeletionReceipts?.[incoming.id]) continue
-      const local = knowledgeSessions[incoming.id]
-      if (local) {
-        if (incoming.deletion || incoming.updatedAt > local.updatedAt) {
-          knowledgeSessions[incoming.id] = incoming
-          knowledgeSessionGroupMemberships[incoming.id] =
-            action.memberships[incoming.id] ?? null
-        }
-      } else {
-        knowledgeSessions[incoming.id] = incoming
-        knowledgeSessionGroupMemberships[incoming.id] =
-          action.memberships[incoming.id] ?? null
-        newIds.push(incoming.id)
-      }
-    }
-    const knowledgeSessionOrder = newIds.length === 0
-      ? state.knowledgeSessionOrder
-      : [...newIds, ...state.knowledgeSessionOrder]
-    const selectedKnowledgeSessionId =
-      state.selectedKnowledgeSessionId
-        && knowledgeSessions[state.selectedKnowledgeSessionId]
-        && !knowledgeSessions[state.selectedKnowledgeSessionId].deletion
-        ? state.selectedKnowledgeSessionId
-        : knowledgeSessionOrder.find((id) => !knowledgeSessions[id]?.deletion) ?? null
-    return {
-      ...state,
-      knowledgeSessionGroupMemberships,
-      knowledgeSessionOrder,
-      knowledgeSessions,
-      selectedKnowledgeSessionId,
-    }
-  }
-  if (action.type === 'pruneLocalPlaceholderKnowledgeSessions') {
-    // The server is authoritative for the untouched seed placeholder: drop
-    // only that pristine local bootstrap session when it is not on the server.
-    // A renamed or user-created empty session is user intent and must sync.
-    const serverIds = new Set(action.serverIds)
-    const sessionHasItems = (sessionId: string) =>
-      state.knowledgeItemOrder.some(
-        (itemId) => state.knowledgeItems[itemId]?.sessionId === sessionId,
-      )
-    const isPristineBootstrap = (sessionId: string) => {
-      const session = state.knowledgeSessions[sessionId]
-      return Boolean(session)
-        && session.isBootstrapPlaceholder === true
-        && session.title === DEFAULT_KNOWLEDGE_SESSION_TITLE
-        && !sessionHasItems(sessionId)
-    }
-    const keep = (sessionId: string) => {
-      if (serverIds.has(sessionId) || sessionHasItems(sessionId)) return true
-      if (!state.knowledgeSessions[sessionId]) return false
-      return !isPristineBootstrap(sessionId)
-    }
-    const removedIds = state.knowledgeSessionOrder.filter((id) => !keep(id))
-    if (removedIds.length === 0) return state
-    const knowledgeSessions = { ...state.knowledgeSessions }
-    for (const id of removedIds) delete knowledgeSessions[id]
-    const knowledgeSessionOrder = state.knowledgeSessionOrder.filter(keep)
-    const knowledgeSessionGroupMemberships = { ...(state.knowledgeSessionGroupMemberships ?? {}) }
-    for (const id of removedIds) delete knowledgeSessionGroupMemberships[id]
-    const selectedKnowledgeSessionId =
-      state.selectedKnowledgeSessionId && knowledgeSessions[state.selectedKnowledgeSessionId]
-        ? state.selectedKnowledgeSessionId
-        : knowledgeSessionOrder[0] ?? null
-    // No dirty flag: this runs during hydrate (a server read), not a user edit,
-    // so it must not mark the project dirty or trigger a save.
-    return {
-      ...state,
-      knowledgeSessionGroupMemberships,
-      knowledgeSessionOrder,
-      knowledgeSessions,
-      selectedKnowledgeSessionId,
-    }
-  }
-  if (action.type === 'setServerKnowledgeSessionItems') {
-    if (state.knowledgeSessionDeletionReceipts?.[action.sessionId]) return state
-    const session = state.knowledgeSessions[action.sessionId]
-    if (!session) return state
-    const existingOtherIds = state.knowledgeItemOrder.filter((itemId) =>
-      state.knowledgeItems[itemId]?.sessionId !== action.sessionId)
-    const incomingItems = action.items.map((item) => ({ ...item, sessionId: action.sessionId }))
-    return {
-      ...state,
-      knowledgeItemOrder: [...existingOtherIds, ...incomingItems.map((item) => item.id)],
-      knowledgeItems: {
-        ...Object.fromEntries(existingOtherIds.flatMap((itemId) => {
-          const item = state.knowledgeItems[itemId]
-          return item ? [[itemId, item] as const] : []
-        })),
-        ...Object.fromEntries(incomingItems.map((item) => [item.id, item])),
-      },
-    }
-  }
-  if (action.type === 'deleteKnowledgeItems') {
-    const itemIds = new Set(action.itemIds)
-    const existingIds = action.itemIds.filter((itemId) => Boolean(state.knowledgeItems[itemId]))
-    if (existingIds.length === 0) return state
-    const sessionIds = new Set(existingIds.map((itemId) => state.knowledgeItems[itemId].sessionId))
-    const knowledgeItems = { ...state.knowledgeItems }
-    for (const itemId of existingIds) delete knowledgeItems[itemId]
-    const updatedAt = new Date().toISOString()
-    return touchKnowledgeSessions({
-      ...state,
-      dirty: true,
-      knowledgeItemOrder: state.knowledgeItemOrder.filter((itemId) => !itemIds.has(itemId)),
-      knowledgeItems,
-    }, sessionIds, updatedAt)
-  }
-  if (action.type === 'clearKnowledgeSession') {
-    if (!state.knowledgeSessions[action.sessionId]) return state
-    const itemIds = state.knowledgeItemOrder.filter((itemId) =>
-      state.knowledgeItems[itemId]?.sessionId === action.sessionId)
-    if (itemIds.length === 0) return state
-    const itemIdSet = new Set(itemIds)
-    const knowledgeItems = { ...state.knowledgeItems }
-    for (const itemId of itemIds) delete knowledgeItems[itemId]
-    const updatedAt = new Date().toISOString()
-    return touchKnowledgeSessions({
-      ...state,
-      dirty: true,
-      knowledgeItemOrder: state.knowledgeItemOrder.filter((itemId) => !itemIdSet.has(itemId)),
-      knowledgeItems,
-    }, [action.sessionId], updatedAt)
-  }
-  if (action.type === 'startKnowledgeAsk') {
-    const session = state.knowledgeSessions[action.item.sessionId]
-    const sessionHasItems = state.knowledgeItemOrder.some((itemId) =>
-      state.knowledgeItems[itemId]?.sessionId === action.item.sessionId)
-    const updatedSession = session
-      ? {
-        ...session,
-        isBootstrapPlaceholder: false,
-        title: !sessionHasItems && isPlaceholderKnowledgeSessionTitle(session.title)
-          ? knowledgeSessionTitleFromQuestion(action.item.question)
-          : session.title,
-        updatedAt: action.item.createdAt,
-      }
-      : {
-        createdAt: action.item.createdAt,
-        id: action.item.sessionId,
-        title: knowledgeSessionTitleFromQuestion(action.item.question),
-        updatedAt: action.item.createdAt,
-      }
-    const knowledgeSessionOrder = state.knowledgeSessionOrder.includes(updatedSession.id)
-      ? state.knowledgeSessionOrder
-      : [updatedSession.id, ...state.knowledgeSessionOrder]
-    return {
-      ...state,
-      dirty: true,
-      knowledgeItemOrder: [...state.knowledgeItemOrder, action.item.id],
-      knowledgeItems: {
-        ...state.knowledgeItems,
-        [action.item.id]: action.item,
-      },
-      knowledgeSessionOrder,
-      knowledgeSessions: {
-        ...state.knowledgeSessions,
-        [updatedSession.id]: updatedSession,
-      },
-      selectedKnowledgeSessionId: updatedSession.id,
-    }
-  }
-  if (action.type === 'restartKnowledgeAsk') {
-    const current = state.knowledgeItems[action.replacedItemId]
-    if (!current) return state
-    const restarted: KnowledgeThreadItemRecord = {
-      collectionTitles: action.item.collectionTitles,
-      createdAt: action.item.createdAt,
-      id: current.id,
-      progress: { steps: [] },
-      question: action.item.question,
-      requestedProfile: action.item.requestedProfile,
-      runId: action.item.runId,
-      sessionId: current.sessionId,
-      status: 'running',
-    }
-    if (action.item.collectionIds) restarted.collectionIds = action.item.collectionIds
-    if (action.item.topK !== undefined) restarted.topK = action.item.topK
-    if (action.item.finalK !== undefined) restarted.finalK = action.item.finalK
-    return touchKnowledgeSessions({
-      ...state,
-      dirty: true,
-      knowledgeItems: {
-        ...state.knowledgeItems,
-        [current.id]: restarted,
-      },
-      selectedKnowledgeSessionId: current.sessionId,
-    }, [current.sessionId], action.item.createdAt)
-  }
-  if (action.type === 'completeKnowledgeItem') {
-    const item = knowledgeItemByRunId(state, action.runId)
-    if (!item) return state
-    const completedAt = new Date().toISOString()
-    return touchKnowledgeSessions(
-      updateKnowledgeItem({
-        ...state,
-        dirty: true,
-      }, item.id, (current) => ({
-        ...current,
-        answer: action.answer,
-        completedAt,
-        progress: {
-          ...current.progress,
-          steps: current.progress.steps.map((step) => (
-            step.status === 'done' ? step : { ...step, status: 'done' as const }
-          )),
-        },
-        status: 'completed',
-      })),
-      [item.sessionId],
-      completedAt,
-    )
-  }
-  if (action.type === 'cancelLocalRun') {
-    const current = state.researchRuns[action.runId]
-    if (!current || (current.status !== 'running' && current.status !== 'queued')) return state
-    const now = new Date().toISOString()
-    const cancelRequested = current.status === 'running'
-      ? [{
-        active: false,
-        createdAt: now,
-        id: createId('event'),
-        kind: 'system' as const,
-        severity: 'warning' as const,
-        title: 'Cancellation requested',
-      }]
-      : []
-    const cancelledEvent = {
-      createdAt: now,
-      id: createId('event'),
-      kind: 'system' as const,
-      severity: 'warning' as const,
-      title: 'Run cancelled',
-    }
-
-    return {
-      ...state,
-      dirty: true,
-      researchRuns: {
-        ...state.researchRuns,
-        [action.runId]: {
-          ...current,
-          // Shared O(1)-tail-flip append: clears the previous live step
-          // and appends the cancel markers without re-spreading every event.
-          events: [...cancelRequested, cancelledEvent].reduce(
-            (events, event) => appendRunEventRecord(events, event),
-            current.events,
-          ),
-          finishedAt: now,
-          queuePosition: null,
-          status: 'cancelled',
-          summary: {
-            ...current.summary,
-            queueNote: undefined,
-          },
-        },
-      },
-    }
-  }
-  if (action.type === 'selectChatThread') {
-    if (state.ui.selectedChatThreadId === action.threadId) return state
-    // Project the target thread's own pick into the working value — ui only.
-    // A thread without a stored pick clears it so the preference may seed.
-    const selection = state.chatThreads[action.threadId]?.modelSelection ?? null
-    return {
-      ...state,
-      ui: {
-        ...state.ui,
-        selectedChatThreadId: action.threadId,
-        selectedChatEffort: selection?.effort ?? null,
-        selectedChatModel: selection?.model ?? null,
-        selectedChatModelTier: selection?.tier ?? null,
-      },
-    }
-  }
   if (action.type === 'setResearchRunAutocomplete') {
     const current = state.researchRuns[action.runId]
     if (!current || current.includeInAutocomplete === action.includeInAutocomplete) return state
@@ -4358,112 +3402,6 @@ export function researchDeskReducer(
       researchRuns: {
         ...state.researchRuns,
         [action.runId]: { ...current, includeInAutocomplete: action.includeInAutocomplete },
-      },
-    }
-  }
-  if (action.type === 'attachReportToChatDraft') {
-    if (!reportFromRun(state, action.runId)) return state
-
-    return {
-      ...state,
-      ui: {
-        ...state.ui,
-        pendingChatAttachmentRefs: addPendingAttachmentRef(
-          state.ui.pendingChatAttachmentRefs,
-          { kind: 'research-report', runId: action.runId },
-        ),
-        pendingChatReportRunId: action.runId,
-      },
-    }
-  }
-  if (action.type === 'attachChatContextToDraft') {
-    if (!contextRefExists(state, action.ref)) return state
-    return {
-      ...state,
-      ui: {
-        ...state.ui,
-        pendingChatAttachmentRefs: addPendingAttachmentRef(
-          state.ui.pendingChatAttachmentRefs,
-          action.ref,
-        ),
-        pendingChatReportRunId: action.ref.kind === 'research-report'
-          ? action.ref.runId
-          : state.ui.pendingChatReportRunId,
-      },
-    }
-  }
-  if (action.type === 'removeChatContextFromDraft') {
-    const pendingChatAttachmentRefs = state.ui.pendingChatAttachmentRefs.filter((ref) => (
-      chatContextRefKey(ref) !== chatContextRefKey(action.ref)
-    ))
-    return {
-      ...state,
-      ui: {
-        ...state.ui,
-        pendingChatAttachmentRefs,
-        pendingChatReportRunId: pendingChatAttachmentRefs.find((ref) => ref.kind === 'research-report')?.runId ?? null,
-      },
-    }
-  }
-  if (action.type === 'reorderChatContextInDraft') {
-    if (
-      action.fromIndex === action.toIndex
-      || action.fromIndex < 0
-      || action.toIndex < 0
-      || action.fromIndex >= state.ui.pendingChatAttachmentRefs.length
-      || action.toIndex >= state.ui.pendingChatAttachmentRefs.length
-    ) {
-      return state
-    }
-
-    const pendingChatAttachmentRefs = moveItem(
-      state.ui.pendingChatAttachmentRefs,
-      action.fromIndex,
-      action.toIndex,
-    )
-    return {
-      ...state,
-      dirty: true,
-      ui: {
-        ...state.ui,
-        pendingChatAttachmentRefs,
-        pendingChatReportRunId: pendingChatAttachmentRefs.find((ref) => ref.kind === 'research-report')?.runId ?? null,
-      },
-    }
-  }
-  if (action.type === 'attachReportToNewChat') {
-    const report = reportFromRun(state, action.runId)
-    if (!report) return state
-
-    const thread = createChatThread({
-      preview: `Report attached: ${report.title}`,
-      title: `Chat: ${report.title}`,
-    })
-
-    return {
-      ...state,
-      chatThreadOrder: [thread.id, ...state.chatThreadOrder],
-      chatThreads: {
-        ...state.chatThreads,
-        [thread.id]: thread,
-      },
-      dirty: true,
-      ui: {
-        ...state.ui,
-        pendingChatAttachmentRefs: [{ kind: 'research-report', runId: action.runId }],
-        activeView: 'chat',
-        pendingChatReportRunId: action.runId,
-        selectedChatThreadId: thread.id,
-      },
-    }
-  }
-  if (action.type === 'clearChatDraftAttachment') {
-    return {
-      ...state,
-      ui: {
-        ...state.ui,
-        pendingChatAttachmentRefs: [],
-        pendingChatReportRunId: null,
       },
     }
   }
@@ -4670,10 +3608,6 @@ export function researchDeskReducer(
       sectionId: action.sectionId,
       type: 'deleteFileLibrarySection',
     })
-  }
-  if (action.type === 'deleteFileAsset') {
-    // The single delete is the batch of one — one implementation, no drift.
-    return researchDeskReducer(state, { fileIds: [action.fileId], type: 'deleteFileAssets' })
   }
   if (action.type === 'deleteFileAssets') {
     // Bulk delete (selection mode): ONE state update regardless of count, so
@@ -5482,625 +4416,13 @@ export function researchDeskReducer(
       },
     }
   }
-  if (action.type === 'createChatThreadGroup') {
-    const now = new Date().toISOString()
-    const group: ChatThreadGroupRecord = {
-      createdAt: now,
-      id: createId('chat-group'),
-      title: action.title.trim() || 'New group',
-      updatedAt: now,
-    }
-    return {
-      ...state,
-      chatThreadGroupOrder: [group.id, ...state.chatThreadGroupOrder],
-      chatThreadGroups: {
-        ...state.chatThreadGroups,
-        [group.id]: group,
-      },
-      dirty: true,
-    }
-  }
-  if (action.type === 'renameChatThreadGroup') {
-    const group = state.chatThreadGroups[action.groupId]
-    const title = action.title.trim()
-    if (!group || !title || group.title === title) return state
-    return {
-      ...state,
-      chatThreadGroups: {
-        ...state.chatThreadGroups,
-        [group.id]: {
-          ...group,
-          title,
-          updatedAt: new Date().toISOString(),
-        },
-      },
-      dirty: true,
-    }
-  }
-  if (action.type === 'deleteChatThreadGroup') {
-    if (!state.chatThreadGroups[action.groupId]) return state
-    const chatThreadGroups = { ...state.chatThreadGroups }
-    delete chatThreadGroups[action.groupId]
-    const chatThreadGroupMemberships = Object.fromEntries(
-      Object.entries(state.chatThreadGroupMemberships).filter(([, groupId]) => groupId !== action.groupId),
-    )
-    return {
-      ...state,
-      chatThreadGroupMemberships,
-      chatThreadGroupOrder: state.chatThreadGroupOrder.filter((groupId) => groupId !== action.groupId),
-      chatThreadGroups,
-      dirty: true,
-    }
-  }
-  if (action.type === 'moveChatThreadGroup') {
-    return moveChatThreadGroup(state, action.groupId, action.targetIndex)
-  }
-  if (action.type === 'moveChatThreadToGroup') {
-    return moveChatThreadToGroup(state, action.threadId, action.groupId, action.targetIndex)
-  }
-  if (action.type === 'createChatThread') {
-    const thread = createChatThread({
-      preview: action.preview,
-      title: action.title,
-    })
-    const groupId = action.groupId && state.chatThreadGroups[action.groupId]
-      ? action.groupId
-      : null
-    const chatThreadGroupMemberships = groupId
-      ? { ...state.chatThreadGroupMemberships, [thread.id]: groupId }
-      : state.chatThreadGroupMemberships
-    const chatThreadOrder = groupId
-      ? insertThreadIntoSection(state, chatThreadGroupMemberships, thread.id, groupId, 0)
-      : [thread.id, ...state.chatThreadOrder]
-
-    return {
-      ...state,
-      chatThreadGroupMemberships,
-      chatThreadOrder,
-      chatThreads: {
-        ...state.chatThreads,
-        [thread.id]: thread,
-      },
-      dirty: true,
-      ui: {
-        ...state.ui,
-        // A new chat starts on the account preference, not on whatever the
-        // previous chat was switched to. Clearing model and effort alongside
-        // keeps the exclusivity contract the pickers rely on.
-        selectedChatEffort: null,
-        selectedChatModel: null,
-        selectedChatModelTier: action.modelTier ?? null,
-        selectedChatThreadId: thread.id,
-      },
-    }
-  }
-  if (action.type === 'renameChatThread') {
-    const thread = state.chatThreads[action.threadId]
-    const title = action.title.trim()
-    if (!thread || !title || (thread.title === title && thread.titleSource === 'manual' && !thread.titleConflict)) return state
-
-    const updatedAt = new Date().toISOString()
-    return {
-      ...state,
-      chatThreads: {
-        ...state.chatThreads,
-        [thread.id]: {
-          ...thread,
-          title,
-          titleSource: 'manual', titlePending: true, titleEditId: createId('title-edit'),
-          titleRequest: undefined, titleGenerationReason: undefined, titleConflict: undefined,
-          updatedAt,
-        },
-      },
-      dirty: true,
-    }
-  }
-  if (action.type === 'clearChatThread') {
-    const thread = state.chatThreads[action.threadId]
-    if (!thread) return state
-    const updatedAt = new Date().toISOString()
-    return {
-      ...state,
-      chatThreads: {
-        ...state.chatThreads,
-        [thread.id]: {
-          ...thread,
-          messages: [],
-          preview: action.emptyPreview,
-          updatedAt,
-        },
-      },
-      dirty: true,
-      ui: {
-        ...state.ui,
-        pendingChatAttachmentRefs: [],
-        pendingChatReportRunId: null,
-      },
-    }
-  }
-  if (action.type === 'deleteChatMessages') {
-    return deleteChatMessages(
-      state,
-      action.threadId,
-      action.messageIds,
-      action.emptyPreview,
-    )
-  }
-  if (action.type === 'editChatUserMessage') {
-    return editChatUserMessage(state, action.threadId, action.messageId, action.contentMarkdown)
-  }
-  if (action.type === 'branchChatThreadFromMessage') {
-    return branchChatThreadFromMessage(state, action.threadId, action.messageId)
-  }
-  if (action.type === 'startChatExchange') {
-    return startChatExchange(state, action)
-  }
-  if (action.type === 'startChatAssistantResponse') {
-    return startChatAssistantResponse(state, action)
-  }
-  if (action.type === 'startChatAssistantRetry') {
-    return startChatAssistantRetry(state, action)
-  }
-  if (action.type === 'setChatAssistantMessageContent') {
-    return setChatAssistantMessageContent(state, action)
-  }
-  if (action.type === 'setChatThreadDeletion') {
-    const thread = state.chatThreads[action.threadId]
-    if (!thread) return state
-    // Deliberately leaves `updatedAt` untouched: the autosave fingerprint is
-    // (groupId, updatedAt), so marking a row as deleting must not look like
-    // an edit that needs pushing.
-    const next = { ...thread, deletion: action.deletion ?? undefined }
-    if (!action.deletion) delete next.deletion
-    return {
-      ...state,
-      chatThreads: { ...state.chatThreads, [action.threadId]: next },
-    }
-  }
-
-  if (action.type === 'deleteChatThread') {
-    const chatThreads = { ...state.chatThreads }
-    delete chatThreads[action.threadId]
-    const chatThreadGroupMemberships = { ...state.chatThreadGroupMemberships }
-    delete chatThreadGroupMemberships[action.threadId]
-    const chatThreadOrder = state.chatThreadOrder.filter((threadId) => threadId !== action.threadId)
-    const selectedChatThreadId = state.ui.selectedChatThreadId === action.threadId
-      ? chatThreadOrder[0] ?? null
-      : state.ui.selectedChatThreadId
-
-    return {
-      ...state,
-      chatThreadGroupMemberships,
-      chatThreadOrder,
-      chatThreads,
-      dirty: true,
-      ui: {
-        ...state.ui,
-        pendingChatAttachmentRefs: [],
-        pendingChatReportRunId: null,
-        pinnedExplorer: {
-          ...state.ui.pinnedExplorer,
-          chatThreadIds: removeExplorerPin(state.ui.pinnedExplorer.chatThreadIds, action.threadId),
-        },
-        selectedChatThreadId,
-      },
-    }
-  }
 
   return state
 }
 
-function deleteChatMessages(
-  state: ResearchDeskState,
-  threadId: string,
-  messageIds: readonly string[],
-  emptyPreview: string,
-): ResearchDeskState {
-  const thread = state.chatThreads[threadId]
-  if (!thread || messageIds.length === 0) return state
-  const messageIdSet = new Set(messageIds)
-  const messages = thread.messages.filter((message) => !messageIdSet.has(message.id))
-  if (messages.length === thread.messages.length) return state
-
-  const updatedAt = new Date().toISOString()
-  return {
-    ...state,
-    chatThreads: {
-      ...state.chatThreads,
-      [thread.id]: threadWithMessages(thread, messages, updatedAt, emptyPreview),
-    },
-    dirty: true,
-  }
-}
-
-function editChatUserMessage(
-  state: ResearchDeskState,
-  threadId: string,
-  messageId: string,
-  contentMarkdown: string,
-): ResearchDeskState {
-  const thread = state.chatThreads[threadId]
-  const nextContent = contentMarkdown.trim()
-  if (!thread || !nextContent) return state
-  const currentMessage = thread.messages.find((message) => message.id === messageId)
-  if (!currentMessage || currentMessage.role !== 'user' || currentMessage.contentMarkdown === nextContent) {
-    return state
-  }
-
-  const updatedAt = new Date().toISOString()
-  const messages = thread.messages.map((message) => (
-    message.id === messageId
-      ? { ...message, contentMarkdown: nextContent }
-      : message
-  ))
-  const autoTitle = titleFromMessage(currentMessage.contentMarkdown)
-  const initialQuestionEdited = thread.messages.find((message) => message.role === 'user')?.id === messageId
-    && thread.titleSource === 'initial'
-  const nextTitle = initialQuestionEdited && thread.title === autoTitle
-    ? titleFromMessage(nextContent)
-    : thread.title
-
-  return {
-    ...state,
-    chatThreads: {
-      ...state.chatThreads,
-      [thread.id]: {
-        ...threadWithMessages(thread, messages, updatedAt),
-        title: nextTitle,
-        ...(initialQuestionEdited ? { titleSource: 'manual' as const, titlePending: true,
-          titleEditId: createId('title-edit'), titleRequest: undefined } : {}),
-      },
-    },
-    dirty: true,
-  }
-}
-
-function branchChatThreadFromMessage(
-  state: ResearchDeskState,
-  threadId: string,
-  messageId: string,
-): ResearchDeskState {
-  const sourceThread = state.chatThreads[threadId]
-  if (!sourceThread) return state
-  const messageIndex = sourceThread.messages.findIndex((message) => message.id === messageId)
-  if (messageIndex === -1) return state
-
-  const messages = sourceThread.messages.slice(0, messageIndex + 1).map(cloneChatMessage)
-  const now = new Date().toISOString()
-  const firstUserMessage = messages.find((message) => message.role === 'user')
-  const thread: ChatThreadRecord = threadWithMessages(
-    {
-      createdAt: now,
-      id: createId('chat'),
-      messages,
-      preview: sourceThread.preview,
-      source: 'api',
-      title: firstUserMessage && sourceThread.titleSource === 'initial'
-        ? titleFromMessage(firstUserMessage.contentMarkdown)
-        : sourceThread.title,
-      titleSource: sourceThread.titleSource ?? 'manual', titleRevision: 0,
-      updatedAt: now,
-    },
-    messages,
-    now,
-  )
-
-  return {
-    ...state,
-    chatThreadOrder: [thread.id, ...state.chatThreadOrder],
-    chatThreads: {
-      ...state.chatThreads,
-      [thread.id]: thread,
-    },
-    dirty: true,
-    ui: {
-      ...state.ui,
-      selectedChatThreadId: thread.id,
-    },
-  }
-}
-
-function cloneChatMessage(message: ChatMessageRecord): ChatMessageRecord {
-  return {
-    ...message,
-    attachments: message.attachments ? message.attachments.map((attachment) => ({ ...attachment })) : undefined,
-    id: createId('msg'),
-    requestContext: message.requestContext
-      ? { knowledgeCollectionIds: message.requestContext.knowledgeCollectionIds?.slice() }
-      : undefined,
-  }
-}
-
-function threadWithMessages(
-  thread: ChatThreadRecord,
-  messages: ChatMessageRecord[],
-  updatedAt: string,
-  emptyPreview = thread.preview,
-): ChatThreadRecord {
-  return {
-    ...thread,
-    messages,
-    preview: chatPreviewFromMessages(messages, emptyPreview),
-    updatedAt,
-  }
-}
-
-function chatPreviewFromMessages(
-  messages: readonly ChatMessageRecord[],
-  emptyPreview: string,
-) {
-  return [...messages].reverse().find((message) => message.role === 'user')?.contentMarkdown ?? emptyPreview
-}
-
-function moveKnowledgeSessionGroup(
-  state: ResearchDeskState,
-  groupId: string,
-  targetIndex: number,
-): ResearchDeskState {
-  if (!state.knowledgeSessionGroups[groupId]) return state
-  const orderWithoutGroup = state.knowledgeSessionGroupOrder.filter((candidateId) => candidateId !== groupId)
-  const boundedTargetIndex = Math.max(0, Math.min(orderWithoutGroup.length, targetIndex))
-  const knowledgeSessionGroupOrder = [...orderWithoutGroup]
-  knowledgeSessionGroupOrder.splice(boundedTargetIndex, 0, groupId)
-
-  if (arraysEqual(knowledgeSessionGroupOrder, state.knowledgeSessionGroupOrder)) return state
-
-  return {
-    ...state,
-    dirty: true,
-    knowledgeSessionGroupOrder,
-  }
-}
-
-function moveKnowledgeSessionToGroup(
-  state: ResearchDeskState,
-  sessionId: string,
-  requestedGroupId: string | null,
-  targetIndex: number,
-): ResearchDeskState {
-  if (!state.knowledgeSessions[sessionId]) return state
-  const groupId = requestedGroupId && state.knowledgeSessionGroups[requestedGroupId]
-    ? requestedGroupId
-    : null
-  const currentGroupId = normalizedKnowledgeSessionGroupId(state, sessionId)
-  const currentSectionSessionIds = knowledgeSessionIdsForGroup(state, currentGroupId)
-  const currentIndex = currentSectionSessionIds.indexOf(sessionId)
-  const targetSessionIds = knowledgeSessionIdsForGroup(state, groupId).filter((id) => id !== sessionId)
-  const boundedTargetIndex = Math.max(0, Math.min(targetSessionIds.length, targetIndex))
-  if (currentGroupId === groupId && currentIndex === boundedTargetIndex) return state
-
-  const knowledgeSessionGroupMemberships = { ...(state.knowledgeSessionGroupMemberships ?? {}) }
-  if (groupId) {
-    knowledgeSessionGroupMemberships[sessionId] = groupId
-  } else {
-    delete knowledgeSessionGroupMemberships[sessionId]
-  }
-  const knowledgeSessions = currentGroupId === groupId
-    ? state.knowledgeSessions
-    : {
-      ...state.knowledgeSessions,
-      [sessionId]: {
-        ...state.knowledgeSessions[sessionId],
-        updatedAt: new Date().toISOString(),
-      },
-    }
-
-  return {
-    ...state,
-    dirty: true,
-    knowledgeSessionGroupMemberships,
-    knowledgeSessionOrder: insertKnowledgeSessionIntoSection(
-      state,
-      knowledgeSessionGroupMemberships,
-      sessionId,
-      groupId,
-      boundedTargetIndex,
-    ),
-    knowledgeSessions,
-  }
-}
-
-function insertKnowledgeSessionIntoSection(
-  state: ResearchDeskState,
-  memberships: Record<string, string | null>,
-  sessionId: string,
-  groupId: string | null,
-  targetIndex: number,
-) {
-  const orderWithoutSession = state.knowledgeSessionOrder.filter((id) => id !== sessionId)
-  // Same pinned-row exclusion as insertThreadIntoSection: the DOM drop
-  // index never counts pinned rows.
-  const pinnedIds = new Set(state.ui.pinnedExplorer.knowledgeSessionIds)
-  const targetSessionIds = orderWithoutSession.filter((id) =>
-    !pinnedIds.has(id)
-    && normalizedKnowledgeSessionGroupId(state, id, memberships) === groupId)
-  const beforeSessionId = targetSessionIds[targetIndex]
-  if (beforeSessionId) {
-    return insertBefore(orderWithoutSession, sessionId, beforeSessionId)
-  }
-
-  const previousSessionId = targetSessionIds[targetIndex - 1]
-  if (previousSessionId) {
-    return insertAfter(orderWithoutSession, sessionId, previousSessionId)
-  }
-
-  const sectionInsertionIndex = emptyKnowledgeSessionSectionInsertionIndex(
-    state,
-    orderWithoutSession,
-    memberships,
-    groupId,
-  )
-  const nextOrder = [...orderWithoutSession]
-  nextOrder.splice(sectionInsertionIndex, 0, sessionId)
-  return nextOrder
-}
-
-function emptyKnowledgeSessionSectionInsertionIndex(
-  state: ResearchDeskState,
-  orderWithoutSession: string[],
-  memberships: Record<string, string | null>,
-  groupId: string | null,
-) {
-  const sectionKeys = [
-    ...state.knowledgeSessionGroupOrder.filter((candidateId) => Boolean(state.knowledgeSessionGroups[candidateId])),
-    null,
-  ]
-  const targetSectionIndex = Math.max(0, sectionKeys.findIndex((candidateId) => candidateId === groupId))
-  for (const nextGroupId of sectionKeys.slice(targetSectionIndex + 1)) {
-    const nextSessionId = orderWithoutSession.find((sessionId) => (
-      normalizedKnowledgeSessionGroupId(state, sessionId, memberships) === nextGroupId
-    ))
-    if (nextSessionId) return orderWithoutSession.indexOf(nextSessionId)
-  }
-
-  for (const previousGroupId of sectionKeys.slice(0, targetSectionIndex).reverse()) {
-    const previousSessionId = [...orderWithoutSession].reverse().find((sessionId) => (
-      normalizedKnowledgeSessionGroupId(state, sessionId, memberships) === previousGroupId
-    ))
-    if (previousSessionId) return orderWithoutSession.indexOf(previousSessionId) + 1
-  }
-
-  return orderWithoutSession.length
-}
-
-function knowledgeSessionIdsForGroup(
-  state: ResearchDeskState,
-  groupId: string | null,
-) {
-  return state.knowledgeSessionOrder.filter((sessionId) => (
-    normalizedKnowledgeSessionGroupId(state, sessionId) === groupId
-  ))
-}
-
-function normalizedKnowledgeSessionGroupId(
-  state: ResearchDeskState,
-  sessionId: string,
-  memberships = state.knowledgeSessionGroupMemberships,
-) {
-  const groupId = memberships[sessionId]
-  return groupId && state.knowledgeSessionGroups[groupId] ? groupId : null
-}
-
-function moveChatThreadGroup(
-  state: ResearchDeskState,
-  groupId: string,
-  targetIndex: number,
-): ResearchDeskState {
-  if (!state.chatThreadGroups[groupId]) return state
-  const orderWithoutGroup = state.chatThreadGroupOrder.filter((candidateId) => candidateId !== groupId)
-  const boundedTargetIndex = Math.max(0, Math.min(orderWithoutGroup.length, targetIndex))
-  const chatThreadGroupOrder = [...orderWithoutGroup]
-  chatThreadGroupOrder.splice(boundedTargetIndex, 0, groupId)
-
-  if (arraysEqual(chatThreadGroupOrder, state.chatThreadGroupOrder)) return state
-
-  return {
-    ...state,
-    chatThreadGroupOrder,
-    dirty: true,
-  }
-}
-
-function moveChatThreadToGroup(
-  state: ResearchDeskState,
-  threadId: string,
-  requestedGroupId: string | null,
-  targetIndex: number,
-): ResearchDeskState {
-  if (!state.chatThreads[threadId]) return state
-  const groupId = requestedGroupId && state.chatThreadGroups[requestedGroupId]
-    ? requestedGroupId
-    : null
-  const currentGroupId = normalizedThreadGroupId(state, threadId)
-  const currentSectionThreadIds = threadIdsForGroup(state, currentGroupId)
-  const currentIndex = currentSectionThreadIds.indexOf(threadId)
-  const targetThreadIds = threadIdsForGroup(state, groupId).filter((id) => id !== threadId)
-  const boundedTargetIndex = Math.max(0, Math.min(targetThreadIds.length, targetIndex))
-  if (currentGroupId === groupId && currentIndex === boundedTargetIndex) return state
-
-  const chatThreadGroupMemberships = { ...state.chatThreadGroupMemberships }
-  if (groupId) {
-    chatThreadGroupMemberships[threadId] = groupId
-  } else {
-    delete chatThreadGroupMemberships[threadId]
-  }
-
-  return {
-    ...state,
-    chatThreadGroupMemberships,
-    chatThreadOrder: insertThreadIntoSection(
-      state,
-      chatThreadGroupMemberships,
-      threadId,
-      groupId,
-      boundedTargetIndex,
-    ),
-    dirty: true,
-  }
-}
-
-function insertThreadIntoSection(
-  state: ResearchDeskState,
-  memberships: Record<string, string | null>,
-  threadId: string,
-  groupId: string | null,
-  targetIndex: number,
-) {
-  const orderWithoutThread = state.chatThreadOrder.filter((id) => id !== threadId)
-  // Pinned rows render in the lifted pinned block, so the DOM drop index
-  // counts a section WITHOUT them — anchor against the same set or every
-  // drop lands off by the pinned count.
-  const pinnedIds = new Set(state.ui.pinnedExplorer.chatThreadIds)
-  const targetThreadIds = orderWithoutThread.filter((id) =>
-    !pinnedIds.has(id)
-    && normalizedThreadGroupId(state, id, memberships) === groupId)
-  const beforeThreadId = targetThreadIds[targetIndex]
-  if (beforeThreadId) {
-    return insertBefore(orderWithoutThread, threadId, beforeThreadId)
-  }
-
-  const previousThreadId = targetThreadIds[targetIndex - 1]
-  if (previousThreadId) {
-    return insertAfter(orderWithoutThread, threadId, previousThreadId)
-  }
-
-  const sectionInsertionIndex = emptySectionInsertionIndex(state, orderWithoutThread, memberships, groupId)
-  const nextOrder = [...orderWithoutThread]
-  nextOrder.splice(sectionInsertionIndex, 0, threadId)
-  return nextOrder
-}
-
-function emptySectionInsertionIndex(
-  state: ResearchDeskState,
-  orderWithoutThread: string[],
-  memberships: Record<string, string | null>,
-  groupId: string | null,
-) {
-  const sectionKeys = [
-    ...state.chatThreadGroupOrder.filter((candidateId) => Boolean(state.chatThreadGroups[candidateId])),
-    null,
-  ]
-  const targetSectionIndex = Math.max(0, sectionKeys.findIndex((candidateId) => candidateId === groupId))
-  for (const nextGroupId of sectionKeys.slice(targetSectionIndex + 1)) {
-    const nextThreadId = orderWithoutThread.find((threadId) => (
-      normalizedThreadGroupId(state, threadId, memberships) === nextGroupId
-    ))
-    if (nextThreadId) return orderWithoutThread.indexOf(nextThreadId)
-  }
-
-  for (const previousGroupId of sectionKeys.slice(0, targetSectionIndex).reverse()) {
-    const previousThreadId = [...orderWithoutThread].reverse().find((threadId) => (
-      normalizedThreadGroupId(state, threadId, memberships) === previousGroupId
-    ))
-    if (previousThreadId) return orderWithoutThread.indexOf(previousThreadId) + 1
-  }
-
-  return orderWithoutThread.length
-}
-
-/** Agent twin of insertThreadIntoSection: sessions carry groupId on the
- * record (no membership map), pinned rows are excluded from the visible
- * index just like every other rail. */
+/** Inserts an agent session into its section of the rail: sessions carry
+ * groupId on the record (no membership map), and pinned rows are excluded
+ * from the visible index, as in every other rail. */
 function insertAgentSessionIntoSection(
   state: ResearchDeskState,
   sessionId: string,
@@ -6147,24 +4469,6 @@ function insertAgentSessionIntoSection(
   return [...orderWithoutSession, sessionId]
 }
 
-function threadIdsForGroup(
-  state: ResearchDeskState,
-  groupId: string | null,
-) {
-  return state.chatThreadOrder.filter((threadId) => (
-    normalizedThreadGroupId(state, threadId) === groupId
-  ))
-}
-
-function normalizedThreadGroupId(
-  state: ResearchDeskState,
-  threadId: string,
-  memberships = state.chatThreadGroupMemberships,
-) {
-  const groupId = memberships[threadId]
-  return groupId && state.chatThreadGroups[groupId] ? groupId : null
-}
-
 function insertBefore(items: string[], item: string, beforeItem: string) {
   const next = [...items]
   const index = next.indexOf(beforeItem)
@@ -6181,273 +4485,6 @@ function insertAfter(items: string[], item: string, afterItem: string) {
 
 function arraysEqual(left: readonly string[], right: readonly string[]) {
   return left.length === right.length && left.every((item, index) => item === right[index])
-}
-
-function createLocalResearchRun(
-  request: CreateResearchRunRequest,
-  counter: number,
-  fallbackStack: string,
-): ResearchRunRecord {
-  const now = new Date().toISOString()
-  const maxRounds = request.agentOverrides?.maxRounds ?? DEEP_RESEARCH_MAX_ROUNDS
-  const firstRoundQueries = request.agentOverrides?.firstRoundQueries ?? 0
-  const question = request.question.trim()
-
-  return {
-    agentOverrides: request.agentOverrides ?? {},
-    createdAt: now,
-    events: [],
-    metrics: {
-      claims: 0,
-      queries: firstRoundQueries,
-      rounds: `0 / ${maxRounds}`,
-      sources: 0,
-    },
-    phaseState: {
-      activePhase: 'analysis',
-      completedPhases: [],
-    },
-    runId: `RO-${counter.toString().padStart(4, '0')}`,
-    source: 'mock',
-    stack: request.stack ?? fallbackStack,
-    status: 'queued',
-    submittedAt: now,
-    summary: {
-      queueNote: 'Local draft',
-      title: question,
-    },
-  }
-}
-
-function createChatThread(options: {
-  id?: string
-  preview: string
-  source?: ChatThreadRecord['source']
-  title: string
-}): ChatThreadRecord {
-  const now = new Date().toISOString()
-
-  return {
-    createdAt: now,
-    id: options.id ?? createId('chat'),
-    messages: [],
-    preview: options.preview,
-    source: options.source ?? 'api',
-    title: options.title,
-    titleSource: 'initial', titleRevision: 0,
-    updatedAt: now,
-  }
-}
-
-/** Keep persisted turns semantic when an older client stored both roles at
- * one instant; the database id is only a pagination tiebreaker. */
-function compareChatMessagesChronologically(
-  left: ChatMessageRecord,
-  right: ChatMessageRecord,
-): number {
-  const createdOrder = left.createdAt.localeCompare(right.createdAt)
-  if (createdOrder !== 0) return createdOrder
-  if (left.role !== right.role) return left.role === 'user' ? -1 : 1
-  return left.id.localeCompare(right.id)
-}
-
-/** Give the assistant placeholder its own stable ordering instant. Its
- * streamed content may change later, but its position in the turn must not. */
-function assistantTimestampAfter(userCreatedAt: string): string {
-  const userTimestamp = Date.parse(userCreatedAt)
-  if (!Number.isFinite(userTimestamp)) {
-    throw new RangeError('Chat message createdAt must be a valid ISO timestamp')
-  }
-  return new Date(userTimestamp + 1).toISOString()
-}
-
-function startChatExchange(
-  state: ResearchDeskState,
-  action: Extract<ResearchDeskAction, { type: 'startChatExchange' }>,
-): ResearchDeskState {
-  const trimmedContent = action.contentMarkdown.trim()
-  if (!trimmedContent) return state
-
-  const thread = state.chatThreads[action.threadId] ?? createChatThread({
-    id: action.threadId,
-    preview: trimmedContent,
-    source: 'api',
-    title: titleFromMessage(trimmedContent),
-  })
-  const isNewThread = !state.chatThreads[action.threadId]
-  const report = state.ui.pendingChatReportRunId
-    ? reportFromRun(state, state.ui.pendingChatReportRunId)
-    : null
-  const attachmentRefs = dedupePendingAttachmentRefs([
-    ...state.ui.pendingChatAttachmentRefs,
-    ...(action.attachmentRefs ?? []),
-  ])
-  const attachments = createMessageAttachments(state, attachmentRefs, action.createdAt)
-  const legacyAttachments = attachments.length > 0
-    ? attachments
-    : report
-      ? [createReportAttachment(report, action.createdAt)]
-      : undefined
-  const userMessage = {
-    attachments: legacyAttachments,
-    contentMarkdown: trimmedContent,
-    createdAt: action.createdAt,
-    id: action.userMessageId,
-    role: 'user' as const,
-  }
-  const assistantMessage = {
-    contentMarkdown: '',
-    createdAt: assistantTimestampAfter(action.createdAt),
-    id: action.assistantMessageId,
-    modelResolution: action.modelResolution,
-    requestContext: action.requestContext,
-    role: 'assistant' as const,
-  }
-  const nextThread: ChatThreadRecord = {
-    ...thread,
-    messages: [...thread.messages, userMessage, assistantMessage],
-    preview: trimmedContent,
-    source: 'api',
-    title: thread.messages.some((message) => message.role === 'user') || thread.titleSource === 'manual'
-      ? thread.title : titleFromMessage(trimmedContent),
-    ...(!thread.messages.some((message) => message.role === 'user') && thread.titleSource === 'initial'
-      ? { titleRequest: { id: createId('title'), question: trimmedContent, language: action.titleLanguage, stack: action.titleStack },
-          ...(thread.title !== titleFromMessage(trimmedContent)
-            ? { titlePending: true, titleEditId: createId('title-edit') } : {}) }
-      : {}),
-    updatedAt: action.createdAt,
-  }
-
-  return {
-    ...state,
-    chatThreadOrder: isNewThread
-      ? [nextThread.id, ...state.chatThreadOrder]
-      : state.chatThreadOrder,
-    chatThreads: {
-      ...state.chatThreads,
-      [nextThread.id]: nextThread,
-    },
-    dirty: true,
-    ui: {
-      ...state.ui,
-      pendingChatAttachmentRefs: [],
-      pendingChatReportRunId: null,
-      selectedChatThreadId: nextThread.id,
-    },
-  }
-}
-
-function startChatAssistantResponse(
-  state: ResearchDeskState,
-  action: Extract<ResearchDeskAction, { type: 'startChatAssistantResponse' }>,
-): ResearchDeskState {
-  const thread = state.chatThreads[action.threadId]
-  const lastMessage = thread?.messages[thread.messages.length - 1]
-  if (!thread || !lastMessage || lastMessage.id !== action.userMessageId || lastMessage.role !== 'user') {
-    return state
-  }
-
-  const assistantMessage: ChatMessageRecord = {
-    contentMarkdown: '',
-    createdAt: action.createdAt,
-    id: action.assistantMessageId,
-    modelResolution: action.modelResolution,
-    requestContext: action.requestContext,
-    role: 'assistant',
-  }
-
-  return {
-    ...state,
-    chatThreads: {
-      ...state.chatThreads,
-      [thread.id]: threadWithMessages(thread, [...thread.messages, assistantMessage], action.createdAt),
-    },
-    dirty: true,
-  }
-}
-
-function startChatAssistantRetry(
-  state: ResearchDeskState,
-  action: Extract<ResearchDeskAction, { type: 'startChatAssistantRetry' }>,
-): ResearchDeskState {
-  const thread = state.chatThreads[action.threadId]
-  if (!thread) return state
-
-  const assistantIndex = thread.messages.findIndex((message) => (
-    message.id === action.replacedAssistantMessageId
-  ))
-  const assistantMessage = assistantIndex >= 0 ? thread.messages[assistantIndex] : undefined
-  const userMessage = assistantIndex > 0 ? thread.messages[assistantIndex - 1] : undefined
-  if (
-    !assistantMessage
-    || assistantMessage.role !== 'assistant'
-    || !userMessage
-    || userMessage.role !== 'user'
-    || !userMessage.contentMarkdown.trim()
-  ) {
-    return state
-  }
-
-  const retryMessage: ChatMessageRecord = {
-    contentMarkdown: '',
-    createdAt: action.createdAt,
-    id: action.assistantMessageId,
-    modelResolution: action.modelResolution,
-    requestContext: action.requestContext,
-    role: 'assistant',
-  }
-  const messages = [...thread.messages.slice(0, assistantIndex), retryMessage]
-
-  return {
-    ...state,
-    chatThreads: {
-      ...state.chatThreads,
-      [thread.id]: threadWithMessages(thread, messages, action.createdAt),
-    },
-    dirty: true,
-  }
-}
-
-function setChatAssistantMessageContent(
-  state: ResearchDeskState,
-  action: Extract<ResearchDeskAction, { type: 'setChatAssistantMessageContent' }>,
-): ResearchDeskState {
-  const thread = state.chatThreads[action.threadId]
-  if (!thread) return state
-  // A thread awaiting its server deletion accepts no further content. The
-  // abort of its in-flight generation lands here with the "generation
-  // stopped" text, and writing it would bump `updatedAt` — the autosave
-  // fingerprint — so the next flush would push the thread back to a server
-  // that just deleted it.
-  if (thread.deletion) return state
-
-  const messageIndex = thread.messages.findIndex((message) => message.id === action.assistantMessageId)
-  if (messageIndex === -1) return state
-
-  const messages = thread.messages.map((message) => (
-    message.id === action.assistantMessageId
-      ? {
-        ...message,
-        chainTrace: action.chainTrace ?? message.chainTrace,
-        contentMarkdown: action.contentMarkdown,
-        modelResolution: action.modelResolution ?? message.modelResolution,
-      }
-      : message
-  ))
-  const updatedAt = new Date().toISOString()
-
-  return {
-    ...state,
-    chatThreads: {
-      ...state.chatThreads,
-      [thread.id]: {
-        ...thread,
-        messages,
-        updatedAt,
-      },
-    },
-    dirty: true,
-  }
 }
 
 function createEditorDocument(options: {
@@ -6819,154 +4856,6 @@ function reportFromRun(state: ResearchDeskState, runId: string) {
   }
 }
 
-function createReportAttachment(
-  report: {
-    contentMarkdown: string
-    label?: string
-    runId: string
-    title: string
-  },
-  attachedAt: string,
-): ChatMessageAttachmentRecord {
-  return {
-    attachedAt,
-    contentMarkdown: report.contentMarkdown,
-    kind: 'research-report',
-    label: report.label,
-    runId: report.runId,
-    title: report.title,
-  }
-}
-
-function createRuleAttachment(
-  rule: ChatRuleRecord,
-  attachedAt: string,
-  contentMarkdown: string,
-): ChatMessageAttachmentRecord {
-  return {
-    attachedAt,
-    contentMarkdown,
-    kind: 'chat-rule',
-    label: rule.label,
-    ruleId: rule.id,
-    title: rule.title,
-  }
-}
-
-function createMessageAttachments(
-  state: ResearchDeskState,
-  refs: ChatContextReferenceRecord[],
-  attachedAt: string,
-): ChatMessageAttachmentRecord[] {
-  const seen = new Set<string>()
-  return refs.flatMap<ChatMessageAttachmentRecord>((ref) => {
-    if (ref.kind === 'file-group') {
-      const group = state.fileGroups[ref.groupId]
-      if (!group) return []
-      const members = state.fileAssetOrder
-        .map((fileId) => state.fileAssets[fileId])
-        .filter((asset): asset is FileAssetRecord => Boolean(asset))
-        .filter((asset) => asset.groupId === ref.groupId)
-      return members.flatMap<ChatMessageAttachmentRecord>((asset) => {
-        const memberKey = `file-asset:${asset.id}`
-        if (seen.has(memberKey)) return []
-        seen.add(memberKey)
-        return [{
-          attachedAt,
-          contentMarkdown: asset.extractedText,
-          fileId: asset.id,
-          groupId: group.id,
-          groupLabel: group.title,
-          kind: 'file-group' as const,
-          label: asset.label,
-          pageCount: asset.pageCount,
-          sizeBytes: asset.sizeBytes,
-          title: asset.title,
-        }]
-      })
-    }
-    const key = chatContextRefKey(ref)
-    if (seen.has(key)) return []
-    seen.add(key)
-    if (ref.kind === 'research-report') {
-      const report = reportFromRun(state, ref.runId)
-      return report ? [createReportAttachment(report, attachedAt)] : []
-    }
-    if (ref.kind === 'file-asset') {
-      const asset = state.fileAssets[ref.fileId]
-      if (!asset) return []
-      return [{
-        attachedAt,
-        contentMarkdown: asset.extractedText,
-        fileId: asset.id,
-        kind: 'file-asset' as const,
-        label: asset.label,
-        pageCount: asset.pageCount,
-        sizeBytes: asset.sizeBytes,
-        title: asset.title,
-      }]
-    }
-    const rule = state.chatRules[ref.ruleId]
-    return rule
-      ? [createRuleAttachment(
-        normalizeChatRule(rule),
-        attachedAt,
-        renderChatRuleAttachmentContent(state, rule, attachedAt),
-      )]
-      : []
-  })
-}
-
-function contextRefExists(
-  state: ResearchDeskState,
-  ref: ChatContextReferenceRecord,
-) {
-  switch (ref.kind) {
-    case 'research-report':
-      return Boolean(reportFromRun(state, ref.runId))
-    case 'file-asset':
-      return Boolean(state.fileAssets[ref.fileId])
-    case 'file-group':
-      return Boolean(state.fileGroups[ref.groupId])
-    case 'chat-rule':
-      return Boolean(state.chatRules[ref.ruleId])
-  }
-}
-
-function addPendingAttachmentRef(
-  current: ChatContextReferenceRecord[],
-  ref: ChatContextReferenceRecord,
-) {
-  return dedupePendingAttachmentRefs([...current, ref])
-}
-
-function dedupePendingAttachmentRefs(refs: ChatContextReferenceRecord[]) {
-  const seen = new Set<string>()
-  return refs.filter((ref) => {
-    const key = chatContextRefKey(ref)
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-}
-
-function chatContextRefKey(ref: ChatContextReferenceRecord) {
-  switch (ref.kind) {
-    case 'research-report':
-      return `research-report:${ref.runId}`
-    case 'file-asset':
-      return `file-asset:${ref.fileId}`
-    case 'file-group':
-      return `file-group:${ref.groupId}`
-    case 'chat-rule':
-      return `chat-rule:${ref.ruleId}`
-  }
-}
-
-function titleFromMessage(contentMarkdown: string) {
-  return initialSessionTitle('chat', contentMarkdown)
-}
-
 function reportLabel(title: string, runId: string) {
   const normalized = title
     .normalize('NFKD')
@@ -6979,23 +4868,8 @@ function reportLabel(title: string, runId: string) {
   return runId.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48) || 'report'
 }
 
-function knowledgeSessionTitleFromQuestion(question: string): string {
-  const title = question.trim().replace(/\s+/g, ' ').slice(0, 48)
-  return title || 'Knowledge session'
-}
-
 function isPlaceholderAgentSessionTitle(title: string): boolean {
   return ['Neue Sitzung', 'New session', ''].includes(title.trim())
-}
-
-function isPlaceholderKnowledgeSessionTitle(title: string): boolean {
-  return [
-    'Knowledge session',
-    'New knowledge session',
-    'New session',
-    'Neue Sitzung',
-    DEFAULT_KNOWLEDGE_SESSION_TITLE,
-  ].includes(title)
 }
 
 function slugifyVectorHandle(value: string): string {
@@ -7878,47 +5752,13 @@ function withSelectedAgentSession(
   }
 }
 
-/** The chat twin of withAgentSessionModelSelection: apply a picker change to
- * the working state AND to the thread it belongs to. Guards make sure only a
- * real chat-thread context persists: the editor dispatches the very same chat
- * set-actions, so only `activeView === 'chat'` may write a pick through, and
- * the incognito thread never appears in `chatThreads`, so it can never be
- * written. */
-function withChatThreadModelSelection(
+/** A pick of the model the Editor's assistant uses: it lives in `ui` only and
+ * dirties the project, so it is saved and survives reload. */
+function withChatModelPick(
   state: ProjectState,
   ui: ProjectState['ui'],
 ): ProjectState {
-  const threadId = ui.selectedChatThreadId
-  const thread = threadId ? state.chatThreads[threadId] : null
-  if (!thread || !threadId || ui.activeView !== 'chat') {
-    return { ...state, dirty: true, ui }
-  }
-  const cleared = ui.selectedChatEffort === null
-    && ui.selectedChatModel === null
-    && ui.selectedChatModelTier === null
-  const next = cleared
-    ? undefined
-    : {
-      effort: ui.selectedChatEffort,
-      model: ui.selectedChatModel,
-      tier: ui.selectedChatModelTier,
-    }
-  if (agentModelSelectionKey(thread.modelSelection) === agentModelSelectionKey(next)) {
-    return { ...state, dirty: true, ui }
-  }
-  return {
-    ...state,
-    dirty: true,
-    chatThreads: {
-      ...state.chatThreads,
-      [threadId]: {
-        ...thread,
-        modelSelection: next,
-        updatedAt: new Date().toISOString(),
-      },
-    },
-    ui,
-  }
+  return { ...state, dirty: true, ui }
 }
 
 /** Apply a picker change to the working state AND to the session it belongs

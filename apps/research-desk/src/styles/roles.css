@@ -1,0 +1,44 @@
+@layer components {
+
+  /* Semantic design-language roles — single source of truth. Prefer these
+     over ad-hoc text-[..]/leading-[..]/size-[..] so each UI function has one
+     owner and cannot drift. Values are calibrated to the gold-standard
+     components (MentionMenu, Composer, report Markdown); editing a role here
+     changes it everywhere it is used. Living in @layer components keeps them
+     below utilities, so a one-off utility override still wins. These cover
+     plain UI text only — the Markdown renderers (.editor-prose /
+     .report-markdown / .chat-markdown and MarkdownRenderer.tsx) keep their own
+     dedicated reading scale and are intentionally NOT covered by these roles. */
+
+  /* Typography scale — there is a real size STEP between body and headings, not
+     just a weight change (a same-size heading reads as weak hierarchy). Headings
+     step display 24 > title 16 > card 14; body is 14 at line-height 1.5 (the
+     comfortable body ratio, ~matching the chat reading body). Dense tier 13/12/11
+     for lists, labels and metadata; 10 for hints. Editing a role here
+     changes it everywhere; the Markdown renderers keep their own reading scale.
+     Weight carries three meanings and no more: 600 names a title (page,
+     sheet, window, card, section); 500 marks the name of a row, the label of
+     a control and the chosen place; everything else is 400. Nothing is set
+     in capitals. */
+  .t-display { @apply text-2xl font-semibold leading-tight; }   /* 24 — hero / empty-state */
+  .t-title { @apply text-base font-semibold leading-snug; }     /* 16 — whole-PAGE / view title only (e.g. "Prompt Library", "Datenbank", "Einstellungen") */
+  .t-section { @apply text-sm font-semibold leading-snug; }     /* 14 — section / panel / content heading ("Report", "Gespräche", "Dokumente", "Alle Dokumente") */
+  .t-card { @apply text-sm font-semibold leading-snug; }        /* 14 — card / item / row title (shares 14/600 with t-section; the name conveys intent) */
+  .t-body { @apply text-sm leading-normal; }                    /* 14 — reading text + inputs (line-height 1.5, matches chat) */
+  .t-list { @apply text-[13px] font-medium leading-snug; }      /* 13 — the name of a row, the label of a control, a menu's primary label */
+  .t-list-regular { @apply text-[13px] leading-snug; }          /* 13 — operating text: an entry of a list or a menu, a field's text */
+  .t-label { @apply text-xs font-medium; }                      /* 12 — form / control labels, group headers, the label of a small control */
+  .t-meta { @apply text-xs; }                                   /* 12 — subtitle / metadata / helper */
+  .t-meta-sm { @apply text-[11px]; }                            /* 11 — dense subtitle / file metadata */
+  .t-caption { @apply text-[11px] font-medium; }                /* 11 — the quiet heading above a group of rows (no capitals) */
+  .t-hint { @apply text-[10px]; }                               /* 10 — counts, timestamps, keyboard legends */
+  .t-mono { @apply font-mono text-[11px] font-medium tabular-nums; }       /* 11 — IDs, URLs, numbers */
+
+  /* Icon sizes — 3 tiers, one role per size, so the same function never renders
+     two sizes. (The Button component already forces size-4 on its svg.) The
+     icon module draws an icon in these three tiers bold and one that states
+     20 px or more regular (components/icons/icon.tsx). */
+  .icon-md { @apply size-4; }     /* 16 — nav rail, toolbars, button glyphs, tone tiles */
+  .icon-sm { @apply size-3.5; }   /* 14 — chat-input footer, file/list leading icons, inline/secondary actions, dense metadata */
+  .icon-xs { @apply size-3; }
+}

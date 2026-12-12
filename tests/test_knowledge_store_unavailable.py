@@ -17,17 +17,18 @@ from types import SimpleNamespace
 import pytest
 
 from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
-from inqtrix.agents.kernel.tools import build_kernel_tools
 from inqtrix.auth.principal import Principal
-from inqtrix.capabilities import CapabilityError
-from inqtrix.capabilities.catalog.knowledge import (
-    KnowledgeSearchInput,
-    build_knowledge_capabilities,
-)
-from inqtrix.capabilities.contracts import CapabilityContext
+from inqtrix.harness.contracts.errors import OperationError
+from inqtrix.plugins.knowledge.operations import KnowledgeSearchInput, build_handlers
 from inqtrix.execution_authority import knowledge_store_required
 from inqtrix.knowledge.stores.ports import VectorStoreUnavailable
 from inqtrix.server.routers.capabilities import source_control
+from tests._catalog import answering_whole
+from tests._segments import SegmentsHost
+from tests._process_loop import run_on_configured_loop
+
+HOST = SegmentsHost()
+ANON = HOST.open(principal=Principal(user_id=None, kind="anonymous"))
 
 
 # ---------------------------------------------------------------- adapter --
@@ -171,40 +172,43 @@ class _OutageService:
         raise VectorStoreUnavailable("vector store unreachable: refused")
 
 
-def _search_definition(service: object):
-    for definition in build_knowledge_capabilities(service):  # type: ignore[arg-type]
-        if definition.id == "knowledge.search":
-            return definition
-    raise AssertionError("knowledge.search capability missing")
+def _search_handler(service: object):
+    return build_handlers(service, HOST)["knowledge.search"]  # type: ignore[arg-type]
 
 
 def test_knowledge_search_names_the_outage_as_a_503_capability_error() -> None:
-    definition = _search_definition(_OutageService())
-    context = CapabilityContext(
+    search = _search_handler(_OutageService())
+    context = HOST.open(
         principal=Principal(user_id=None, kind="anonymous"),
         knowledge_collection_ids=frozenset({"kc_1"}),
     )
-    with pytest.raises(CapabilityError) as caught:
-        asyncio.run(definition.handler(KnowledgeSearchInput(query="Frist?"), context))
-    assert caught.value.code == "knowledge.store_unavailable"
+    with pytest.raises(OperationError) as caught:
+        asyncio.run(search(KnowledgeSearchInput(query="Frist?"), context))
+    assert caught.value.detail_code == "knowledge.store_unavailable"
     assert caught.value.http_status == 503
 
 
 # ------------------------------------------------------------------ kernel --
 
 
-class _OutageRegistry:
-    async def invoke(self, _capability_id: str, _payload: dict, _context: object):
-        raise CapabilityError(
+def _outage_catalog():
+    """A plugin catalog whose knowledge search finds the store unreachable."""
+
+    async def search(_payload, _context):
+        raise OperationError.domain(
             "knowledge.store_unavailable",
             "The knowledge store is unreachable.",
             http_status=503,
         )
 
+    return answering_whole("knowledge", {"knowledge.search": search}, host=HOST)
+
 
 def test_kernel_tool_tells_the_model_once_and_forbids_retries() -> None:
-    tools = {getattr(t, "name", ""): t for t in build_kernel_tools()}
-    search = tools["search_project_knowledge"]
+    from tests._catalog import kernel_tools
+
+    registry = _outage_catalog()
+    search = {tool.name: tool for tool in kernel_tools(registry)}["search_project_knowledge"]
     deps = KernelDeps(
         run_id="run_outage",
         control=None,  # type: ignore[arg-type]
@@ -213,11 +217,14 @@ def test_kernel_tool_tells_the_model_once_and_forbids_retries() -> None:
         model=None,
         reasoning_effort=None,
         timeout=1.0,
-        capability_registry=_OutageRegistry(),
+        plugin_registry=registry,
+        execution=ANON,
     )
     try:
         set_kernel_deps(deps)
-        text = search.invoke({"query": "Frist?"})
+        text = run_on_configured_loop(search.ainvoke({
+            "type": "tool_call", "id": "call_outage", "name": "search_project_knowledge", "args": {"query": "Frist?"},
+        })).content
     finally:
         set_kernel_deps(None)
     # A contract failure text (SOURCE_TOOL_FAILURE_PREFIXES): the tool span,
@@ -226,7 +233,6 @@ def test_kernel_tool_tells_the_model_once_and_forbids_retries() -> None:
     assert text.startswith("Tool unavailable:")
     assert "knowledge store did not respond" in text
     assert "Do not retry" in text
-    assert getattr(text, "code", "") == "knowledge.store_unavailable"
 
 
 # ---------------------------------------------------------------- manifest --
@@ -303,14 +309,14 @@ class _VisibilityOutageService:
 
 
 def test_an_outage_in_the_visibility_check_is_the_same_503() -> None:
-    definition = _search_definition(_VisibilityOutageService())
-    context = CapabilityContext(
+    search = _search_handler(_VisibilityOutageService())
+    context = HOST.open(
         principal=Principal(user_id=None, kind="anonymous"),
         knowledge_collection_ids=frozenset({"kc_1"}),
     )
-    with pytest.raises(CapabilityError) as caught:
-        asyncio.run(definition.handler(KnowledgeSearchInput(query="Frist?"), context))
-    assert caught.value.code == "knowledge.store_unavailable"
+    with pytest.raises(OperationError) as caught:
+        asyncio.run(search(KnowledgeSearchInput(query="Frist?"), context))
+    assert caught.value.detail_code == "knowledge.store_unavailable"
     assert caught.value.http_status == 503
 
 

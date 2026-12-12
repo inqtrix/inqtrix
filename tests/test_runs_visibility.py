@@ -43,6 +43,7 @@ from tests.contract._app import (
     parse_sse_frames,
     wait_for_run_status,
 )
+from tests._run_bodies import on_lane
 
 SUB_HEADER = "X-Test-Sub"
 TENANT_HEADER = "X-Test-Tenant"
@@ -310,7 +311,7 @@ def test_a_denial_and_an_unknown_id_raise_their_own_types():
         workflow_contract=1,
         question="Testfrage?",
         stack_name="default",
-        work=work,
+        work=on_lane(work),
         created_by_user_id=_user_id("user-a"),
         created_by_tenant_id="default",
     )["run_id"]
@@ -423,7 +424,7 @@ def test_cancel_of_running_run_denies_before_mutating():
         workflow_contract=1,
         question="Testfrage?",
         stack_name="default",
-        work=blocking_work,
+        work=on_lane(blocking_work),
         created_by_user_id=_user_id("user-a"),
         created_by_tenant_id="default",
     )

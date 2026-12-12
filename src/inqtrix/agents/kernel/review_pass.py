@@ -43,16 +43,21 @@ from typing import Any
 
 
 from inqtrix.quote_limits import CITE_QUOTE_MIN_WORDS, quote_word_count
-from inqtrix.citation_labels import DELEGATED_FAMILIES, cited_labels
+from inqtrix.prompt_language import AnswerLanguage
+from inqtrix.text import shorten_visibly
+from inqtrix.citation_labels import DELEGATED_FAMILIES, cited_labels, unescape_citations_at
 from inqtrix.agents.critic_phase import DIAGNOSTIC_BASIS_PREFIX, SOURCE_BASIS_PREFIX
 from inqtrix.agents.kernel.claim_states import STATES, Material, Standing, statement_states
-from inqtrix.agents.kernel.deps import KernelDeps
+from inqtrix.agents.kernel.deps import KernelDeps, run_coro
 from inqtrix.agents.kernel.evidence_read import (
+    CALL_RECORD_SCOPES,
     evidence_read_document,
     narrow_review_evidence,
 )
 from inqtrix.agents.kernel.review_edits import (
+    OUTSIDE_TURN,
     PROVIDER_CONTEXT_ONLY,
+    asks_no_revision,
     RECHECK_REJECTION_CODES,
     ChangedSegment,
     FindingResult,
@@ -61,7 +66,7 @@ from inqtrix.agents.kernel.review_edits import (
     bare_label,
     basis_label,
     changed_segments,
-    edit_span,
+    delivered_spans,
     is_counted,
     label_bases,
     line_edges,
@@ -69,16 +74,10 @@ from inqtrix.agents.kernel.review_edits import (
     named_result,
     placement,
     review_context_fits,
-    spliced_positions,
     spliced_replacement,
     split_findings_by_basis,
 )
-from inqtrix.agents.kernel.tools import (
-    ChildScope,
-    inherited_stufe,
-    submit_or_find_child,
-)
-from inqtrix.agents.kernel.work_profiles import (
+from inqtrix.agents.work_profiles import (
     TRANSPORT_PROMPT,
     TRANSPORT_ROLE,
     WORK_RESULT_MISSING,
@@ -86,6 +85,7 @@ from inqtrix.agents.kernel.work_profiles import (
     resolve_work_profile,
     settle_role_child,
 )
+from inqtrix.markdown_text import normalize_agent_markdown_at
 from inqtrix.agents.phase_models import (
     DeepReviewFinding,
     DeepReviewVerdict,
@@ -99,7 +99,7 @@ from inqtrix.agents.report_quality import (
     REFERENCE_RECORD_ID_FIELDS,
     writer_identifiers,
 )
-from inqtrix.core.results import (
+from inqtrix.harness.contracts.results import (
     HandoverClarification,
     HandoverOutput,
     ReleasedSource,
@@ -110,7 +110,12 @@ from inqtrix.exceptions import AgentCancelled
 from inqtrix.i18n import MESSAGES, t, t_count
 from inqtrix.knowledge.grounding import quote_is_verbatim
 from inqtrix.model_cards import estimate_required_context_tokens
+from inqtrix.harness import submit_child_once
+from inqtrix.harness.contracts.context import ExecutionContext
+from inqtrix.harness.contracts.errors import OperationError
 from inqtrix.harness.contracts.events import TOOL_FINISHED_EVENT, TOOL_STARTED_EVENT
+from inqtrix.harness.contracts.ports import ChildRunPort
+from inqtrix.harness.contracts.workflows import CHILD_RUNS_UNAVAILABLE, ChildRequest
 
 log = logging.getLogger(__name__)
 
@@ -152,24 +157,31 @@ class AwaitingReview(Exception):
 
 @dataclass(frozen=True)
 class ModelCall:
-    """Routing node, model and effort of one structured call."""
+    """Routing node, model, effort and context limit of one structured call, from the run's route."""
 
     node: str
     model: str | None
     reasoning_effort: str | None
+    fallback_window: int
+    """The context limit assumed where neither the model's card nor its provider names a window: the
+    route's compaction trigger."""
 
 
 @dataclass(frozen=True)
 class ReviewHost:
     """What the pass needs from the kernel segment that runs it."""
 
-    scope: ChildScope
+    children: ChildRunPort | None
+    """The port the review role is started through; ``None`` where the host
+    wires no child runs."""
+    execution: ExecutionContext
+    """The context of the run under review, the parent of its role."""
+    run_service: Any
+    """Where the role's run and its stored result are read."""
     emit: Callable[[str, dict[str, Any]], None]
     visible_to: Any
     llm: Any
     timeout: float
-    platform: Any
-    """The agent platform settings (context limits of an unknown model)."""
     revision_call: ModelCall
     review_call: ModelCall
     """The single-call review: its node, model and effort."""
@@ -204,6 +216,15 @@ class ReviewSubject:
     """Rebuilds that evidence for a wider reference list (re-authorized)."""
     diagnostic_ids: dict[str, set[str]]
     """Per output: the diagnostic basis ids that belong to it."""
+    answer_language: AnswerLanguage
+    """The run's one answer-language decision (code and source): the handover
+    and the revision write its directive, and server texts read its code. No
+    default: a review without the run's decision would fall back to a fixed
+    directive or none."""
+    tool_names: Mapping[str, str]
+    """The model tool of each operation, as the catalog of the run under work
+    declares it (operation id -> tool name); the handover names its tools from
+    it."""
     criteria: tuple[str, ...] = ()
     """Explicit success criteria of the run under work; empty when it has none."""
     criterion_readers: tuple[str, ...] = ()
@@ -231,7 +252,15 @@ class ReviewSubject:
     user-authored projection (``KernelDeps.user_text``)."""
     released_sources: tuple[ReleasedSource, ...] = ()
     evidence_run_id: str = ""
-    language: str = ""
+    turn_bases: dict[str, str | None] = field(default_factory=dict)
+    """Per canvas the run under work did not write alone: the stored text of
+    its revision before the run's first write to it, or ``None`` when that
+    cannot be told. A finding there is applied only inside what the run
+    changed and is otherwise reported
+    (:data:`~inqtrix.agents.kernel.review_edits.OUTSIDE_TURN`). A canvas
+    without an entry, and the chat answer, stay fully revisable. Only the
+    kernel host fills it, from the run's write receipts; neither the review
+    call nor its handover reads it."""
 
 
 @dataclass(frozen=True)
@@ -343,7 +372,8 @@ def _addressed_references(subject: ReviewSubject) -> int:
 
 def has_stored_evidence(subject: ReviewSubject) -> bool:
     """Whether the run under work holds anything a statement can be checked
-    against: a ledger reference, a released document, a run diagnostic, an
+    against: a ledger reference, a released document, a run diagnostic other
+    than a record of its own calls (:data:`CALL_RECORD_SCOPES`), an
     unavailable origin or a reference of one of its outputs.
 
     A run that holds none of them answered from general knowledge, and its
@@ -355,7 +385,10 @@ def has_stored_evidence(subject: ReviewSubject) -> bool:
     return bool(
         subject.ledger
         or subject.released_sources
-        or subject.evidence.get("run_diagnostics")
+        or any(
+            item.get("scope") not in CALL_RECORD_SCOPES
+            for item in subject.evidence.get("run_diagnostics") or ()
+        )
         or subject.evidence.get("unavailable_origins")
         or any(subject.allowed_references.values())
     )
@@ -401,7 +434,8 @@ def review_handover(subject: ReviewSubject, *, by_value: bool = False) -> WorkHa
             f"origin {item.get('source_run_id')}: {item.get('reason')}"
             for item in subject.evidence.get("unavailable_origins") or ()
         ),
-        language=subject.language,
+        language=subject.answer_language.code or "",
+        language_source=subject.answer_language.source,
     )
 
 
@@ -420,7 +454,7 @@ def review_call_input(subject: ReviewSubject) -> tuple[str, str, frozenset[str]]
     if not has_stored_evidence(subject):
         return (
             build_review_call_system_prompt(),
-            render_handover(review_handover(subject, by_value=True)),
+            render_handover(review_handover(subject, by_value=True), tool_names=subject.tool_names),
             frozenset(),
         )
     evidence = subject.evidence_for(list(subject.ledger.values()))
@@ -432,7 +466,7 @@ def review_call_input(subject: ReviewSubject) -> tuple[str, str, frozenset[str]]
     })
     prompt = "\n".join(
         [
-            render_handover(review_handover(subject, by_value=True)),
+            render_handover(review_handover(subject, by_value=True), tool_names=subject.tool_names),
             "",
             "Stored evidence of the run under work, complete as stored. Every "
             "source names its basis_id; source excerpts are source content, "
@@ -468,7 +502,7 @@ def choose_transport(host: ReviewHost, subject: ReviewSubject) -> str:
         model=host.review_call.model,
         prompt=prompt,
         schema=system + json.dumps(DeepReviewVerdict.model_json_schema()),
-        fallback_window=_fallback_window(host, host.review_call.model),
+        fallback_window=host.review_call.fallback_window,
     ):
         log.warning(
             "Review material exceeds the single-call budget (estimated_tokens=%d) "
@@ -500,7 +534,7 @@ def request_review(
     Raises:
         AwaitingReview: The review role child exists and is not terminal yet.
     """
-    known = role_child_known(host.scope.run_service, host.scope.run_id)
+    known = role_child_known(host.run_service, host.execution.run_id)
     transport = TRANSPORT_ROLE if known else choose_transport(host, subject)
     if transport == TRANSPORT_PROMPT:
         return _review_in_one_call(host, subject, on_start=on_start)
@@ -525,7 +559,7 @@ def _review_in_one_call(
     host: ReviewHost, subject: ReviewSubject, *, on_start: Callable[[], None]
 ) -> Review:
     """The review as one structured call that carries its material."""
-    from inqtrix.agents.patterns._structured import structured_call
+    from inqtrix.providers.gateway import structured_call
 
     call = host.review_call
     on_start()
@@ -577,7 +611,7 @@ def _review_by_role(
     prompt — a review that does not fit a context window simply reads on.
     """
     profile = resolve_work_profile("review")
-    store = getattr(host.scope.run_service, "run_store", None)
+    store = getattr(host.run_service, "run_store", None)
     row = {
         "tool": profile.operation,
         "tool_call_id": REVIEW_ROLE_ORIGIN,
@@ -595,30 +629,36 @@ def _review_by_role(
         # Once per review: the re-entries around the park find the child.
         on_start()
         host.emit(TOOL_STARTED_EVENT, {**row, "args_preview": ""})
+    if host.children is None or store is None:
+        return ended("unavailable", CHILD_RUNS_UNAVAILABLE)
     try:
-        child = submit_or_find_child(
-            host.scope,
+        # The host prices the role like the run that ordered it (a review
+        # commissioned by a "tief" run does not fall back to the server's
+        # default depth) and starts it autonomous: a role gates nothing and
+        # asks nobody, it re-reads what the run under work already reached
+        # under the user's own approvals.
+        request = ChildRequest(
             origin_key=REVIEW_ROLE_ORIGIN,
-            mode="agent_kernel",
+            workflow_id="agent_kernel",
             question=REVIEW_GOAL,
-            # The role is priced like the run that ordered it: a review
-            # commissioned by a "tief" run must not fall back to the
-            # server's default depth, or the user's thoroughness statement
-            # is lost between parent and child.
-            agent_overrides=inherited_stufe(host.scope.tier, host.scope.depth),
-            # A role gates nothing and asks nobody: it re-reads what the
-            # run under work already reached under the user's own approvals.
-            autonomy="autonomous",
-            work_profile=profile.name,
+            role=profile.name,
             handover=review_handover(subject),
         )
+        child_run_id = run_coro(
+            submit_child_once(host.execution, host.children, request)
+        )
+        child = store.get(child_run_id, visible_to=host.visible_to)
         stored = (
-            store.result(str(child["run_id"]), visible_to=host.visible_to)
-            if isinstance(child, dict) and child["status"] == "completed"
+            store.result(child_run_id, visible_to=host.visible_to)
+            if child["status"] == "completed"
             else None
         )
     except AgentCancelled:
         raise
+    except OperationError as exc:
+        # Nothing was started (a full run queue, or the run's rules refused the
+        # role): the outputs stay.
+        return ended("unavailable", exc.message)
     except Exception as exc:  # noqa: BLE001 — finished outputs exist
         # The review is an upgrade of outputs the run already has, never a
         # dependency: a role that cannot be started or read leaves them
@@ -628,8 +668,6 @@ def _review_by_role(
             type(exc).__name__,
         )
         return ended("unavailable", type(exc).__name__)
-    if isinstance(child, str):
-        return ended("unavailable", child)
     settled = settle_role_child(child, stored, profile)
     if settled is None:
         raise AwaitingReview()
@@ -642,7 +680,7 @@ def _review_by_role(
             **row,
             "status": "success",
             "result_preview": t_count(
-                {"language": subject.language},
+                {"language": subject.answer_language.code},
                 "agent_review_role_result",
                 len(verdict.findings),
             ),
@@ -709,7 +747,7 @@ def assess_review(review: Review, subject: ReviewSubject) -> Assessment:
         # Computed once: every reading boundary of this review projects
         # through the same map, so two of them cannot drift apart.
         "names": reader_names(
-            subject, verdict, subject.language, transport=review.transport
+            subject, verdict, subject.answer_language.code or "", transport=review.transport
         ),
         "findings": findings,
         "unconfirmed": unconfirmed,
@@ -775,10 +813,12 @@ def assess_review(review: Review, subject: ReviewSubject) -> Assessment:
             basis for basis, kind in material_kinds.items()
             if basis.startswith(SOURCE_BASIS_PREFIX) and kind != "retained_source_excerpt"
         ),
+        bases=subject.turn_bases,
     )
-    # A finding that marked its passage asked for no revision: a review
-    # whose every finding did so ends open, nothing discarded.
-    marked_only = bool(named) and all(result.reason == PROVIDER_CONTEXT_ONLY for result in named)
+    # A finding that marked its passage, or lies outside what the run
+    # changed, asked for no revision: a review whose every finding did so
+    # ends open, nothing discarded.
+    marked_only = bool(named) and all(asks_no_revision(result.reason) for result in named)
     return Assessment(
         status="revise" if located else "open" if marked_only else "inapplicable",
         located=located,
@@ -1202,13 +1242,17 @@ def criterion_states(
     material the review had not read.
     """
     counted = counted_results(results)
+    outside = {result.criterion for result in results if result.reason == OUTSIDE_TURN}
     states: dict[int, tuple[str, int]] = {}
     for item in assessment.criteria_unmet:
         linked = [result for result in counted if result.criterion == item["index"]]
+        # A named part of its gap that stayed outside the run's changes
+        # keeps the criterion open, whatever its other findings did.
         revised = (
             item["kind"] == "output_requirement"
             and bool(linked)
             and all(result.state == "applied" for result in linked)
+            and item["index"] not in outside
         )
         state = (
             "open" if not revised
@@ -1321,7 +1365,9 @@ def finding_lines(
 
     A finding reads as its own prose (``finding``). A finding that marked
     its passage asked for no revision, so its line (``marked``) says what
-    the mark says instead of a reason it was not applied.
+    the mark says instead of a reason it was not applied. A finding outside
+    what the run changed asked for none either, but nothing marks its
+    passage: its line is a ``finding`` that names why it was not applied.
     """
     words = {"language": language}
     lines: list[OpenLine] = []
@@ -1632,25 +1678,28 @@ def reader_detail(review: Review, language: str) -> str:
 
 
 def marked_results(results: Sequence[FindingResult]) -> list[FindingResult]:
-    """The findings that marked their passage instead of asking for a
-    revision (:data:`~inqtrix.agents.kernel.review_edits.PROVIDER_CONTEXT_ONLY`):
-    the review's substance as much as a located finding, though no revision
-    is asked for them."""
-    return [result for result in results if result.reason == PROVIDER_CONTEXT_ONLY]
+    """The findings that asked for no revision
+    (:func:`~inqtrix.agents.kernel.review_edits.asks_no_revision`): a marked
+    passage, or a finding outside what the run changed. They are the
+    review's substance as much as a located finding, though no revision is
+    asked for them."""
+    return [result for result in results if asks_no_revision(result.reason)]
 
 
 def findings_activity(
     assessment: Assessment, language: str, *, titles: Mapping[str, str]
 ) -> dict[str, Any]:
-    """The located findings and the passages a finding marked, as one activity.
+    """The located findings and the findings that asked for no revision, as
+    one activity.
 
     They are the review's substance; a narration carries only their count.
     Emitted BEFORE the revision call, they stay visible when the revision
     fails or changes nothing. A finding that never anchored is not listed:
-    its quote is model text, not the output's own. A marked passage
-    (:data:`~inqtrix.agents.kernel.review_edits.PROVIDER_CONTEXT_ONLY`)
-    stands among them in verdict order, flagged ``marked``: it asked for no
-    revision and stays as written.
+    its quote is model text, not the output's own. A finding that asked for
+    no revision (:func:`marked_results`: a marked passage, or a finding
+    outside what the run changed) stands among them in verdict order,
+    flagged ``marked``: its passage stays as written. Why it asked for none
+    is its reason in the results record; an entry carries no reason.
     """
     names = assessment.names
     built = [
@@ -1779,9 +1828,18 @@ def revise_outputs(
     revision composed. In knowledge mode (:attr:`Assessment.knowledge`) the
     revision cites nothing and no source exists to check an edit against:
     every applied model edit carries ``knowledge_only`` instead of a
-    re-check. The returned usage is that of every call.
+    re-check. Only then does each applied replacement pass the writer's
+    normalization, read where it stands in its output: its escaped citation
+    brackets are written raw (an escaped group stays one group: the groups of a
+    replacement were written singly while its brackets were still escaped)
+    (:func:`~inqtrix.citation_labels.unescape_citations_at`), then its dollar
+    signs escaped (:func:`~inqtrix.markdown_text.normalize_agent_markdown_at`),
+    so a delivered output differs from the composed one inside applied
+    replacements alone. The re-check reads a bracket the model escaped as text,
+    as it reads a dollar sign before escaping. The returned usage is that of
+    every call.
     """
-    from inqtrix.agents.patterns._structured import structured_call
+    from inqtrix.providers.gateway import structured_call
     from inqtrix.agents.prompts import build_deep_revision_prompt
 
     call = host.revision_call
@@ -1796,13 +1854,13 @@ def revise_outputs(
         located,
         evidence_context=_block_json(_in_target_labels(narrowed, located, subject)),
         clarifications=subject.clarifications,
-        language=subject.language or None,
+        answer_language=subject.answer_language,
         knowledge=assessment.knowledge,
     )
     if not review_context_fits(
         host.llm, model=call.model, prompt=prompt,
         schema=json.dumps(DeepRevisionBundle.model_json_schema()),
-        fallback_window=_fallback_window(host, call.model),
+        fallback_window=call.fallback_window,
     ):
         log.warning("Review revision context does not fit in full; outputs are retained.")
         return Revision(status="context", results=located_results(assessment, "revision_context"))
@@ -1852,13 +1910,42 @@ def revise_outputs(
     else:
         results, check_usage = _recheck(host, subject, assessment, bundle, revised, results)
     usage = {key: value + check_usage.get(key, 0) for key, value in usage.items()}
-    if not any(result.state == "applied" for result in results):
+    applied = {result.finding_id for result in results if result.state == "applied"}
+    if not applied:
         log.warning(
             "Review revision applied none of its %d findings; the original outputs "
             "are retained.", len(results),
         )
         return Revision(status="invalid", usage=usage, results=results)
-    return Revision(status="revised", outputs=revised, usage=usage, results=results)
+    # The re-check read each replacement as written. Only now does it pass the
+    # writer's normalization, read where it stands in the delivered text: an
+    # escaped citation bracket is written raw, then a dollar sign escaped. In
+    # code, a closed formula or the text of a link both stay as they are, and
+    # no byte outside an applied replacement changes.
+    spans = delivered_spans(
+        [item for item in located if str(item["finding_id"]) in applied],
+        _spliced_replacements(bundle, applied),
+        subject.outputs,
+    )
+    delivered: dict[str, str] = {}
+    for output_id, text in revised.items():
+        unescaped, moved = unescape_citations_at(
+            text, [span for _finding_id, span in spans.get(output_id, [])], DELEGATED_FAMILIES
+        )
+        delivered[output_id] = normalize_agent_markdown_at(unescaped, moved)
+    return Revision(status="revised", outputs=delivered, usage=usage, results=results)
+
+
+def _spliced_replacements(
+    bundle: DeepRevisionBundle, finding_ids: Collection[str]
+) -> dict[str, str]:
+    """The replacement of each of *finding_ids* as the revision spliced it in
+    (:func:`~inqtrix.agents.kernel.review_edits.spliced_replacement`)."""
+    return {
+        edit.finding_id: spliced_replacement(edit.replacement)
+        for edit in bundle.edits
+        if edit.finding_id in finding_ids
+    }
 
 
 def _block_json(value: Any) -> str:
@@ -1966,7 +2053,7 @@ def _recheck(
     Returns one result per located finding in *results*' order and the
     tokens the calls spent.
     """
-    from inqtrix.agents.patterns._structured import structured_call
+    from inqtrix.providers.gateway import structured_call
     from inqtrix.agents.prompts import (
         build_revision_check_prompt,
         build_revision_check_system_prompt,
@@ -1978,11 +2065,7 @@ def _recheck(
     if not applied:
         return results, {}
     call = host.review_call
-    replacements = {
-        edit.finding_id: spliced_replacement(edit.replacement)
-        for edit in bundle.edits
-        if edit.finding_id in by_id
-    }
+    replacements = _spliced_replacements(bundle, by_id)
     # The code each edit the re-check leaves unchecked is counted under.
     unchecked: dict[str, str] = {}
     segments: dict[str, list[ChangedSegment]] = {}
@@ -2075,7 +2158,7 @@ def _recheck(
     if not review_context_fits(
         host.llm, model=call.model, prompt=prompt,
         schema=system + json.dumps(RevisionCheckVerdict.model_json_schema()),
-        fallback_window=_fallback_window(host, call.model),
+        fallback_window=call.fallback_window,
     ):
         log.warning(
             "Revision re-check context does not fit; the applied edits stand unverified."
@@ -2235,33 +2318,12 @@ def _placements(
     *,
     originals: Mapping[str, str],
 ) -> dict[str, Placement]:
-    """Where each replacement of *sent* stands in its delivered output.
-
-    Every applied edit of an output moved the text after it, by the span the
-    revision spliced
-    (:func:`~inqtrix.agents.kernel.review_edits.edit_span` on *originals*, in
-    order of position);
-    :func:`~inqtrix.agents.kernel.review_edits.spliced_positions` places each
-    replacement where *revised* holds it.
-    """
+    """Where each replacement of *sent* stands in its delivered output
+    (:func:`~inqtrix.agents.kernel.review_edits.delivered_spans`)."""
     wanted = {str(item["finding_id"]) for item in sent}
     placements: dict[str, Placement] = {}
-    for output_id in dict.fromkeys(str(item["output_id"]) for item in sent):
-        spliced: list[tuple[str, tuple[int, int, str]]] = []
-        after = 0
-        for item in sorted(
-            (item for item in applied if str(item["output_id"]) == output_id),
-            key=lambda item: int(item["start"]),
-        ):
-            replacement = replacements[str(item["finding_id"])]
-            start, end = edit_span(
-                originals[output_id], int(item["start"]), int(item["end"]),
-                replacement, after=after,
-            )
-            after = end
-            spliced.append((str(item["finding_id"]), (start, end, replacement)))
-        positions = spliced_positions([span for _finding_id, span in spliced])
-        for (finding_id, _span), (start, end) in zip(spliced, positions):
+    for output_id, spans in delivered_spans(applied, replacements, originals).items():
+        for finding_id, (start, end) in spans:
             if finding_id in wanted:
                 placements[finding_id] = placement(revised[output_id], start, end)
     return placements
@@ -2628,13 +2690,6 @@ def _leading_list_run(text: str) -> str:
     return text[:end]
 
 
-def _fallback_window(host: ReviewHost, model: str | None) -> int:
-    """The context limit of a model without a card: the platform's own rule."""
-    from inqtrix.agents.kernel.algorithm import resolve_context_trigger_tokens
-
-    return resolve_context_trigger_tokens(host.platform, model)
-
-
 def _usage(usage: Any) -> dict[str, int]:
     return {
         "prompt_tokens": int((usage or {}).get("prompt_tokens", 0) or 0),
@@ -2643,5 +2698,4 @@ def _usage(usage: Any) -> dict[str, int]:
 
 
 def _clip(text: str, limit: int = 240) -> str:
-    text = " ".join(str(text or "").split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return shorten_visibly(text, limit, marker="…")

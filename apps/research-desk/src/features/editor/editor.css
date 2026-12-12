@@ -1,0 +1,241 @@
+@layer components {
+  .inqtrix-editor-topbar {
+    container-name: editor-topbar;
+    container-type: inline-size;
+    grid-template-columns: minmax(0, 1fr) auto auto minmax(0, 1fr);
+  }
+
+  [data-editor-topbar-overflow] {
+    display: inline-flex;
+  }
+
+  [data-editor-mode-icon] {
+    display: none;
+  }
+
+  @container editor-topbar (max-width: 719px) {
+    [data-editor-mode-label] {
+      display: none;
+    }
+
+    [data-editor-mode-icon] {
+      display: block;
+    }
+  }
+
+  @container editor-topbar (max-width: 559px) {
+    [data-editor-status-label] {
+      display: none;
+    }
+  }
+
+  /* One row needs about 440 px: the padding, the two fixed middle tracks and
+     two outer tracks of equal width, each as wide as the wider outer content.
+     Below that the outer cells would shrink under their content and paint
+     over their neighbours, so under 460 px the bar wraps into two rows: file
+     tree and title across, actions at the end; history first, write mode and
+     status across the rest. The frame around the bar is the container. */
+  [data-editor-topbar-frame] {
+    container-name: editor-topbar-frame;
+    container-type: inline-size;
+  }
+
+  @container editor-topbar-frame (max-width: 459px) {
+    .inqtrix-editor-topbar.inqtrix-panel-header {
+      height: auto;
+      padding-block: 0.375rem;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      grid-template-areas:
+        'leading leading actions'
+        'toolbar primary primary';
+    }
+
+    [data-editor-topbar-leading] {
+      grid-area: leading;
+    }
+
+    [data-editor-topbar-toolbar] {
+      grid-area: toolbar;
+    }
+
+    [data-editor-topbar-primary] {
+      grid-area: primary;
+    }
+
+    [data-editor-topbar-actions] {
+      grid-area: actions;
+    }
+  }
+
+  .editor-document-diff-body {
+    color: var(--foreground);
+    --document-diff-insert-bg: color-mix(in oklab, var(--success-subtle) 50%, transparent);
+    --document-diff-insert-ink: color-mix(in oklab, var(--success) 70%, var(--foreground));
+    --document-diff-insert-line: color-mix(in oklab, var(--success) 54%, transparent);
+    --document-diff-delete-bg: color-mix(in oklab, var(--destructive-subtle) 48%, transparent);
+    --document-diff-delete-ink: color-mix(in oklab, var(--destructive) 72%, var(--foreground));
+    --document-diff-delete-line: color-mix(in oklab, var(--destructive) 52%, transparent);
+  }
+
+  .editor-document-diff-chunk {
+    padding: 0.04rem 0;
+  }
+
+  .editor-document-diff-chunk > *:first-child {
+    margin-top: 0;
+  }
+
+  .editor-document-diff-chunk > *:last-child {
+    margin-bottom: 0;
+  }
+
+  .editor-document-diff-layer,
+  .editor-document-diff-replace {
+    position: relative;
+    margin: 0.28rem 0;
+    border-radius: var(--radius-sm);
+    padding: 0.16rem 0.45rem 0.16rem 0.72rem;
+  }
+
+  .editor-document-diff-layer::before,
+  .editor-document-diff-replace::before {
+    position: absolute;
+    bottom: 0.36rem;
+    left: 0.25rem;
+    top: 0.36rem;
+    width: 2px;
+    border-radius: var(--radius-pill);
+    content: "";
+  }
+
+  .editor-document-diff-replace {
+    display: grid;
+    gap: 0.1rem;
+  }
+
+  .editor-document-diff-replace::before {
+    background: linear-gradient(
+      to bottom,
+      var(--document-diff-delete-line) 0 48%,
+      transparent 48% 52%,
+      var(--document-diff-insert-line) 52% 100%
+    );
+  }
+
+  .editor-document-diff-replace-inline {
+    background: transparent;
+    padding-bottom: 0;
+    padding-top: 0;
+  }
+
+  .editor-document-diff-replace-structured {
+    background: transparent;
+    padding-right: 0;
+  }
+
+  .editor-document-diff-replace-inline::before {
+    background: color-mix(in oklab, var(--brand) 34%, transparent);
+  }
+
+  .editor-document-diff-insert {
+    background: var(--document-diff-insert-bg);
+    color: var(--document-diff-insert-ink);
+  }
+
+  .editor-document-diff-insert::before {
+    background: var(--document-diff-insert-line);
+  }
+
+  .editor-document-diff-delete {
+    background: var(--document-diff-delete-bg);
+    color: var(--document-diff-delete-ink);
+  }
+
+  .editor-document-diff-delete::before {
+    background: var(--document-diff-delete-line);
+  }
+
+  .editor-document-diff-layer > *:first-child {
+    margin-top: 0;
+  }
+
+  .editor-document-diff-layer > *:last-child {
+    margin-bottom: 0;
+  }
+
+  .editor-document-diff-delete :where(p, li, h1, h2, h3, h4, h5, h6, td, th, blockquote, span, strong, em, code) {
+    color: inherit;
+    text-decoration: line-through;
+    text-decoration-thickness: 0.08em;
+  }
+
+  .editor-document-diff-delete a {
+    color: inherit;
+    text-decoration-color: currentcolor;
+  }
+
+  .editor-document-diff-insert :where(p, li, h1, h2, h3, h4, h5, h6, td, th, blockquote, span, strong, em, code, a) {
+    color: inherit;
+  }
+
+  .editor-document-diff-inline-row {
+    overflow-wrap: anywhere;
+  }
+
+  .editor-document-diff-token {
+    white-space: pre-wrap;
+  }
+
+  .editor-document-diff-token-insert,
+  .editor-document-diff-token-delete {
+    border-radius: var(--radius-xs);
+    padding: 0.02rem 0.1rem;
+    text-decoration-thickness: 0.08em;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  .editor-document-diff-token-insert {
+    background: var(--document-diff-insert-bg);
+    color: var(--document-diff-insert-ink);
+    text-decoration: none;
+  }
+
+  .editor-document-diff-token-delete {
+    background: var(--document-diff-delete-bg);
+    color: var(--document-diff-delete-ink);
+    text-decoration: line-through;
+  }
+
+  .editor-document-diff-inline-link {
+    color: var(--brand);
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
+  }
+
+  .editor-document-diff-inline-code {
+    border-radius: var(--radius-sm);
+    background: color-mix(in oklab, var(--muted) 72%, transparent);
+    padding: 0.05rem 0.24rem;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace);
+    font-size: 0.86em;
+  }
+
+  @media (width < 40rem) {
+    .editor-document-diff-layer,
+    .editor-document-diff-replace {
+      padding-left: 0.58rem;
+      padding-right: 0.25rem;
+    }
+
+    .editor-document-diff-layer::before,
+    .editor-document-diff-replace::before {
+      left: 0.12rem;
+    }
+
+    .editor-document-diff-inline-row {
+      overflow-wrap: anywhere;
+    }
+  }
+}

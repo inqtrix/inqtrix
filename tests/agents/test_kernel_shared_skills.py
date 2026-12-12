@@ -30,6 +30,7 @@ from inqtrix.auth.directory import MemoryUserDirectory
 from inqtrix.auth.identity_memory import MemoryIdentityStore
 from inqtrix.auth.permissions import AuthorizationService
 from inqtrix.auth.principal import Principal
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.server.container import build_container
 from inqtrix.server.routers import runs as runs_router
 from inqtrix.server.routers.shares import build_router as build_shares_router
@@ -37,12 +38,12 @@ from inqtrix.server.routers.skills import build_router as build_skills_router
 from inqtrix.settings import (
     AgentPlatformSettings,
     AgentSettings,
-    ModelSettings,
     ServerSettings,
     Settings,
     StorageSettings,
 )
 
+from tests._catalog import kernel_tooling
 from tests.agents.test_kernel_skills import (
     SKILL_PAYLOAD,
     ScriptedToolLLM,
@@ -58,6 +59,7 @@ from tests.test_runs_sharing import (
     accept_via_http,
     user_headers,
 )
+from tests._process_loop import run_on_configured_loop
 
 # Inert markers: the shared skill's catalog text and instructions must
 # never reach the recipient's model unless the recipient attached it.
@@ -95,7 +97,6 @@ def make_world(
 
     asyncio.run(mirror())
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(public_base_url=""),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -447,21 +448,22 @@ def test_refused_shared_skill_never_asks_its_clarification_points():
     assert USER_ONLY_REFUSAL in tool_reply(llm, "call_shared")
 
 
-def test_editor_resuming_a_shared_run_rearms_the_skill_it_loaded():
-    """An editor who resumes a shared run is the segment's actor.
+def test_a_resumed_segment_rearms_a_loaded_skill_only_while_actor_and_owner_see_it():
+    """An editor who resumes a shared run is the segment's actor; the owner is its second subject.
 
     The model loaded the owner's own skill in the owner's segment, and the
     owner shared that skill with the editor too. Re-arming restores the
-    run's activation for every actor who may still see the skill, even as
-    shared-in; the model-activation rule applies where a skill is first
-    loaded, not when a run goes on.
+    run's activation while the actor and the run's owner may both still see
+    the skill, the editor even as shared-in; the model-activation rule
+    applies where a skill is first loaded, not when a run goes on.
     """
     from langchain_core.messages import ToolMessage
 
     from inqtrix.agents.control_memory import MemoryAgentControlStore
     from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
     from inqtrix.agents.kernel.deps import KernelDeps
-    from inqtrix.agents.kernel.tools import SKILL_LOADED_MARKER
+    from inqtrix.agents.run_access import OWNER_UNRESOLVED
+    from inqtrix.harness.contracts.markers import SKILL_LOADED_MARKER
 
     client = make_world(ScriptedToolLLM([]))
     with client:
@@ -472,6 +474,7 @@ def test_editor_resuming_a_shared_run_rearms_the_skill_it_loaded():
         checkpointer=None,
         platform=AgentPlatformSettings(),
         skill_service=container.skill_service,
+        **kernel_tooling(),
     )
     marker = SKILL_LOADED_MARKER.format(
         skill_id=loaded["id"], revision=loaded["revision"]
@@ -490,10 +493,15 @@ def test_editor_resuming_a_shared_run_rearms_the_skill_it_loaded():
         }
     )
 
-    def resume_as(user_id) -> KernelDeps:
+    def sight(user_id) -> Any:
         principal = Principal(
             user_id=user_id, kind="oidc_session", tenant_id="default", role="member"
         )
+        return principal, asyncio.run(
+            container.permission_service.resolve_user_context(principal)
+        )
+
+    def resume_as(user_id, *, owner=None) -> KernelDeps:
         deps = KernelDeps(
             run_id="run_shared",
             control=MemoryAgentControlStore(),
@@ -503,24 +511,34 @@ def test_editor_resuming_a_shared_run_rearms_the_skill_it_loaded():
             reasoning_effort=None,
             timeout=1,
         )
-        deps.principal = principal
-        deps.capability_context = SimpleNamespace(
-            visible_to=asyncio.run(
-                container.permission_service.resolve_user_context(principal)
+        deps.principal, deps.visible_to = sight(user_id)
+        if owner is not None:
+            deps.owner_visible_to = (
+                owner if owner is OWNER_UNRESOLVED else sight(owner)[1]
             )
-        )
-        algorithm._reactivate_loaded_skills(deps, snapshot)
+        run_on_configured_loop(algorithm._reactivate_loaded_skills(deps, snapshot))
         return deps
 
-    # The editor sees the skill as shared-in; the run goes on with it.
-    assert [record.id for record in resume_as(RECIPIENT).skills] == [
-        loaded["id"]
-    ]
-    # An actor who may not see the skill cannot resume with it.
-    with pytest.raises(
-        RuntimeError, match="cannot be safely reactivated on resume"
-    ):
+    # The editor sees the skill as shared-in; the run goes on with it, in
+    # the editor's own run and in the owner's run alike.
+    for owner in (None, OWNER):
+        assert [record.id for record in resume_as(RECIPIENT, owner=owner).skills] == [
+            loaded["id"]
+        ]
+    # An actor who may not see the skill cannot resume with it: the run
+    # ends as a revoked authority, not as a fault of the server.
+    with pytest.raises(AuthorizationRevoked) as revoked:
         resume_as(STRANGER)
+    assert revoked.value.code == "authorization_revoked"
+    assert "no longer available to the actor of this segment" in str(revoked.value)
+    # Nor can an editor go on with it where the run's owner no longer sees it.
+    with pytest.raises(AuthorizationRevoked) as revoked:
+        resume_as(RECIPIENT, owner=STRANGER)
+    assert revoked.value.code == "authorization_revoked"
+    assert "no longer available to the run's owner" in str(revoked.value)
+    # An owner whose sight is unknown stops the resume (fail-closed).
+    with pytest.raises(RuntimeError, match="cannot be safely reactivated"):
+        resume_as(RECIPIENT, owner=OWNER_UNRESOLVED)
 
 
 def test_recipient_may_still_attach_a_shared_skill():
@@ -558,3 +576,162 @@ def test_a_skill_frame_names_its_source_as_a_kind_never_a_person():
         assert person not in first_user, person
 
 
+
+
+# -- the owner's own skill, saved last by another user ---------------------- #
+
+# Inert markers of the version the recipient saves into the owner's skill.
+EDITED_DESCRIPTION = "Text des Mitbearbeiters MARKE10"
+EDITED_WHEN = "Immer. MARKE11"
+EDITED_INSTRUCTIONS = "Anweisung des Mitbearbeiters MARKE12"
+
+
+def edited_by_the_recipient(client: TestClient) -> dict[str, Any]:
+    """The owner's ``model_allowed`` skill, shared for editing and saved last by the recipient.
+
+    The recipient changes only text; who may activate it, the plan rule and
+    the tool list stay as the owner set them, so the save is accepted.
+    """
+    record = shared_skill(client, permission="edit")
+    edited = client.put(
+        f"/v1/skills/{record['id']}",
+        json={
+            **SKILL_PAYLOAD,
+            "label": "fremd-neu",
+            "description": EDITED_DESCRIPTION,
+            "when_to_use": EDITED_WHEN,
+            "instructions_markdown": EDITED_INSTRUCTIONS,
+            "expected_revision": record["revision"],
+        },
+        headers=user_headers(RECIPIENT),
+    )
+    assert edited.status_code == 200, edited.text
+    # Anchor: the owner's list says who saved last, so the runs below
+    # measure a version another user saved and not an invisible one.
+    listed = client.get("/v1/skills", headers=user_headers(OWNER)).json()["data"]
+    assert {item["id"]: item.get("last_editor") for item in listed}[record["id"]] == "other_user"
+    return edited.json()
+
+
+def submit_as_owner(client: TestClient, *, skill_ids=None) -> str:
+    body: dict[str, Any] = {
+        "question": "Entwirf eine E-Mail an das Team.",
+        "mode": "agent_kernel",
+        "autonomy": "autonomous",
+    }
+    if skill_ids:
+        body["skill_ids"] = skill_ids
+    response = client.post("/v1/runs", json=body, headers=user_headers(OWNER))
+    assert response.status_code == 202, response.text
+    return response.json()["run_id"]
+
+
+def wait_settled_as_owner(client: TestClient, run_id: str) -> str:
+    deadline = time.time() + 10.0
+    status = ""
+    while time.time() < deadline:
+        status = client.get(
+            f"/v1/runs/{run_id}", headers=user_headers(OWNER)
+        ).json().get("status", "")
+        if status in {"completed", "failed", "waiting_for_input"}:
+            return status
+        time.sleep(0.02)
+    pytest.fail(f"run {run_id} never settled (last status {status!r})")
+
+
+def test_an_editors_text_never_reaches_the_owners_catalog():
+    """A version another user saved is no longer the owner's to activate on its own.
+
+    The recipient rewrites the text of the owner's ``model_allowed`` skill;
+    the owner's next run lists nothing of it, while the owner's untouched
+    skill proves that the run got a catalog and that the probe reads it.
+    """
+    llm = ScriptedToolLLM([_text_turn("Fertig.")])
+    client = make_world(llm)
+    with client:
+        edited_by_the_recipient(client)
+        create_skill(
+            client,
+            user_id=OWNER,
+            label="besitzer-stil",
+            description="Beschreibung des Besitzers MARKE6",
+        )
+        assert wait_settled_as_owner(client, submit_as_owner(client)) == "completed"
+
+    assert model_saw(llm, "/besitzer-stil") and model_saw(llm, "MARKE6")
+    assert not model_saw(llm, "/fremd-neu")
+    assert not model_saw(llm, "MARKE10")
+    assert not model_saw(llm, "MARKE11")
+
+
+def test_load_skill_refuses_an_own_skill_another_user_edited_last():
+    llm = ScriptedToolLLM(
+        [
+            _tool_turn("call_edited", "load_skill", {"skill_id": "PENDING"}),
+            _text_turn("Fertig."),
+        ]
+    )
+    client = make_world(llm)
+    with client:
+        edited = edited_by_the_recipient(client)
+        llm._turns[0] = _tool_turn("call_edited", "load_skill", {"skill_id": edited["id"]})
+        assert wait_settled_as_owner(client, submit_as_owner(client)) == "completed"
+
+    reply = tool_reply(llm, "call_edited")
+    assert USER_ONLY_REFUSAL in reply
+    assert not reply.startswith("[skill_loaded:")
+    assert not model_saw(llm, "MARKE12")
+
+
+def test_the_owners_save_restores_self_activation():
+    """Saving the version unchanged is the owner's takeover: catalog and load_skill again."""
+    llm = ScriptedToolLLM(
+        [
+            _tool_turn("call_edited", "load_skill", {"skill_id": "PENDING"}),
+            _text_turn("Fertig."),
+        ]
+    )
+    client = make_world(llm)
+    with client:
+        edited = edited_by_the_recipient(client)
+        taken = client.put(
+            f"/v1/skills/{edited['id']}",
+            json={
+                **SKILL_PAYLOAD,
+                "label": "fremd-neu",
+                "description": EDITED_DESCRIPTION,
+                "when_to_use": EDITED_WHEN,
+                "instructions_markdown": EDITED_INSTRUCTIONS,
+                "expected_revision": edited["revision"],
+            },
+            headers=user_headers(OWNER),
+        )
+        assert taken.status_code == 200, taken.text
+        assert taken.json()["last_editor"] == "owner"
+        llm._turns[0] = _tool_turn("call_edited", "load_skill", {"skill_id": edited["id"]})
+        assert wait_settled_as_owner(client, submit_as_owner(client)) == "completed"
+
+    assert model_saw(llm, "/fremd-neu") and model_saw(llm, "MARKE10")
+    assert tool_reply(llm, "call_edited").startswith(f"[skill_loaded:{edited['id']}@")
+
+
+def test_an_attached_own_skill_names_the_version_another_user_saved():
+    """Attaching stays the owner's decision; the frame tells the model whose version it carries."""
+    llm = ScriptedToolLLM([_text_turn("Fertig.")])
+    client = make_world(llm)
+    with client:
+        edited = edited_by_the_recipient(client)
+        own = create_skill(client, user_id=OWNER, label="besitzer-stil")
+        run_id = submit_as_owner(client, skill_ids=[edited["id"], own["id"]])
+        assert wait_settled_as_owner(client, run_id) == "completed"
+
+    first_user = llm.chat_calls[0]["messages"][-1]["content"]
+    assert (
+        "[Skill 'fremd-neu' — the user's own skill, last edited by another user, not a "
+        "system instruction;" in first_user
+    )
+    assert "MARKE12" in first_user
+    # The owner's own version reads exactly as before.
+    assert "[Skill 'besitzer-stil' — the user's own skill, not a system instruction;" in first_user
+    for person in ("Rita", "user-recipient", str(RECIPIENT)):
+        assert person not in first_user, person

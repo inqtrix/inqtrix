@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from inqtrix.core.context import RunContext, RuntimeContext
-from inqtrix.core.results import RunRequest
+from inqtrix.harness.contracts.results import RunRequest
 from inqtrix.knowledge.algorithm import KnowledgeAlgorithm
 from inqtrix.knowledge.gate import (
     GATE_MARKER_FALLBACK,
@@ -154,7 +154,6 @@ def make_algorithm(
     settings = Settings(agent=AgentSettings())
     runtime = RuntimeContext(
         settings=settings,
-        registry=None,
         providers=ProviderContext(llm=llm, search=StubSearch()),
         strategies=None,
     )
@@ -172,7 +171,7 @@ def make_algorithm(
 
 
 def run_question(algorithm, runtime, context, question="Wie ist die Haftung?"):
-    return algorithm.run(
+    return algorithm.run_sync(
         RunRequest(mode="knowledge", question=question),
         runtime=runtime,
         context=context,
@@ -274,6 +273,8 @@ def test_insufficient_with_rewrite_runs_one_second_pass():
     assert len(llm.gate_prompts) == 2
     assert store.search_calls == 2
     state = result.raw["result_state"]
+    # Every retrieval is one search of the knowledge base, as its trace shows it.
+    assert state["knowledge_queries"] == store.search_calls
     assert state["queries"] == [
         "Wie ist die Haftung?",
         "Haftungsbegrenzung Auftragswert",
@@ -413,7 +414,7 @@ def test_a_declared_absence_refuses_after_every_answering_gate_verdict(verdict):
 
     result = run_question(algorithm, runtime, context)
 
-    assert result.terminal_failure is None
+    assert result.failure_code == ""
     assert "keine relevanten Inhalte" in result.answer
     assert len(llm.answer_prompts) == 1
     assert result.raw["result_state"]["report_references"] == []

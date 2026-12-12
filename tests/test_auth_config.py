@@ -88,7 +88,7 @@ def test_config_oidc_mode_surfaces_provider_name():
     assert body["csrf_header"] == "X-CSRF-Token"
 
 
-def test_config_local_mode_reports_owner_setup_and_self_service():
+def test_config_local_mode_reports_owner_setup_and_no_self_signup():
     from inqtrix.auth.credentials import (
         LocalAuthenticator,
         MemoryCredentialStore,
@@ -100,7 +100,6 @@ def test_config_local_mode_reports_owner_setup_and_self_service():
     provider = LocalAuthProvider(
         authenticator=LocalAuthenticator(store=credentials),
         credentials=credentials,
-        registration="open",
         sessions=MemorySessionStore(),
         flows=MemoryFlowStore(),
         session_secret="s",
@@ -110,7 +109,9 @@ def test_config_local_mode_reports_owner_setup_and_self_service():
     body = _client(provider).get("/api/auth/config").json()
     assert body["auth_mode"] == "local"
     assert body["login_methods"][0]["identifier"] == "email"
-    assert body["registration"]["self_service"] is True
+    # There is no self-signup: accounts come from the first-run owner setup,
+    # an admin or an invitation, so the config promises none.
+    assert "self_service" not in body["registration"]
     # Empty credential store -> first-run owner setup is still required.
     assert body["registration"]["needs_owner"] is True
 

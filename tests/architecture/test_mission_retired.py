@@ -165,21 +165,30 @@ def test_a_mission_submission_is_refused_as_retired() -> None:
 
 
 def test_the_kernel_has_no_tool_that_delegates_to_the_mission() -> None:
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import StandIn, catalog, kernel_tools
+    from tests.test_capabilities import HOST
 
-    names = {tool.name for tool in build_kernel_tools()}
+    # The batch tool is generated from its operation: the kernel's tools are those of a server.
+    names = {
+        tool.name
+        for tool in kernel_tools(catalog(host=HOST, search=StandIn("search"), knowledge=StandIn("knowledge")))
+    }
 
     assert "run_deep_mission" not in names
     assert {"run_web_research", "delegate_batch"} <= names
 
 
 def test_the_plan_and_task_routes_are_gone() -> None:
+    from fastapi.routing import iter_route_contexts
+
     client = make_kernel_client(ScriptedToolLLM([]))
     with client:
+        # The routes are a tree with the included routers as nodes; FastAPI's
+        # own walk yields every route with its full path.
         routes = {
-            (method, route.path)
-            for route in client.app.routes
-            for method in getattr(route, "methods", None) or ()
+            (method, context.path)
+            for context in iter_route_contexts(client.app.routes)
+            for method in context.methods or ()
         }
 
     # The table is the one the agent control routes are bound into.
@@ -258,14 +267,15 @@ def test_no_event_constant_of_the_mission_is_left() -> None:
 
 
 def test_the_kernel_contract_carries_no_section_writer() -> None:
-    from inqtrix.agents.kernel.work_profiles import _PROFILES
+    from inqtrix.agents.work_profiles import _PROFILES
 
     client = make_kernel_client(ScriptedToolLLM([]))
     with client:
-        contract = client.container.registry.get("agent_kernel").contract_version
+        contract = client.container.registry.workflow("agent_kernel").contract_version
     pinned = json.loads(PINS.read_text(encoding="utf-8"))["agent_kernel"]
 
-    assert (contract, pinned["contract_version"]) == (7, 7)
+    # The section writer left with contract 7; every later contract carries none either.
+    assert contract == pinned["contract_version"] >= 7
     assert "review" in _PROFILES and "section_writer" not in _PROFILES
     assert "profile:review" in pinned["graphs"]
     assert "profile:section_writer" not in pinned["graphs"]

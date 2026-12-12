@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 
 from inqtrix.providers.base import (
@@ -12,22 +12,14 @@ from inqtrix.providers.base import (
     ProviderContext,
     SearchProvider,
     StructuredLLMResponse,
+    async_call,
     reported_capability,
     reported_reasoning_levels,
+    sync_twin,
 )
 from inqtrix.search_result import GroundedSearchResult
 
 _T = TypeVar("_T")
-
-
-class AuthorizationRevoked(RuntimeError):
-    """Raised when the current effective actor may no longer continue.
-
-    The stable ``code`` lets native runs, indexing jobs, and capability
-    surfaces converge on one terminal reason without matching exception text.
-    """
-
-    code = "authorization_revoked"
 
 
 def pinned_knowledge_collection_ids(
@@ -117,11 +109,17 @@ def inherited_knowledge_filters(
 
 
 class _GuardedProvider:
-    """Shared before/after check for one synchronous provider adapter."""
+    """Shared before/after check for one provider adapter, sync and awaited."""
 
-    def __init__(self, provider: object, check: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        provider: object,
+        check: Callable[[], None],
+        acheck: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._provider = provider
         self._check = check
+        self._acheck = acheck
 
     def _call(
         self,
@@ -138,6 +136,19 @@ class _GuardedProvider:
         self._check()
         result = operation(*args, **kwargs)
         self._check()
+        return result
+
+    async def _acall(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        """The awaited form of :meth:`_call`: the provider's async *method* between awaited checks.
+
+        Without an awaited check the sync *method* runs with its checks on the provider lane, as
+        every sync-only provider does.
+        """
+        if self._acheck is None:
+            return await sync_twin(self, method, *args, **kwargs)
+        await self._acheck()
+        result = await async_call(self._provider, method)(*args, **kwargs)
+        await self._acheck()
         return result
 
     def __getattr__(self, name: str) -> Any:
@@ -181,6 +192,22 @@ class AuthorizationGuardedLLM(_GuardedProvider, LLMProvider):
     def chat(self, *args: Any, **kwargs: Any) -> ChatTurn:
         """Run a tool-capable chat turn between live checks."""
         return self._call(self._provider.chat, *args, **kwargs)
+
+    async def acomplete(self, *args: Any, **kwargs: Any) -> str:
+        """Await a text completion between live authorization checks."""
+        return await self._acall("complete", *args, **kwargs)
+
+    async def acomplete_with_metadata(self, *args: Any, **kwargs: Any) -> LLMResponse:
+        """Await a metered completion between live authorization checks."""
+        return await self._acall("complete_with_metadata", *args, **kwargs)
+
+    async def acomplete_structured(self, *args: Any, **kwargs: Any) -> StructuredLLMResponse:
+        """Await a structured completion between live checks."""
+        return await self._acall("complete_structured", *args, **kwargs)
+
+    async def achat(self, *args: Any, **kwargs: Any) -> ChatTurn:
+        """Await a tool-capable chat turn between live checks."""
+        return await self._acall("chat", *args, **kwargs)
 
     def supports_structured_output(self, *, model: str | None = None) -> bool:
         """Forward non-I/O structured-output capability discovery."""
@@ -231,15 +258,19 @@ class AuthorizationGuardedSearch(_GuardedProvider, SearchProvider):
 def guard_provider_context(
     providers: ProviderContext,
     check: Callable[[], None],
+    *,
+    acheck: Callable[[], Awaitable[None]] | None = None,
 ) -> ProviderContext:
     """Decorate the request-resolved LLM and search providers once.
 
     Algorithms continue to consume the established ``ProviderContext``. This
     avoids provider-specific branches and ensures every LLM/search operation,
     including calls inside helper strategies, shares the same safepoint rule.
+    *acheck* is the awaited form of *check* (the segment's probe); an awaited
+    model call runs between it on the provider's async path.
     """
     return ProviderContext(
-        llm=AuthorizationGuardedLLM(providers.llm, check),
+        llm=AuthorizationGuardedLLM(providers.llm, check, acheck),
         search=AuthorizationGuardedSearch(providers.search, check),
     )
 

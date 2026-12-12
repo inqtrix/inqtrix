@@ -101,6 +101,15 @@ def test_every_rule_states_a_reason_a_reader_can_check() -> None:
     assert thin == [], thin
 
 
+def test_the_preview_says_the_recipients_of_a_shared_skill_lose_it() -> None:
+    # A share grants access to the owner's row and nobody holds a copy, so the
+    # preview of an erasure must not promise the recipients keep the skill.
+    rule = rule_for("skill_templates", "owner_user_id")
+    assert rule is not None
+    assert "lose the skill" in rule.reason
+    assert "copy" not in rule.reason
+
+
 def test_delegated_rules_name_the_aggregate_that_owns_them() -> None:
     """A delegated column without an aggregate delegates to nothing."""
     orphaned = [
@@ -185,6 +194,8 @@ def test_only_the_columns_a_check_binds_to_a_human_are_reassigned() -> None:
         ("run_approvals", "decided_by_user_id", Disposition.CLEAR_REFERENCE),
         ("editor_patches", "decided_by_user_id", Disposition.CLEAR_REFERENCE),
         ("runs", "execution_actor_user_id", Disposition.CLEAR_REFERENCE),
+        ("skill_templates", "updated_by_user_id", Disposition.CLEAR_REFERENCE),
+        ("prompt_templates", "updated_by_user_id", Disposition.CLEAR_REFERENCE),
         # The change chain of a colleague's document must stay contiguous,
         # and a human edit or a resolution must name a human.
         (

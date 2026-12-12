@@ -49,6 +49,7 @@ import {
 } from './latexReportStyle'
 import { fileNameTimestamp } from './fileNameTimestamp'
 import { aiDisclosureDocumentProperties } from '@/lib/aiDisclosure'
+import { foldToAscii } from '@/lib/asciiFold'
 import type { Locale } from '@/i18n/translations'
 import { intlLocale } from '@/lib/time'
 
@@ -79,9 +80,7 @@ export function degradeMathDelimiters(text: string): string {
 
 /** Lower-case, ASCII-folded, hyphenated filename segment. */
 function sanitizeFileNameSegment(value: string): string {
-  return value
-    .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
+  return foldToAscii(value)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')

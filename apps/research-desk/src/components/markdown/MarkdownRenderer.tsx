@@ -16,13 +16,13 @@ import {
   type ReactNode,
 } from 'react'
 import Markdown, { type Components } from 'react-markdown'
-import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import type { PluggableList } from 'unified'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
+import { REHYPE_KATEX } from './katexPlugin'
 import {
   MarkdownBlockFrame,
   useMarkdownBlockAction,
@@ -58,17 +58,19 @@ import { FIGURE_ROW_ATTRIBUTE, MermaidLayoutContext, remarkFigureRows } from './
 import { normalizeLatexDelimiters } from './latexDelimiters'
 import { rehypeNormalizeMathMlScripts } from './mathMl'
 import { type ClaimMarkView, rehypeClaimMarks } from './claimMarks'
+import { useOverflowEdges } from './overflowEdges'
 import { rehypeReviewMarks } from './reviewMarks'
 import { useMarkdownCacheEntry } from './useMarkdownCacheEntry'
 import { useProgressiveMarkdownWork } from './useProgressiveMarkdownWork'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { readerError } from '@/api/requestErrorText'
+import { fill } from '@/i18n/fill'
 
 export type MarkdownRendererVariant = 'chat' | 'report'
 
 /**
  * The reading-scale wrapper class belongs to the renderer, not to its
- * callers: every rule in `globals.css` that gives rendered Markdown its
+ * callers: every rule in `styles/content/markdown.css` that gives rendered Markdown its
  * type scale, code theme, citation chips and KaTeX fixes hangs on one of
  * these two classes, so a consumer that forgot the class rendered a
  * different product. The renderer sets it on a `display: contents` root,
@@ -112,7 +114,7 @@ const MarkdownSourceContext = createContext<string | null>(null)
 type StreamingMarkdownPendingKind = 'code' | 'math' | null
 
 const MARKDOWN_REMARK_PLUGINS: PluggableList = [remarkGfm, remarkMath, remarkFigureRows]
-const MARKDOWN_REHYPE_PLUGINS: PluggableList = [rehypeKatex, rehypeNormalizeMathMlScripts]
+const MARKDOWN_REHYPE_PLUGINS: PluggableList = [REHYPE_KATEX, rehypeNormalizeMathMlScripts]
 
 const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components> = {
   chat: {
@@ -121,7 +123,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     ),
     blockquote: ({ className, ...props }) => (
       <blockquote
-        className={cn('border-l-2 border-brand/35 bg-brand-subtle/55 px-3 py-2 text-sm leading-[1.45]', className)}
+        className={cn('border-l-2 border-brand/35 bg-brand-subtle/55', className)}
         {...props}
       />
     ),
@@ -133,7 +135,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     h1: ({ className, ...props }) => (
       <h1
         className={cn(
-          'mb-3 mt-5 break-words font-semibold text-foreground [overflow-wrap:anywhere] first:mt-0',
+          'break-words font-semibold text-foreground [overflow-wrap:anywhere]',
           className,
         )}
         {...props}
@@ -142,7 +144,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     h2: ({ className, ...props }) => (
       <h2
         className={cn(
-          'mb-2.5 mt-5 break-words font-semibold text-foreground [overflow-wrap:anywhere] first:mt-0',
+          'break-words font-semibold text-foreground [overflow-wrap:anywhere]',
           className,
         )}
         {...props}
@@ -151,7 +153,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     h3: ({ className, ...props }) => (
       <h3
         className={cn(
-          'mb-2 mt-4 break-words font-semibold text-foreground [overflow-wrap:anywhere] first:mt-0',
+          'break-words font-semibold text-foreground [overflow-wrap:anywhere]',
           className,
         )}
         {...props}
@@ -160,7 +162,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     h4: ({ className, ...props }) => (
       <h4
         className={cn(
-          'mb-1.5 mt-3 break-words font-semibold text-foreground [overflow-wrap:anywhere] first:mt-0',
+          'break-words font-semibold text-foreground [overflow-wrap:anywhere]',
           className,
         )}
         {...props}
@@ -169,7 +171,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     h5: ({ className, ...props }) => (
       <h5
         className={cn(
-          'mb-1.5 mt-3 break-words font-semibold uppercase tracking-[0.02em] text-muted-foreground [overflow-wrap:anywhere] first:mt-0',
+          'break-words font-semibold uppercase tracking-[0.02em] text-muted-foreground [overflow-wrap:anywhere]',
           className,
         )}
         {...props}
@@ -178,7 +180,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     h6: ({ className, ...props }) => (
       <h6
         className={cn(
-          'mb-1 mt-2 break-words font-semibold text-muted-foreground [overflow-wrap:anywhere] first:mt-0',
+          'break-words font-semibold text-muted-foreground [overflow-wrap:anywhere]',
           className,
         )}
         {...props}
@@ -186,13 +188,13 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     ),
     img: MarkdownImage,
     li: ({ className, ...props }) => (
-      <li className={cn('break-words pl-1 leading-[1.45]', className)} {...props} />
+      <li className={cn('break-words', className)} {...props} />
     ),
     ol: ({ className, ...props }) => (
-      <ol className={cn('my-3 list-decimal space-y-1 pl-5 leading-[1.45]', className)} {...props} />
+      <ol className={cn('list-decimal leading-[1.45]', className)} {...props} />
     ),
     p: ({ className, ...props }) => (
-      <p className={cn('my-2 break-words [overflow-wrap:anywhere] first:mt-0 last:mb-0', className)} {...props} />
+      <p className={cn('break-words [overflow-wrap:anywhere]', className)} {...props} />
     ),
     pre: (props) => <MarkdownCodePre {...props} variant="chat" />,
     strong: ({ className, ...props }) => (
@@ -203,10 +205,10 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
       <tbody className={cn('divide-y divide-border', className)} {...props} />
     ),
     td: ({ className, ...props }) => (
-      <td className={cn('border-r border-border px-3 py-2 align-top last:border-r-0', className)} {...props} />
+      <td className={cn('border-r border-border last:border-r-0', className)} {...props} />
     ),
     th: ({ className, ...props }) => (
-      <th className={cn('border-r border-border bg-surface px-3 py-2 align-top font-semibold text-foreground last:border-r-0', className)} {...props} />
+      <th className={cn('border-r border-border bg-surface font-semibold text-foreground last:border-r-0', className)} {...props} />
     ),
     thead: ({ className, ...props }) => (
       <thead className={cn('border-b border-border', className)} {...props} />
@@ -215,7 +217,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
       <tr className={cn('hover:bg-surface/60', className)} {...props} />
     ),
     ul: ({ className, ...props }) => (
-      <ul className={cn('my-3 list-disc space-y-1 pl-5 leading-[1.45]', className)} {...props} />
+      <ul className={cn('list-disc leading-[1.45]', className)} {...props} />
     ),
   },
   report: {
@@ -225,7 +227,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     blockquote: ({ className, ...props }) => (
       <blockquote
         className={cn(
-          'border-l-2 border-brand/35 bg-brand-subtle/55 px-4 py-3 text-sm leading-7 text-foreground',
+          'border-l-2 border-brand/35 bg-brand-subtle/55 text-foreground',
           className,
         )}
         {...props}
@@ -239,7 +241,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     h1: ({ className, ...props }) => (
       <h1
         className={cn(
-          'mb-4 mt-8 break-words text-2xl font-semibold leading-9 text-foreground [overflow-wrap:anywhere] first:mt-0',
+          'break-words text-2xl font-semibold leading-8 text-foreground [overflow-wrap:anywhere]',
           className,
         )}
         {...props}
@@ -248,7 +250,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     h2: ({ className, ...props }) => (
       <h2
         className={cn(
-          'mb-3 mt-8 break-words text-xl font-semibold leading-8 text-foreground [overflow-wrap:anywhere] first:mt-0',
+          'break-words text-xl font-semibold leading-7 text-foreground [overflow-wrap:anywhere]',
           className,
         )}
         {...props}
@@ -257,33 +259,33 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     h3: ({ className, ...props }) => (
       <h3
         className={cn(
-          'mt-6 break-words text-base font-semibold leading-7 text-foreground [overflow-wrap:anywhere]',
+          'break-words text-base font-semibold leading-6 text-foreground [overflow-wrap:anywhere]',
           className,
         )}
         {...props}
       />
     ),
     h4: ({ className, ...props }) => (
-      <h4 className={cn('mt-5 break-words text-sm font-semibold leading-7 text-foreground', className)} {...props} />
+      <h4 className={cn('break-words text-sm font-semibold leading-6 text-foreground', className)} {...props} />
     ),
     h5: ({ className, ...props }) => (
-      <h5 className={cn('mt-4 break-words text-xs font-semibold uppercase text-muted-foreground', className)} {...props} />
+      <h5 className={cn('break-words text-xs font-semibold uppercase text-muted-foreground', className)} {...props} />
     ),
     h6: ({ className, ...props }) => (
-      <h6 className={cn('mt-4 break-words text-xs font-semibold text-muted-foreground', className)} {...props} />
+      <h6 className={cn('break-words text-xs font-semibold text-muted-foreground', className)} {...props} />
     ),
     img: MarkdownImage,
     hr: ({ className, ...props }) => (
-      <hr className={cn('my-8 border-border', className)} {...props} />
+      <hr className={className} {...props} />
     ),
     li: ({ className, ...props }) => (
-      <li className={cn('break-words pl-1 leading-7 [overflow-wrap:anywhere]', className)} {...props} />
+      <li className={cn('break-words [overflow-wrap:anywhere]', className)} {...props} />
     ),
     ol: ({ className, ...props }) => (
-      <ol className={cn('my-4 list-decimal space-y-1 pl-5 text-sm', className)} {...props} />
+      <ol className={cn('list-decimal text-sm', className)} {...props} />
     ),
     p: ({ className, ...props }) => (
-      <p className={cn('my-4 break-words text-sm leading-7 text-foreground [overflow-wrap:anywhere]', className)} {...props} />
+      <p className={cn('break-words text-foreground [overflow-wrap:anywhere]', className)} {...props} />
     ),
     pre: (props) => <MarkdownCodePre {...props} variant="report" />,
     strong: ({ className, ...props }) => (
@@ -294,12 +296,12 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
       <tbody className={cn('divide-y divide-border', className)} {...props} />
     ),
     td: ({ className, ...props }) => (
-      <td className={cn('border-r border-border px-3 py-2 align-top last:border-r-0', className)} {...props} />
+      <td className={cn('border-r border-border last:border-r-0', className)} {...props} />
     ),
     th: ({ className, ...props }) => (
       <th
         className={cn(
-          'border-r border-border bg-surface px-3 py-2 text-xs font-semibold uppercase text-muted-foreground last:border-r-0',
+          'border-r border-border bg-surface text-xs font-semibold uppercase text-muted-foreground last:border-r-0',
           className,
         )}
         {...props}
@@ -312,7 +314,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
       <tr className={cn('hover:bg-surface/60', className)} {...props} />
     ),
     ul: ({ className, ...props }) => (
-      <ul className={cn('my-4 list-disc space-y-1 pl-5 text-sm', className)} {...props} />
+      <ul className={cn('list-disc text-sm', className)} {...props} />
     ),
   },
 }
@@ -371,7 +373,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
       >
         <ErrorBoundary
           title={t.markdownError.title}
-          retryLabel={t.markdownError.retry}
+          retryLabel={t.common.retry}
         >
           {streamParts.stableMarkdown && (
             <SynchronousMarkdown
@@ -554,7 +556,7 @@ function MarkdownImage({
   if (!approved || failed) {
     const message = failed
       ? t.markdown.externalImageError
-      : t.markdown.externalImageBlocked.replace('{host}', () => policy.kind === 'external' ? policy.host : '')
+      : fill(t.markdown.externalImageBlocked, { host: policy.kind === 'external' ? policy.host : '' })
     return (
       <span className="my-3 flex max-w-full flex-wrap items-center gap-2 rounded-md border border-border bg-surface px-3 py-2 text-xs text-muted-foreground">
         <span className="min-w-0 flex-1 break-words">
@@ -570,7 +572,7 @@ function MarkdownImage({
           variant="outline"
         >
           {failed ? <RefreshCw className="size-3.5" /> : <ExternalLink className="size-3.5" />}
-          {failed ? t.markdown.externalImageRetry : t.markdown.externalImageLoad}
+          {failed ? t.common.retry : t.markdown.externalImageLoad}
         </Button>
       </span>
     )
@@ -625,6 +627,7 @@ function MarkdownTable({
   const sourceWarningRef = useRef(false)
   const exportRef = useRef<HTMLDivElement | null>(null)
   const tableRef = useRef<HTMLTableElement | null>(null)
+  const edges = useOverflowEdges(exportRef)
   const copyAction = useMarkdownBlockAction()
   const pngAction = useMarkdownBlockAction()
   const csvAction = useMarkdownBlockAction()
@@ -698,11 +701,11 @@ function MarkdownTable({
   ]
 
   return (
-    <MarkdownBlockFrame actions={actions} className="inqtrix-markdown-table my-4">
+    <MarkdownBlockFrame actions={actions} className="inqtrix-markdown-table">
       <div
         aria-label={t.markdown.scrollableTable}
         className={cn(
-          'max-w-full overflow-x-auto border border-border focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+          'max-w-full overflow-x-auto border border-border inqtrix-focus [scrollbar-width:thin]',
           variant === 'report' ? 'rounded-lg' : 'rounded-md bg-background',
         )}
         ref={exportRef}
@@ -715,13 +718,30 @@ function MarkdownTable({
             // prose's overflow-wrap:anywhere otherwise squeezes short labels
             // to a few letters; the region handles tables wider than the panel.
             'w-full border-collapse break-words text-left',
-            variant === 'report' && 'min-w-[560px] text-sm',
+            variant === 'report' && 'min-w-[560px]',
             className,
           )}
           {...props}
           ref={tableRef}
         />
       </div>
+      {/* Where the table goes on beyond its column, a quiet shade at that
+          edge says so; it is gone at either end. It stands beside the
+          table, so that a saved picture of the table holds none. */}
+      <span
+        aria-hidden
+        className="inqtrix-scroll-more"
+        data-edge="start"
+        data-shown={edges.start ? '' : undefined}
+        data-variant={variant}
+      />
+      <span
+        aria-hidden
+        className="inqtrix-scroll-more"
+        data-edge="end"
+        data-shown={edges.end ? '' : undefined}
+        data-variant={variant}
+      />
     </MarkdownBlockFrame>
   )
 }
@@ -798,7 +818,7 @@ function MarkdownCodePre({
   return (
     <div
       className={cn(
-        'group/code overflow-hidden border border-border bg-muted/70 text-xs shadow-[0_1px_2px_var(--shadow-hairline)]',
+        'group/code overflow-hidden border border-border bg-muted/70 text-xs shadow-card',
         variant === 'report' ? 'rounded-lg' : 'rounded-md',
       )}
     >
@@ -814,7 +834,7 @@ function MarkdownCodePre({
         <Button
           aria-label={copied ? t.chat.copiedCode : t.chat.copyCode}
           className={cn(
-            'size-6 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/code:opacity-100',
+            'text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/code:opacity-100',
             copied && 'text-success opacity-100 hover:text-success',
           )}
           onClick={() => void copyCode()}
@@ -826,9 +846,9 @@ function MarkdownCodePre({
         </Button>
       </div>
       <pre
-        aria-label={t.markdown.scrollableCode.replace('{language}', () => language)}
+        aria-label={fill(t.markdown.scrollableCode, { language })}
         className={cn(
-          'max-w-full overflow-x-auto bg-transparent font-mono text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+          'max-w-full overflow-x-auto bg-transparent font-mono text-foreground inqtrix-focus [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
           variant === 'report' ? 'p-4 leading-6' : 'p-3 leading-[1.45]',
           className,
         )}
@@ -946,7 +966,7 @@ function StreamingMarkdownTail({
     return (
       <div
         className={cn(
-          'my-3 overflow-hidden border border-border bg-muted/70 text-xs shadow-[0_1px_2px_var(--shadow-hairline)]',
+          'my-3 overflow-hidden border border-border bg-muted/70 text-xs shadow-card',
           variant === 'report' ? 'rounded-lg' : 'rounded-md',
         )}
       >

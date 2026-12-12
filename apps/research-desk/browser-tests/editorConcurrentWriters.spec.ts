@@ -138,7 +138,7 @@ test('a save that lost against another writer in the same paragraph keeps the ow
   await expect(page.getByTestId('tree-item').first()).toHaveAttribute('data-document-id', copy.id)
   await expect(page.getByTestId('conflict-copies')).toHaveText(`${DOC}>concurrent_change:saved`)
   const notice = noticeAtOriginal(page)
-  await expect(notice).toContainText('Ihre Fassung ließ sich nicht mit einer inzwischen gespeicherten Änderung zusammenführen.')
+  await expect(notice).toContainText('Deine Fassung ließ sich nicht mit einer inzwischen gespeicherten Änderung zusammenführen.')
   await expect(notice).toContainText(server.documents.get(copy.id)!.title)
   await page.screenshot({ path: testInfo.outputPath('conflict-original.png') })
 
@@ -147,7 +147,7 @@ test('a save that lost against another writer in the same paragraph keeps the ow
   await notice.getByRole('button', { exact: true, name: 'Kopie öffnen' }).click()
   await expect(page.getByTestId('active-document')).toHaveText(copy.id)
   const bar = barAtCopy(page)
-  await expect(bar).toContainText('Diese Kopie enthält Ihre Fassung von „Plan.md“')
+  await expect(bar).toContainText('Diese Kopie enthält deine Fassung von „Plan.md“')
   await expect(editor(page)).toContainText('Absatz zwei. hier')
   await bar.getByRole('button', { exact: true, name: 'Mit Original vergleichen' }).click()
   const comparison = page.locator('.editor-document-diff')
@@ -273,7 +273,7 @@ test('a save refused because the document was converted elsewhere keeps the own 
   await expect(page.getByTestId('document-mode')).toHaveText('collaboration')
   await expect(page.getByTestId('conflict-copies')).toHaveText(`${DOC}>content_mode_changed:saved`)
   await expect(noticeAtOriginal(page)).toContainText(
-    'Das Dokument wurde inzwischen in den Modus Zusammenarbeit umgestellt. Ihre Fassung von vor der Umstellung liegt in der Kopie',
+    'Das Dokument wurde inzwischen in den Modus Zusammenarbeit umgestellt. Deine Fassung von vor der Umstellung liegt in der Kopie',
   )
   await page.screenshot({ path: testInfo.outputPath('converted-original.png') })
   expect(server.requestsOf('DELETE')).toEqual([])

@@ -112,7 +112,7 @@ export function SelectionToolbar({
       <div className="flex items-center">
         <Button
           className={cn(
-            'h-6 gap-1 px-1.5',
+            'gap-1 px-1.5',
             teamCommentEnabled && privateCommentEnabled && 'rounded-r-none',
           )}
           onClick={() => onStartComment(teamCommentEnabled ? 'team' : 'private')}
@@ -128,7 +128,7 @@ export function SelectionToolbar({
             <DropdownMenuTrigger asChild>
               <Button
                 aria-label={labels.privateComment}
-                className="size-6 rounded-l-none border-l border-border"
+                className="rounded-l-none border-l border-border"
                 size="icon"
                 type="button"
                 variant="ghost"
@@ -151,7 +151,7 @@ export function SelectionToolbar({
 
           <DropdownMenu onOpenChange={onInteractingChange}>
             <DropdownMenuTrigger asChild>
-              <Button aria-label={labels.turnInto} className="h-6 gap-1 px-1.5" size="sm" type="button" variant="ghost">
+              <Button aria-label={labels.turnInto} className="gap-1 px-1.5" size="sm" type="button" variant="ghost">
                 <ActiveIcon className="size-3.5" />
                 <span className="max-w-[7rem] truncate">{labels[active.labelKey]}</span>
                 <ChevronDown className="size-3 opacity-60" />
@@ -210,7 +210,7 @@ function MiniToolbarButton({
     <Button
       aria-label={label}
       aria-pressed={active}
-      className={cn('size-6 rounded-md', active && 'bg-brand-subtle text-brand')}
+      className={cn(active && 'bg-brand-subtle text-brand')}
       onClick={onClick}
       size="icon"
       type="button"

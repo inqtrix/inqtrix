@@ -1,0 +1,22 @@
+@layer components {
+  /* What a page offers of its own accord: a quiet band on the tint of the
+     brand, with what it says and, at its end, what to do about it. Where the
+     place is narrow, what to do stands below what it says. */
+  .inqtrix-hint {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px 10px;
+    margin-bottom: 12px;
+    padding: 8px 8px 8px 12px;
+    border-radius: var(--radius);
+    background: var(--brand-subtle);
+    animation: inqtrix-sheet-fade var(--motion-panel) both;
+  }
+
+  .inqtrix-hint > p {
+    min-width: 0;
+    flex: 1 1 18rem;
+  }
+}

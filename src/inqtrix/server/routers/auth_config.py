@@ -68,15 +68,11 @@ def build_router(container: "AppContainer") -> APIRouter:
         cookie = mode in COOKIE_SESSION_MODES
         provider_name = getattr(provider, "provider_name", "") or None
 
-        # self_service (in-app signup form) and needs_owner (first-run owner
-        # setup) are local-only; both are derived from the SAME credential
-        # store the /api/setup/status route uses, so they cannot drift.
-        self_service = False
+        # needs_owner (first-run owner setup) is local-only; it is derived
+        # from the SAME credential store the /api/setup/status route uses, so
+        # they cannot drift. There is no self-signup in any mode.
         needs_owner = False
         if mode == "local":
-            self_service = (
-                getattr(provider, "registration", "closed") == "open"
-            )
             credentials = getattr(provider, "credentials", None)
             if credentials is not None:
                 needs_owner = (
@@ -93,7 +89,6 @@ def build_router(container: "AppContainer") -> APIRouter:
                 getattr(provider, "assertion", None) if mode == "gateway" else None
             ),
             "registration": {
-                "self_service": self_service,
                 "needs_owner": needs_owner,
                 "invitations_accepted_by_login": bool(
                     getattr(provider, "invitations_accepted_by_login", False)

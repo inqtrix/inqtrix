@@ -1,0 +1,21 @@
+@layer components {
+  /* An empty page: a large tile, a sentence, one main action, in the middle. */
+  .inqtrix-empty {
+    display: flex;
+    min-height: 60%;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 2rem 1rem;
+    text-align: center;
+  }
+
+  .inqtrix-empty > p {
+    max-width: 26rem;
+  }
+
+  .inqtrix-empty > button {
+    margin-block-start: 8px;
+  }
+}

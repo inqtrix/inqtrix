@@ -30,6 +30,7 @@ from inqtrix.settings import (
     Settings,
     StorageSettings,
 )
+from tests._process_loop import run_on_configured_loop
 
 
 class ScriptedToolLLM(LLMProvider):
@@ -189,7 +190,6 @@ def make_client(
     app = FastAPI()
     router = create_router()
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -764,6 +764,8 @@ def test_failed_child_is_a_visible_tool_result(monkeypatch):
             if m.get("role") == "tool"
         ]
         assert "The subtask (research) failed" in tool_replies[0]["content"]
+        # The child's own words stay on its run: the parent reads the type of its failure, never its message.
+        assert "Recherche-Backend nicht erreichbar" not in tool_replies[0]["content"]
 
 
 def test_normal_kernel_can_adaptively_run_shared_research_child(monkeypatch):
@@ -1078,9 +1080,9 @@ def test_child_batch_guard_voids_child_next_to_ask_user():
             },
         ],
     )
-    update = KernelChildBatchGuardMiddleware().after_model(
+    update = run_on_configured_loop(KernelChildBatchGuardMiddleware().aafter_model(
         {"messages": [turn]}, None
-    )
+    ))
     assert update is not None
     # Return shape: the AIMessage stays first, corrective answers follow.
     corrective = update["messages"][1:]
@@ -1088,13 +1090,15 @@ def test_child_batch_guard_voids_child_next_to_ask_user():
         "call_child_mix"
     ]
     assert "clarifying question" in corrective[0].content
-    # The gate predicate skips these turns too (single answering
-    # authority — HITL must not park an approval the guard voids).
-    from inqtrix.agents.kernel.policy import _single_child_dispatch
+    # The approval rules ask nothing about the call the guard voids (single
+    # answering authority — HITL must not park an approval the guard
+    # voids). The middleware asks about each call of the turn by name.
     from types import SimpleNamespace
 
-    request = SimpleNamespace(state={"messages": [turn]})
-    assert _single_child_dispatch(request) is False
+    from tests._catalog import gate_table
+
+    request = SimpleNamespace(tool_call=turn.tool_calls[1], state={"messages": [turn]})
+    assert gate_table("strict")["run_web_research"]["when"](request) is False
 
 
 def test_child_batch_guard_blocks_parallel_single_child_calls(monkeypatch):
@@ -1370,14 +1374,14 @@ def test_child_submissions_inherit_parent_autonomy(monkeypatch):
     )
     client = make_client(monkeypatch, llm)
     captured: list[dict[str, Any]] = []
-    real_submit = client.container.run_service.submit
+    real_submit = client.container.run_service.asubmit
 
-    def spy(**kwargs: Any) -> Any:
+    async def spy(**kwargs: Any) -> Any:
         if kwargs.get("kind") == "agent_child":
             captured.append(kwargs)
-        return real_submit(**kwargs)
+        return await real_submit(**kwargs)
 
-    client.container.run_service.submit = spy  # type: ignore[attr-defined]
+    client.container.run_service.asubmit = spy  # type: ignore[attr-defined]
     with client:
         response = client.post(
             "/v1/runs",
@@ -1415,14 +1419,14 @@ def test_child_submissions_inherit_parent_stufe(monkeypatch):
     )
     client = make_client(monkeypatch, llm)
     captured: list[dict[str, Any]] = []
-    real_submit = client.container.run_service.submit
+    real_submit = client.container.run_service.asubmit
 
-    def spy(**kwargs: Any) -> Any:
+    async def spy(**kwargs: Any) -> Any:
         if kwargs.get("kind") == "agent_child":
             captured.append(kwargs)
-        return real_submit(**kwargs)
+        return await real_submit(**kwargs)
 
-    client.container.run_service.submit = spy  # type: ignore[attr-defined]
+    client.container.run_service.asubmit = spy  # type: ignore[attr-defined]
     with client:
         response = client.post(
             "/v1/runs",
@@ -1463,14 +1467,14 @@ def test_child_submissions_without_a_stufe_keep_the_depth_path(monkeypatch):
     )
     client = make_client(monkeypatch, llm)
     captured: list[dict[str, Any]] = []
-    real_submit = client.container.run_service.submit
+    real_submit = client.container.run_service.asubmit
 
-    def spy(**kwargs: Any) -> Any:
+    async def spy(**kwargs: Any) -> Any:
         if kwargs.get("kind") == "agent_child":
             captured.append(kwargs)
-        return real_submit(**kwargs)
+        return await real_submit(**kwargs)
 
-    client.container.run_service.submit = spy  # type: ignore[attr-defined]
+    client.container.run_service.asubmit = spy  # type: ignore[attr-defined]
     with client:
         response = client.post(
             "/v1/runs",

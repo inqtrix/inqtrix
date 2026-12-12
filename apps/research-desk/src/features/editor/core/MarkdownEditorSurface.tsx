@@ -996,7 +996,7 @@ export function MarkdownEditorSurface({
         className={
           embedded
             ? 'w-full'
-            : 'min-h-[calc(100svh-var(--header-h)-10rem)] w-full px-10 py-8'
+            : 'min-h-[calc(100svh-var(--frame-top)-10rem)] w-full px-10 py-8'
         }
         onMouseDown={(event) => {
           // A click into the empty page below the last line puts the cursor
@@ -1338,7 +1338,7 @@ function EditorBubbleMenu({
       options={BUBBLE_MENU_OPTIONS}
       shouldShow={shouldShowBubbleMenu}
     >
-      <div className="z-50 flex min-w-0 items-center gap-1 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg">
+      <div className="z-(--layer-overlay) flex min-w-0 items-center gap-1 inqtrix-menu-surface p-1">
         {isCommenting ? (
           <form
             className="relative flex w-[24rem] max-w-[calc(100vw-5rem)] flex-col gap-1.5 p-1"
@@ -1411,29 +1411,33 @@ function EditorBubbleMenu({
                   onClick={() => void improveCommentDraft()}
                   reduceMotion={reduceMotion}
                 />
-                <button
+                <Button
                   aria-label={commentVisibility === 'team'
                     ? copy.inlineTeamCommentSubmit
                     : copy.inlineCommentSubmit}
-                  className="inline-grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40 disabled:hover:bg-transparent"
+                  className="shrink-0"
                   disabled={!commentDraft.trim()}
+                  size="icon"
                   type="submit"
+                  variant="ghost"
                 >
-                  <CornerDownLeft className="size-3.5" />
-                </button>
+                  <CornerDownLeft />
+                </Button>
                 {/* A written form does not close on a click outside (the
                     draft is worth more than the tidiness), and Escape cannot
                     reach it once the focus left — so exactly that state gets
                     a visible way out. The empty form keeps the clean line. */}
                 {commentDraft.trim() ? (
-                  <button
+                  <Button
                     aria-label={copy.cancel}
-                    className="inline-grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    className="shrink-0"
                     onClick={cancelComment}
+                    size="icon"
                     type="button"
+                    variant="ghost"
                   >
-                    <X className="size-3.5" />
-                  </button>
+                    <X />
+                  </Button>
                 ) : null}
               </div>
             </div>
@@ -1517,7 +1521,7 @@ function TeamMentionPicker({
         <DropdownMenuTrigger asChild>
           <Button
             aria-label={label}
-            className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+            className="shrink-0"
             size="icon"
             type="button"
             variant="ghost"

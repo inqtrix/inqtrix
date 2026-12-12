@@ -1616,3 +1616,87 @@ def test_restart_recovery_fails_lost_execution_but_preserves_paused_work(store):
             restarted.close()
     finally:
         release.set()
+
+
+def _restarted_store() -> PostgresIndexingJobStore:
+    """The store of a new process over the same database; it sweeps the earlier one's jobs."""
+    return PostgresIndexingJobStore(
+        engine=build_engine(TEST_DATABASE_URL),
+        app_role=APP_ROLE,
+        queue=None,
+        max_concurrent=2,
+        max_queue_size=10,
+        completed_ttl_seconds=300,
+        history_limit=2,
+        worker_id="pytest-index-orphan",
+    )
+
+
+def _blocking_work(release: threading.Event):
+    def work(handle):
+        handle.begin(1)
+        release.wait(10)
+        handle.complete()
+
+    return work
+
+
+def test_a_request_that_fails_after_the_restart_sweep_leaves_it_to_a_later_pass(store):
+    """The caller's own error rolls the sweep back with its transaction; nothing is lost."""
+    release = threading.Event()
+    try:
+        orphan = submit_reembed(store, collection_id="col-b", work=_blocking_work(release))
+        restarted = _restarted_store()
+        try:
+            with pytest.raises(IndexingJobNotFound):
+                restarted.get(f"idx_unknown_{uuid.uuid4().hex}")
+            assert restarted._sweep_orphans is True
+            assert store.get(orphan["job_id"])["status"] in {"queued", "running"}
+
+            restarted._restart_sweep_tried_at = None
+            swept = restarted.get(orphan["job_id"])
+            assert (swept["status"], swept["error"]["type"]) == ("failed", "server_restarted")
+            assert restarted._sweep_orphans is False
+        finally:
+            restarted.close()
+    finally:
+        release.set()
+
+
+def test_a_restart_sweep_that_rolled_back_is_retried_after_its_interval(store, monkeypatch, caplog):
+    """The sweep flag clears only with the commit of the pass that ran it.
+
+    A failed statement in the start pass rolls the sweep back; a later pass
+    retries it, but not within the retry interval, so a row the sweep cannot
+    end costs one wait per interval instead of one per request.
+    """
+    release = threading.Event()
+    try:
+        orphan = submit_reembed(store, collection_id="col-b", work=_blocking_work(release))
+        restarted = _restarted_store()
+        original = PostgresIndexingJobStore._history_overflow_rows_db
+        failures = {"left": 1}
+
+        async def fail_once(self, *args, **kwargs):
+            if failures["left"]:
+                failures["left"] -= 1
+                raise RuntimeError("synthetic cleanup failure")
+            return await original(self, *args, **kwargs)
+
+        monkeypatch.setattr(PostgresIndexingJobStore, "_history_overflow_rows_db", fail_once)
+        try:
+            with caplog.at_level(logging.WARNING, logger="inqtrix.runs.indexing_postgres"):
+                restarted.start()
+            assert "Startup cleanup failed" in caplog.text
+            assert restarted._sweep_orphans is True
+
+            # Within the interval a later pass leaves the sweep alone.
+            assert restarted.get(orphan["job_id"])["status"] in {"queued", "running"}
+
+            restarted._restart_sweep_tried_at = None
+            assert restarted.get(orphan["job_id"])["status"] == "failed"
+            assert restarted._sweep_orphans is False
+        finally:
+            restarted.close()
+    finally:
+        release.set()

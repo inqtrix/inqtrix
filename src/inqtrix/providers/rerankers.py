@@ -10,6 +10,8 @@ model weights.
 
 from __future__ import annotations
 
+from inqtrix.providers.headers import check_extra_headers
+
 import asyncio
 import json
 import logging
@@ -143,11 +145,7 @@ class CohereRerank(RerankerProvider):
         self._default_model = default_model
         self._timeout = timeout
         self._headers = {
-            **{
-                name: value
-                for name, value in (default_headers or {}).items()
-                if name.lower() != "authorization"
-            },
+            **check_extra_headers(default_headers or {}, setting="default_headers"),
             "Authorization": f"Bearer {api_key}",
         }
         # Tests put a transport here; the client is built per loop on first use.

@@ -13,6 +13,8 @@ and the project key to the constructor.
 
 from __future__ import annotations
 
+from inqtrix.providers.headers import check_extra_headers
+
 import asyncio
 import logging
 import re
@@ -38,6 +40,7 @@ from inqtrix.providers.attempts import (
 )
 from inqtrix.providers import _openai_resources  # noqa: F401  (resources at import)
 from inqtrix.providers.base import (
+    close_loop_client,
     _apply_domain_filters,
     _bounded_timeout,
     _build_recency_language_hints,
@@ -176,11 +179,7 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
             "base_url": f"{self._project_endpoint}/openai/v1/",
             "api_key": api_key,
             "default_headers": {
-                **{
-                    name: value
-                    for name, value in (default_headers or {}).items()
-                    if name.lower() != "api-key"
-                },
+                **check_extra_headers(default_headers or {}, setting="default_headers"),
                 "api-key": api_key,
             },
         } if api_key else {}
@@ -199,6 +198,10 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
             client = AsyncOpenAI(**self._client_kwargs)
             self._clients[loop] = client
         return client
+
+    async def aclose(self) -> None:
+        """Close the client of the running loop; a serving process calls it at shutdown."""
+        await close_loop_client(self._clients)
 
     def _gate(self) -> asyncio.Semaphore:
         """The concurrency gate of the running loop, ``max_search_concurrency`` wide."""

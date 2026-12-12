@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import threading
 import time
 import uuid
@@ -24,6 +23,7 @@ from inqtrix.runs.records import (
 )
 from inqtrix.runs.shared import format_sse_event
 from inqtrix.settings import ServerSettings
+from tests._run_bodies import on_lane
 
 
 OWNER_1 = uuid.UUID("11111111-1111-4111-8111-111111111111")
@@ -115,7 +115,7 @@ def test_submit_dispatches_first_run_and_keeps_second_queued() -> None:
 
     store = _store(max_concurrent=1, max_queue_size=2)
 
-    first = store.submit(mode="research", workflow_contract=1, question="first", stack_name="default", work=blocking_work)
+    first = store.submit(mode="research", workflow_contract=1, question="first", stack_name="default", work=on_lane(blocking_work))
     _wait_until(lambda: first_started.is_set())
     second = store.submit(
         mode="research",
@@ -267,7 +267,7 @@ def test_a_run_already_asked_to_stop_counts_apart_and_is_not_asked_again() -> No
         handle.cancel("client_requested_cancel")
 
     run_id = store.submit(
-        mode="probe", workflow_contract=3, question="frage", stack_name="default", work=work
+        mode="probe", workflow_contract=3, question="frage", stack_name="default", work=on_lane(work)
     )["run_id"]
     assert started.wait(2)
     try:
@@ -301,7 +301,7 @@ def test_the_operator_list_counts_open_runs_and_names_those_outside_a_contract()
 
     store = _store(max_concurrent=1, max_queue_size=5)
     running = store.submit(
-        question="q", stack_name="default", work=blocking_work,
+        question="q", stack_name="default", work=on_lane(blocking_work),
         mode="agent_kernel", workflow_contract=1,
     )["run_id"]
     _wait_until(started.is_set)
@@ -392,11 +392,11 @@ def test_delete_removes_terminal_run_for_owner() -> None:
         store.delete(run_id, workspace_id="ws_owner", requester_user_id=OWNER_1)
 
 
-def test_project_child_run_outcome_keeps_only_cited_references() -> None:
+def test_a_condensed_child_report_keeps_only_cited_references() -> None:
     """The condensed child projection hands the parent only what the child's
     report cites; an examined-but-uncited source (``cited: False``) is not
     grounded evidence. Older payloads without the flag count as cited."""
-    from inqtrix.agents.scheduler import project_child_run_outcome
+    from inqtrix.agents.kernel.projections.children import child_cited_references
 
     store = _store(max_concurrent=2, max_queue_size=4)
     child = store.submit(
@@ -417,65 +417,61 @@ def test_project_child_run_outcome_keeps_only_cited_references() -> None:
     )
     child_id = child["run_id"]
     _wait_until(lambda: store.get(child_id)["status"] == "completed")
-    outcome = project_child_run_outcome(store, child_id)
-    assert outcome is not None and outcome.status == "completed"
-    assert [reference["url"] for reference in outcome.evidence] == [
+    assert [reference["url"] for reference in child_cited_references(store.result(child_id))] == [
         "https://example.com/q",
         "https://example.com/legacy",
     ]
 
 
-def test_project_child_run_outcome_needs_visible_to_for_owned_child() -> None:
-    """An owned run is invisible to a ``visible_to=None`` projection.
+def test_a_child_report_reads_an_owned_child_with_the_runs_visibility() -> None:
+    """The report of an authenticated user's child reads the child with the run's visibility.
 
-    The RLS visibility twin: ``visible_to=None`` sees only ownerless rows
-    (``created_by_user_id IS NULL``), so projecting an authenticated
-    user's child WITHOUT the owner context yields ``child_row_missing``.
-    A child-report path that drops ``visible_to`` silently loses completed
-    children on every authenticated run, and the unit harness's ownerless
-    runs mask it, so this test PINS the contract the kernel/mission both
-    depend on.
+    The RLS visibility twin: ``visible_to=None`` sees only ownerless rows, so a child report that dropped the run's
+    visibility would lose every completed child of an authenticated run, and the unit harness's ownerless runs mask
+    it; this test pins it on an owned child. A child that completed without an answer is reported as such.
     """
-    from inqtrix.agents.scheduler import project_child_run_outcome
+    from types import SimpleNamespace
+
+    from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.projections.children import _child_report
+    from tests._process_loop import run_on_configured_loop
 
     store = _store(max_concurrent=2, max_queue_size=4)
-    # A plain owned run stands in for the child row: the projector reads
-    # purely by run_id, so the visibility gating it exercises is identical
-    # (kind is not part of the read authorization).
     child = store.submit(
         mode="research",
         workflow_contract=1,
         question="child",
         stack_name="default",
-        work=lambda handle: handle.complete(
-            {
-                "answer": "Kindbericht [W1]",
-                "references": [
-                    {
-                        "label": "W1",
-                        "url": "https://example.com/q",
-                        "title": "Quelle",
-                    }
-                ],
-            }
-        ),
+        work=lambda handle: handle.complete({"answer": ""}),
         created_by_user_id=OWNER_1,
         created_by_tenant_id="default",
     )
     child_id = child["run_id"]
-    ctx = _visible_to(OWNER_1)
-    _wait_until(lambda: store.get(child_id, visible_to=ctx)["status"] == "completed")
+    owner = _visible_to(OWNER_1)
+    _wait_until(lambda: store.get(child_id, visible_to=owner)["status"] == "completed")
+    row = store.get(child_id, visible_to=owner)
 
-    # Without the owner context the owned child is hidden -> the exact
-    # live symptom (child_row_missing), NOT the true outcome.
-    blind = project_child_run_outcome(store, child_id)
-    assert blind is not None
-    assert blind.status == "failed"
-    assert blind.failure_reason == "child_row_missing"
-    # With the owner context, the real completed outcome comes through.
-    seen = project_child_run_outcome(store, child_id, visible_to=ctx)
-    assert seen is not None
-    assert seen.status == "completed"
+    async def report(visible_to: Any) -> str:
+        set_kernel_deps(
+            KernelDeps(
+                run_id="run_parent", control=MemoryAgentControlStore(), platform=None, llm=None, model="m",
+                reasoning_effort=None,
+                timeout=1, run_service=SimpleNamespace(run_store=store), visible_to=visible_to,
+            )
+        )
+        return await _child_report(row, mode="research", condensed=True)
+
+    async def with_and_without_the_owner() -> str:
+        # The kernel reads the child report on the process loop.
+        seen = await report(owner)
+        with pytest.raises(RunNotFound):
+            await report(None)
+        return seen
+
+    assert run_on_configured_loop(with_and_without_the_owner()) == (
+        "The subtask (research) completed without an answer. Take the gap into account in the answer."
+    )
 
 
 def test_owned_run_handle_reads_elapsed_time_without_public_visibility() -> None:
@@ -491,7 +487,7 @@ def test_owned_run_handle_reads_elapsed_time_without_public_visibility() -> None
         workflow_contract=1,
         question="owned timing",
         stack_name="default",
-        work=work,
+        work=on_lane(work),
         created_by_user_id=OWNER_1,
         created_by_tenant_id="default",
     )
@@ -587,7 +583,7 @@ def test_delete_refuses_a_still_active_run() -> None:
         workspace_id="ws_owner",
         created_by_user_id=OWNER_1,
         created_by_tenant_id="default",
-        work=blocking_work,
+        work=on_lane(blocking_work),
     )
     _wait_until(started.is_set)
 
@@ -736,7 +732,7 @@ def test_queue_full_rejects_extra_waiting_run() -> None:
         workflow_contract=1,
         question="running",
         stack_name="default",
-        work=lambda handle: release.wait(timeout=1),
+        work=on_lane(lambda handle: release.wait(timeout=1)),
     )
     store.submit(
         mode="research",
@@ -766,7 +762,7 @@ def test_cancel_queued_run_marks_it_terminal() -> None:
         workflow_contract=1,
         question="running",
         stack_name="default",
-        work=lambda handle: release.wait(timeout=1),
+        work=on_lane(lambda handle: release.wait(timeout=1)),
     )
     queued = store.submit(
         mode="research",
@@ -793,7 +789,7 @@ def test_cancel_running_run_sets_worker_cancel_event() -> None:
             handle.cancel("client_requested_cancel")
 
     store = _store()
-    run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=cancellable_work)
+    run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=on_lane(cancellable_work))
     _wait_until(lambda: store.get(run["run_id"])["status"] == "running")
 
     cancelled = store.cancel(run["run_id"])
@@ -803,23 +799,26 @@ def test_cancel_running_run_sets_worker_cancel_event() -> None:
     _wait_until(lambda: store.get(run["run_id"])["status"] == "cancelled")
 
 
-def test_closing_the_store_asks_a_running_body_to_stop() -> None:
-    """The lane's thread keeps the process alive until the body has ended."""
+def test_closing_the_store_waits_until_a_running_body_has_stopped() -> None:
+    """Closing asks the running body to stop and returns only once it has ended."""
+    from inqtrix import aio
+
     observed_cancel = threading.Event()
 
     def cancellable_work(handle: RunHandle) -> None:
         if handle.cancel_event.wait(timeout=5):
+            time.sleep(0.2)  # the body ends well after the request to stop
             observed_cancel.set()
             handle.cancel("client_requested_cancel")
 
     store = _store()
-    run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=cancellable_work)
+    run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=on_lane(cancellable_work))
     _wait_until(lambda: store.get(run["run_id"])["status"] == "running")
 
-    asyncio.run(store.aclose())
+    aio.call_from_thread(store.aclose())
 
-    _wait_until(observed_cancel.is_set)
-    _wait_until(lambda: store.get(run["run_id"])["status"] == "cancelled")
+    assert observed_cancel.is_set()
+    assert store.get(run["run_id"])["status"] == "cancelled"
 
 
 def test_cancel_pending_summary_exposes_cancel_requested() -> None:
@@ -837,7 +836,7 @@ def test_cancel_pending_summary_exposes_cancel_requested() -> None:
         release.set()
 
     store = _store()
-    run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=cancellable_work)
+    run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=on_lane(cancellable_work))
     _wait_until(lambda: store.get(run["run_id"])["status"] == "running")
     assert "cancel_requested" not in store.get(run["run_id"])
 
@@ -893,7 +892,7 @@ def test_an_incognito_run_ages_out_after_its_own_window(
         workflow_contract=1,
         question="q",
         stack_name="default",
-        work=done,
+        work=on_lane(done),
         mode="knowledge",
         request_payload={"body": {"mode": "knowledge", "incognito": True}},
     )
@@ -901,7 +900,7 @@ def test_an_incognito_run_ages_out_after_its_own_window(
         workflow_contract=1,
         question="q",
         stack_name="default",
-        work=done,
+        work=on_lane(done),
         mode="knowledge",
         request_payload={"body": {"mode": "knowledge"}},
     )
@@ -959,7 +958,7 @@ def test_a_sweep_removes_an_expired_incognito_run_without_any_access(
             workflow_contract=1,
             question="q",
             stack_name="default",
-            work=work,
+            work=on_lane(work),
             mode="knowledge",
             request_payload={"body": body},
         )["run_id"]
@@ -997,7 +996,7 @@ def test_subscribe_replays_buffered_events_and_receives_live_events() -> None:
         release.wait(timeout=2)
         handle.complete({})
 
-    run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=observable_work)
+    run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=on_lane(observable_work))
     _wait_until(lambda: started.is_set())
 
     subscription = store.subscribe(run["run_id"])
@@ -1083,10 +1082,10 @@ def test_agent_run_summary_carries_tree_keys() -> None:
         workflow_contract=1,
         question="auftrag",
         stack_name="default",
-        work=lambda handle: (
+        work=on_lane(lambda handle: (
             release_parent.wait(timeout=2),
             handle.complete({}),
-        ),
+        )),
         kind="agent",
         session_id="sess-1",
     )
@@ -1125,10 +1124,10 @@ def test_one_active_root_agent_run_per_session() -> None:
         workflow_contract=1,
         question="first",
         stack_name="default",
-        work=lambda handle: (
+        work=on_lane(lambda handle: (
             release.wait(timeout=2),
             handle.complete({"answer": "done"}),
-        ),
+        )),
         kind="agent",
         session_id="sess-exclusive",
     )
@@ -1188,7 +1187,7 @@ def test_waiting_lifecycle_parks_resumes_and_completes() -> None:
         workflow_contract=1,
         question="agentlauf",
         stack_name="default",
-        work=segmented_work,
+        work=on_lane(segmented_work),
         kind="agent",
     )
     run_id = summary["run_id"]
@@ -1348,7 +1347,7 @@ def test_cancel_while_waiting_is_immediate_with_visible_reason() -> None:
     summary = store.submit(
         mode="research",
         workflow_contract=1,
-        question="agentlauf", stack_name="default", work=parking_work
+        question="agentlauf", stack_name="default", work=on_lane(parking_work)
     )
     run_id = summary["run_id"]
     _wait_until(lambda: store.get(run_id)["status"] == "waiting_for_input")
@@ -1381,7 +1380,7 @@ def test_cancel_cascades_over_the_child_tree() -> None:
         workflow_contract=1,
         question="auftrag",
         stack_name="default",
-        work=parent_work,
+        work=on_lane(parent_work),
         kind="agent",
     )
     _wait_until(lambda: parent_started.is_set())
@@ -1416,7 +1415,7 @@ def test_children_lists_direct_children_newest_first() -> None:
         workflow_contract=1,
         question="auftrag",
         stack_name="default",
-        work=parent_work,
+        work=on_lane(parent_work),
         kind="agent",
     )
     first = store.submit(
@@ -1477,7 +1476,7 @@ def test_nested_children_use_canonical_root_and_cancel_recursively() -> None:
         workflow_contract=1,
         question="root",
         stack_name="default",
-        work=blocking_work,
+        work=on_lane(blocking_work),
         kind="agent",
     )
     child = store.submit(
@@ -1485,7 +1484,7 @@ def test_nested_children_use_canonical_root_and_cancel_recursively() -> None:
         workflow_contract=1,
         question="child",
         stack_name="default",
-        work=blocking_work,
+        work=on_lane(blocking_work),
         kind="agent_child",
         parent_run_id=root["run_id"],
         root_run_id="caller-controlled-wrong-root",
@@ -1495,7 +1494,7 @@ def test_nested_children_use_canonical_root_and_cancel_recursively() -> None:
         workflow_contract=1,
         question="grandchild",
         stack_name="default",
-        work=blocking_work,
+        work=on_lane(blocking_work),
         kind="agent_child",
         parent_run_id=child["run_id"],
         root_run_id=child["run_id"],
@@ -1532,7 +1531,7 @@ def test_origin_key_submit_or_find_is_atomic_in_memory() -> None:
         workflow_contract=1,
         question="root",
         stack_name="default",
-        work=root_work,
+        work=on_lane(root_work),
         kind="agent",
     )
     barrier = threading.Barrier(3)
@@ -1589,7 +1588,7 @@ def test_child_submit_racing_root_cancel_cannot_leave_active_descendant() -> Non
         workflow_contract=1,
         question="root",
         stack_name="default",
-        work=root_work,
+        work=on_lane(root_work),
         kind="agent",
     )
     barrier = threading.Barrier(3)
@@ -1656,7 +1655,7 @@ def test_waiting_ttl_auto_cancels_with_approval_timeout() -> None:
         workflow_contract=1,
         question="agentlauf",
         stack_name="default",
-        work=lambda handle: handle.wait("waiting_for_approval"),
+        work=on_lane(lambda handle: handle.wait("waiting_for_approval")),
     )
     run_id = summary["run_id"]
     _wait_until(lambda: store.get(run_id)["status"] == "waiting_for_approval")
@@ -1717,7 +1716,7 @@ def test_resume_during_park_unwind_defers_to_the_worker() -> None:
     summary = store.submit(
         mode="research",
         workflow_contract=1,
-        question="agentlauf", stack_name="default", work=segmented_work
+        question="agentlauf", stack_name="default", work=on_lane(segmented_work)
     )
     run_id = summary["run_id"]
     _wait_until(lambda: parked.is_set())
@@ -1747,7 +1746,7 @@ def test_wait_with_pending_cancel_cancels_instead_of_parking() -> None:
     summary = store.submit(
         mode="research",
         workflow_contract=1,
-        question="agentlauf", stack_name="default", work=cancelled_then_waits
+        question="agentlauf", stack_name="default", work=on_lane(cancelled_then_waits)
     )
     run_id = summary["run_id"]
     _wait_until(lambda: running.is_set())
@@ -1787,7 +1786,7 @@ def _agent_run(store: RunStore, work: Callable[[RunHandle], None], **lineage: st
         workflow_contract=1,
         question="teilaufgabe" if lineage else "auftrag",
         stack_name="default",
-        work=work,
+        work=on_lane(work),
         kind="agent_child" if lineage else "agent",
         **lineage,
     )["run_id"]
@@ -2034,7 +2033,7 @@ def test_child_projection_is_bounded_and_preserves_parent_snapshot() -> None:
         workflow_contract=1,
         question="parent",
         stack_name="default",
-        work=parent_work,
+        work=on_lane(parent_work),
         kind="agent",
         session_id="session-projection",
     )
@@ -2208,3 +2207,61 @@ def test_child_projection_is_bounded_and_preserves_parent_snapshot() -> None:
 
     release_parent.set()
     _wait_until(lambda: store.get(parent["run_id"])["status"] == "completed")
+
+
+def test_a_park_after_a_stop_request_ends_the_segment_as_a_stop() -> None:
+    """A stop that stood before the park cancels the run; the handle must not report a park."""
+    import threading
+
+    from inqtrix.exceptions import AgentCancelled
+
+    store = _store(max_concurrent=1, max_queue_size=2)
+    stop_requested = threading.Event()
+    seen: dict[str, object] = {}
+
+    def parking_work(handle: RunHandle) -> None:
+        stop_requested.wait(5)
+        try:
+            handle.wait("waiting_for_input")
+        except AgentCancelled:
+            seen["raised"] = True
+        seen["parked"] = handle.parked
+        seen["landed"] = handle.terminal_landed
+
+    summary = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="agentlauf", stack_name="default", work=on_lane(parking_work)
+    )
+    run_id = summary["run_id"]
+    _wait_until(lambda: store.get(run_id)["status"] == "running")
+    store.cancel(run_id)
+    stop_requested.set()
+    _wait_until(lambda: "landed" in seen)
+
+    assert seen == {"raised": True, "parked": False, "landed": True}
+    assert store.get(run_id)["status"] == "cancelled"
+
+
+def test_a_handle_whose_run_already_ended_writes_no_second_end() -> None:
+    """After a park that a standing stop turned into a cancel, the run service's cancel writes nothing more."""
+    import asyncio
+
+    from inqtrix.harness.contracts.segments import CancelSignal
+
+    class Store:
+        def __init__(self) -> None:
+            self.cancels: list[str] = []
+
+        async def amark_cancelled(self, run_id: str, *, reason: str) -> bool:
+            self.cancels.append(run_id)
+            return False
+
+    store = Store()
+    handle = RunHandle(store, "run_ended", CancelSignal())  # type: ignore[arg-type]
+    handle.terminal_landed = True
+
+    asyncio.run(handle.cancel("client_requested_cancel"))
+
+    assert store.cancels == []
+    assert handle.terminal_landed is True

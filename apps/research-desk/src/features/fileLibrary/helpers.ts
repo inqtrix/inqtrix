@@ -2,6 +2,7 @@ import { FileText, Paperclip, Table2, type LucideIcon } from '@/components/icons
 import type { Locale } from '@/i18n/translations'
 import type { FileAssetRecord, IndexingJobLive, VectorIndexMemberState, VectorIndexRecord } from '@/features/project/types'
 import type { VectorIndexMemberResolved } from '@/features/project/selectors'
+import { intlLocale } from '@/lib/time'
 
 /** Whether *fileId* is part of the actively running job's working set — only
  * then does its row read "läuft". A still-QUEUED job (``queuePosition`` set) is
@@ -54,7 +55,17 @@ export function formatBytes(bytes: number, locale: Locale = 'en'): string {
 export function formatAddedAt(iso: string, locale: Locale = 'en'): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return '—'
-  return date.toLocaleString(locale, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+  return date.toLocaleString(intlLocale(locale), { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+}
+
+/** The day a file was added, for a column of a list: "12 Nov", and with the
+ * year once it is not this year's. The full stamp is the cell's tooltip. */
+export function formatAddedDay(iso: string, locale: Locale = 'en', now: Date = new Date()): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return '—'
+  return date.toLocaleDateString(intlLocale(locale), date.getFullYear() === now.getFullYear()
+    ? { day: 'numeric', month: 'short' }
+    : { day: 'numeric', month: 'short', year: 'numeric' })
 }
 
 /** Full "added at" stamp (weekday + year + time) for the column's hover
@@ -62,7 +73,7 @@ export function formatAddedAt(iso: string, locale: Locale = 'en'): string {
 export function formatAddedAtFull(iso: string, locale: Locale = 'en'): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return '—'
-  return date.toLocaleString(locale, {
+  return date.toLocaleString(intlLocale(locale), {
     weekday: 'short',
     year: 'numeric',
     month: 'long',
@@ -136,21 +147,6 @@ export function rangeBetween(
   return orderedIds.slice(start, end + 1)
 }
 
-export type IngestBadgeState = 'uploading' | 'upload-error' | 'parsing' | null
-
-/** Which transient ingest badge a row shows, in precedence order: the upload
- * in flight, then a failed upload (retryable), then the parse in flight.
- * `null` = settled — the row falls back to the provenance badge. Pure so the
- * precedence is unit-testable like {@link memberCellState}. */
-export function ingestBadgeState(
-  asset: Pick<FileAssetRecord, 'parsePending' | 'uploadError' | 'uploadPending'>,
-): IngestBadgeState {
-  if (asset.uploadPending) return 'uploading'
-  if (asset.uploadError != null) return 'upload-error'
-  if (asset.parsePending) return 'parsing'
-  return null
-}
-
 export type FileStatusKind = 'ok' | 'truncated' | 'failed'
 
 /** Maps the parser's `parseStatus`/`textTruncated` onto the single colored
@@ -168,12 +164,6 @@ export function chunkEstimate(asset: FileAssetRecord): number {
   return asset.pageCount != null
     ? Math.max(1, Math.round(asset.pageCount * 4.3))
     : Math.max(1, Math.round(asset.sizeBytes / 2600))
-}
-
-/** Display-only slug for a group's `@filegroups:` handle. ASCII-only (umlauts
- * collapse to hyphens); the chat/editor resolver owns the authoritative label. */
-export function groupSlug(title: string): string {
-  return title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'group'
 }
 
 /** The knowledge-collection ids that merely BACK a local vector index. Such a

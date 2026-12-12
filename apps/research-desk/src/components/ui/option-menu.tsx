@@ -13,15 +13,15 @@ import { cn } from '@/lib/utils'
 
 /** Canonical content width/shape for an option-picker dropdown — pass it as the
  * `DropdownMenuContent` className. */
-export const optionMenuContentClassName = 'w-max min-w-48 max-w-72 overflow-hidden rounded-xl p-0 shadow-lg'
+export const optionMenuContentClassName = 'w-max min-w-48 max-w-72 overflow-hidden p-0'
 
 /** Compact menu header: the title on the left, and the current value on the
  * right — or, when no value is given, the option count. */
 export function OptionMenuHeader({ count, title, value }: { count: number; title: string; value?: string }) {
   return (
     <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
-      <span className="t-meta-sm font-medium text-muted-foreground">{title}</span>
-      <span className="ml-auto t-hint tabular-nums text-muted-foreground/50">{value ?? count}</span>
+      <span className="t-caption text-muted-foreground">{title}</span>
+      <span className="ml-auto shrink-0 t-hint tabular-nums text-muted-foreground/50">{value ?? count}</span>
     </div>
   )
 }

@@ -692,17 +692,17 @@ and can be replayed into a trace backend later
 
 Either way the drill-down path is the same:
 
-1. Find the run in **Settings → Admin → Audit**: filter by actor, the date
-   range and the action group *Service starts (runs)* — the action dropdown
-   filters by prefix (`run.`), not by a single action. To separate the
-   outcomes, use the outcome filter: `run.completed` is recorded as
-   `success`, `run.failed` and `run.cancelled` as `failure`. The row carries
-   the mode, duration, token sums, `run_id` and `trace_id`.
-2. Open the row's drawer for the durable step list — this works with NO trace
-   backend at all, because it reads the run's own persisted events.
+1. Find the run in the **Admin** window under **Audit log**: filter by actor,
+   the date range and the action group *Runs*. The action filter narrows by
+   prefix (`run.`), not by a single action. To separate the outcomes, use
+   the outcome filter: `run.completed` is recorded as `success`,
+   `run.failed` and `run.cancelled` as `failure`. Opening the row shows the
+   mode, duration, token sums, `run_id` and `trace_id`.
+2. Choose **Run** in the open row for the durable step list. This works with
+   NO trace backend at all, because it reads the run's own persisted events.
 3. **Export trace JSON** for the full waterfall (source: Langfuse when
    connected, otherwise the file spool), or **Open in Langfuse** for the
-   interactive view. Both need only the trace id the row already shows.
+   interactive view. Both need only the trace id the open row already shows.
 4. `grep` the JSON logs for the same `run_id` or `trace_id` — every log line
    inside a run carries both, so the log and the trace join without guessing.
 
@@ -760,10 +760,13 @@ Tool arguments and the reply text are user content and fill the
 observation's input and output only with content capture on, redacted and
 byte-capped; without it the span carries identity and outcome only.
 
-A capability call inside the tool observation is a plain child span named
-after the capability (`inqtrix.tool.capability`, `inqtrix.tool.failure_code`
-on a typed failure). The searched knowledge boundary is not content and
-always rides the `knowledge.search` capability span: `inqtrix.knowledge.scope`
+The tool observation itself names the operation the model's call ran
+(`inqtrix.tool.capability`, `inqtrix.tool.failure_code` on a typed
+failure). A call the host makes on its own, such as the collection listing
+of an approval card, is a plain child span named after the operation, with
+`inqtrix.operation.purpose`. The searched knowledge boundary is not content
+and always rides the span of the `knowledge.search` call, the tool
+observation of `search_project_knowledge`: `inqtrix.knowledge.scope`
 is `pinned`, with `inqtrix.knowledge.collection_ids` and
 `inqtrix.knowledge.collection_count`, or `unbounded` for an unscoped principal
 searching its whole tenant, without ids or count. So "which collections did
@@ -860,7 +863,7 @@ If the trace is missing entirely, check that a recording sink is configured
 
 The marker `_claim_extraction_fallback` is a plain boolean on the `search` entry: `true` means claim extraction failed for at least one source, and `claim_fallbacks` holds the count. The model name is not on the marker — it appears in the extractor's own `ALGO-FAIL claim_extraction …` warning lines, which carry `(model=<name>, error_type=<type>)`. Two common root causes:
 
-- **Model name leakage from `ModelSettings()` defaults.** A strategy that reads `settings.models.effective_claim_extract_model` gets the LiteLLM defaults, which fail on Anthropic/Bedrock/Azure stacks. The built-in strategies use `resolve_claim_extract_model(llm, fallback=...)`; a custom strategy should use the same helper.
+- **A custom strategy with a model name of its own.** The claim-extraction model has to exist on the LLM provider the strategy dispatches through. The built-in strategies take it from that provider with `resolve_claim_extract_model(llm)`, which reads the provider's `models`; a custom strategy should use the same helper.
 - **Deployment misconfiguration on Azure.** Check that the deployment name in `AzureOpenAILLM(default_model=...)` or `claim_extract_model=...` exists in the target resource.
 
 ### Symptom: "Cancel does not stop the run"
@@ -938,7 +941,7 @@ The built-in providers implement one visible retry authority on top of the
 deadline model. A logical operation has at most three attempts in total; a
 mixed sequence of transport, 5xx, and 429 failures cannot reset that counter:
 
-- `AnthropicLLM` and `BedrockLLM` retry up to 3 total attempts with exponential backoff and jitter, and Bedrock throttling after the final attempt becomes `AgentRateLimited`; `AzureOpenAILLM` and `LiteLLM` disable the OpenAI SDK retries and retry transient errors themselves. Per-provider trigger lists: [Providers overview](../configuration/providers.md).
+- `AnthropicLLM` and `BedrockLLM` retry up to 3 total attempts with exponential backoff and jitter, and Bedrock throttling after the final attempt becomes `AgentRateLimited`; `AzureOpenAILLM` disables the OpenAI SDK retries and retries transient errors itself. Per-provider trigger lists: [Providers overview](../configuration/providers.md).
 - `AzureFoundryWebSearch` — OpenAI SDK retries are disabled and Inqtrix retries transient Responses API 408/409/5xx plus SDK timeout/connection errors itself.
 
 Every retry emits a warning log and a live progress/activity event. Research

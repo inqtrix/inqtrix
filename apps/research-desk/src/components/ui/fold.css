@@ -1,0 +1,41 @@
+@layer components {
+  /* A part of a long form that folds away under its name. */
+  .inqtrix-fold + .inqtrix-fold {
+    border-block-start: 1px solid color-mix(in oklab, var(--border) 70%, transparent);
+  }
+
+  .inqtrix-fold-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: var(--size-control-lg);
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+  }
+
+  .inqtrix-fold-head::-webkit-details-marker {
+    display: none;
+  }
+
+  .inqtrix-fold-head:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+    border-radius: var(--radius-sm);
+  }
+
+  .inqtrix-fold-mark {
+    transition: rotate var(--motion-control);
+  }
+
+  .inqtrix-fold[open] > .inqtrix-fold-head > .inqtrix-fold-mark {
+    rotate: 90deg;
+  }
+
+  .inqtrix-fold-body {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    padding-block: 4px 1rem;
+  }
+}

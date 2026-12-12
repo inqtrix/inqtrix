@@ -21,7 +21,6 @@ from inqtrix.search_result import GroundedSearchResult
 from inqtrix.server.app import create_app
 from inqtrix.settings import (
     AgentSettings,
-    ModelSettings,
     ServerSettings,
     Settings,
     StorageSettings,
@@ -55,7 +54,6 @@ def make_contract_client(
 ) -> TestClient:
     """Build a TestClient over the public ``create_app`` factory."""
     settings = Settings(
-        models=ModelSettings(),
         agent=agent_settings or AgentSettings(),
         server=server_settings or ServerSettings(),
         # Pinned so a developer .env configuring the Postgres backend

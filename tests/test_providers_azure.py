@@ -550,7 +550,7 @@ def test_proxy_creates_http_client(mock_azure_client):
         api_key="test-key",
         proxy_url="http://proxy.corp.local:8080",
     )
-    with patch("inqtrix.providers.azure.DefaultAsyncHttpxClient") as mock_httpx_cls:
+    with patch("inqtrix.providers.azure.DefaultAsyncHttpx2Client") as mock_httpx_cls:
         call_kwargs = _built_client_kwargs(llm)
 
     assert call_kwargs["http_client"] is mock_httpx_cls.return_value

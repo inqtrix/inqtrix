@@ -69,7 +69,7 @@ services:
       # requires one to be present.
       AZURE_OPENAI_ENDPOINT: http://mock-providers:9300/azure
       AZURE_OPENAI_API_KEY: loadtest-placeholder
-      INQTRIX_LLM_PROVIDER: azure
+      INQTRIX_LLM_PROVIDERS: azure
       # Web search. No /v1 here: the client appends /v1/responses to the base.
       INQTRIX_SEARCH_PROVIDER: perplexity
       PERPLEXITY_BASE_URL: http://mock-providers:9300/perplexity

@@ -10,8 +10,8 @@ This example demonstrates the **partial override** pattern:
 
 - **Search** — omitted (``None``).  The agent auto-creates the
   search provider from environment variables / ``.env`` on first
-  ``.research()`` call, typically ``PerplexitySearch`` through a
-  LiteLLM proxy.
+  ``.research()`` call, typically ``PerplexitySearch``. Only the
+  missing search provider is built; no LLM profile is needed.
 
 This is useful when only the LLM side needs to change (e.g. for cost
 or latency reasons), while the search backend stays on the existing
@@ -23,7 +23,8 @@ Use this example when:
 
 Required environment variables (in .env or process env):
 - ANTHROPIC_API_KEY
-- the normal env-based search variables (LITELLM_BASE_URL, LITELLM_API_KEY, SEARCH_MODEL)
+- the normal env-based search variables (PERPLEXITY_API_KEY, SEARCH_MODEL; INQTRIX_SEARCH_PROVIDER
+  and its own variables for another search provider)
 
 Run with::
 

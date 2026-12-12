@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import { translations } from '../../i18n/translations'
 import { activityStepDisplayText } from './activityPresentation'
@@ -26,6 +28,10 @@ function run(overrides: Partial<HeadlineInput> = {}): HeadlineInput {
 function step(seq: number, entry: Partial<AgentStepEntry>): AgentStepEntry {
   return { at: 1_700_000_000 + seq, seq, kind: 'activity', ...entry } as AgentStepEntry
 }
+
+
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
 
 describe('runHeadline', () => {
   it('names a running delegation by its tool, never by the child line under it', () => {
@@ -80,7 +86,6 @@ describe('runHeadline', () => {
 
   it('names evidence reads without their count', () => {
     const read = step(3, {
-      activityOperation: 'evidence_read',
       activityOperationCode: 'read_evidence',
       status: 'running',
     })
@@ -90,12 +95,12 @@ describe('runHeadline', () => {
   it('names a search by its operation, not by its query', () => {
     const search = step(4, {
       activityKind: 'searching',
-      activityOperation: 'web_instant',
+      activityOperationCode: 'web_instant',
       detail: 'EU AI Act Artikel 50 Fristen',
       status: 'running',
     })
     const headline = runHeadline(run({ stepLog: [search] }), t)
-    expect(headline).toBe(t.agent.activityOperations.webInstant)
+    expect(headline).toBe(t.agent.tools.webInstant)
     expect(headline).not.toContain('Artikel 50')
   })
 
@@ -106,7 +111,6 @@ describe('runHeadline', () => {
     // every turn of the run; a head that took that word put it on screen
     // twice, so the head says what the run does, as for review and answer.
     const turn = step(5, {
-      activityOperation: 'model_turn',
       activityOperationCode: 'agent.model.turn',
       status: 'started',
     })

@@ -4,19 +4,19 @@ import path from 'node:path'
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 
-import { copyLeaves, type CopyLeaf, type CopyLocale } from './shippedCopy'
+import { copyLeaves, localeFiles, type CopyLeaf, type CopyLocale } from './shippedCopy'
 
 const srcRoot = path.resolve(import.meta.dirname, '..')
 const read = (file: string) => readFileSync(path.join(srcRoot, file), 'utf8')
 
 type Stream = { file: string; locale: CopyLocale; leaves: CopyLeaf[] }
 
-/** The copy the plural guards read: both locales of the dictionary and of
- * the editor's own copy, and the two demos, whose German stands in the same
- * transcript as live copy. */
+/** The copy the plural guards read: both locales of every locale file (the
+ * dictionary, the texts files of the owners, the editor's own copy), and the
+ * two demos, whose German stands in the same transcript as live copy. */
 function streams(): Stream[] {
   return [
-    ...(['i18n/translations.ts', 'features/editor/editorCopy.ts'] as const).flatMap((file) => (
+    ...localeFiles(srcRoot).flatMap((file) => (
       (['de', 'en'] as const).map((locale) => ({
         file, locale, leaves: copyLeaves(read(file), file, locale),
       }))
@@ -49,27 +49,16 @@ const COUNT_NEUTRAL: Record<string, string> = {
   'agent.canvas.commentLimit': 'filled with AGENT_CANVAS_COMMENT_LIMIT, a code constant of 20',
   'agent.canvas.providerCitedPlaces': 'the evidence view lists places only above one; the tally stands in parentheses after the heading',
   'sharingManagement.pendingCount': 'no noun follows the number',
-  'fileLibrary.referencedTooltip': 'a multiplier ({count}×), no noun follows the number',
   'fileLibrary.selectedCount': 'no noun follows the number',
   'fileLibrary.selectAllVisible': 'the number stands in parentheses after the verb, no noun follows',
-  'vectorIndex.reindexPending': 'no noun follows the number',
+  'resources.indexFilesFromMany': 'the card of an index writes it only above two collections; one and two are named',
   'vectorIndex.selectedCount': 'no noun follows the number',
-  'vectorIndex.addCount': 'no noun follows the number',
   'vectorIndex.pausedDocuments': 'appended only when more than one document paused',
   'vectorIndex.resumeAllIndexing': 'shown only when more than one document paused; the number stands in parentheses, no noun follows',
   'vectorIndex.contextOmitted': 'no noun follows the number; it stands beside "indexed" and the tooltip names the chunks',
   'promptLibrary.contextResultsLimited': 'shown only at the cap, filled with contextPickerLimit, a code constant of 8',
-  'chat.knowledgeScopeActive': 'no noun follows the number',
-  'chat.chainIntermediate': 'a heading with its tally in parentheses; no noun follows the number',
+  'search.showAll': 'the search offers it only for a group of more than five matches; no noun follows the number',
 }
-
-/** Dictionary keys without any reader. They are listed for the operator's
- * removal decision instead of receiving a singular nobody would read. */
-const UNREAD_AWAITING_DECISION = new Set([
-  'knowledge.runFactCollection',
-  'knowledge.runFactCollections',
-  'knowledge.runFactHits',
-])
 
 /** Other counted placeholders followed by a noun (`key:placeholder`), each
  * with the reason the noun needs no singular. */
@@ -78,13 +67,14 @@ const PLACEHOLDER_NEUTRAL: Record<string, string> = {
   'agent.composer.ruleCap:max': 'filled with the server constant REPORT_RULE_IDS_MAX = 3',
   'agent.timeline.recapElapsed:duration': 'a duration, not a count',
   'knowledge.retrievalDegradedCapDetail:cap': 'German dative "Kandidaten" is the same for one; English names no noun',
-  'knowledge.evidenceUsedDocsMeta:chunks': 'rendered only when the passages span more than one document',
-  'knowledge.evidenceUsedDocsMeta:docs': 'rendered only when the passages span more than one document',
   'promptLibrary.categoryFunctionUsage:mention': 'a mention token, not a count',
   'promptLibrary.contextPlaceholderHint:placeholder': 'a placeholder token, not a count',
   'promptLibrary.categoryContextUsage:placeholder': 'a placeholder token, not a count',
   'promptLibrary.contextPromptPlaceholder:placeholder': 'a placeholder token, not a count',
   'adminSystem.unknownFeatureDescription:feature': 'a feature name, not a count',
+  'editorInspector.removedSuggestionBy:name': 'a person\'s name, not a count',
+  'editorInspector.withdrewSuggestion:name': 'a person\'s name, not a count',
+  'editorInspector.removedSuggestionsOne:name': 'a person\'s name, not a count',
 }
 
 /** A number followed by a noun, per language: German capitalises the noun
@@ -107,7 +97,6 @@ function label(stream: Stream, leaf: CopyLeaf): string {
  * each until its own cut moves it to countLabel. */
 const HAND_PLURAL_DEBT = new Set([
   'features/editor/inspector/EditorInspector.tsx',
-  'features/editor/inspector/TeamCommentsPanel.tsx',
   'features/editor/inspector/collaborationAdapter.ts',
 ])
 
@@ -201,7 +190,7 @@ describe('plural forms in shipped copy', () => {
         .filter((leaf) => leaf.text.includes('{count}') && !leaf.key.endsWith('One') && !leaf.countArgument)
         .filter((leaf) => !keys.has(`${leaf.key}One`))
         .filter((leaf) => !keys.has(IRREGULAR_TWINS[leaf.key] ?? '\0'))
-        .filter((leaf) => !(leaf.key in COUNT_NEUTRAL) && !UNREAD_AWAITING_DECISION.has(leaf.key))
+        .filter((leaf) => !(leaf.key in COUNT_NEUTRAL))
         .map((leaf) => label(stream, leaf))
     })
     expect(missing).toEqual([])
@@ -209,22 +198,25 @@ describe('plural forms in shipped copy', () => {
 
   it('keeps every declared twin and neutrality current', () => {
     // A stale entry would excuse the next template that reuses its key.
-    const dictionary = all.filter((stream) => stream.file === 'i18n/translations.ts')
-    const stale = dictionary.flatMap((stream) => {
-      const texts = new Map(stream.leaves.map((leaf) => [leaf.key, leaf.text]))
+    // The dictionary's groups stand in several locale files; together they
+    // are the dictionary of one locale.
+    const stale = (['de', 'en'] as const).flatMap((locale) => {
+      const texts = new Map(all
+        .filter((stream) => stream.locale === locale && stream.file !== 'features/editor/editorCopy.ts')
+        .flatMap((stream) => stream.leaves.map((leaf) => [leaf.key, leaf.text] as const)))
       return [
         ...Object.entries(IRREGULAR_TWINS)
           .filter(([key, twin]) => !texts.get(key)?.includes('{count}') || !texts.has(twin))
-          .map(([key]) => `${stream.locale} twin ${key}`),
-        ...[...Object.keys(COUNT_NEUTRAL), ...UNREAD_AWAITING_DECISION]
+          .map(([key]) => `${locale} twin ${key}`),
+        ...Object.keys(COUNT_NEUTRAL)
           .filter((key) => !texts.get(key)?.includes('{count}'))
-          .map((key) => `${stream.locale} neutral ${key}`),
+          .map((key) => `${locale} neutral ${key}`),
         ...Object.keys(PLACEHOLDER_NEUTRAL)
           .filter((entry) => {
             const [key, name] = entry.split(':')
             return !texts.get(key)?.includes(`{${name}}`)
           })
-          .map((entry) => `${stream.locale} placeholder ${entry}`),
+          .map((entry) => `${locale} placeholder ${entry}`),
       ]
     })
     expect(stale).toEqual([])

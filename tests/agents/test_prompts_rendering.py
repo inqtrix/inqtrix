@@ -9,25 +9,28 @@ block, the consuming prompts must keep carrying it.
 
 from __future__ import annotations
 
+from tests._catalog import declared_tool_names
+
 import pytest
 
 from inqtrix.agents.prompts import (
     agent_answer_system_prompt,
     DEEP_REVIEW_RUBRIC,
-    build_agent_kernel_system_prompt,
     build_deep_revision_prompt,
     build_review_call_system_prompt,
     build_work_profile_system_prompt,
 )
 from inqtrix.prompt_language import OUTPUT_FORMAT_BLOCK
+from inqtrix.prompt_language import AnswerLanguage
+from tests._catalog import kernel_system_prompt
 
 RENDERER_FEATURES = ("GitHub-flavoured Markdown", "Tables", "Math", "Code", "mermaid")
 
 
 @pytest.mark.parametrize("prompt", [
     agent_answer_system_prompt(),
-    build_agent_kernel_system_prompt(),
-    build_deep_revision_prompt("Compare evidence", "Output", []),
+    kernel_system_prompt(),
+    build_deep_revision_prompt("Compare evidence", "Output", [], answer_language=AnswerLanguage(None, "unresolved")),
     build_review_call_system_prompt(),
     build_work_profile_system_prompt(DEEP_REVIEW_RUBRIC),
 ], ids=["answer", "kernel", "revision", "review_call", "review_role"])
@@ -98,7 +101,6 @@ def test_no_model_source_sections_is_word_identical_on_every_surface():
     on one surface is drift, not style."""
     from inqtrix.agents.prompts import (
         NO_MODEL_SOURCE_SECTIONS,
-        build_agent_kernel_system_prompt,
         build_deep_revision_prompt,
     )
 
@@ -106,17 +108,16 @@ def test_no_model_source_sections_is_word_identical_on_every_surface():
     assert "no raw URLs" in NO_MODEL_SOURCE_SECTIONS
     surfaces = {
         "answer_system": agent_answer_system_prompt(),
-        "kernel_system": build_agent_kernel_system_prompt(),
-        "deep_revision": build_deep_revision_prompt("Auftrag", "Bundle", []),
+        "kernel_system": kernel_system_prompt(),
+        "deep_revision": build_deep_revision_prompt("Auftrag", "Bundle", [], answer_language=AnswerLanguage(None, "unresolved")),
     }
     for name, text in surfaces.items():
         assert NO_MODEL_SOURCE_SECTIONS in text, name
 
 
 def test_kernel_citation_block_defines_the_label_style():
-    from inqtrix.agents.prompts import build_agent_kernel_system_prompt
 
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     assert "Citation style:" in prompt
     from inqtrix.citation_labels import CITATION_FORMAT
 
@@ -137,7 +138,7 @@ def test_registry_line_leads_with_the_file_name():
     from inqtrix.agents.prompts import build_agent_session_context_sections
 
     section = build_agent_session_context_sections(
-        artifact_registry=(
+        tool_names=declared_tool_names(), artifact_registry=(
             {
                 "artifact_id": "art_1",
                 "kind": "deliverable",
@@ -168,9 +169,8 @@ def test_registry_line_leads_with_the_file_name():
 def test_kernel_prompt_carries_the_file_name_discipline():
     """The model must address documents by file name, never by
     artifact_id — pinned on the composed kernel system prompt."""
-    from inqtrix.agents.prompts import build_agent_kernel_system_prompt
 
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     assert "by their file name" in prompt
     assert "never by the artifact_id" in prompt
 
@@ -180,7 +180,7 @@ def test_conversational_surfaces_carry_the_writing_style_after_the_format_block(
     style right after the renderer block."""
     from inqtrix.prompt_language import OUTPUT_FORMAT_BLOCK, WRITING_STYLE_BLOCK
 
-    kernel = build_agent_kernel_system_prompt()
+    kernel = kernel_system_prompt()
     assert WRITING_STYLE_BLOCK in kernel
     assert kernel.index(OUTPUT_FORMAT_BLOCK) < kernel.index(WRITING_STYLE_BLOCK)
     assert WRITING_STYLE_BLOCK in agent_answer_system_prompt()

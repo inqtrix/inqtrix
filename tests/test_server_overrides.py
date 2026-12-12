@@ -313,7 +313,6 @@ def _make_app(
     app = FastAPI()
     router = create_router()
     settings = Settings(
-        models=ModelSettings(),
         agent=agent_settings or AgentSettings(),
         server=ServerSettings(),
     )
@@ -339,7 +338,6 @@ def _make_routing_app(llm: _RoutingLLM) -> TestClient:
     app = FastAPI()
     router = create_router()
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
     )

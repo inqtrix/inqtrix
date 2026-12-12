@@ -45,6 +45,10 @@ export type EditorCollaborationStatusKind =
 
 export type EditorCollaborationStatusModel = {
   active: boolean
+  /** The document this state belongs to: the one of the collaboration
+   * session, which can lag behind the document just chosen. Null without a
+   * session. */
+  documentId: string | null
   hasUnconfirmedLocalChanges: boolean
   kind: EditorCollaborationStatusKind
   nextReconnectAt: number | null
@@ -69,17 +73,17 @@ export const GERMAN_COLLABORATION_NOTICES: Readonly<Record<CollaborationNoticeCo
   access_changed_revalidating:
     'Der Kollaborationszugriff hat sich geändert. Inqtrix prüft die aktuelle Berechtigung erneut.',
   access_changed_with_unconfirmed_updates:
-    'Der Kollaborationszugriff hat sich geändert, bevor lokale Änderungen dauerhaft bestätigt waren. Ihr lokaler Stand bleibt für Wiederherstellung oder Sicherung erhalten.',
+    'Der Kollaborationszugriff hat sich geändert, bevor lokale Änderungen dauerhaft bestätigt waren. Dein lokaler Stand bleibt für Wiederherstellung oder Sicherung erhalten.',
   access_unavailable:
     'Der Zugriff auf dieses Kollaborationsdokument ist nicht mehr verfügbar.',
   ack_delayed:
-    'Der Kollaborationsdienst hat die letzte Änderung seit mehr als zehn Sekunden nicht bestätigt. Ihre Änderungen bleiben in diesem Editor erhalten.',
+    'Der Kollaborationsdienst hat die letzte Änderung seit mehr als zehn Sekunden nicht bestätigt. Deine Änderungen bleiben in diesem Editor erhalten.',
   authentication_failed:
     'Die Kollaborationssitzung konnte nicht bestätigt werden. Inqtrix stellt die Verbindung automatisch wieder her.',
   causal_gap_resending:
     'Dem Kollaborationsdienst fehlen frühere Änderungen aus diesem Editor. Inqtrix sendet sie in der richtigen Reihenfolge erneut.',
   causal_gap_unrecoverable:
-    'Frühere Änderungen aus diesem Editor ließen sich nicht in der richtigen Reihenfolge wiederherstellen. Ihr lokaler Stand bleibt als Sicherung erhalten, bis Sie das Dokument neu laden.',
+    'Frühere Änderungen aus diesem Editor ließen sich nicht in der richtigen Reihenfolge wiederherstellen. Dein lokaler Stand bleibt als Sicherung erhalten, bis du das Dokument neu lädst.',
   connection_interrupted:
     'Die Verbindung zum Kollaborationsdienst wurde unterbrochen. Inqtrix verbindet sich automatisch erneut.',
   durability_failed_before_navigation:
@@ -107,23 +111,23 @@ export const GERMAN_COLLABORATION_NOTICES: Readonly<Record<CollaborationNoticeCo
   release_unconfirmed:
     'Die Änderungen dieses Dokuments konnten vor dem Verlassen nicht bestätigt werden.',
   room_changed:
-    'Der Kollaborationsraum hat sich beim Erneuern der Sitzung geändert. Laden Sie die Seite neu, um weiterzuarbeiten.',
+    'Der Kollaborationsraum hat sich beim Erneuern der Sitzung geändert. Lade die Seite neu, um weiterzuarbeiten.',
   schema_unsupported:
     'Diese App-Version unterstützt das Dokumentschema nicht.',
   send_failed:
     'Lokale Änderungen konnten nicht an den Kollaborationsdienst gesendet werden. Inqtrix verbindet sich automatisch erneut.',
   session_ended:
-    'Der Kollaborationsdienst hat diese Sitzung beendet und nimmt sie mit dem aktuellen Stand nicht wieder auf. Laden Sie die Seite neu, um weiterzuarbeiten.',
+    'Der Kollaborationsdienst hat diese Sitzung beendet und nimmt sie mit dem aktuellen Stand nicht wieder auf. Lade die Seite neu, um weiterzuarbeiten.',
   session_expired:
-    'Die Anmeldung ist abgelaufen. Melden Sie sich erneut an, um fortzufahren.',
+    'Die Anmeldung ist abgelaufen. Melde dich erneut an, um fortzufahren.',
   session_open_failed_retrying:
     'Die Kollaborationssitzung konnte nicht geöffnet werden. Inqtrix versucht es automatisch erneut.',
   session_open_refused:
     'Der Kollaborationsdienst hat das Öffnen dieser Sitzung abgelehnt.',
   update_rejected:
-    'Der Kollaborationsdienst hat eine Änderung aus diesem Editor abgelehnt. Ihr lokaler Stand bleibt als Sicherung erhalten, bis Sie das Dokument neu laden.',
+    'Der Kollaborationsdienst hat eine Änderung aus diesem Editor abgelehnt. Dein lokaler Stand bleibt als Sicherung erhalten, bis du das Dokument neu lädst.',
   update_too_large:
-    'Der Kollaborationsdienst hat eine Änderung aus diesem Editor abgelehnt, weil sie die unterstützte Größe überschreitet. Ihr lokaler Stand bleibt als Sicherung erhalten, bis Sie das Dokument neu laden.',
+    'Der Kollaborationsdienst hat eine Änderung aus diesem Editor abgelehnt, weil sie die unterstützte Größe überschreitet. Dein lokaler Stand bleibt als Sicherung erhalten, bis du das Dokument neu lädst.',
   update_untracked:
     'Eine Änderung ließ sich nicht für die dauerhafte Speicherung vormerken.',
 }
@@ -152,11 +156,11 @@ export const COLLABORATION_EDIT_REFUSAL_COPY: Readonly<Record<
   { de: string; en: string }
 >> = {
   adjacent_own_suggestion_conflict: {
-    de: 'Diese Änderung schließt direkt an einen anderen offenen Vorschlag von Ihnen an und lässt sich nicht mit ihm verbinden. Ändern Sie an anderer Stelle.',
+    de: 'Diese Änderung schließt direkt an einen anderen offenen Vorschlag von dir an und lässt sich nicht mit ihm verbinden. Ändere an anderer Stelle.',
     en: 'This change sits directly next to another of your pending suggestions and cannot be joined with it. Make the change elsewhere.',
   },
   collaborator_required: {
-    de: 'Änderungen sind erst möglich, wenn Ihre Identität im gemeinsamen Dokument bestätigt ist.',
+    de: 'Änderungen sind erst möglich, wenn deine Identität im gemeinsamen Dokument bestätigt ist.',
     en: 'Changes are possible once your identity in the shared document is confirmed.',
   },
   divider_unsupported: {
@@ -164,15 +168,15 @@ export const COLLABORATION_EDIT_REFUSAL_COPY: Readonly<Record<
     en: 'A divider cannot be added as a suggestion.',
   },
   foreign_collision: {
-    de: 'Diese Bearbeitung überschneidet sich mit einer Änderung einer anderen Person. Prüfen Sie die markierte Änderung zuerst.',
+    de: 'Diese Bearbeitung überschneidet sich mit einer Änderung einer anderen Person. Prüfe die markierte Änderung zuerst.',
     en: 'This edit overlaps a change from another collaborator. Review the selected change first.',
   },
   foreign_suggestion_changed: {
-    de: 'Diese Änderung würde einen offenen Vorschlag einer anderen Person verändern. Ändern Sie an anderer Stelle oder warten Sie, bis über den Vorschlag entschieden ist.',
+    de: 'Diese Änderung würde einen offenen Vorschlag einer anderen Person verändern. Ändere an anderer Stelle oder warte, bis über den Vorschlag entschieden ist.',
     en: 'This change would alter a pending suggestion of another collaborator. Make the change elsewhere or wait until the suggestion is decided.',
   },
   format_overlaps_own_suggestion: {
-    de: 'Diese Formatierung würde Ihren eigenen offenen Vorschlag verändern. Formatieren Sie nur innerhalb Ihres Vorschlags oder nur außerhalb davon.',
+    de: 'Diese Formatierung würde deinen eigenen offenen Vorschlag verändern. Formatiere nur innerhalb deines Vorschlags oder nur außerhalb davon.',
     en: 'This formatting would alter your own pending suggestion. Format only inside your suggestion or only outside it.',
   },
   node_marks_unsupported: {
@@ -180,7 +184,7 @@ export const COLLABORATION_EDIT_REFUSAL_COPY: Readonly<Record<
     en: 'This change affects a whole block or an embedded element and cannot be shown as a suggestion.',
   },
   own_suggestion_edit_unsupported: {
-    de: 'Dieser Text gehört zu Ihrem offenen Vorschlag. Entscheiden Sie zuerst über den Vorschlag oder wechseln Sie zu „Vorschlagen“.',
+    de: 'Dieser Text gehört zu deinem offenen Vorschlag. Entscheide zuerst über den Vorschlag oder wechsle zu „Vorschlagen“.',
     en: 'This text belongs to your pending suggestion. Decide the suggestion first or switch to “Suggest”.',
   },
   proposed_block_unsupported: {
@@ -188,7 +192,7 @@ export const COLLABORATION_EDIT_REFUSAL_COPY: Readonly<Record<
     en: 'In “Suggest” mode a new block can only be a paragraph, a list item or an open task item.',
   },
   split_moves_content: {
-    de: 'Im Modus „Vorschlagen“ kann ein neuer Absatz nur am Ende eines Absatzes beginnen. Setzen Sie den Cursor ans Absatzende.',
+    de: 'Im Modus „Vorschlagen“ kann ein neuer Absatz nur am Ende eines Absatzes beginnen. Setze den Cursor ans Absatzende.',
     en: 'In “Suggest” mode a new paragraph can only start at the end of a paragraph. Place the cursor at the end of the paragraph.',
   },
   structure_suggestion_inapplicable: {
@@ -204,11 +208,11 @@ export const COLLABORATION_EDIT_REFUSAL_COPY: Readonly<Record<
     en: 'This change cannot be saved as a suggestion because a suggestion in the document is incomplete.',
   },
   suggestion_undo_failed: {
-    de: 'Ihr letzter Vorschlag konnte nicht zurückgezogen werden. Versuchen Sie es erneut.',
+    de: 'Dein letzter Vorschlag konnte nicht zurückgezogen werden. Versuch es erneut.',
     en: 'Your last suggestion could not be withdrawn. Try again.',
   },
   suggestion_would_disappear: {
-    de: 'Damit würde Ihr eigener offener Vorschlag ganz entfernt. Ein Vorschlag lässt sich nur zurückziehen, nicht löschen.',
+    de: 'Damit würde dein eigener offener Vorschlag ganz entfernt. Ein Vorschlag lässt sich nur zurückziehen, nicht löschen.',
     en: 'This would remove your own pending suggestion completely. A suggestion can only be withdrawn, not deleted.',
   },
   table_topology_unsupported: {
@@ -247,7 +251,7 @@ export const COLLABORATION_PUBLICATION_REFUSAL_COPY = {
     en: 'The suggestion contains a structure the shared document cannot store.',
   },
   stale: {
-    de: 'Das gemeinsame Dokument hat sich inzwischen geändert. Versuchen Sie es erneut.',
+    de: 'Das gemeinsame Dokument hat sich inzwischen geändert. Versuch es erneut.',
     en: 'The shared document has changed in the meantime. Try again.',
   },
   tooLarge: {
@@ -285,6 +289,7 @@ type CollaborationStatusInput = {
   active: boolean
   canEdit: boolean
   connectionStatus: EditorCollaborationConnectionStatus
+  documentId?: string | null
   durabilityDelayed?: boolean
   durabilityStatus: EditorCollaborationDurabilityStatus
   hasUnconfirmedLocalChanges?: boolean
@@ -303,6 +308,7 @@ export function buildEditorCollaborationStatusModel({
   active,
   canEdit,
   connectionStatus,
+  documentId = null,
   durabilityDelayed = false,
   durabilityStatus,
   hasUnconfirmedLocalChanges = false,
@@ -334,6 +340,7 @@ export function buildEditorCollaborationStatusModel({
 
   return {
     active,
+    documentId,
     hasUnconfirmedLocalChanges,
     kind,
     nextReconnectAt,
@@ -346,6 +353,21 @@ export function buildEditorCollaborationStatusModel({
     unconfirmedSince,
     visibleParticipants: preview.visible,
   }
+}
+
+/** The document the editor's surface shows, which the surface names: with
+ * collaboration the one of the session, which can lag behind the document
+ * chosen; otherwise the chosen one. */
+export function surfaceDocumentId({
+  activeDocumentId,
+  collaborationActive,
+  collaborationDocumentId,
+}: {
+  activeDocumentId: string | null
+  collaborationActive: boolean
+  collaborationDocumentId: string | null
+}): string | null {
+  return collaborationActive ? collaborationDocumentId : activeDocumentId
 }
 
 export function beginCollaborationPublicationFocus(

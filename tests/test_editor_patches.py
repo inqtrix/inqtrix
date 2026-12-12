@@ -27,7 +27,7 @@ from inqtrix.auth.permissions import (
     SharePermission,
 )
 from inqtrix.auth.principal import ANONYMOUS_PRINCIPAL, Principal, UserContext
-from inqtrix.capabilities import CapabilityContext, build_capability_registry
+from tests._catalog import call, catalog, operation_ids
 from inqtrix.project.editor_memory import MemoryEditorStore
 from inqtrix.project.editor_patch_memory import MemoryEditorPatchStore
 from inqtrix.project.editor_patch_ports import (
@@ -57,6 +57,9 @@ from tests.test_runs_sharing import (
     SUB_HEADER,
     OidcHeaderProvider,
 )
+from tests._segments import SegmentsHost
+
+HOST = SegmentsHost()
 
 
 def scoped(user_id: uuid.UUID, *, tenant_id: str = "default") -> UserContext:
@@ -572,23 +575,23 @@ async def test_foreign_caller_gets_indistinct_not_found_everywhere() -> None:
 
 
 def test_patch_capability_registers_only_with_patch_service() -> None:
-    """The agent proposes; applying a patch is the user's, so no capability
+    """The agent proposes; applying a patch is the user's, so no operation
     applies one."""
     service, _persistence = _memory_service()
-    registry = build_capability_registry(editor_patch_service=service)
-    assert registry.ids() == ("editor.patch.propose",)
+    registry = catalog(host=HOST, editor_patches=service)
+    assert [name for name in operation_ids(registry) if name.startswith("editor.patch.")] == ["editor.patch.propose"]
     manifest = {entry["id"]: entry for entry in registry.manifest()}
     assert manifest["editor.patch.propose"]["effect"] == "write"
     assert manifest["editor.patch.propose"]["read_only"] is False
     # Without the patch service the capability stays absent (degrades visibly).
-    assert "editor.patch.propose" not in build_capability_registry().ids()
+    assert "editor.patch.propose" not in operation_ids(catalog(host=HOST))
 
 
 def test_patch_capability_proposes_as_the_agent_of_its_run() -> None:
     service, persistence = _memory_service()
     asyncio.run(_seed_document(persistence))
-    registry = build_capability_registry(editor_patch_service=service)
-    context = CapabilityContext(
+    registry = catalog(host=HOST, editor_patches=service)
+    context = HOST.open(
         principal=Principal(
             user_id=OWNER, kind="oidc_session", tenant_id="default", role="member"
         ),
@@ -597,7 +600,7 @@ def test_patch_capability_proposes_as_the_agent_of_its_run() -> None:
     )
 
     proposed = asyncio.run(
-        registry.invoke(
+        call(registry,
             "editor.patch.propose",
             {
                 "document_id": "ed_doc",

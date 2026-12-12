@@ -73,8 +73,12 @@ export function CommandPillView({ node }: NodeViewProps) {
   const state = useContext(CommandPillStateContext)
   const kind = String(node.attrs.pillKind) as CommandPillKind
   const label = String(node.attrs.pillLabel)
-  const unavailable = state.unavailable.includes(commandPillKey(kind, String(node.attrs.pillId ?? '')))
-  const named = unavailable ? `${label} (${t.agent.composer.pillUnavailable})` : label
+  const key = commandPillKey(kind, String(node.attrs.pillId ?? ''))
+  const unavailable = state.unavailable.includes(key)
+  const note = state.notes?.[key] ?? null
+  const named = unavailable
+    ? `${label} (${t.agent.composer.pillUnavailable})`
+    : note ? `${label} (${note})` : label
   return (
     <NodeViewWrapper as="span" className="inline-flex max-w-full align-baseline">
       {/* role img: a generic span may not carry a name, an atom with this
@@ -100,6 +104,7 @@ export function CommandPillView({ node }: NodeViewProps) {
         {unavailable && (
           <span className="shrink-0 font-normal">· {t.agent.composer.pillUnavailable}</span>
         )}
+        {!unavailable && note && <span className="shrink-0 font-normal">· {note}</span>}
       </span>
     </NodeViewWrapper>
   )

@@ -25,18 +25,13 @@ kernel section's identity also carries its transcript descriptor, which holds
 run-wide data such as the source receipts: when that data changed in between,
 the retry writes the same text as a second section.
 
-The sync hook serves the kernel's segment runner (``graph.stream``), the
-async hook the same steps for an async runner; both share the pure steps
-below and differ only in how they wait. The kernel runs synchronously, and
-its other middlewares refuse an async run. The async hook does not reach the
-archive from the process loop yet: it hands the archive write to
-``asyncio.to_thread``, the short-work lane, whose threads may not wait for the
-loop.
+The hook is awaited on the process loop, as the whole kernel graph is
+(``graph.astream``): the store read, the archive write and the summary call
+are awaited there, around the pure steps below.
 """
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -51,11 +46,10 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.types import Command
 
-from inqtrix import aio
 from inqtrix.agents.clarification import run_clarifications
 from inqtrix.agents.context_archive import archived_result_id
 from inqtrix.agents.context_sources import SOURCE_COVERAGE, coverage_records_from_artifact
-from inqtrix.agents.kernel.deps import kernel_deps, run_coro
+from inqtrix.agents.kernel.deps import kernel_deps
 from inqtrix.agents.kernel.middleware import (
     KERNEL_SUMMARY_PROMPT,
     message_text,
@@ -73,8 +67,7 @@ from inqtrix.exceptions import (
 )
 from inqtrix.harness.contracts.events import CONTEXT_COMPACTED_EVENT
 from inqtrix.i18n import t
-from inqtrix.observability.context import bind_purpose
-from inqtrix.prompt_language import resolve_answer_language
+from inqtrix.observability.context import bind_counted_input, bind_purpose
 from inqtrix.providers.base import INCOMPLETE_FINISH_REASONS
 from inqtrix.untrusted_content import (
     UNTRUSTED_FENCE_CLOSE,
@@ -269,6 +262,16 @@ def tool_names(tools: Any) -> frozenset[str]:
         else:
             names.add(str(getattr(tool, "name", "") or ""))
     return frozenset(names - {""})
+
+
+def reread_scope(request: Any, deps: Any) -> RereadScope:
+    """What the placeholders of one model call may point to: the offered tools the activated skills allow now.
+
+    A skill's tool list refuses at the call, not in the offer: a placeholder that named a tool it
+    refuses would point the model at a call it cannot make while the skill is active.
+    """
+    offered = tool_names(request.tools)
+    return RereadScope(deps.context_archive_prefix, frozenset(name for name in offered if deps.skill_allows(name)))
 
 
 def archive_reread(artifact_id: str) -> Reread:
@@ -473,7 +476,7 @@ def loaded_skills(messages: list[Any]) -> list[str]:
     A refused ``load_skill`` call loaded nothing; restated as an instruction
     that still applies, it would contradict the run's state.
     """
-    from inqtrix.agents.kernel.tools import loaded_skill_result
+    from inqtrix.agents.kernel.transcript import loaded_skill_result
 
     return [message_text(message) for message in messages if loaded_skill_result(message)]
 
@@ -617,7 +620,7 @@ class InqtrixCompactionMiddleware(AgentMiddleware):
 
     @staticmethod
     def _scope(request: Any, deps: Any) -> RereadScope:
-        return RereadScope(deps.context_archive_prefix, tool_names(request.tools))
+        return reread_scope(request, deps)
 
     def _plan(self, request: Any, deps: Any) -> CompactionPlan:
         return plan_compaction(
@@ -650,7 +653,7 @@ class InqtrixCompactionMiddleware(AgentMiddleware):
         )
 
     @staticmethod
-    def _archive(deps: Any, evicted: tuple[Any, ...]) -> list[str]:
+    async def _archive(deps: Any, evicted: tuple[Any, ...]) -> list[str]:
         try:
             if deps.context_sources_available:
                 from inqtrix.agents.kernel.transcript import public_message_dump
@@ -658,14 +661,14 @@ class InqtrixCompactionMiddleware(AgentMiddleware):
                 rendered = json.dumps(
                     [public_message_dump(message) for message in evicted], ensure_ascii=False
                 )
-                reference = deps.append_private_context_archive(
+                reference = await deps.append_private_context_archive(
                     "Compacted history", rendered, list(evicted), "compaction_json"
                 )
             else:
                 rendered = "\n\n".join(
                     f"[{getattr(message, 'type', '?')}] {message_text(message)}" for message in evicted
                 )
-                reference = deps.append_context_archive("Compacted history", rendered)
+                reference = await deps.append_context_archive("Compacted history", rendered)
         except Exception as exc:
             raise AgentContextArchiveError(
                 "Context archive is unavailable; the original history was preserved."
@@ -684,11 +687,6 @@ class InqtrixCompactionMiddleware(AgentMiddleware):
                 "The history to condense does not fit the model's input budget; nothing was compacted.",
                 reason=ModelCapacityReason.CONTEXT_WINDOW,
             )
-
-    @staticmethod
-    def _clarification_request(deps: Any) -> Any:
-        """The store read of the run's clarifications, not yet awaited."""
-        return deps.control.list_clarifications(deps.run_id)
 
     def _fold(
         self,
@@ -791,7 +789,7 @@ class InqtrixCompactionMiddleware(AgentMiddleware):
         return view
 
     @staticmethod
-    def _emit(deps: Any, before: CompactionRecord | None, new: CompactionRecord, refs: list[str]) -> None:
+    async def _emit(deps: Any, before: CompactionRecord | None, new: CompactionRecord, refs: list[str]) -> None:
         payload = {
             "archive_artifact_id": refs[0],
             "archive_section_ids": list(refs),
@@ -808,50 +806,17 @@ class InqtrixCompactionMiddleware(AgentMiddleware):
             refs[0],
             deps.context_trigger_tokens,
         )
-        deps.emit(CONTEXT_COMPACTED_EVENT, payload)
-        emit_narration(
-            deps.emit,
+        await deps.aemit(CONTEXT_COMPACTED_EVENT, payload)
+        await emit_narration(
+            deps.aemit,
             narration_id=narration_id(new["generation"], refs),
             kind="status",
             text=t(
-                {"language": resolve_answer_language(deps.question).code},
+                {"language": deps.answer_language.code},
                 "kernel_context_compacted",
             ),
             phase="execution",
             guard=deps.guard_reader_text,
-        )
-
-    def wrap_model_call(self, request: Any, handler: Any) -> Any:
-        deps = self._deps()
-        if deps is None:
-            return handler(request)
-        plan = self._plan(request, deps)
-        if plan.stalled:
-            self._warn_stalled(deps, plan)
-        if not plan.compact:
-            return handler(request.override(messages=plan.view))
-        # Read from the control store, once per compaction: the record keeps
-        # the user's own words apart from the wording of a chosen option,
-        # which a transcript of the answered questions does not.
-        clarifications = run_clarifications(run_coro(self._clarification_request(deps)))
-        if not self._can_shrink(request, deps, plan, clarifications):
-            return handler(request.override(messages=plan.view))
-        before = request.state.get(COMPACTION_STATE)
-        prompt = summary_request(before["summary"] if before else "", plan.summarized)
-        self._check_request(deps, prompt)
-        refs = self._archive(deps, plan.evicted)
-        with bind_purpose(COMPACTION_PURPOSE):
-            reply = request.model.invoke(prompt)
-        new = self._fold(
-            request, deps, plan, _summary_text(reply, deps.model or "kernel"), refs, clarifications
-        )
-        view = self._settle(request, deps, plan, new)
-        if view is None:
-            return handler(request.override(messages=plan.view))
-        response = handler(request.override(messages=view))
-        self._emit(deps, before, new, refs)
-        return ExtendedModelResponse(
-            model_response=response, command=Command(update={COMPACTION_STATE: new})
         )
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
@@ -859,21 +824,28 @@ class InqtrixCompactionMiddleware(AgentMiddleware):
         if deps is None:
             return await handler(request)
         plan = self._plan(request, deps)
+
+        async def send(view: list[Any], tokens: int) -> Any:
+            # The call's trace shows this count beside the input the provider reports.
+            with bind_counted_input(tokens):
+                return await handler(request.override(messages=view))
+
         if plan.stalled:
             self._warn_stalled(deps, plan)
         if not plan.compact:
-            return await handler(request.override(messages=plan.view))
-        clarifications = run_clarifications(
-            await aio.on_process_loop(self._clarification_request(deps))
-        )
+            return await send(plan.view, plan.tokens)
+        # Read from the control store, once per compaction: the record keeps
+        # the user's own words apart from the wording of a chosen option,
+        # which a transcript of the answered questions does not.
+        clarifications = run_clarifications(await deps.control.list_clarifications(deps.run_id))
         if not self._can_shrink(request, deps, plan, clarifications):
-            return await handler(request.override(messages=plan.view))
+            return await send(plan.view, plan.tokens)
         before = request.state.get(COMPACTION_STATE)
         prompt = summary_request(before["summary"] if before else "", plan.summarized)
         self._check_request(deps, prompt)
         # Strictly one after the other: a failed archive must not leave a
         # paid summary call running beside it.
-        refs = await asyncio.to_thread(self._archive, deps, plan.evicted)
+        refs = await self._archive(deps, plan.evicted)
         with bind_purpose(COMPACTION_PURPOSE):
             reply = await request.model.ainvoke(prompt)
         new = self._fold(
@@ -881,9 +853,9 @@ class InqtrixCompactionMiddleware(AgentMiddleware):
         )
         view = self._settle(request, deps, plan, new)
         if view is None:
-            return await handler(request.override(messages=plan.view))
-        response = await handler(request.override(messages=view))
-        self._emit(deps, before, new, refs)
+            return await send(plan.view, plan.tokens)
+        response = await send(view, new["size_after"])
+        await self._emit(deps, before, new, refs)
         return ExtendedModelResponse(
             model_response=response, command=Command(update={COMPACTION_STATE: new})
         )

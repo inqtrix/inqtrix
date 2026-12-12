@@ -18,17 +18,17 @@ See [Installation](../getting-started/installation.md) for the full bootstrap.
 
 `ResearchAgent()` auto-loads a local `.env` from the current working directory on every run: the settings layer reads it for the tuning fields (`REPORT_PROFILE`, `MAX_ROUNDS`, the timeouts) even when you pass your own `llm` and `search` providers; only the provider auto-creation from `.env` is conditional and happens when `AgentConfig.llm` or `AgentConfig.search` is left unset.
 
-Use this path when you want to select the whole stack from the environment: `INQTRIX_LLM_PROVIDER` (`litellm` | `anthropic` | `azure` | `bedrock`) and `INQTRIX_SEARCH_PROVIDER` (`perplexity` | `azure_foundry`) are two independent axes, so any LLM pairs with any search provider; the `.env` below shows the default LiteLLM plus Perplexity stack, and [Provider recipes](../getting-started/provider-recipes.md) has a copy-paste block for every combination.
+Use this path when you want to select the whole stack from the environment. `INQTRIX_LLM_PROVIDERS` names the LLM provider (`anthropic` | `azure` | `bedrock`; when it lists several, each is built and the agent uses the first) and `INQTRIX_SEARCH_PROVIDER` (`perplexity` | `azure_foundry`) the search provider. The two are independent axes, so any LLM pairs with any search provider. Each listed provider needs its three tier models, `INQTRIX_<PROVIDER>_HIGH_MODEL`, `_MID_MODEL` and `_FAST_MODEL`, and its credentials; without a listed provider `ResearchAgent()` stops with a message naming `INQTRIX_LLM_PROVIDERS`. The `.env` below shows Anthropic plus Perplexity, and [Provider recipes](../getting-started/provider-recipes.md) has a copy-paste block for every combination.
 
 ```dotenv
 # .env
-LITELLM_BASE_URL=http://localhost:4000/v1
-LITELLM_API_KEY=sk-...
-REASONING_MODEL=gpt-4o
-SEARCH_MODEL=perplexity-sonar-pro-agent
-CLASSIFY_MODEL=gpt-4o-mini
-CLAIM_EXTRACT_MODEL=gpt-4o-mini
-EVALUATE_MODEL=gpt-4o-mini
+INQTRIX_LLM_PROVIDERS=anthropic
+ANTHROPIC_API_KEY=sk-ant-...
+INQTRIX_ANTHROPIC_HIGH_MODEL=claude-opus-4-8
+INQTRIX_ANTHROPIC_MID_MODEL=claude-sonnet-4-6
+INQTRIX_ANTHROPIC_FAST_MODEL=claude-haiku-4-5
+INQTRIX_SEARCH_PROVIDER=perplexity
+PERPLEXITY_API_KEY=pplx-...
 REPORT_PROFILE=deep
 ```
 
@@ -44,7 +44,7 @@ print(f"Sources: {result.metrics.total_citations}")
 print(f"Rounds: {result.metrics.rounds}")
 ```
 
-If `CLASSIFY_MODEL`, `CLAIM_EXTRACT_MODEL`, or `EVALUATE_MODEL` are omitted, the node first falls back to its tier model (`TIER_FAST_MODEL` for classify and claim extraction, `TIER_MID_MODEL` for evaluate) and only then to `REASONING_MODEL`. Set `REPORT_PROFILE=deep` for a longer review-style answer.
+Every role runs on its tier: `answer` on the high model, `plan`, `evaluate` and `direct_chat` on the mid model, `classify` and `claim_extract` on the fast model; the high model is also the provider's default. A model for a single role exists only as a constructor argument (Option B). The variables from before provider profiles (`INQTRIX_LLM_PROVIDER`, `REASONING_MODEL`, the `TIER_*` and `*_MODEL` role variables, `LITELLM_*`) have no effect in library mode; [Upgrading](../getting-started/provider-recipes.md#upgrading-from-the-single-provider-variables) maps each one to its new form. Set `REPORT_PROFILE=deep` for a longer review-style answer.
 
 ## Option B: explicit providers (Baukasten pattern)
 
@@ -52,14 +52,14 @@ Use this path when you want to define providers and models directly in Python. N
 
 All built-in providers are top-level imports from `inqtrix`. Pick one LLM provider and one search provider, instantiate each with its own constructor arguments, then pass both into `AgentConfig`:
 
-- LLM providers: `LiteLLM`, `AnthropicLLM`, `AzureOpenAILLM`, `BedrockLLM`.
+- LLM providers: `AnthropicLLM`, `AzureOpenAILLM`, `BedrockLLM`.
 - Search providers: `PerplexitySearch`, `AzureFoundryWebSearch`.
 
 ```python
 import os
 from dotenv import load_dotenv
 
-from inqtrix import AgentConfig, LiteLLM, PerplexitySearch, ReportProfile, ResearchAgent
+from inqtrix import AgentConfig, AzureOpenAILLM, PerplexitySearch, ReportProfile, ResearchAgent
 
 
 load_dotenv()
@@ -72,13 +72,13 @@ def _require_env(name: str) -> str:
     return value
 
 
-llm = LiteLLM(
-    api_key=_require_env("LITELLM_API_KEY"),
-    base_url=os.environ.get("LITELLM_BASE_URL", "http://localhost:4000/v1"),
-    default_model="gpt-4o",
-    classify_model="gpt-4o-mini",
-    claim_extract_model="gpt-4o-mini",
-    evaluate_model="gpt-4o-mini",
+llm = AzureOpenAILLM(
+    azure_endpoint=_require_env("AZURE_OPENAI_ENDPOINT"),
+    api_key=_require_env("AZURE_OPENAI_API_KEY"),
+    default_model="gpt-5.4",            # Azure deployment names
+    classify_model="gpt-5.4-mini",
+    claim_extract_model="gpt-5.4-mini",
+    evaluate_model="gpt-5.4-mini",
 )
 
 search = PerplexitySearch(
@@ -100,7 +100,7 @@ print(result.answer)
 
 To swap the stack, keep the `ResearchAgent` wiring and exchange only the imports and constructors.
 
-This is the complete Baukasten swap: model names live on provider constructors (`LiteLLM`, `PerplexitySearch`, `AnthropicLLM`, ...), not on `AgentConfig`. See [Providers overview](../configuration/providers.md) and [Agent config](../configuration/agent-config.md).
+This is the complete Baukasten swap: model names live on provider constructors (`AzureOpenAILLM`, `PerplexitySearch`, `AnthropicLLM`, ...), not on `AgentConfig`. See [Providers overview](../configuration/providers.md) and [Agent config](../configuration/agent-config.md).
 
 ### Model tiers
 

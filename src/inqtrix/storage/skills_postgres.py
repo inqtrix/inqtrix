@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Text, any_, bindparam, delete, insert, select, update
@@ -66,6 +67,7 @@ def _record_from_row(row: Any) -> SkillRecord:
         revision=int(row.revision),
         created_at=row.created_at,
         updated_at=row.updated_at,
+        updated_by_user_id=row.updated_by_user_id,
     )
 
 
@@ -125,6 +127,7 @@ class PostgresSkillRepository:
         )
 
     async def create(self, record: SkillRecord) -> SkillRecord:
+        record = replace(record, updated_by_user_id=record.owner_user_id)
         async with self._session(record.tenant_id) as session:
             if record.owner_user_id is not None and not await lock_active_users(
                 session,
@@ -140,6 +143,7 @@ class PostgresSkillRepository:
                     revision=record.revision,
                     created_at=record.created_at,
                     updated_at=record.updated_at,
+                    updated_by_user_id=record.updated_by_user_id,
                     **_writable_values(record),
                 )
             )
@@ -274,6 +278,7 @@ class PostgresSkillRepository:
                     .values(
                         revision=expected_revision + 1,
                         updated_at=now,
+                        updated_by_user_id=actor_user_id,
                         **_writable_values(record),
                     )
                     .returning(skill_templates)

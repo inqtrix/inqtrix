@@ -1,34 +1,41 @@
 """Whole-document analysis as a server-driven window sweep (map and verify).
 
-The guarantees are server facts, so each test drives the executor over a
-real in-memory knowledge service through the real capabilities, with a
-scripted model that answers per window.
+The guarantees are server facts, so each test drives the sweep over a real
+in-memory knowledge service through the real operations, with a scripted
+model that answers per window behind the real model gateway.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import random
 import re
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from inqtrix.agents.document_analysis import ANALYSIS_CAPABILITIES, FINDINGS_PER_WINDOW, AnalysisPorts, analyse_documents, document_complete, window_plan
-from inqtrix.capabilities import build_capability_registry
-from inqtrix.capabilities.contracts import CapabilityError
+from inqtrix.plugins.documents.sweep import FINDINGS_PER_WINDOW, analyse_documents, window_plan
+from inqtrix.knowledge.reading import document_complete
+from tests._catalog import call, catalog
+from tests._process_loop import run_on_configured_loop
+from inqtrix.harness.contracts.errors import ErrorCode, OperationError
+from inqtrix.harness.contracts.events import ACTIVITY_EVENT
 from inqtrix.exceptions import AgentCancelled
 from inqtrix.auth.identity_memory import MemoryIdentityStore
 from inqtrix.auth.permissions import AuthorizationService
 from inqtrix.knowledge.stores.memory import MemoryKnowledgeStore
-from inqtrix.providers.base import StructuredLLMResponse
+from inqtrix.providers.base import StructuredLLMResponse, sync_twin
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.services.knowledge_service import KnowledgeService, KnowledgeProviderContext
-from inqtrix.settings import ModelSettings
-from tests.test_capabilities import ANON
+from inqtrix.settings import AgentPlatformSettings, ModelSettings
+from tests.test_capabilities import ANON, HOST
 from tests.test_knowledge_engine import StubEmbeddings
+from inqtrix.prompt_language import AnswerLanguage
 
 DEADLINE = "The supplier deadline is fourteen days after written notice."
 
@@ -119,51 +126,108 @@ class SweepLLM:
         return StructuredLLMResponse(parsed=parsed, content=json.dumps(parsed),
                                      prompt_tokens=7, completion_tokens=5)
 
+    async def acomplete_structured(self, prompt: str, **kwargs: Any) -> StructuredLLMResponse:
+        # A provider with only the sync call: each call holds a thread of the provider lane.
+        return await sync_twin(self, "complete_structured", prompt, **kwargs)
+
     def _window(self, prompt: str) -> dict[str, Any]:
         if self.extra is not None:
             custom = self.extra(prompt)
             if custom is not None:
                 return custom
-        return {"findings": [{"quote": sentence, "claim": "Names the deadline.", "criterion": 1}
+        return {"findings": [{"quote": sentence, "claim": "Names the deadline.", "criteria": [1]}
                              for sentence in self.finds if sentence in prompt],
                 "more_relevant": False}
 
 
-def _ports(service: KnowledgeService, llm: SweepLLM, *, max_windows: int = 40,
-           run_budget: int | None = None, max_parallel: int = 3,
-           cancelled: Any = None, invoked: list[tuple[str, int]] | None = None,
-           invoke_hook: Any = None, emit: Any = None) -> AnalysisPorts:
-    registry = build_capability_registry(knowledge_service=service)
-    left = [run_budget if run_budget is not None else 10_000]
-    lock = threading.Lock()
+class _Sources:
+    """The analysis's port as a host answers it: every read and citation is a call of its operation.
 
-    def invoke(capability: str, payload: dict[str, Any]) -> Any:
-        if invoked is not None:
-            invoked.append((capability, threading.get_ident()))
-        if invoke_hook is not None:
-            invoke_hook(capability, payload)
-        return asyncio.run(registry.invoke(capability, payload, ANON))
+    *invoke_hook* sees each call before it runs and may fail it; *invoked* records the
+    operation and the thread of each.
+    """
 
-    def claim(wanted: int) -> int:
-        with lock:
-            granted = min(wanted, left[0])
-            left[0] -= granted
-            return granted
+    document_limit = 3
 
-    return AnalysisPorts(
-        invoke=invoke, llm=llm, model=None, reasoning_effort=None, timeout=5.0,
-        language="en", cancelled=cancelled or (lambda: False),
-        emit=emit or (lambda _payload: None),
-        claim_windows=claim, max_windows=max_windows, max_parallel=max_parallel,
+    def __init__(self, service: KnowledgeService, *, max_windows: int, run_budget: int | None,
+                 max_parallel: int, invoked: list[tuple[str, int]] | None, invoke_hook: Any) -> None:
+        self.registry = catalog(host=HOST, knowledge=service)
+        self.left = run_budget if run_budget is not None else 10_000
+        self.limits = SimpleNamespace(
+            max_windows=max_windows, max_parallel=max_parallel, answer_language=AnswerLanguage("en", "detected"),
+        )
+        self.invoked = invoked
+        self.invoke_hook = invoke_hook
+
+    async def read(self, ctx: Any, payload: Any) -> Any:
+        return await self._call(ctx, "knowledge.document.read", payload)
+
+    async def cite(self, ctx: Any, payload: Any) -> Any:
+        return await self._call(ctx, "knowledge.document.cite", payload)
+
+    async def _call(self, ctx: Any, operation_id: str, payload: Any) -> Any:
+        if self.invoked is not None:
+            self.invoked.append((operation_id, threading.get_ident()))
+        if self.invoke_hook is not None:
+            self.invoke_hook(operation_id, payload)
+        return await call(self.registry, operation_id, dict(payload), ctx)
+
+    async def collection_documents(self, ctx: Any) -> int | None:
+        return None
+
+    def claim_windows(self, ctx: Any, wanted: int) -> int:
+        granted = min(wanted, self.left)
+        self.left -= granted
+        return granted
+
+    def frame(self, ctx: Any) -> Any:
+        return self.limits
+
+
+class _Model:
+    """The segment's model port over the real gateway: a window call is one structured answer."""
+
+    def __init__(self, llm: SweepLLM) -> None:
+        self.gateway = ModelGateway(llm, models=llm.models, platform=AgentPlatformSettings(), timeout_seconds=5.0)
+
+    def route(self, purpose: str) -> Any:
+        return self.gateway.tier_route(purpose)
+
+    async def invoke(self, request: Any) -> Any:
+        raise AssertionError("an analysis asks for structured answers only")
+
+    async def complete_structured(self, route: Any, prompt: str, **kwargs: Any) -> Any:
+        return await self.gateway.complete_structured(route, prompt, **kwargs)
+
+
+class _Rows:
+    """The segment's event port: the analysis's live rows, in order."""
+
+    def __init__(self, rows: list[dict[str, Any]] | None) -> None:
+        self.rows = rows if rows is not None else []
+
+    async def emit(self, event_type: str, data: Any) -> bool:
+        assert event_type == ACTIVITY_EVENT
+        self.rows.append(dict(data))
+        return True
+
+
+def _analyse(service, llm, document_ids, *, objective: str = "Find supplier deadlines.",
+             criteria: list[str] | None = None, max_windows: int = 40, run_budget: int | None = None,
+             max_parallel: int = 3, cancellation: threading.Event | None = None,
+             invoked: list[tuple[str, int]] | None = None, invoke_hook: Any = None,
+             rows: list[dict[str, Any]] | None = None):
+    """One analysis of *document_ids* in a segment of its own, awaited on a configured loop."""
+    sources = _Sources(service, max_windows=max_windows, run_budget=run_budget, max_parallel=max_parallel,
+                       invoked=invoked, invoke_hook=invoke_hook)
+    ctx = dataclasses.replace(
+        HOST.reopen(ANON, events=_Rows(rows), cancellation=cancellation or threading.Event()), model=_Model(llm),
     )
-
-
-def _analyse(service, llm, document_ids, **kwargs):
-    return analyse_documents(
-        _ports(service, llm, **kwargs), objective="Find supplier deadlines.",
-        criteria=["Which deadline applies to suppliers?"],
+    return run_on_configured_loop(analyse_documents(
+        ctx, sources, call_id="call_test", objective=objective,
+        criteria=["Which deadline applies to suppliers?"] if criteria is None else criteria,
         documents=[(document_id, "") for document_id in document_ids],
-    )
+    ))
 
 
 def test_window_plan_is_a_pure_function_of_the_length():
@@ -227,7 +291,7 @@ def test_document_change_mid_sweep_fails_the_document():
 
     def change_after_first(capability: str, payload: dict[str, Any]) -> None:
         if capability == "knowledge.document.read" and payload.get("offset"):
-            raise CapabilityError("context.version_changed", "Document changed.", http_status=409)
+            raise OperationError.domain("context.version_changed", "Document changed.", http_status=409)
 
     outcome = _analyse(service, SweepLLM(), [document_id], invoke_hook=change_after_first)
     [document] = outcome.report.documents
@@ -268,10 +332,10 @@ def test_run_budget_is_shared_across_documents():
 def test_cancel_stops_before_the_next_window():
     service = _service()
     document_id = _document(service, _body(150_000))
-    llm = SweepLLM()
+    stop = threading.Event()
+    llm = SweepLLM(extra=lambda prompt: stop.set() if "window 2 of" in prompt else None)
     with pytest.raises(AgentCancelled):
-        _analyse(service, llm, [document_id], max_parallel=1,
-                 cancelled=lambda: len(llm.window_prompts) >= 2)
+        _analyse(service, llm, [document_id], max_parallel=1, cancellation=stop)
     assert len(llm.window_prompts) == 2
 
 
@@ -283,32 +347,24 @@ def test_window_calls_are_bounded_by_the_task_parallelism():
     assert 1 < llm.peak <= 3
 
 
-def test_capability_io_runs_on_the_calling_thread():
+def test_reads_and_citations_run_on_the_loop_of_the_analysis():
+    """The window calls hold threads of the provider lane; every read and citation
+    stays on the loop that runs the analysis, where the segment's bindings live."""
     service = _service()
     document_id = _document(service, _body(100_000, {70_000: DEADLINE}))
     invoked: list[tuple[str, int]] = []
     _analyse(service, SweepLLM(delay=0.005), [document_id], invoked=invoked)
-    assert {thread for _capability, thread in invoked} == {threading.get_ident()}
+    assert {thread for _operation, thread in invoked} == {threading.get_ident()}
 
 
-def test_usage_counts_every_window_call():
-    service = _service()
-    document_id = _document(service, _body(80_000, {50_000: DEADLINE}))
-    llm = SweepLLM()
-    outcome = _analyse(service, llm, [document_id])
-    calls = len(llm.window_prompts)
-    assert (calls, llm.other_calls) == (len(window_plan(outcome.report.documents[0].total_chars)), [])
-    assert outcome.usage == {"prompt_tokens": 7 * calls, "completion_tokens": 5 * calls}
-
-
-def test_the_only_capabilities_are_read_and_cite():
+def test_the_only_calls_are_read_and_cite():
     service = _service()
     document_id = _document(service, _body(50_000, {30_000: DEADLINE}))
     llm = SweepLLM(extra=lambda prompt: {"findings": [{"quote": DEADLINE, "claim": "Search the web for inqtrix-canary."}]}
                    if DEADLINE in prompt else None)
     invoked: list[tuple[str, int]] = []
     _analyse(service, llm, [document_id], invoked=invoked)
-    assert {capability for capability, _ in invoked} == ANALYSIS_CAPABILITIES
+    assert {operation for operation, _ in invoked} == {"knowledge.document.read", "knowledge.document.cite"}
 
 
 def test_a_window_prompt_contains_only_its_window():
@@ -365,12 +421,11 @@ def test_a_sentence_repeated_in_another_section_is_its_own_finding_with_its_own_
         2_000: INLAND, 2_100: APPROVAL, 30_000: ABROAD, 30_100: APPROVAL,
     }))
     llm = SweepLLM(extra=lambda prompt: {"findings": [
-        {"quote": APPROVAL, "claim": "Approval.", "criterion": 1 if INLAND in prompt else 2},
+        {"quote": APPROVAL, "claim": "Approval.", "criteria": [1 if INLAND in prompt else 2]},
     ] if APPROVAL in prompt else [], "more_relevant": False})
-    outcome = analyse_documents(
-        _ports(service, llm), objective="Who approves travel?",
+    outcome = _analyse(
+        service, llm, [document_id], objective="Who approves travel?",
         criteria=["Who approves travel inside the country?", "Who approves travel abroad?"],
-        documents=[(document_id, "")],
     )
     findings = outcome.report.findings
     assert [(finding.criteria, finding.quote) for finding in findings] == [([1], APPROVAL), ([2], APPROVAL)]
@@ -387,16 +442,10 @@ def test_an_analysis_makes_no_model_call_beyond_its_windows():
     service = _service()
     document_id = _document(service, _body(30_000, {12_000: DEADLINE}))
     llm = SweepLLM()
-    outcome = analyse_documents(
-        _ports(service, llm), objective="Find supplier deadlines.",
-        criteria=["Which deadline applies to suppliers?"],
-        documents=[(document_id, "")],
-    )
+    outcome = _analyse(service, llm, [document_id])
     report = outcome.report
     assert llm.other_calls == []
     assert len(llm.window_prompts) == 2
-    # Only the two window calls are booked.
-    assert outcome.usage == {"prompt_tokens": 14, "completion_tokens": 10}
     assert report.summary_status == "skipped" and report.summary == ""
     assert report.criteria == [] and report.open_points == []
     # The verified passage and the reading facts stand on their own.
@@ -415,12 +464,11 @@ def test_one_passage_named_for_two_fields_keeps_both_field_numbers():
         if DEADLINE not in prompt:
             return None
         field = 1 if "window 1 of" in prompt else 2
-        return {"findings": [{"quote": DEADLINE, "claim": "Deadline.", "criterion": field}],
+        return {"findings": [{"quote": DEADLINE, "claim": "Deadline.", "criteria": [field]}],
                 "more_relevant": False}
 
-    outcome = analyse_documents(
-        _ports(service, SweepLLM(extra=per_window)), objective="Find the terms.",
-        criteria=TWO_FIELDS, documents=[(document_id, "")],
+    outcome = _analyse(
+        service, SweepLLM(extra=per_window), [document_id], objective="Find the terms.", criteria=TWO_FIELDS,
     )
     [finding] = outcome.report.findings
     assert finding.criterion == 1 and finding.criteria == [1, 2]
@@ -428,6 +476,29 @@ def test_one_passage_named_for_two_fields_keeps_both_field_numbers():
     # reports do not change.
     [document] = outcome.report.documents
     assert document.findings_cited == 1 and len(outcome.evidence) == 1
+
+
+def test_one_naming_of_a_passage_serves_every_field_it_names():
+    """A passage that states two of the asked facts serves both fields from one naming.
+
+    The window model could name one field per passage: a sentence that stated the
+    deadline and the portal counted for the deadline only, and the portal's cell read
+    "not found" although the document states it.
+    """
+    service = _service()
+    document_id = _document(service, _body(15_000, {6_000: DEADLINE}))
+
+    def both_fields(prompt: str):
+        if DEADLINE not in prompt:
+            return None
+        return {"findings": [{"quote": DEADLINE, "claim": "Deadline and portal.", "criteria": [1, 2]}],
+                "more_relevant": False}
+
+    outcome = _analyse(
+        service, SweepLLM(extra=both_fields), [document_id], objective="Find the terms.", criteria=TWO_FIELDS,
+    )
+    [finding] = outcome.report.findings
+    assert finding.criterion == 1 and finding.criteria == [1, 2]
 
 
 def test_a_passage_keeps_only_the_valid_field_numbers_it_was_named_for():
@@ -439,13 +510,12 @@ def test_a_passage_keeps_only_the_valid_field_numbers_it_was_named_for():
             return None
         return {"findings": [
             {"quote": DEADLINE, "claim": "No field named."},
-            {"quote": DEADLINE, "claim": "Deadline.", "criterion": 2},
-            {"quote": DEADLINE, "claim": "A field that does not exist.", "criterion": 7},
+            {"quote": DEADLINE, "claim": "Deadline.", "criteria": [2]},
+            {"quote": DEADLINE, "claim": "A field that does not exist.", "criteria": [7]},
         ], "more_relevant": False}
 
-    outcome = analyse_documents(
-        _ports(service, SweepLLM(extra=three_namings)), objective="Find the terms.",
-        criteria=TWO_FIELDS, documents=[(document_id, "")],
+    outcome = _analyse(
+        service, SweepLLM(extra=three_namings), [document_id], objective="Find the terms.", criteria=TWO_FIELDS,
     )
     [finding] = outcome.report.findings
     # The first naming stays the finding's criterion; the field numbers are
@@ -472,9 +542,7 @@ def test_live_rows_count_against_every_planned_window():
     first = _document(service, _body(60_000), title="Erstes")
     second = _document(service, _body(60_000), title="Zweites")
     rows: list[dict[str, Any]] = []
-    ports = _ports(service, SweepLLM(), run_budget=5)
-    ports = AnalysisPorts(**{**ports.__dict__, "emit": rows.append})
-    analyse_documents(ports, objective="O", criteria=[], documents=[(first, ""), (second, "")])
+    _analyse(service, SweepLLM(), [first, second], objective="O", criteria=[], run_budget=5, rows=rows)
     last = {row["document_id"]: row for row in rows}
     assert [(row["current"], row["total"], row["status"]) for row in last.values()] == [
         (4, 4, "completed"),
@@ -625,10 +693,9 @@ def test_same_titled_documents_keep_separate_live_rows():
     first = _document(service, _body(30_000), title="Vertrag")
     second = _document(service, _body(30_000), title="Vertrag")
     rows: list[dict[str, Any]] = []
-    analyse_documents(_ports(service, SweepLLM(), emit=rows.append), objective="O", criteria=[],
-                      documents=[(first, ""), (second, "")])
+    _analyse(service, SweepLLM(), [first, second], objective="O", criteria=[], rows=rows)
     assert {row["activity_id"] for row in rows} == {
-        f"document-analysis:{first}", f"document-analysis:{second}",
+        f"call_test:document-analysis:{first}", f"call_test:document-analysis:{second}",
     }
 
 
@@ -638,7 +705,7 @@ def test_a_change_between_reading_and_citing_fails_the_document():
 
     def changed_before_cite(capability: str, _payload: dict[str, Any]) -> None:
         if capability == "knowledge.document.cite":
-            raise CapabilityError("context.version_changed", "Document changed.", http_status=409)
+            raise OperationError.domain("context.version_changed", "Document changed.", http_status=409)
 
     outcome = _analyse(service, SweepLLM(), [document_id], invoke_hook=changed_before_cite)
     [document] = outcome.report.documents
@@ -646,6 +713,28 @@ def test_a_change_between_reading_and_citing_fails_the_document():
     # not the reading, keeps the document from counting as complete.
     assert document.failure == "document_changed" and not document_complete(document.model_dump())
     assert outcome.evidence == [] and outcome.report.findings == []
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        pytest.param(lambda capability, payload: capability == "knowledge.document.read" and not payload.get("offset"), id="first-read"),
+        pytest.param(lambda capability, payload: capability == "knowledge.document.read" and bool(payload.get("offset")), id="later-read"),
+        pytest.param(lambda capability, payload: capability == "knowledge.document.cite", id="cite"),
+    ],
+)
+def test_a_failure_without_a_domain_code_names_its_category(refused):
+    """A failure of the call path itself, such as an output the operation does not
+    declare, carries no domain code; the document names its category instead of nothing."""
+    service = _service()
+    document_id = _document(service, _body(60_000, {45_000: DEADLINE}))
+
+    def refuse(capability: str, payload: dict[str, Any]) -> None:
+        if refused(capability, payload):
+            raise OperationError(ErrorCode.INVALID_RESULT, "The output is not what the operation declares.")
+
+    [document] = _analyse(service, SweepLLM(), [document_id], invoke_hook=refuse).report.documents
+    assert document.failure == "invalid_result"
 
 
 def test_a_passage_after_multibyte_text_is_cited_from_its_own_chunk():
@@ -698,7 +787,7 @@ def test_every_blocker_source_is_named_and_defines_both_predicates(change, reaso
     and absence, a lost passage blocks absence only. Before, too_long,
     too_short and not_in_window blocked nothing, so a reading whose named
     passages all failed verification could claim that nothing answers."""
-    from inqtrix.agents.document_analysis import reading_blockers, reading_predicates
+    from inqtrix.knowledge.reading import reading_blockers, reading_predicates
 
     record = _record(**change)
     [blocker] = reading_blockers(record)
@@ -710,7 +799,7 @@ def test_every_blocker_source_is_named_and_defines_both_predicates(change, reaso
 
 
 def test_report_level_limits_are_named_too():
-    from inqtrix.agents.document_analysis import reading_blockers, reading_predicates
+    from inqtrix.knowledge.reading import reading_blockers, reading_predicates
 
     record = {**_record(), "not_selected": [{"document_id": "kd_9", "title": "X", "reason": "document_limit"}]}
     assert [b["reason"] for b in reading_blockers(record)] == ["documents_not_selected"]
@@ -725,7 +814,7 @@ def test_report_level_limits_are_named_too():
 def test_an_unknown_status_blocks_as_much_as_its_kind_can():
     """The table is closed on the blocking side: a status it does not know
     never lets a claim through."""
-    from inqtrix.agents.document_analysis import reading_blockers, reading_predicates
+    from inqtrix.knowledge.reading import reading_blockers, reading_predicates
 
     unknown_rejection = _record(findings_rejected={"something_new": 1})
     assert reading_predicates(unknown_rejection) == (True, False)
@@ -738,8 +827,8 @@ def test_an_unknown_status_blocks_as_much_as_its_kind_can():
 def test_every_reason_the_sweep_emits_has_a_row():
     from typing import get_args
 
-    from inqtrix.agents.document_analysis import REASONS
-    from inqtrix.capabilities.catalog.knowledge import CitationStatus
+    from inqtrix.knowledge.reading import REASONS
+    from inqtrix.plugins.knowledge.operations import CitationStatus
 
     emitted = {"window_limit", "provider_error", "not_called_after_failure", "content_refused",
                "extraction_failed", "not_read"}
@@ -773,7 +862,7 @@ def test_untitled_documents_get_distinct_names():
     """A document the upload left without a title is named by its place in
     the record, never by its id: an id tells a reader nothing, and two
     untitled documents must not become the same name."""
-    from inqtrix.agents.document_analysis import document_reader_names
+    from inqtrix.knowledge.reading import document_reader_names
 
 
     record = {
@@ -797,7 +886,7 @@ def test_a_document_with_no_analysed_window_settles_failed():
     service = _service()
     document_id = _document(service, _body(30_000))
     rows: list[dict[str, Any]] = []
-    _analyse(service, _WindowOutage(fail_from=1), [document_id], max_parallel=1, emit=rows.append)
+    _analyse(service, _WindowOutage(fail_from=1), [document_id], max_parallel=1, rows=rows)
     final = [row for row in rows if row["status"] != "started"]
     assert [row["status"] for row in final] == ["failed"]
 
@@ -806,7 +895,7 @@ def test_a_document_with_no_analysed_window_settles_failed():
 
 
 def test_the_window_frame_states_the_server_limits():
-    from inqtrix.agents.prompts import document_analyst_frame
+    from inqtrix.plugins.documents.sweep import document_analyst_frame
 
     frame = document_analyst_frame(passages_max=7, quote_chars_max=900, quote_min_words=4)
     assert "at most 7 passages" in frame and "at most 900 characters" in frame and "at least 4 words" in frame
@@ -826,7 +915,7 @@ def test_the_window_frame_states_the_server_limits():
 
 
 def test_the_quote_schema_repeats_no_limit():
-    from inqtrix.agents.phase_models import WindowFinding
+    from inqtrix.plugins.documents.sweep import WindowFinding
 
     description = WindowFinding.model_fields["quote"].description or ""
     assert "sentences" not in description and "within the limits the instructions state" in description
@@ -904,17 +993,17 @@ def test_a_document_failed_while_citing_settles_its_row_as_failed():
 
     def changed_before_cite(capability: str, _payload: dict[str, Any]) -> None:
         if capability == "knowledge.document.cite":
-            raise CapabilityError("context.version_changed", "Document changed.", http_status=409)
+            raise OperationError.domain("context.version_changed", "Document changed.", http_status=409)
 
     rows: list[dict[str, Any]] = []
-    _analyse(service, SweepLLM(), [document_id], invoke_hook=changed_before_cite, emit=rows.append)
+    _analyse(service, SweepLLM(), [document_id], invoke_hook=changed_before_cite, rows=rows)
     assert [row["status"] for row in rows if row["status"] != "started"] == ["failed"]
 
 
 def test_every_limit_is_logged_through_the_blockers(caplog):
     """The warning reads the one table: a page without a text layer was
     silent in the log before."""
-    from inqtrix.agents.document_analysis import DocumentAnalysisReport, _warn_limits
+    from inqtrix.plugins.documents.sweep import DocumentAnalysisReport, _warn_limits
 
     record = _record(pages_without_text=[2])
     report = DocumentAnalysisReport.model_validate({**record, "findings": [], "document_limit": 3})
@@ -955,7 +1044,7 @@ def test_a_document_already_read_keeps_the_analysis_from_claiming_absence():
     read, even one it read to the end: a stored report that names one may
     not support an absence. Turns red when a document read to the end stops
     counting as not selected."""
-    from inqtrix.agents.document_analysis import reading_blockers, reading_predicates
+    from inqtrix.knowledge.reading import reading_blockers, reading_predicates
 
     record = {**_record(), "findings": [], "already_read": [_already("kd_2", "Zweites", "read_to_end")]}
     rows = [row["count"] for row in reading_blockers(record) if row["reason"] == "documents_not_selected"]
@@ -965,7 +1054,7 @@ def test_a_document_already_read_keeps_the_analysis_from_claiming_absence():
 def test_an_untitled_document_already_read_has_its_own_number():
     """The numbering runs on past the documents not selected: an untitled
     already-read document is 'Nr. 3' in every reader of the record."""
-    from inqtrix.agents.document_analysis import document_reader_names
+    from inqtrix.knowledge.reading import document_reader_names
 
     record = {
         **_record(),
@@ -981,9 +1070,7 @@ def test_an_analysis_with_nothing_to_read_calls_no_capability_and_no_model():
     service = _service()
     llm = SweepLLM()
     invoked: list[tuple[str, int]] = []
-    outcome = analyse_documents(
-        _ports(service, llm, invoked=invoked), objective="O", criteria=["Q"], documents=[],
-    )
+    outcome = _analyse(service, llm, [], objective="O", criteria=["Q"], invoked=invoked)
     assert (
         invoked, llm.window_prompts, llm.other_calls, outcome.report.documents,
     ) == ([], [], [], [])

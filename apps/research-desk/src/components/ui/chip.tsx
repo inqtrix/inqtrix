@@ -5,7 +5,7 @@ import { cn } from '@/lib/utils'
 /**
  * Filter / toggle pill — the single canonical chip used across the app (job
  * filters, editor comment-kind filters, report event pills, …). Fixed at the
- * design-system control size so chips look identical everywhere: `h-6`,
+ * small control height so chips look identical everywhere: `h-control-sm`,
  * `rounded-full`, control label `text-[11px]`/`font-medium`. The active state is
  * the shared brand-subtle treatment; convey a per-tone meaning with the optional
  * `dot`. Owning the size here keeps raw `text-[11px]` out of
@@ -25,7 +25,7 @@ export function Chip({ active = false, dot, count, className, children, ...props
     <button
       aria-pressed={active}
       className={cn(
-        'inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors',
+        'inline-flex h-control-sm shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors inqtrix-focus',
         active
           ? 'border-brand/40 bg-brand-subtle text-brand'
           : 'border-border bg-background text-muted-foreground hover:text-foreground',

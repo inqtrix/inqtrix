@@ -1,8 +1,8 @@
-"""Health and model-discovery payload assembly.
+"""Health and model-listing payload assembly.
 
-Constructor-first configuration applies throughout: every model name shown to
-operators reflects what the provider was actually built with, never
-the global ``settings.models`` defaults.
+The model names of every provider are reported by ``GET /v1/stacks``
+(:mod:`inqtrix.server.stacks`); ``/health`` reports liveness and the
+providers' readiness only.
 """
 
 from __future__ import annotations
@@ -12,12 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 from inqtrix.core.constants import MODEL_NAME
 from inqtrix.legal import ai_disclosure_metadata, legal_metadata
-from inqtrix.model_cards import build_models_catalog
 from inqtrix.version import __display_version__
-from inqtrix.model_routing import (
-    describe_chat_model_options,
-    describe_node_resolutions,
-)
+from inqtrix.runtime_logging import unwrap_provider
 from inqtrix.settings import AgentSettings, Settings
 
 if TYPE_CHECKING:
@@ -26,24 +22,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-
-
-def provider_label(provider: object) -> str:
-    """Return the public class name of a provider, unwrapping adapter shells.
-
-    Follows the ``_provider`` chain to a fixed point so stacked shells
-    (tracing wrapper around ``ConfiguredLLMProvider`` around the real
-    backend) still report the backend class, never a wrapper name.
-    """
-    seen: set[int] = set()
-    current = provider
-    while id(current) not in seen:
-        seen.add(id(current))
-        wrapped = getattr(current, "_provider", None)
-        if wrapped is None:
-            break
-        current = wrapped
-    return type(current).__name__
 
 
 def provider_ready(provider: object, *, label: str) -> bool:
@@ -66,8 +44,7 @@ class HealthService:
     Args:
         providers: The default provider bundle whose identity and
             readiness the health payload reports.
-        settings: Root settings (report profile, risk threshold, and
-            the search-model fallback).
+        settings: Root settings (report profile and risk threshold).
         auth_provider: The active auth provider; drives the
             ``auth_required`` flag and the additive ``auth_mode``
             field.
@@ -93,69 +70,6 @@ class HealthService:
 
     # -- helpers ----------------------------------------------------------- #
 
-    def _resolve_search_model(self, search_provider: object) -> str:
-        """Read the standardized ``search_model`` property off the provider.
-
-        Every search provider in :mod:`inqtrix.providers` overrides
-        ``SearchProvider.search_model`` to return its operator-facing
-        identifier. The default ABC implementation returns
-        ``"<ClassName>(unknown)"`` so a custom subclass that forgets
-        the override is loud rather than silently leaking the global
-        ``Settings.models.search_model``. Falling back to
-        ``settings.models.search_model`` is therefore a defensive last
-        resort only when ``getattr`` finds nothing (older third-party
-        SearchProvider subclasses that do not expose the standardized field).
-        """
-        value = getattr(search_provider, "search_model", "")
-        if isinstance(value, str) and value:
-            return value
-        return self._settings.models.search_model
-
-    def _resolve_health_models(
-        self,
-        llm_provider: object,
-        search_provider: object,
-        agent_settings: AgentSettings,
-    ) -> dict[str, Any]:
-        """Return the effective per-role + per-node model names for /health.
-
-        Constructor-first configuration: every model name shown to
-        operators must reflect what the provider was *actually* built
-        with, not what the global ``settings.models`` block defaults
-        to. The ``node_models`` block reports, per call site, the model
-        and reasoning effort the graph would actually route to (with
-        ``model_source`` / ``effort_source`` provenance) — the same
-        resolution used at runtime, so nothing is reported that the
-        routing did not decide.
-        """
-        provider_models = getattr(llm_provider, "models", None)
-        requested_tier = (agent_settings.model_tier or "").strip() or None
-        node_models = describe_node_resolutions(provider_models, requested_tier)
-
-        def _from_node(node: str) -> str:
-            return node_models.get(node, {}).get("model", "")
-
-        return {
-            "reasoning_model": (
-                getattr(provider_models, "reasoning_model", "")
-                if provider_models is not None
-                else ""
-            ),
-            "search_model": self._resolve_search_model(search_provider),
-            "classify_model": _from_node("classify"),
-            "claim_extract_model": _from_node("claim_extract"),
-            "evaluate_model": _from_node("evaluate"),
-            "node_models": node_models,
-            "chat_model_options": describe_chat_model_options(provider_models),
-            "models_catalog": build_models_catalog(
-                getattr(llm_provider, "selectable_models", []) or [],
-                getattr(llm_provider, "reasoning_levels", None),
-            ),
-            "context_window_tokens": getattr(
-                llm_provider, "context_window_tokens", None
-            ),
-        }
-
     def _health_agent_settings(self) -> AgentSettings:
         if self._stacks and self._default_stack in self._stacks:
             stack_bundle = self._stacks[self._default_stack]
@@ -168,15 +82,12 @@ class HealthService:
 
     def health_payload(self) -> tuple[int, dict[str, Any]]:
         """Build the liveness payload and its HTTP status code."""
-        llm_label = provider_label(self._providers.llm)
-        search_label = provider_label(self._providers.search)
+        llm_label = type(unwrap_provider(self._providers.llm)).__name__
+        search_label = type(unwrap_provider(self._providers.search)).__name__
         llm_ready = provider_ready(self._providers.llm, label=llm_label)
         search_ready = provider_ready(self._providers.search, label=search_label)
         status_code = 200 if llm_ready and search_ready else 503
         active_agent_settings = self._health_agent_settings()
-        models_payload = self._resolve_health_models(
-            self._providers.llm, self._providers.search, active_agent_settings
-        )
         payload = {
             "status": "ok" if status_code == 200 else "degraded",
             "llm": {
@@ -189,7 +100,6 @@ class HealthService:
             },
             "testing_mode": active_agent_settings.testing_mode,
             "report_profile": str(active_agent_settings.report_profile),
-            **models_payload,
             "high_risk_score_threshold": active_agent_settings.high_risk_score_threshold,
             "model_tier": active_agent_settings.model_tier,
             "auth_required": self._auth_provider.mode != "none",

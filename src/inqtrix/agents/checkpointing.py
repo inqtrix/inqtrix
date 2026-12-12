@@ -10,12 +10,14 @@ the anchor available for retry. Terminal runs cannot resume, so a retry remains
 safe even if cache deletion succeeded before a metadata transaction failed.
 Session aggregate deletion uses the same strict checkpointer operation.
 
-Postgres deployments get the langgraph ``PostgresSaver`` on its OWN
-psycopg pool (the checkpointer tables are library-owned via ``setup()``,
-deliberately NOT managed by Alembic — noted in migration 0030). The plan
-named the async saver; the runtime executes in sync worker threads, so
-the sync saver over the same tables is the working equivalent
-(documented deviation).
+Postgres deployments get the langgraph ``AsyncPostgresSaver`` on its OWN
+psycopg ``AsyncConnectionPool`` (the checkpointer tables are library-owned via
+``setup()``, deliberately NOT managed by Alembic — noted in migration 0030).
+The saver binds the loop it is built on, so the process owner opens it on the
+process loop before anything runs and closes it there. Until the kernel runs
+on the loop, its threads use the saver's sync methods, which LangGraph hands
+to that loop; on the loop thread itself a sync call would be refused or block
+the loop, so none runs there.
 
 The volatile escape (``INQTRIX_AGENT_ALLOW_VOLATILE``) uses langgraph's
 ``InMemorySaver``: interrupted runs then die with the process — the
@@ -148,6 +150,24 @@ def _psycopg_conninfo(database_url: str) -> str:
     return urlunsplit(parts._replace(query=urlencode(kept)))
 
 
+def _has_thread(mode: str, never_claimed: bool) -> bool:
+    """Whether a run of *mode* may have a checkpoint thread to delete.
+
+    Every mode whose runs are or were agent runs keeps its threads deletable,
+    retired modes included. A run that was never claimed has no thread.
+    """
+    from inqtrix.core.constants import AGENT_RUN_MODE_IDS
+
+    return mode in AGENT_RUN_MODE_IDS and not never_claimed
+
+
+def _cleanup_failed(exc: Exception) -> Exception:
+    from inqtrix.exceptions import RunCleanupFailed
+
+    log.warning("Run checkpoint cleanup failed; the run is retained (error_type=%s).", type(exc).__name__)
+    return RunCleanupFailed("Run cleanup failed; the run is retained for retry.")
+
+
 def cleanup_run_checkpoint(
     handle: "CheckpointerHandle | None",
     run_id: str,
@@ -157,31 +177,54 @@ def cleanup_run_checkpoint(
 ) -> None:
     """Remove agent execution caches inside an already-authorized delete gate.
 
-    Every mode whose runs are or were agent runs keeps its threads deletable,
-    retired modes included. A run that was never claimed has no thread; its
-    deletion does not need the checkpoint store. Without the flag the run is
-    taken as claimed: a caller that cannot tell deletes, or fails visibly.
+    The in-process run store's cleanup: sync like that store, which may run on
+    the loop thread; its volatile saver needs no loop. A run that was never
+    claimed needs no checkpoint store. Without the flag the run is taken as
+    claimed: a caller that cannot tell deletes, or fails visibly.
 
     Raises:
         RunCleanupFailed: The thread of a claimed agent run could not be
             deleted; the run is retained for retry.
     """
-    from inqtrix.core.constants import AGENT_RUN_MODE_IDS
-    from inqtrix.exceptions import RunCleanupFailed
-
-    if mode not in AGENT_RUN_MODE_IDS or never_claimed:
+    if not _has_thread(mode, never_claimed):
         return
     try:
         if handle is None:
             raise RuntimeError("Agent checkpoint store is unavailable.")
         handle.delete_thread_strict(run_id)
     except Exception as exc:
-        log.warning("Run checkpoint cleanup failed; the run is retained (error_type=%s).", type(exc).__name__)
-        raise RunCleanupFailed("Run cleanup failed; the run is retained for retry.") from exc
+        raise _cleanup_failed(exc) from exc
+
+
+async def acleanup_run_checkpoint(
+    handle: "CheckpointerHandle | None",
+    run_id: str,
+    mode: str,
+    *,
+    never_claimed: bool = False,
+) -> None:
+    """:func:`cleanup_run_checkpoint` for the durable run store, awaited on the process loop.
+
+    Raises:
+        RunCleanupFailed: The thread of a claimed agent run could not be
+            deleted; the run is retained for retry.
+    """
+    if not _has_thread(mode, never_claimed):
+        return
+    try:
+        if handle is None:
+            raise RuntimeError("Agent checkpoint store is unavailable.")
+        await handle.adelete_thread_strict(run_id)
+    except Exception as exc:
+        raise _cleanup_failed(exc) from exc
 
 
 class CheckpointerHandle:
-    """One lazily-built checkpointer plus its cleanup surface.
+    """The checkpointer of a process plus its cleanup surface.
+
+    The volatile saver is built on first use. The Postgres saver is opened on
+    the process loop (:meth:`aopen`) by the process owner before anything runs,
+    and closed there (:meth:`aclose`).
 
     Attributes:
         durable: Whether checkpoints survive a process restart.
@@ -204,52 +247,59 @@ class CheckpointerHandle:
         # deliberately -- an InMemorySaver holds no server connections.
         self.max_connections = int(max_connections)
 
+    async def aopen(self, *, set_up: bool = True) -> None:
+        """Build the Postgres saver on the running loop and, with *set_up*, its tables.
+
+        The saver reads the running loop in its constructor, so a build on any
+        other thread would fail. Building needs no connection; the table setup
+        does, so a process whose database is not ready leaves the tables to an
+        earlier start. The setup takes a short connection of its own, so the
+        pool holds none until the saver is used. Idempotent; the volatile saver
+        needs nothing here.
+        """
+        if self._database_url is None or self._saver is not None:
+            return
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+        from psycopg_pool import AsyncConnectionPool
+
+        # The app's asyncpg URL becomes libpq conninfo (scheme and
+        # asyncpg-only parameters); the pool is the saver's own.
+        conninfo = _psycopg_conninfo(self._database_url)
+        pool = AsyncConnectionPool(
+            conninfo,
+            min_size=0,
+            max_size=self.max_connections,
+            open=False,
+            kwargs={"autocommit": True, "prepare_threshold": 0},
+        )
+        await pool.open()
+        saver = AsyncPostgresSaver(pool, serde=checkpoint_serializer())
+        with self._lock:
+            self._pool, self._saver = pool, saver
+        if set_up:
+            # The library's documented setup path. Through the pool, the setup
+            # connection stayed there unused until the pool shrank it at its
+            # second check after max_idle: some twenty minutes in a process
+            # that may never use the saver again.
+            async with AsyncPostgresSaver.from_conn_string(conninfo) as setup_saver:
+                await setup_saver.setup()
+
     def saver(self) -> Any:
-        """The checkpointer instance (built on first use, then shared)."""
+        """The checkpointer instance; the volatile one is built on first use."""
         with self._lock:
             if self._saver is not None:
                 return self._saver
-            if self._database_url is None:
-                from langgraph.checkpoint.memory import InMemorySaver
+            if self._database_url is not None:
+                raise RuntimeError("The agent checkpointer was not opened on the process loop.")
+            from langgraph.checkpoint.memory import InMemorySaver
 
-                log.warning(
-                    "Agent runs use a VOLATILE checkpointer "
-                    "(INQTRIX_AGENT_ALLOW_VOLATILE); interrupted runs do not survive a "
-                    "restart."
-                )
-                self._saver = InMemorySaver(serde=checkpoint_serializer())
-                return self._saver
-            from langgraph.checkpoint.postgres import PostgresSaver
-            from psycopg_pool import ConnectionPool
-
-            # langgraph's saver speaks psycopg (sync); the app's asyncpg
-            # URL must be translated (scheme + asyncpg-only parameters).
-            # Own pool: the saver runs on worker threads, never on the
-            # HTTP loop.
-            conninfo = _psycopg_conninfo(self._database_url)
-            self._pool = ConnectionPool(
-                conninfo,
-                min_size=0,
-                max_size=self.max_connections,
-                open=True,
-                kwargs={"autocommit": True, "prepare_threshold": 0},
-            )
-            saver = PostgresSaver(self._pool, serde=checkpoint_serializer())
-            saver.setup()
-            self._saver = saver
-            return self._saver
-
-    def delete_thread(self, thread_id: str) -> None:
-        """Drop one run's checkpoints (terminal cleanup; best effort)."""
-        try:
-            saver = self.saver()
-            saver.delete_thread(thread_id)
-        except Exception:  # noqa: BLE001 — cleanup must never fail the run
             log.warning(
-                "Checkpoint cleanup for thread %s failed.",
-                thread_id,
-                exc_info=True,
+                "Agent runs use a VOLATILE checkpointer "
+                "(INQTRIX_AGENT_ALLOW_VOLATILE); interrupted runs do not survive a "
+                "restart."
             )
+            self._saver = InMemorySaver(serde=checkpoint_serializer())
+            return self._saver
 
     def delete_thread_strict(self, thread_id: str) -> None:
         """Delete one checkpoint lineage or raise so a durable saga can retry."""
@@ -262,16 +312,20 @@ class CheckpointerHandle:
         if remaining is not None:
             raise RuntimeError("checkpoint lineage remains after deletion")
 
-    def close(self) -> None:
-        """Dispose the pool; idempotent."""
+    async def adelete_thread_strict(self, thread_id: str) -> None:
+        """:meth:`delete_thread_strict` on the process loop."""
+        saver = self.saver()
+        await saver.adelete_thread(thread_id)
+        remaining = await saver.aget_tuple({"configurable": {"thread_id": thread_id}})
+        if remaining is not None:
+            raise RuntimeError("checkpoint lineage remains after deletion")
+
+    async def aclose(self) -> None:
+        """Close the pool on the loop it was opened on; idempotent."""
         with self._lock:
-            if self._pool is not None:
-                try:
-                    self._pool.close()
-                except Exception:  # noqa: BLE001 — shutdown best effort
-                    log.warning("Checkpointer pool close failed.")
-                self._pool = None
-            self._saver = None
+            pool, self._pool, self._saver = self._pool, None, None
+        if pool is not None:
+            await pool.close()
 
 
 def build_checkpointer_handle(settings: Any) -> CheckpointerHandle | None:
@@ -290,7 +344,7 @@ def build_checkpointer_handle(settings: Any) -> CheckpointerHandle | None:
         return None
     if settings.storage.backend == "postgres" and settings.storage.database_url.strip():
         try:
-            import langgraph.checkpoint.postgres  # noqa: F401
+            import langgraph.checkpoint.postgres.aio  # noqa: F401
             import psycopg_pool  # noqa: F401
         except ImportError:
             log.warning(

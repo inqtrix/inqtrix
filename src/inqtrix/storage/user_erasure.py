@@ -298,6 +298,16 @@ ERASURE_PLAN: tuple[ErasureRule, ...] = (
         "Executing a run somebody else owns does not make the run theirs.",
     ),
     ErasureRule(
+        "skill_templates", "updated_by_user_id", Disposition.CLEAR_REFERENCE,
+        "Editing somebody else's skill does not make it theirs; the text "
+        "stays and waits for its owner's save.",
+    ),
+    ErasureRule(
+        "prompt_templates", "updated_by_user_id", Disposition.CLEAR_REFERENCE,
+        "Editing somebody else's rule does not make it theirs; the text "
+        "stays with its owner, unrecorded until the owner saves it.",
+    ),
+    ErasureRule(
         "run_approvals", "decided_by_user_id", Disposition.CLEAR_REFERENCE,
         "An approval on another person's run stays; who decided it moves "
         "to the audit trail alone.",
@@ -328,8 +338,8 @@ ERASURE_PLAN: tuple[ErasureRule, ...] = (
     ),
     ErasureRule(
         "skill_templates", "owner_user_id", Disposition.DELETE_ROW,
-        "Skills the user wrote. A skill shared with others is a copy on their "
-        "side, so removing the original takes nothing from them.",
+        "Skills the user owns. A share grants access to this very row, so "
+        "the people it was shared with lose the skill too.",
     ),
     ErasureRule(
         "account_preferences", "user_id", Disposition.DELETE_ROW,

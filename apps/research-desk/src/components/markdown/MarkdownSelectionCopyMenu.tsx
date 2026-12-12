@@ -150,13 +150,13 @@ export function MarkdownSelectionCopyMenu({
       {children}
       {menu && createPortal(
         <div
-          className="fixed z-50 flex items-center gap-1 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+          className="fixed z-(--layer-overlay) flex items-center gap-1 inqtrix-menu-surface p-1"
           onMouseDown={(event) => event.preventDefault()}
           style={menu.position}
         >
           <Button
             aria-label={t.chat.copySelectionText}
-            className="h-7 gap-1 px-2 text-xs"
+            className="gap-1"
             onClick={() => void copySelectedText('plain')}
             size="sm"
             type="button"
@@ -168,7 +168,7 @@ export function MarkdownSelectionCopyMenu({
           <Button
             aria-label={menu.markdownText ? t.chat.copySelectionMarkdown : t.chat.selectionMarkdownUnavailable}
             className={cn(
-              'h-7 gap-1 px-2 text-xs',
+              'gap-1',
               copiedMode === 'markdown' && 'text-success hover:text-success',
             )}
             disabled={!menu.markdownText}
@@ -184,7 +184,7 @@ export function MarkdownSelectionCopyMenu({
           {action && (
             <Button
               aria-label={action.label}
-              className="h-7 gap-1 px-2 text-xs"
+              className="gap-1"
               onClick={() => {
                 action.onSelect(
                   {

@@ -49,11 +49,11 @@ export function ReasoningEffortControl({
   return (
     <div className="flex items-center gap-2 border-t border-border bg-surface/40 px-2.5 py-1.5">
       <span className="t-caption text-muted-foreground/65">{label}</span>
-      <div className="relative ml-auto flex items-center gap-0.5 rounded-md bg-surface p-0.5">
+      <div className="relative ml-auto flex h-control-sm items-center gap-0.5 rounded-md bg-surface p-0.5">
         {inline.map((option) => (
           <button
             className={cn(
-              'h-6 rounded px-2 text-xs font-medium transition-colors',
+              'h-full rounded-sm px-2 text-xs font-medium transition-colors inqtrix-focus',
               selectedEffort === option.token
                 ? 'bg-brand-subtle text-brand'
                 : 'text-muted-foreground hover:text-foreground',
@@ -71,7 +71,7 @@ export function ReasoningEffortControl({
               aria-expanded={overflowOpen}
               aria-haspopup="menu"
               className={cn(
-                'flex h-6 items-center gap-0.5 rounded px-1.5 text-xs font-medium transition-colors',
+                'flex h-full items-center gap-0.5 rounded-sm px-1.5 text-xs font-medium transition-colors inqtrix-focus',
                 overflowActive
                   ? 'bg-brand-subtle text-brand'
                   : 'text-muted-foreground hover:text-foreground',
@@ -83,7 +83,7 @@ export function ReasoningEffortControl({
               <ChevronDown className={cn('size-3 transition-transform', overflowOpen && 'rotate-180')} />
             </button>
             {overflowOpen ? (
-              <div className="absolute bottom-full right-0 z-50 mb-1 min-w-[7rem] overflow-hidden rounded-lg border border-border bg-card p-1 shadow-lg">
+              <div className="absolute bottom-full right-0 z-(--layer-overlay) mb-1 min-w-[7rem] overflow-hidden inqtrix-menu-surface p-1">
                 {overflow.map((option) => {
                   const active = selectedEffort === option.token
                   return (

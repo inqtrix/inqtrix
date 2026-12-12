@@ -38,7 +38,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import {
   StatusBadge,
   type StatusTone,
-} from '@/features/settings/parts'
+} from '@/components/ui/status-badge'
 import type { CanvasViewDescriptor } from '@/features/canvas/types'
 import { selectableRevisions } from './revisions'
 import { DocumentDiffView } from '@/features/editor/DocumentDiffView'
@@ -602,7 +602,6 @@ export function DocumentCanvasView({
             <TooltipTrigger asChild>
               <Button
                 aria-label={editing ? t.agent.canvas.readMemo : t.agent.canvas.editMemo}
-                className="size-7 text-muted-foreground hover:text-foreground"
                 onClick={() => {
                   if (!editing) {
                     setEditing(true)
@@ -630,7 +629,6 @@ export function DocumentCanvasView({
           <TooltipTrigger asChild>
             <Button
               aria-label={t.agent.canvas.copyMarkdown}
-              className="size-7 text-muted-foreground hover:text-foreground"
               onClick={() => {
                 if (artifact.contentMarkdown !== undefined) {
                   void copyTextToClipboard(
@@ -652,7 +650,6 @@ export function DocumentCanvasView({
             <Button
               aria-label={exporting ? t.agent.canvas.exporting : t.agent.canvas.exportToEditor}
               aria-busy={exporting}
-              className="size-7 text-muted-foreground hover:text-foreground"
               disabled={exporting}
               onClick={() => {
                 if (exportPendingRef.current) return

@@ -11,10 +11,10 @@ from inqtrix.services.run_service import RunService
 
 class _Registry:
     def __init__(self, contract_version: int = 1) -> None:
-        self.algorithm = SimpleNamespace(contract_version=contract_version)
+        self.definition = SimpleNamespace(contract_version=contract_version)
 
-    def get(self, _mode: str) -> object:
-        return self.algorithm
+    def workflow(self, _mode: str) -> object:
+        return self.definition
 
 
 class _Store:
@@ -126,7 +126,7 @@ def test_canvas_context_is_persisted_for_worker_replay() -> None:
     Never in ``question`` (clipped at persistence, leaks into share-inbox
     titles) and never in the summary override channel.
     """
-    from inqtrix.core.results import CanvasContext
+    from inqtrix.harness.contracts.results import CanvasContext
 
     store = _Store()
     service = RunService(
@@ -198,6 +198,26 @@ def test_the_interface_language_is_persisted_for_worker_replay() -> None:
         )
         bodies.append(store.submission["request_payload"]["body"])
     assert (bodies[0]["ui_language"], "ui_language" in bodies[1]) == ("de", False)
+
+
+def test_the_users_time_zone_is_persisted_for_worker_replay() -> None:
+    """The worker rebuilds every segment's request from this body: without
+    the zone there, a run in the worker dated its prompts in the operator's
+    zone whatever the browser sent."""
+    bodies = []
+    for time_zone in ("Europe/Berlin", ""):
+        store = _Store()
+        service = RunService(registry=_Registry(), runtime=SimpleNamespace(), run_store=store)
+        service.submit(
+            question="Frage",
+            history="",
+            messages=[],
+            resolved=_resolved(depth="normal"),
+            workspace_id="workspace-a",
+            time_zone=time_zone,
+        )
+        bodies.append(store.submission["request_payload"]["body"])
+    assert (bodies[0]["time_zone"], "time_zone" in bodies[1]) == ("Europe/Berlin", False)
 
 
 def test_rule_parts_are_persisted_for_worker_replay() -> None:

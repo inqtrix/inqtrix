@@ -168,7 +168,7 @@ def run_answer_eval(
     """Grade every golden query of one tier through *run_algorithm*.
 
     Args:
-        run_algorithm: ``(question, collection_id) -> AgentResult`` —
+        run_algorithm: ``(question, collection_id) -> RunResult`` —
             the caller owns algorithm construction (providers, gate
             flag, the request's profile) so the harness stays
             backend-agnostic.

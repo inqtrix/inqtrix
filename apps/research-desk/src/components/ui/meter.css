@@ -1,0 +1,44 @@
+@layer components {
+  /* How much of something is done or used: a hairline track and the share on
+     it, as high as `--size-meter`. A job's progress carries the brand's
+     colour on a track of it; a share of a limit the colours of its bands on a
+     neutral track, and no share at all where there is no limit. */
+  .inqtrix-meter {
+    display: block;
+    overflow: hidden;
+    height: var(--size-meter);
+    border-radius: var(--radius-pill);
+    background: color-mix(in oklab, var(--brand) 15%, transparent);
+  }
+
+  .inqtrix-meter::before {
+    display: block;
+    width: max(var(--size-meter), calc(var(--meter-share, 0) * 100%));
+    height: 100%;
+    border-radius: inherit;
+    background: var(--brand);
+    content: "";
+    transition: width var(--motion-panel);
+  }
+
+  .inqtrix-meter:not([data-tone="progress"]) {
+    background: var(--muted);
+  }
+
+  .inqtrix-meter:not([data-tone="progress"])::before {
+    background: var(--success);
+    transition: none;
+  }
+
+  .inqtrix-meter[data-tone="warning"]::before {
+    background: var(--warning);
+  }
+
+  .inqtrix-meter[data-tone="critical"]::before {
+    background: var(--destructive);
+  }
+
+  .inqtrix-meter[data-tone="unknown"]::before {
+    display: none;
+  }
+}

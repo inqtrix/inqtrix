@@ -15,6 +15,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from inqtrix.auth.credentials import LOCAL_ISSUER
+from inqtrix.auth.directory import SignInIssuer
 from inqtrix.auth.pat import (
     MemoryPatStore,
     PatLimitExceeded,
@@ -36,7 +38,7 @@ OTHER_USER_ID = uuid.UUID("22222222-2222-4222-8222-222222222222")
 class ActiveUserLookup:
     async def find_by_user_id(self, *, tenant_id, user_id):
         if tenant_id == "default" and user_id == USER_ID:
-            return SimpleNamespace(disabled_at=None)
+            return SimpleNamespace(disabled_at=None, issuer=LOCAL_ISSUER)
         return None
 
 
@@ -59,6 +61,7 @@ def make_verifier(
         pepper=pepper,
         user_lookup=ActiveUserLookup(),
         audit=audit,
+        sign_in_issuer=SignInIssuer(LOCAL_ISSUER),
     )
 
 
@@ -174,6 +177,7 @@ class TestVerifyMatrix:
                 store=MemoryPatStore(),
                 pepper="  ",
                 user_lookup=ActiveUserLookup(),
+                sign_in_issuer=SignInIssuer(LOCAL_ISSUER),
             )
 
 
@@ -408,6 +412,32 @@ async def test_rejection_logs_use_resource_references(
     assert bearer not in messages[0]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["revoked", "expired"])
+async def test_a_rejected_token_is_audited_as_a_failure(reason, monkeypatch):
+    # The audit filters and exports read the outcome; a rejection recorded
+    # as a success shows as "OK" and is missing under "failed". The bounds
+    # tests below check the other four reasons the same way.
+    store = MemoryPatStore()
+    service = make_service(store)
+    minted = await mint(service, expires_in_days=1 if reason == "expired" else None)
+    if reason == "revoked":
+        await service.revoke_token(
+            tenant_id="default", token_id=minted.record.token_id, owner_user_id=USER_ID
+        )
+    else:
+        monkeypatch.setattr(time, "time", lambda: minted.record.created_at + 2 * 86_400)
+    audit = RecordingAudit()
+
+    with pytest.raises(HTTPException):
+        await make_verifier(store, audit=audit).verify(minted.plaintext)
+
+    rejected = [entry for entry in audit.entries if entry.action == "pat.rejected"]
+    assert [(entry.detail, entry.outcome) for entry in rejected] == [
+        ({"reason": reason}, "failure")
+    ]
+
+
 # Bounds of a gateway deployment without SCIM: nothing tells Inqtrix that a
 # person left the identity provider, so a token never outlives a cap, also
 # one minted before the cap, and lapses when its owner stopped starting
@@ -442,7 +472,7 @@ def bounded_verifier(
     max_ttl_seconds: float = 0,
     owner_inactive_seconds: float = 0,
     issuer: str = SOURCE_ISSUER,
-    source_issuer: str | None = None,
+    sign_in_issuer: SignInIssuer = SignInIssuer(SOURCE_ISSUER),
 ) -> PatVerifier:
     return PatVerifier(
         store=store,
@@ -453,7 +483,7 @@ def bounded_verifier(
         audit=audit,
         max_ttl_seconds=max_ttl_seconds,
         owner_inactive_seconds=owner_inactive_seconds,
-        source_issuer=source_issuer,
+        sign_in_issuer=sign_in_issuer,
     )
 
 
@@ -472,6 +502,7 @@ class TestGatewayBounds:
         assert [entry.detail for entry in audit.entries if entry.action == "pat.rejected"] == [
             {"reason": "ttl_cap"}
         ]
+        assert {entry.outcome for entry in audit.entries if entry.action == "pat.rejected"} == {"failure"}
 
     @pytest.mark.asyncio
     async def test_a_token_lapses_when_its_owner_stopped_signing_in(self, monkeypatch):
@@ -491,6 +522,7 @@ class TestGatewayBounds:
         assert [entry.detail for entry in audit.entries if entry.action == "pat.rejected"] == [
             {"reason": "owner_inactive"}
         ]
+        assert {entry.outcome for entry in audit.entries if entry.action == "pat.rejected"} == {"failure"}
 
     @pytest.mark.asyncio
     async def test_inactivity_counts_from_the_last_sign_in_not_from_minting(self, monkeypatch):
@@ -513,18 +545,21 @@ class TestGatewayBounds:
         store = MemoryPatStore()
         minted = await mint(make_service(store))
         audit = RecordingAudit()
-        own = bounded_verifier(store, source_issuer=SOURCE_ISSUER)
-        foreign = bounded_verifier(
-            store, audit=audit, issuer="local", source_issuer=SOURCE_ISSUER
+        own = bounded_verifier(store)
+        foreign = bounded_verifier(store, audit=audit, issuer=LOCAL_ISSUER)
+        # The mirror: an account of the gateway under the local sign-in.
+        gateway_owner_under_local = bounded_verifier(
+            store, audit=audit, sign_in_issuer=SignInIssuer(LOCAL_ISSUER)
         )
-        anywhere = bounded_verifier(store, issuer="local")
 
         assert (await own.verify(minted.plaintext)).kind == "pat"
-        assert (await anywhere.verify(minted.plaintext)).kind == "pat"
         await TestVerifyMatrix().assert_uniform_401(foreign, minted.plaintext)
+        await TestVerifyMatrix().assert_uniform_401(gateway_owner_under_local, minted.plaintext)
         assert [entry.detail for entry in audit.entries if entry.action == "pat.rejected"] == [
-            {"reason": "foreign_issuer"}
+            {"reason": "foreign_issuer"},
+            {"reason": "foreign_issuer"},
         ]
+        assert {entry.outcome for entry in audit.entries if entry.action == "pat.rejected"} == {"failure"}
 
     @pytest.mark.asyncio
     async def test_an_inactive_owner_of_another_source_gets_the_issuer_reason(
@@ -538,8 +573,7 @@ class TestGatewayBounds:
             audit=audit,
             last_login_at=minted.record.created_at,
             owner_inactive_seconds=30 * DAY,
-            issuer="local",
-            source_issuer=SOURCE_ISSUER,
+            issuer=LOCAL_ISSUER,
         )
         monkeypatch.setattr(time, "time", lambda: minted.record.created_at + 31 * DAY)
 
@@ -547,6 +581,7 @@ class TestGatewayBounds:
         assert [entry.detail for entry in audit.entries if entry.action == "pat.rejected"] == [
             {"reason": "foreign_issuer"}
         ]
+        assert {entry.outcome for entry in audit.entries if entry.action == "pat.rejected"} == {"failure"}
 
     @pytest.mark.asyncio
     async def test_without_bounds_nothing_changes(self, monkeypatch):
@@ -584,3 +619,108 @@ class TestGatewayBounds:
         assert within.record.expires_at == pytest.approx(
             within.record.created_at + 30 * DAY, abs=5
         )
+
+
+IDP = "https://idp.example"
+
+
+@pytest.mark.parametrize(
+    ("rule", "issuer", "expected"),
+    [
+        pytest.param(SignInIssuer(IDP, ignores_trailing_slashes=True), IDP, True, id="oidc-same"),
+        pytest.param(SignInIssuer(IDP, ignores_trailing_slashes=True), IDP + "/", True, id="oidc-account-slash"),
+        pytest.param(SignInIssuer(IDP + "/", ignores_trailing_slashes=True), IDP, True, id="oidc-configured-slash"),
+        pytest.param(SignInIssuer(IDP, ignores_trailing_slashes=True), IDP + "//", True, id="oidc-two-slashes"),
+        pytest.param(SignInIssuer(IDP, ignores_trailing_slashes=True), LOCAL_ISSUER, False, id="oidc-local"),
+        pytest.param(
+            SignInIssuer(IDP, ignores_trailing_slashes=True), "https://other.example", False, id="oidc-other-host"
+        ),
+        pytest.param(SignInIssuer(IDP), IDP + "/", False, id="exact-slash"),
+        pytest.param(SignInIssuer(LOCAL_ISSUER), LOCAL_ISSUER, True, id="exact-local"),
+    ],
+)
+def test_the_sign_in_issuer_compares_with_the_rule_of_its_sign_in(rule, issuer, expected):
+    assert rule.matches(issuer) is expected
+
+
+def test_two_equal_oidc_rules_are_one_rule():
+    # The provider compares its verifier's rule with its client's.
+    assert SignInIssuer(IDP + "/", ignores_trailing_slashes=True) == SignInIssuer(IDP, ignores_trailing_slashes=True)
+    assert SignInIssuer(IDP + "//", ignores_trailing_slashes=True) == SignInIssuer(IDP, ignores_trailing_slashes=True)
+    assert SignInIssuer(IDP + "/") != SignInIssuer(IDP)
+
+
+@pytest.mark.parametrize(
+    ("value", "ignores_trailing_slashes"),
+    [("", False), ("   ", False), ("/", True), ("//", True)],
+)
+def test_an_empty_sign_in_issuer_is_a_wiring_error(value, ignores_trailing_slashes):
+    with pytest.raises(ValueError, match="sign-in issuer is empty"):
+        SignInIssuer(value, ignores_trailing_slashes=ignores_trailing_slashes)
+
+
+class TestSignInModeChange:
+    @pytest.mark.asyncio
+    async def test_a_change_of_mode_stops_the_tokens_of_the_accounts_it_cannot_sign_in(self):
+        # One token store across the change: a local account's token stops
+        # under oidc, with the reason in the audit, and counts again once the
+        # local sign-in is back; nothing was revoked on the way.
+        store = MemoryPatStore()
+        minted = await mint(make_service(store))
+        audit = RecordingAudit()
+        local_mode = bounded_verifier(
+            store, audit=audit, issuer=LOCAL_ISSUER, sign_in_issuer=SignInIssuer(LOCAL_ISSUER)
+        )
+        oidc_mode = bounded_verifier(
+            store,
+            audit=audit,
+            issuer=LOCAL_ISSUER,
+            sign_in_issuer=SignInIssuer(IDP, ignores_trailing_slashes=True),
+        )
+
+        assert (await local_mode.verify(minted.plaintext)).kind == "pat"
+        await TestVerifyMatrix().assert_uniform_401(oidc_mode, minted.plaintext)
+        assert (await local_mode.verify(minted.plaintext)).kind == "pat"
+        assert [entry.detail for entry in audit.entries if entry.action == "pat.rejected"] == [
+            {"reason": "foreign_issuer"}
+        ]
+        assert {entry.outcome for entry in audit.entries if entry.action == "pat.rejected"} == {"failure"}
+
+    @pytest.mark.asyncio
+    async def test_an_oidc_account_with_a_trailing_slash_keeps_its_token_under_oidc_only(self):
+        # The identity provider may echo its issuer with a slash; the sign-in
+        # admits that account, so its token must count as well.
+        store = MemoryPatStore()
+        minted = await mint(make_service(store))
+        oidc_mode = bounded_verifier(
+            store, issuer=IDP + "/", sign_in_issuer=SignInIssuer(IDP, ignores_trailing_slashes=True)
+        )
+        local_mode = bounded_verifier(store, issuer=IDP + "/", sign_in_issuer=SignInIssuer(LOCAL_ISSUER))
+
+        assert (await oidc_mode.verify(minted.plaintext)).kind == "pat"
+        await TestVerifyMatrix().assert_uniform_401(local_mode, minted.plaintext)
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_owner_of_another_issuer_gets_the_disabled_reason(self):
+        # The order of the checks holds: a disabled owner is named as such,
+        # before the issuer rule looks at it.
+        class DisabledForeignOwner:
+            async def find_by_user_id(self, *, tenant_id, user_id):
+                return SimpleNamespace(disabled_at=1.0, last_login_at=time.time(), issuer=IDP)
+
+        store = MemoryPatStore()
+        minted = await mint(make_service(store))
+        audit = RecordingAudit()
+        verifier = PatVerifier(
+            store=store,
+            pepper=PEPPER,
+            user_lookup=DisabledForeignOwner(),
+            audit=audit,
+            sign_in_issuer=SignInIssuer(LOCAL_ISSUER),
+        )
+
+        await TestVerifyMatrix().assert_uniform_401(verifier, minted.plaintext)
+        assert [entry.detail for entry in audit.entries if entry.action == "pat.rejected"] == [
+            {"reason": "user_disabled"}
+        ]
+        assert {entry.outcome for entry in audit.entries if entry.action == "pat.rejected"} == {"failure"}

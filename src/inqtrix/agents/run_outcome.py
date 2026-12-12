@@ -32,12 +32,11 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from inqtrix.agents.kernel.claim_states import STATES
 from inqtrix.agents.kernel.review_edits import RECHECK_REASONS
-from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
 from inqtrix.i18n import t, t_count
 from inqtrix.harness.contracts.events import OUTCOME_EVENT
 
@@ -395,15 +394,15 @@ def _with_reasons(part: str, reasons: Mapping[str, int], words: dict[str, Any]) 
     return t(words, "outcome_applied_reasons", applied=part, reasons=", ".join(named))
 
 
-def send_outcome(
-    emit: Callable[[str, dict[str, Any]], None],
+async def send_outcome(
+    emit: Callable[[str, dict[str, Any]], Awaitable[None]],
     read_state: Callable[[], Mapping[str, Any]],
     *,
     run_id: str,
     final: str,
     guard_for: Callable[[Mapping[str, Any]], Callable[[str], str]],
 ) -> None:
-    """Build the record from ``read_state()`` and send it through *emit*.
+    """Build the record from ``read_state()`` and send it through the awaited *emit*.
 
     ``final`` is the algorithm's decision at its exit; *guard_for* gives
     the run's reader guard for the state read, which every line passes.
@@ -413,7 +412,7 @@ def send_outcome(
     """
     try:
         values = dict(read_state() or {})
-        emit(
+        await emit(
             OUTCOME_EVENT,
             build_outcome(
                 values, run_id=run_id, final=final, guard=guard_for(values)
@@ -425,9 +424,3 @@ def send_outcome(
             final,
             type(exc).__name__,
         )
-
-
-def cancel_final(exc: AgentCancelled) -> str:
-    """The ``final`` of a run stopped by *exc*: a token budget fails the
-    run, every other stop cancels it."""
-    return "failed" if isinstance(exc, AgentTokenBudgetExceeded) else "cancelled"

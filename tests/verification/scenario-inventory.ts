@@ -44,7 +44,6 @@ export const PROFILE_ENGINE_ORDER: Readonly<
 > = {
   'agent-desk': ['agent-desk-live'],
   'agent-recovery': ['agent-desk-live'],
-  'chat-prompt': ['chat-prompt-live'],
   'edge-conformance': ['web-edge-containers'],
   'fault-injection': ['collaboration-playwright'],
   'load-capacity': ['collaboration-load'],
@@ -66,11 +65,6 @@ export const PROFILE_DESCRIPTIONS: Readonly<Record<VerificationProfile, string>>
     + 'manual session title, real research follow-ups, synthesis with web '
     + 'disabled, a Canvas report from conversation history and its Markdown '
     + 'copy, browser hygiene, and cleanup.'
-  ),
-  'chat-prompt': (
-    'Chat and Prompt Library browser matrix against the live stack: '
-    + 'real completions, reload ordering, duplicated tabs, offline '
-    + 'recovery, and library CRUD in Chromium, Firefox, and WebKit.'
   ),
   'edge-conformance': 'Black-box parity of the packaged Python and nginx web edges.',
   'fault-injection': 'Controlled collaboration failure and recovery scenarios.',
@@ -173,11 +167,6 @@ export const SCENARIO_INVENTORY: readonly ScenarioDefinition[] = [
     'long collaboration labels stay inside the mobile editor at both edges',
   ),
   uiScenario(
-    'ui.profile-menu-tooltip',
-    'Profile menu and tooltip ownership',
-    'profile menu suppresses its trigger tooltip while actions are open',
-  ),
-  uiScenario(
     'ui.activation-hydration',
     'Activation and exact hydration ordering',
     'activation success closes the writable body window before delayed exact hydration',
@@ -191,6 +180,11 @@ export const SCENARIO_INVENTORY: readonly ScenarioDefinition[] = [
     'ui.markdown-rendering',
     'Markdown rendering sample set',
     'rendering sample set draws every construct bounded, transparent and themed',
+  ),
+  uiScenario(
+    'ui.markdown-diagrams-redraw',
+    'Diagrams drawn again on a change of the look',
+    'a diagram is drawn again when the theme, the colour scheme or the contrast changes while it is shown',
   ),
   uiScenario(
     'ui.save-status',
@@ -273,9 +267,9 @@ export const SCENARIO_INVENTORY: readonly ScenarioDefinition[] = [
     'demo workspaces have no automated WCAG A or AA violations',
   ),
   uiScenario(
-    'ui.chat-empty-session',
-    'Localized empty chat creation',
-    'new chats start as localized empty sessions in both UI languages',
+    'ui.accessibility-open-menu-keyboard',
+    'Keys that stay in an open menu',
+    'an open menu keeps the keyboard to itself',
   ),
   uiScenario(
     'ui.appearance-presets',
@@ -858,93 +852,6 @@ export const SCENARIO_INVENTORY: readonly ScenarioDefinition[] = [
     prerequisites: ['The shared agent-desk run'],
     profiles: ['agent-desk'],
     title: 'Every completed turn records the review its Stufe owes and states it under its answer: completed where the level owes one, waived where the Stufe skips it; an owed review without a verdict fails, except inconsistent or budget_exhausted with their reason named, for at most two turns',
-  },
-  {
-    cleanup: 'The run-titled thread is registered on creation and deleted through the visible UI; the ledger pass is 404-tolerant.',
-    destructive: true,
-    engine: 'chat-prompt-live',
-    id: 'chat.live-turn-roundtrip',
-    prerequisites: [
-      'External product stack',
-      'Authenticated tester seed account',
-    ],
-    profiles: ['chat-prompt'],
-    title: 'A visible chat question produces a persisted assistant answer in Chromium, Firefox, and WebKit',
-  },
-  {
-    cleanup: 'Covered by the shared chat-thread cleanup registration.',
-    destructive: false,
-    engine: 'chat-prompt-live',
-    id: 'chat.reload-turn-order',
-    prerequisites: ['The shared per-browser chat thread'],
-    profiles: ['chat-prompt'],
-    title: 'A real reload preserves the user-before-assistant turn order in every browser',
-  },
-  {
-    cleanup: 'Covered by the shared chat-thread cleanup registration.',
-    destructive: false,
-    engine: 'chat-prompt-live',
-    id: 'chat.duplicate-tab-consistency',
-    prerequisites: ['The shared per-browser chat thread'],
-    profiles: ['chat-prompt'],
-    title: 'A duplicated tab reads the same thread consistently without duplicate sends',
-  },
-  {
-    cleanup: 'Covered by the shared chat-thread cleanup registration.',
-    destructive: true,
-    engine: 'chat-prompt-live',
-    id: 'chat.network-recovery',
-    prerequisites: ['The shared per-browser chat thread'],
-    profiles: ['chat-prompt'],
-    title: 'An offline send fails visibly without losing input and completes after recovery',
-  },
-  {
-    cleanup: 'Asserts the visible thread deletion and zero server residue itself.',
-    destructive: true,
-    engine: 'chat-prompt-live',
-    id: 'chat.cleanup-integrity',
-    prerequisites: ['The shared per-browser chat thread'],
-    profiles: ['chat-prompt'],
-    title: 'The visible thread deletion leaves zero run-bound chat residue per browser',
-  },
-  {
-    cleanup: 'The run-titled template is registered on creation and deleted through the visible UI; the ledger pass is 404-tolerant.',
-    destructive: true,
-    engine: 'chat-prompt-live',
-    id: 'prompt.live-owner-crud',
-    prerequisites: [
-      'External product stack',
-      'Authenticated tester seed account',
-    ],
-    profiles: ['chat-prompt'],
-    title: 'Prompt-template create, edit, revision, reload, and search work in Chromium, Firefox, and WebKit',
-  },
-  {
-    cleanup: 'Covered by the shared prompt-template cleanup registration.',
-    destructive: true,
-    engine: 'chat-prompt-live',
-    id: 'prompt.live-mobile-viewport',
-    prerequisites: ['The Chromium chat-prompt session'],
-    profiles: ['chat-prompt'],
-    title: 'The live mobile viewport keeps template creation and deletion reachable',
-  },
-  {
-    cleanup: 'Asserts the visible template deletion and zero server residue itself.',
-    destructive: true,
-    engine: 'chat-prompt-live',
-    id: 'prompt.cleanup-integrity',
-    prerequisites: ['The shared per-browser prompt template'],
-    profiles: ['chat-prompt'],
-    title: 'The visible template deletion leaves zero run-bound prompt residue per browser',
-  },
-  {
-    cleanup: 'No resources of its own; observational over all chat-prompt contexts.',
-    destructive: false,
-    engine: 'chat-prompt-live',
-    id: 'chatprompt.console-network-clean',
-    prerequisites: ['The shared chat-prompt browser sessions'],
-    profiles: ['chat-prompt'],
-    title: 'Zero unexplained console errors, failed requests, and 5xx responses outside the offline window',
   },
   collaborationScenario(
     'fault.revocation',

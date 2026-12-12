@@ -12,8 +12,8 @@ import pytest
 import inqtrix
 from inqtrix.auth.directory import MemoryUserDirectory, MirroredUser
 from inqtrix.auth.principal import Principal
-from inqtrix.core.results import RunRequest, SourcePolicy
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.results import RunRequest, SourcePolicy
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.services.execution_dependency_authority import (
     CollectionEditAuthorizer,
     ExecutionDependencyAuthorizer,

@@ -184,18 +184,30 @@ export function pillKindsKeptAfterSend(answerMode: boolean): readonly CommandPil
   return answerMode ? pillKindsKeptByAnswer(true) : ['editTarget']
 }
 
+/**
+ * What stands against attaching a rule whatever else is attached: the server
+ * does not know it, it brings files along, or it alone is longer than the
+ * ceiling. The page of the templates says the same reason beside the rule.
+ */
+export function ruleOwnBlock(rule: AgentRuleSource, ceiling: number | null): AgentContextItemBlock | null {
+  if (rule.notSynced) return { kind: 'notSynced' }
+  if (rule.linkedFiles) return { kind: 'linkedFiles' }
+  const size = rule.composedChars
+  if (ceiling === null || size === null) return null
+  // Its own size against the ceiling needs no other size.
+  return size > ceiling ? { chars: size, kind: 'tooLong', max: ceiling } : null
+}
+
 /** What one rule's own facts block, before any category-wide reason. */
 function ruleItemBlock(
   rule: AgentRuleSource,
   budget: RuleRequirementBudget,
   ceiling: number | null,
 ): AgentContextItemBlock | null {
-  if (rule.notSynced) return { kind: 'notSynced' }
-  if (rule.linkedFiles) return { kind: 'linkedFiles' }
+  const own = ruleOwnBlock(rule, ceiling)
+  if (own) return own
   const size = rule.composedChars
   if (ceiling === null || size === null) return null
-  // Its own size against the ceiling needs no other size.
-  if (size > ceiling) return { chars: size, kind: 'tooLong', max: ceiling }
   // The sum needs every attached size; while one is unknown the server
   // checks it on sending, and the budget says so.
   if ('unchecked' in budget) return null

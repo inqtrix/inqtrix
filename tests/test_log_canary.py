@@ -58,6 +58,15 @@ def _configure(tmp_path: Path) -> Path:
     return tmp_path / "inqtrix-api.log"
 
 
+def _written_once(log_file: Path, line: str, *, timeout: float = 5.0) -> None:
+    """Wait until *line* stands in the log file: a run writes its end line just after its status."""
+    deadline = time.monotonic() + timeout
+    while not (log_file.exists() and line in log_file.read_text(encoding="utf-8")):
+        if time.monotonic() > deadline:
+            return
+        time.sleep(0.02)
+
+
 def _channels(capsys: pytest.CaptureFixture[str], log_file: Path) -> tuple[str, str]:
     captured = capsys.readouterr()
     written = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
@@ -102,6 +111,7 @@ def test_a_kernel_run_on_debug_leaves_no_marker_in_any_channel(
         ).json()["run_id"]
         wait_status(client, run_id, {"completed"})
         client.get(f"/v1/runs/{run_id}?probe={MARKER}")
+        _written_once(log_file, f"Run {run_id} segment ended (status=completed, mode=agent_kernel")
 
     assert len(llm.chat_calls) == 3, "the run did not reach every scripted call"
     console, written = _channels(capsys, log_file)
@@ -121,6 +131,7 @@ def test_a_provider_failure_leaves_no_marker_in_any_channel(
             "/v1/runs", json={"question": f"Frage {MARKER}", "mode": "agent_kernel"}
         ).json()["run_id"]
         wait_status(client, run_id, {"failed"})
+        _written_once(log_file, f"Run {run_id} segment ended (status=failed, failure_code=")
 
     console, written = _channels(capsys, log_file)
     assert MARKER not in console

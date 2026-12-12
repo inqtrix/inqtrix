@@ -46,6 +46,13 @@ declare global {
     __sourceChanges?: { base: string; text: string }[]
     /** The Markdown source page: the interface language switches. */
     __switchLanguage?: () => void
+    /** The structural loading page, scenario `waiting-update`: runs the
+     * frames requested so far, and switches the region in one synchronous
+     * update. */
+    __structuralFixture?: {
+      frame: () => number
+      show: (identity: string, phase: 'empty' | 'error' | 'pending' | 'ready' | 'refreshing') => void
+    }
     /** The Markdown source page: another writer's text reaches the record. */
     __takeRecordText?: (text: string) => void
   }

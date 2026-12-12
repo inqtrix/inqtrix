@@ -99,7 +99,7 @@ class ClaudeRules(BaseModel, frozen=True):
 class OpenAIRules(BaseModel, frozen=True):
     """What an OpenAI model accepts in a request.
 
-    The Azure and LiteLLM adapters read ``api``; the model routing reads
+    The Azure adapter reads ``api``; the model routing reads
     ``prose_verbosity`` and names it in the resolution of a writing node. The
     picker never shows these rules.
     Source: the OpenAI model pages and the Azure reasoning guide.
@@ -125,7 +125,7 @@ class ModelCard(BaseModel):
     One card per logical model regardless of how many providers serve it. The
     :attr:`aliases` list carries every provider-specific identifier string that
     should resolve to this card (Anthropic id, Bedrock id, operator-named Azure
-    deployment, LiteLLM-prefixed id). The UI always renders :attr:`display_name`
+    deployment, gateway-prefixed id). The UI always renders :attr:`display_name`
     -- never the raw, possibly version-suffixed identifier.
     """
 
@@ -256,12 +256,12 @@ class ModelCard(BaseModel):
         description=(
             "Every provider-specific identifier string that resolves to this "
             "card (Anthropic id, Bedrock id incl. region/version variants, "
-            "Azure deployment name, LiteLLM-prefixed id). Matched by "
+            "Azure deployment name, gateway-prefixed id). Matched by "
             ":func:`resolve_model_card` exactly and after normalisation (case, "
             "path prefix, region, version, dated snapshot); should include :attr:`id`."
         ),
     )
-    """Every provider-specific identifier string that resolves to this card (Anthropic id, Bedrock id incl. region/version variants, Azure deployment name, LiteLLM-prefixed id). Matched by :func:`resolve_model_card` exactly and after normalisation (case, path prefix, region, version, dated snapshot); should include :attr:`id`."""
+    """Every provider-specific identifier string that resolves to this card (Anthropic id, Bedrock id incl. region/version variants, Azure deployment name, gateway-prefixed id). Matched by :func:`resolve_model_card` exactly and after normalisation (case, path prefix, region, version, dated snapshot); should include :attr:`id`."""
     source_url: str = Field(
         "",
         description=(
@@ -289,7 +289,7 @@ class ModelCard(BaseModel):
         exclude=True,
         description="Request rules of an OpenAI model; None for other vendors.",
     )
-    """Request rules of an OpenAI model, read by the Azure and LiteLLM adapters and by the model routing; never part of the picker catalogue."""
+    """Request rules of an OpenAI model, read by the Azure adapter and by the model routing; never part of the picker catalogue."""
 
 
 _REGION_PREFIXES = ("eu.", "us.", "us-gov.", "apac.", "ap.", "ca.", "au.", "jp.", "global.")
@@ -965,7 +965,7 @@ def _match_key(model_id: str) -> str:
 
     Ignores case and a gateway prefix such as ``azure/`` or ``openai/``, and reads
     the profile at the end of a Bedrock inference-profile ARN, so an Azure
-    deployment ``GPT-5.4``, a LiteLLM alias ``azure/gpt-5.4`` and the reported
+    deployment ``GPT-5.4``, a gateway alias ``azure/gpt-5.4`` and the reported
     ``gpt-5.4-2026-03-05`` all find the ``gpt-5.4`` card.
     """
     return _normalize(model_id.strip().lower().rsplit("/", 1)[-1])

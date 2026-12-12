@@ -3,6 +3,7 @@
  * itself, so the editor can word a failure without loading the export's chunk.
  */
 import type { EditorCopy } from '../editorCopy'
+import { fill } from '@/i18n/fill'
 
 export type TemplateExportErrorCode =
   | 'content_marker_not_alone'
@@ -51,10 +52,10 @@ export function templateExportNoticeText(notice: TemplateExportNotice, copy: Edi
     case 'content_marker_missing':
       return copy.exportTemplateMarkerMissing
     case 'heading_levels_borrowed':
-      return copy.exportTemplateHeadingsBorrowed.replace('{levels}', () => notice.levels.join(', '))
+      return fill(copy.exportTemplateHeadingsBorrowed, { levels: notice.levels.join(', ') })
     case 'heading_styles_missing':
       return copy.exportTemplateHeadingsMissing
     case 'markers_not_replaced':
-      return copy.exportTemplateMarkersKept.replace('{markers}', () => notice.markers.join(', '))
+      return fill(copy.exportTemplateMarkersKept, { markers: notice.markers.join(', ') })
   }
 }

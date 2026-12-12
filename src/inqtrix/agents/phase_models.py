@@ -1,9 +1,8 @@
 """Structured-output models of the agent's model steps.
 
-Clarification, the sufficiency judge, memory reflection, document-analysis
-windows, citation repair, the review and its re-check each parse into one of
-these via
-:func:`inqtrix.agents.patterns._structured.structured_call`. The
+Clarification, the sufficiency judge, memory reflection, citation repair,
+the review and its re-check each parse into one of these via
+:func:`inqtrix.providers.gateway.structured_call`. The
 ``complete_structured`` gotcha applies: EVERY field must be required for
 the provider's native structured mode, so all fields carry explicit
 values in the prompt contract and "nothing" is the empty string/list —
@@ -103,45 +102,6 @@ class MemoryReflection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     candidates: list[MemoryCandidateModel]
-
-
-class WindowFinding(BaseModel):
-    """One passage of a document window that serves the objective."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    # No length bounds: a schema violation would discard the whole window,
-    # so the server judges each quote instead (knowledge.document.cite).
-    quote: str = Field(
-        min_length=1,
-        description=(
-            "The passage copied character for character from THIS window, "
-            "within the limits the instructions state."
-        ),
-    )
-    claim: str = Field(
-        min_length=1,
-        description="What the passage establishes for the objective.",
-    )
-    criterion: int | None = Field(
-        default=None,
-        ge=1,
-        description="Number of the criterion the passage answers, if any.",
-    )
-
-
-class WindowExtraction(BaseModel):
-    """The relevant passages of ONE document window (map step)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    findings: list[WindowFinding] = Field(
-        description="Relevant passages in window order; empty when none."
-    )
-    more_relevant: bool = Field(
-        default=False,
-        description="True when the window holds more relevant passages than listed.",
-    )
 
 
 class CitationRepairText(BaseModel):

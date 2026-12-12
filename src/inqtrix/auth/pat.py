@@ -1,4 +1,4 @@
-"""Personal access tokens: machine credentials for the oidc mode.
+"""Personal access tokens: machine credentials for every sign-in mode.
 
 Browser sessions cannot serve scripts, CI pipelines, or API clients —
 a PAT is the per-user Bearer credential that fills that gap without
@@ -47,7 +47,7 @@ from inqtrix.auth.log_redaction import pseudonymous_log_reference
 from inqtrix.auth.principal import Principal
 
 if TYPE_CHECKING:
-    from inqtrix.auth.directory import UserDirectory
+    from inqtrix.auth.directory import SignInIssuer, UserDirectory
     from inqtrix.auth.permissions import AuditSink
 
 log = logging.getLogger(__name__)
@@ -320,7 +320,8 @@ class PatVerifier:
         store: The token persistence backend.
         pepper: Server-side HMAC pepper; empty is a wiring error and
             rejected here (the settings layer already enforces it for
-            oidc mode — this guard catches direct construction).
+            every mode that issues tokens — this guard catches direct
+            construction).
         audit: Optional audit sink for BOUNDED rejection events (a
             correct secret on a revoked/expired row). Garbage tokens
             never reach the audit table — they are attacker-controlled
@@ -332,11 +333,13 @@ class PatVerifier:
         owner_inactive_seconds: A token lapses once its owner has not
             started a browser session for this long; ``0`` switches it
             off. The account itself stays enabled.
-        source_issuer: The issuer of the identity source; a token then
-            counts only when its owner is bound under it. ``None`` accepts
-            every issuer. Only a gateway deployment sets it: an account of
-            another issuer cannot sign in there, and provisioning never
-            reaches it.
+        sign_in_issuer: The issuer under which the running mode signs
+            accounts in; a token counts only when its owner is bound under
+            it, compared with the rule of that sign-in. An account the mode
+            cannot sign in keeps no working token: after a change of the
+            sign-in mode or the identity provider its tokens answer 401 with
+            the reason ``foreign_issuer`` and count again once the mode that
+            signs it in is back.
     """
 
     def __init__(
@@ -348,7 +351,7 @@ class PatVerifier:
         audit: "AuditSink | None" = None,
         max_ttl_seconds: float = 0,
         owner_inactive_seconds: float = 0,
-        source_issuer: str | None = None,
+        sign_in_issuer: "SignInIssuer",
     ) -> None:
         if not pepper.strip():
             raise ValueError(
@@ -360,7 +363,7 @@ class PatVerifier:
         self._audit = audit
         self.max_ttl_seconds = max_ttl_seconds
         self.owner_inactive_seconds = owner_inactive_seconds
-        self.source_issuer = source_issuer
+        self.sign_in_issuer = sign_in_issuer
 
     def bind_audit(self, audit: "AuditSink") -> None:
         """Bind the one canonical sink after composition is assembled."""
@@ -414,7 +417,7 @@ class PatVerifier:
         if user is None or user.disabled_at is not None:
             await self._audit_rejection(record, "user_disabled")
             raise self._unauthorized()
-        if self.source_issuer is not None and user.issuer != self.source_issuer:
+        if not self.sign_in_issuer.matches(user.issuer):
             await self._audit_rejection(record, "foreign_issuer")
             raise self._unauthorized()
         if (
@@ -484,6 +487,9 @@ class PatVerifier:
                 action="pat.rejected",
                 resource_type="pat",
                 resource_id=record.token_id,
+                # A rejection recorded as a success shows as "OK" and is
+                # missing from the failed filter, as for auth.login_failed.
+                outcome="failure",
                 detail={"reason": reason},
             )
         )

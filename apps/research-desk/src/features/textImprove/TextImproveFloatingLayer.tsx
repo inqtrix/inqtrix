@@ -21,7 +21,7 @@ export function TextImproveFloatingLayer({
       {proposal && (
         <motion.div
           animate={{ filter: 'blur(0px)', opacity: 1, scale: 1, y: 0 }}
-          className="pointer-events-none absolute inset-x-0 bottom-[calc(100%+0.75rem)] z-40 origin-bottom-right"
+          className="pointer-events-none absolute inset-x-0 bottom-[calc(100%+0.75rem)] z-(--layer-view) origin-bottom-right"
           exit={reduceMotion ? { opacity: 0 } : { filter: 'blur(2px)', opacity: 0, scale: 0.985, y: 8 }}
           initial={reduceMotion ? { opacity: 0 } : { filter: 'blur(3px)', opacity: 0, scale: 0.985, y: 12 }}
           transition={appMotion.panel}

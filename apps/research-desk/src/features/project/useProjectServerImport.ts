@@ -13,8 +13,10 @@
  * threads/groups/messages AND editor documents/folders/comments) in one
  * flow and flips ``serverSyncEnabled`` once, rather than each per-entity
  * hook owning a separate import that races on the shared flag/pending state.
- * After the push + opt-in, the per-entity sync hooks hydrate the just-pushed
- * data (server == local → no re-push) and take over autosave.
+ * After the push + opt-in, the sync hooks of the documents, files and agent
+ * sessions hydrate the just-pushed data (server == local → no re-push) and
+ * take over autosave. Chats have no such hook any more: what the import
+ * pushed of them stays on the server as it was sent.
  *
  * Before the first push, the local graph is detached onto globally unique ids
  * and becomes the active project. That mapping remains stable across retries

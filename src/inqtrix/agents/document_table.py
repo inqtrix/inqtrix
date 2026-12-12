@@ -1,11 +1,10 @@
 """The table of a document analysis: one state per document and field.
 
-The pure part of the agent's ``analyze_document`` tool, beside the window
-sweep of :mod:`inqtrix.agents.document_analysis`: the rules a call's input
-must meet, the cells built from the server's reading facts, the record a run
-keeps of one analysis and the text the agent's model reads. Nothing here
-imports the kernel, so the module moves with the analysis when it becomes an
-operation of its own.
+The kernel's side of the ``analyze_document`` tool, beside the operation of
+the documents plugin (``plugins.documents``), which reads and verifies: the
+cells built from the server's reading facts, the record a run keeps of one
+analysis and the text the agent's model reads. The operation's report is
+read here by its fields only: the kernel imports no plugin.
 
 A cell's state is a server fact over the verified passages and the reading
 (:func:`table_cells`). Which field a passage serves, the window model says
@@ -18,16 +17,10 @@ reads carries states, reasons and evidence labels.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any
 
-from inqtrix.agents.document_analysis import (
-    FINDINGS_PER_WINDOW,
-    DocumentAnalysisReport,
-    coverage_lines,
-    document_complete,
-    reading_blockers,
-)
+from inqtrix.harness.contracts.operations import render_tool_names
+from inqtrix.knowledge.reading import document_complete, reading_blockers
 from inqtrix.untrusted_content import neutralize_fence_delimiters, untrusted_fence
 
 ANALYSIS_TOOL_NAME = "analyze_document"
@@ -37,16 +30,6 @@ RECORD_KEY = "document_analysis"
 """Key of the reading record in the artifact of the tool's message."""
 
 RECORD_SCHEMA = 1
-
-FIELDS_MAX = FINDINGS_PER_WINDOW
-"""Fields one call may name. A window contributes at most this many
-passages for all fields together, and a window that names that many counts
-as possibly holding more, which keeps every cell of its document from
-saying "not found"; more fields per call would make that the rule."""
-
-FIELD_CHARS_MAX = 200
-OBJECTIVE_CHARS_MAX = 1_000
-"""Bounds of the texts every window call repeats."""
 
 EVIDENCE_TEXTS_MAX = 12
 EVIDENCE_TEXT_CHARS_MAX = 24_000
@@ -91,69 +74,6 @@ REASON_WORDS: dict[str, str] = {
 }
 """Every reason a cell can name, in words for the model; a code missing here
 is named by its code (:func:`reason_words`)."""
-
-
-@dataclass(frozen=True)
-class AnalysisRequest:
-    """A call's input after its rules: ids, objective and fields, trimmed."""
-
-    document_ids: tuple[str, ...]
-    objective: str
-    fields: tuple[str, ...]
-
-
-def _field_key(field: str) -> str:
-    return " ".join(field.split()).casefold()
-
-
-def checked_request(
-    document_ids: Sequence[str],
-    objective: str,
-    fields: Sequence[str],
-    *,
-    document_limit: int,
-) -> AnalysisRequest | str:
-    """The call's input after its rules, or the sentence that refuses it.
-
-    Ids are trimmed, none empty, none twice, at most *document_limit*. The
-    objective is not empty and at most :data:`OBJECTIVE_CHARS_MAX`
-    characters. One to :data:`FIELDS_MAX` fields, each one line, not empty,
-    at most :data:`FIELD_CHARS_MAX` characters, none repeating another in
-    spacing or case (two fields alike split one passage's answer).
-    """
-    ids = [str(item).strip() for item in document_ids]
-    if not ids:
-        return "Name at least one document id."
-    if any(not item for item in ids):
-        return "A document id is empty."
-    for item in ids:
-        if ids.count(item) > 1:
-            return f"Document {item} is named more than once; name each document once."
-    if len(ids) > document_limit:
-        return f"One call analyses at most {document_limit} documents; split them over several calls."
-    clean = objective.strip()
-    if not clean:
-        return "The objective is empty; say what the analysis is for."
-    if len(clean) > OBJECTIVE_CHARS_MAX:
-        return f"The objective has more than {OBJECTIVE_CHARS_MAX} characters; state it shorter."
-    names = [str(item).strip() for item in fields]
-    if not names:
-        return "Name at least one field."
-    if len(names) > FIELDS_MAX:
-        return f"One call takes at most {FIELDS_MAX} fields; split them over several calls."
-    keys: list[str] = []
-    for number, name in enumerate(names, start=1):
-        if not name:
-            return f"Field {number} is empty."
-        if len(name.splitlines()) != 1:
-            return f"Field {number} spans several lines; name each field in one line."
-        if len(name) > FIELD_CHARS_MAX:
-            return f"Field {number} has more than {FIELD_CHARS_MAX} characters."
-        key = _field_key(name)
-        if key in keys:
-            return f"Field {number} repeats field {keys.index(key) + 1}; name each field once."
-        keys.append(key)
-    return AnalysisRequest(tuple(ids), clean, tuple(names))
 
 
 def _unique(values: Iterable[str]) -> list[str]:
@@ -229,7 +149,7 @@ _MODEL_TEXT_OF_FINDING = ("quote", "claim")
 
 
 def reading_record(
-    report: DocumentAnalysisReport,
+    report: Any,
     *,
     objective: str,
     references: Mapping[tuple[str, int], str],
@@ -303,6 +223,52 @@ def analysed_documents(records: Iterable[Mapping[str, Any]]) -> list[dict[str, A
     return entries
 
 
+def _document_labels(report: Any) -> dict[str, str]:
+    return {doc.document_id: f"Document {index}" for index, doc in enumerate(report.documents, start=1)}
+
+
+def coverage_lines(report: Any) -> str:
+    """Server facts of an analysis in English, one line per document.
+
+    Documents are named by number: their titles are user text and stand
+    only inside a fence.
+    """
+    labels = _document_labels(report)
+    lines: list[str] = []
+    for doc in report.documents:
+        label = labels[doc.document_id]
+        if doc.failure:
+            lines.append(f"- {label}: not analysed ({doc.failure}).")
+            continue
+        record = doc.model_dump()
+        if document_complete(record):
+            windows = f"{doc.windows_analysed} window" + ("" if doc.windows_analysed == 1 else "s")
+            state = f"read completely ({doc.total_chars} characters, {windows})"
+        elif doc.text_read_to_end:
+            state = f"stored text read to its end ({doc.total_chars} characters), but not shown to hold the whole document"
+        else:
+            state = (
+                f"analysed {doc.analysed_ranges} of {doc.total_chars} characters; not analysed "
+                + ", ".join(f"[{gap.start}, {gap.end}) ({gap.reason})" for gap in doc.unanalysed)
+            )
+        if doc.pages_without_text:
+            state += (
+                f"; {len(doc.pages_without_text)} of {doc.pages} pages have no text layer "
+                f"(pages {', '.join(str(page) for page in doc.pages_without_text)})"
+            )
+        elif doc.extraction_status == "not_recorded":
+            state += "; extraction coverage was not recorded"
+        lost = {status: count for status, count in doc.findings_rejected.items() if count}
+        if lost:
+            state += "; named passages that did not become evidence: " + ", ".join(
+                f"{count} {status}" for status, count in sorted(lost.items())
+            )
+        if doc.findings_over_limit or doc.windows_possibly_more:
+            state += "; further relevant passages may stand beyond those taken over"
+        lines.append(f"- {label}: {state}.")
+    return "\n".join(lines)
+
+
 def reason_words(reason: str) -> str:
     """One reason of a cell in words for the model, or its code."""
     return REASON_WORDS.get(reason, reason)
@@ -348,7 +314,7 @@ def _cell_line(cell: Mapping[str, Any], labels: Mapping[str, str]) -> str:
 
 
 def analysis_text(
-    report: DocumentAnalysisReport,
+    report: Any,
     record: Mapping[str, Any],
     *,
     labels: Mapping[str, str],
@@ -356,6 +322,7 @@ def analysis_text(
     overflow_lines: Sequence[str],
     scope_documents: int | None,
     run_windows: tuple[int, int] | None,
+    tool_names: Mapping[str, str],
 ) -> str:
     """What the agent's model reads of one analysis: server facts, labels, evidence text.
 
@@ -406,7 +373,10 @@ def analysis_text(
     if overflow_lines:
         lines += [
             "",
-            "Further evidence, not shown here; read it with read_evidence and its reference_id:",
+            render_tool_names(
+                "Further evidence, not shown here; read it with {tool:evidence.read} and its reference_id:",
+                tool_names,
+            ),
             *overflow_lines,
         ]
     lines.append("")
@@ -421,18 +391,19 @@ def analysis_text(
             f"Windows of this run: {used} of {limit} used. A further call reads its documents "
             "again from the first window."
         )
-    lines.append(
+    lines.append(render_tool_names(
         "What a document says about a field stands in the text of the verified passages of its "
         "cell; a passage can also be named for a field to show that the document does not state "
         "it. Say that a document does not state something only for a cell in the state not_found, "
         "or for a cell with verified passages and no limit of the reading, of a document read "
-        "completely, whose text you have read (shown above, or with read_evidence) and which do not "
-        "state it; name every other state and every limit with its reason."
-    )
+        "completely, whose text you have read (shown above, or with {tool:evidence.read}) and which do not "
+        "state it; name every other state and every limit with its reason.",
+        tool_names,
+    ))
     return "\n".join(lines)
 
 
-def analysis_failure(report: DocumentAnalysisReport, halted: BaseException | None) -> str | None:
+def analysis_failure(report: Any, halted: bool) -> str | None:
     """The failure code of a call that delivered no reading, else ``None``.
 
     ``document_unreadable`` when no document opened; ``provider_error`` when
@@ -441,7 +412,7 @@ def analysis_failure(report: DocumentAnalysisReport, halted: BaseException | Non
     """
     if not any(not document.failure for document in report.documents):
         return "document_unreadable"
-    if halted is not None and not any(document.windows_analysed for document in report.documents):
+    if halted and not any(document.windows_analysed for document in report.documents):
         return "provider_error"
     return None
 

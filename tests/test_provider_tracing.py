@@ -33,9 +33,8 @@ from inqtrix.providers.base import (
     ToolCallRequest,
 )
 from inqtrix.providers.embeddings import EmbeddingProvider
-from inqtrix.runtime_logging import describe_llm_provider
+from inqtrix.runtime_logging import describe_llm_provider, unwrap_provider
 from inqtrix.search_result import CitationSpan, GroundedSearchResult, GroundedSource, ProviderNotice
-from inqtrix.services.health_service import provider_label
 
 SUMMARY = ContentCapturePolicy(configured_capture=False, max_attr_bytes=32_768)
 FORENSIC = ContentCapturePolicy(configured_capture=True, max_attr_bytes=32_768)
@@ -339,6 +338,102 @@ def test_error_is_recorded_on_span(exporter_and_provider):
     assert any(e.name == "exception" for e in span.events)
 
 
+@pytest.mark.parametrize("stop", ["task", "probe"])
+@pytest.mark.parametrize("kind", ["completion", "search"])
+def test_a_call_the_runs_stop_cancels_is_booked_and_named_cancelled(exporter_and_provider, monkeypatch, kind, stop):
+    """The stop of a run cuts off the call in flight, as a cancel of its task or through the cancel
+    probe of a sync wait: the ledger books it, and its generation says why it has no answer, without an error."""
+    import asyncio
+
+    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.observability import semconv
+
+    exporter, provider = exporter_and_provider
+    bookings: list[dict] = []
+    monkeypatch.setattr("inqtrix.providers.tracing._usage_sink", lambda **data: bookings.append(data))
+    entered = asyncio.Event()
+
+    async def cut_off(*_args, **_kwargs):
+        if stop == "probe":
+            # The wait of a sync face saw the stop through its cancel probe.
+            raise AgentCancelled("Provider call cancelled after cancellation was requested.")
+        entered.set()
+        await asyncio.Event().wait()
+
+    if kind == "completion":
+        llm = FakeLLM()
+        llm.acomplete_with_metadata = cut_off  # type: ignore[method-assign]
+        traced = TracingLLMProvider(llm, provider_name="fake", policy=SUMMARY, tracer_provider=provider)
+        call = lambda: traced.acomplete_with_metadata("x")  # noqa: E731
+    else:
+        search = FakeSearch()
+        search.asearch = cut_off  # type: ignore[method-assign]
+        traced_search = instrument_search(search, policy=SUMMARY, tracer_provider=provider)
+        call = lambda: traced_search.asearch("x")  # noqa: E731
+
+    async def stopped() -> None:
+        if stop == "probe":
+            with pytest.raises(AgentCancelled):
+                await call()
+            return
+        running = asyncio.ensure_future(call())
+        await entered.wait()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+    asyncio.run(stopped())
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes[semconv.INQTRIX_OUTCOME] == semconv.OUTCOME_CANCELLED
+    # A stop is no error: the generation carries neither an error status nor an exception event.
+    assert span.status.is_ok
+    assert [event.name for event in span.events if event.name == "exception"] == []
+    assert [(booking["outcome"], booking["input_tokens"]) for booking in bookings] == [("cancelled", 0)]
+
+
+@pytest.mark.parametrize("end", ["stop", "failure"])
+@pytest.mark.parametrize("face", ["acomplete", "acomplete_with_metadata"])
+def test_a_text_call_without_an_answer_still_shows_what_it_was_sent(exporter_and_provider, face, end):
+    """A reader of the trace sees the instruction and the input of a text call that the run's stop
+    cut off or the provider failed: both are recorded when the call starts, the answer when it arrives."""
+    import asyncio
+
+    exporter, provider = exporter_and_provider
+    entered = asyncio.Event()
+
+    async def without_answer(*_args, **_kwargs):
+        if end == "failure":
+            raise RuntimeError("backend down")
+        entered.set()
+        await asyncio.Event().wait()
+
+    llm = FakeLLM()
+    setattr(llm, face, without_answer)
+    traced = TracingLLMProvider(llm, provider_name="fake", policy=FORENSIC, tracer_provider=provider)
+
+    async def call() -> None:
+        running = asyncio.ensure_future(getattr(traced, face)("the question", system="the instruction"))
+        if end == "failure":
+            with pytest.raises(RuntimeError, match="backend down"):
+                await running
+            return
+        await entered.wait()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+    asyncio.run(call())
+
+    (span,) = exporter.get_finished_spans()
+    attrs = dict(span.attributes)
+    assert (
+        "the instruction" in attrs.get("gen_ai.system_instructions", ""),
+        "the question" in attrs.get("gen_ai.input.messages", ""),
+        "gen_ai.output.messages" in attrs,
+    ) == (True, True, False)
+
+
 @pytest.mark.parametrize("policy", [SUMMARY, FORENSIC])
 def test_a_failed_provider_call_is_recorded_without_the_error_text(
     exporter_and_provider, policy
@@ -474,6 +569,46 @@ def test_chat_span_counts_tool_calls_and_sets_duration(
     assert output[0]["tool_calls"][0]["name"] == "web_search"
 
 
+_TOOLS = [
+    {"type": "function", "function": {"name": "web_search", "description": "Search.", "parameters": {"type": "object"}}},
+    {"type": "function", "function": {"name": "read_canvas", "description": "Read.", "parameters": {"type": "object"}}},
+]
+
+
+def test_a_generation_is_named_after_its_operation_and_its_purpose(exporter_and_provider):
+    """The trace tree says which step a model call is; a call without a bound purpose keeps the operation alone."""
+    from inqtrix.observability.context import bind_purpose
+
+    exporter, provider = exporter_and_provider
+    llm = _wrap_llm(SUMMARY, provider)
+    with bind_purpose("agent_kernel"):
+        llm.chat([{"role": "user", "content": "hi"}])
+    with bind_purpose("classify"):
+        llm.complete_with_metadata("why?")
+    llm.complete_with_metadata("why?")
+
+    assert [span.name for span in exporter.get_finished_spans()] == [
+        "chat agent_kernel", "text_completion classify", "text_completion",
+    ]
+
+
+def test_a_chat_generation_names_its_tools_and_fingerprints_their_schemas(exporter_and_provider):
+    """Which schemas a turn offered is readable without their text; a changed schema changes the fingerprint."""
+    exporter, provider = exporter_and_provider
+    llm = _wrap_llm(SUMMARY, provider)
+    changed = [_TOOLS[0], {**_TOOLS[1], "function": {**_TOOLS[1]["function"], "description": "Read it all."}}]
+    for tools in (_TOOLS, _TOOLS, changed, None):
+        llm.chat([{"role": "user", "content": "hi"}], tools=tools)
+
+    first, same, other, bare = (dict(span.attributes) for span in exporter.get_finished_spans())
+    assert tuple(first["inqtrix.request.tools"]) == ("web_search", "read_canvas")
+    assert len(first["inqtrix.request.tools.sha256"]) == 64
+    assert same["inqtrix.request.tools.sha256"] == first["inqtrix.request.tools.sha256"]
+    assert other["inqtrix.request.tools.sha256"] != first["inqtrix.request.tools.sha256"]
+    assert "inqtrix.request.tools" not in bare
+    assert "inqtrix.request.tools.sha256" not in bare
+
+
 def test_chat_trace_keeps_complete_tool_arguments_with_nested_redaction(
     exporter_and_provider,
 ):
@@ -508,15 +643,25 @@ def test_chat_trace_keeps_complete_tool_arguments_with_nested_redaction(
     assert not any(event.name == "inqtrix.truncation" for event in span.events)
 
 
-def test_structured_span_carries_schema_name(exporter_and_provider):
+def test_a_structured_generation_names_its_schema_and_fingerprints_it(exporter_and_provider):
+    """Which schema a call asked for is readable without its text; a changed schema changes the fingerprint."""
     exporter, provider = exporter_and_provider
     llm = _wrap_llm(SUMMARY, provider)
-    response = llm.complete_structured(
-        "extract", schema={"type": "object"}, schema_name="claims_v1"
-    )
+    schema = {"type": "object", "properties": {"claims": {"type": "array"}}, "required": ["claims"]}
+    reordered = {"required": ["claims"], "properties": {"claims": {"type": "array"}}, "type": "object"}
+    changed = {**schema, "properties": {"claims": {"type": "string"}}}
+    response = llm.complete_structured("extract", schema=schema, schema_name="claims_v1")
+    for other in (reordered, changed):
+        llm.complete_structured("extract", schema=other, schema_name="claims_v1")
+    llm.complete_with_metadata("why?")
+
     assert response.duration_ms > 0
-    (span,) = exporter.get_finished_spans()
-    assert dict(span.attributes)["inqtrix.request.schema_name"] == "claims_v1"
+    first, same, other, plain = (dict(span.attributes) for span in exporter.get_finished_spans())
+    assert first["inqtrix.request.schema_name"] == "claims_v1"
+    assert len(first["inqtrix.request.schema.sha256"]) == 64
+    assert same["inqtrix.request.schema.sha256"] == first["inqtrix.request.schema.sha256"]
+    assert other["inqtrix.request.schema.sha256"] != first["inqtrix.request.schema.sha256"]
+    assert "inqtrix.request.schema.sha256" not in plain
 
 
 def test_chat_span_carries_the_obligation_to_call_a_tool(exporter_and_provider):
@@ -716,7 +861,7 @@ def test_embeddings_span(exporter_and_provider):
 
 def test_wrapper_is_transparent_for_labels_and_capabilities():
     llm = instrument_llm(FakeLLM(), provider_name="fake", policy=SUMMARY)
-    assert provider_label(llm) == "FakeLLM"
+    assert type(unwrap_provider(llm)).__name__ == "FakeLLM"
     assert describe_llm_provider(llm)["provider"] == "FakeLLM"
     assert llm.supports_tool_calls() is True
     assert llm.supports_structured_output() is True
@@ -913,6 +1058,22 @@ def test_purpose_is_absent_when_unbound_and_never_leaks(
     assert "langfuse.observation.metadata.purpose" not in attrs
 
 
+def test_a_generation_carries_the_count_its_caller_bound_and_no_other(exporter_and_provider):
+    """The kernel's own count of a call's input stands on the generation beside the
+    input the provider reports; a call outside the bind carries none."""
+    from inqtrix.observability.context import bind_counted_input
+
+    exporter, provider = exporter_and_provider
+    llm = _wrap_llm(SUMMARY, provider)
+    with bind_counted_input(1234):
+        llm.chat([{"role": "user", "content": "hi"}])
+    llm.chat([{"role": "user", "content": "hi"}])
+    counted, unbound = (dict(span.attributes) for span in exporter.get_finished_spans())
+
+    assert counted.get("inqtrix.context.counted_input_tokens") == 1234
+    assert "inqtrix.context.counted_input_tokens" not in unbound
+
+
 def test_nested_bind_narrows_the_purpose(exporter_and_provider):
     """The structured-call helper narrows the purpose of an enclosing bind
     to its node."""
@@ -975,7 +1136,7 @@ def test_structured_call_binds_its_node_as_the_purpose(exporter_and_provider):
     attributes all of them without a single call-site edit."""
     from pydantic import BaseModel
 
-    from inqtrix.agents.patterns._structured import structured_call
+    from inqtrix.providers.gateway import structured_call
 
     class _Verdict(BaseModel):
         ok: bool

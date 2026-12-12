@@ -40,7 +40,8 @@ token.
 ## Discover what is available
 
 ```bash
-curl -s http://localhost:8080/health          # provider/model identity, auth_mode
+curl -s http://localhost:8080/health          # liveness, provider readiness, auth_mode
+curl -s http://localhost:8080/v1/stacks      # every LLM provider with its models
 curl -s http://localhost:8080/v1/capabilities # feature flags (knowledge, files, sharing, …)
 ```
 

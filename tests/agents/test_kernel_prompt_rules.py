@@ -8,19 +8,24 @@ cannot confirm.
 
 from __future__ import annotations
 
+from tests._catalog import declared_tool_names
+
 from inqtrix.agents.prompts import (
     EXTERNAL_SEARCH_RULE,
     PROJECT_DOCUMENT_CURRENCY_RULE,
-    build_agent_kernel_system_prompt,
 )
+from inqtrix.harness.contracts.operations import render_tool_names
+from tests._catalog import kernel_system_prompt
 
 
 def test_the_kernel_is_told_once_that_web_text_leaves_the_server():
-    assert build_agent_kernel_system_prompt().count(EXTERNAL_SEARCH_RULE) == 1
+    assert kernel_system_prompt().count(
+        render_tool_names(EXTERNAL_SEARCH_RULE, declared_tool_names())
+    ) == 1
 
 
 def test_the_kernel_is_told_once_what_an_outdated_document_calls_for():
-    kernel = build_agent_kernel_system_prompt()
+    kernel = kernel_system_prompt()
     assert kernel.count(PROJECT_DOCUMENT_CURRENCY_RULE) == 1
 
 

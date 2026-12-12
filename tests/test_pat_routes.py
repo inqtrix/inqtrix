@@ -8,10 +8,11 @@ foreign/unknown token ids are indistinguishable 404s.
 
 from __future__ import annotations
 
-from inqtrix.auth.directory import MemoryUserDirectory
+from inqtrix.auth.directory import MemoryUserDirectory, SignInIssuer
 from inqtrix.auth.pat import MemoryPatStore, PatService, PatVerifier
 
 from tests.test_oidc_bff import (
+    ISSUER,
     FakeIdp,
     make_app,
     make_provider,
@@ -21,9 +22,13 @@ from tests.test_oidc_bff import (
 PEPPER = "route-test-pepper"
 
 
-def make_pat_client():
-    """Logged-in client whose provider carries the PAT collaborators."""
-    idp = FakeIdp()
+def make_pat_client(idp: FakeIdp | None = None):
+    """Logged-in client whose provider carries the PAT collaborators.
+
+    The verifier takes the sign-in rule of the OIDC client, as
+    ``build_oidc_provider`` wires it; the provider refuses any other.
+    """
+    idp = idp or FakeIdp()
     store = MemoryPatStore()
     users = MemoryUserDirectory()
     provider, _users = make_provider(
@@ -33,6 +38,7 @@ def make_pat_client():
             store=store,
             pepper=PEPPER,
             user_lookup=users,
+            sign_in_issuer=SignInIssuer(ISSUER, ignores_trailing_slashes=True),
         ),
         pat_service=PatService(store=store, pepper=PEPPER, max_per_user=2),
     )
@@ -172,3 +178,17 @@ def test_token_routes_absent_without_a_pat_service():
     client = make_app(provider)
     run_login(client, idp)
     assert client.get("/api/auth/tokens").status_code == 404
+
+
+def test_an_account_whose_provider_echoes_its_issuer_with_a_slash_keeps_its_token():
+    # The sign-in admits an id_token whose iss carries a trailing slash; the
+    # token of that account must count as well, over the real route.
+    idp = FakeIdp()
+    idp.claims_override = {"iss": ISSUER + "/"}
+    client, csrf = make_pat_client(idp)
+    token = create_token(client, csrf).json()["token"]
+    client.cookies.clear()
+
+    response = client.post("/v1/protected", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 200

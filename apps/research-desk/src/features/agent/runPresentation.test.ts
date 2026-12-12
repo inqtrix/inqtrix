@@ -54,7 +54,7 @@ describe('agent run completion recap', () => {
 
   it.each([
     ['a run whose stream was not read yet', { lastSequence: 0 }],
-    ['a delegated child', { kind: 'agent_child' as const }],
+    ['a run of the standard kind', { kind: 'standard' as const }],
     ['a run that did not complete', { status: 'failed' as const }],
   ])('says nothing about %s without a record', (_case, overrides) => {
     // A run hydrated from its summary alone has read none of its events:
@@ -191,6 +191,20 @@ describe('run settings line', () => {
       snapshot: execution({ tool_use_counts: { web: 0, knowledge: 2 }, knowledge_searches: 0 }),
     }, t)
     expect(read).toContain('Wissen 0 Suchen (alle Sammlungen)')
+  })
+
+  it('adds the searches its knowledge subtasks ran to its own', () => {
+    // The regression: two knowledge assignments searched the base, and the
+    // line read "Wissen 0 Suchen" while the trace showed their searches.
+    const parts = runSettingsSummary({
+      autonomy: 'balanced',
+      children: {
+        child_a: { childRunId: 'child_a', taskId: 'call_a:0', snapshot: { total_queries: 1, knowledge_queries: 1 } },
+        child_b: { childRunId: 'child_b', taskId: 'call_a:1', snapshot: { total_queries: 3, knowledge_queries: 3 } },
+      },
+      snapshot: execution({ tool_use_counts: { web: 0, knowledge: 2 }, knowledge_searches: 1 }),
+    }, t)
+    expect(parts).toContain('Wissen 5 Suchen (alle Sammlungen)')
   })
 
   it('names no engine for a stored mission run, and the pinned chips with their count', () => {

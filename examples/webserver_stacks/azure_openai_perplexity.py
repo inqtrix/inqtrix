@@ -49,7 +49,6 @@ from inqtrix.server import create_app
 from inqtrix.server.security import resolve_tls_paths
 from inqtrix.settings import (
     AgentSettings,
-    ModelSettings,
     ServerSettings,
     Settings,
     check_retired_settings,
@@ -120,7 +119,6 @@ def _build_settings() -> Settings:
         search_cache_ttl=3600,
     )
     return Settings(
-        models=ModelSettings(),
         agent=agent,
         server=ServerSettings(),
     )

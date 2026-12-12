@@ -8,19 +8,25 @@ remain readable, but cannot attest the fidelity of their original input.
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Sequence
+
+from inqtrix.harness.contracts.sources import (
+    ARCHIVE_CATALOGUE_MAX_PAGE_SIZE,
+    ARCHIVE_CATALOGUE_PAGE_SIZE,
+    archive_prefix,
+    ArchiveCatalogueEntry,
+    ArchiveCataloguePage,
+    ArchiveWindow,
+    text_hash,
+    window_bounds,
+)
 
 
 CONTEXT_ARCHIVE_SECTION_CHARS = 20_000
 """Storage part size; splitting never removes or inserts characters."""
-ARCHIVE_READ_WINDOW_CHARS = 20_000
-"""Maximum text transfer in one archive read; more text stays readable."""
-ARCHIVE_CATALOGUE_PAGE_SIZE = 50
-ARCHIVE_CATALOGUE_MAX_PAGE_SIZE = 100
 ARCHIVE_PAYLOAD_KEY = "context_archive"
 ARCHIVE_SCHEMA = 1
 TRANSCRIPT_PAYLOAD_KEY = "kernel_transcript"
@@ -35,16 +41,8 @@ class ArchiveIntegrityError(ValueError):
     """Stored archive parts do not establish an intact captured source."""
 
 
-class ArchiveVersionConflict(ValueError):
-    """A continuation does not name the currently readable source version."""
-
-
 class ArchiveCursorError(ValueError):
     """An archive catalogue cursor is invalid or belongs to an older set."""
-
-
-def archive_prefix(run_id: str) -> str:
-    return f"art_{run_id[-12:]}_ctx"
 
 
 _ARCHIVED_RESULT_HEAD = "The complete tool result is above. Retained original: "
@@ -72,10 +70,6 @@ def archived_result_id(text: str, prefix: str) -> str | None:
     if "'" in artifact_id or not artifact_id.startswith(f"{prefix}_"):
         return None
     return artifact_id
-
-
-def text_hash(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def encode_archive_data(value: Any) -> str:
@@ -247,39 +241,6 @@ def validate_parts(parts: Sequence[ArchivePartInfo]) -> tuple[ArchivePartInfo, .
     return ordered
 
 
-@dataclass(frozen=True)
-class ArchiveWindow:
-    source_id: str
-    title: str
-    content_hash: str
-    text: str
-    offset: int
-    end: int
-    total_chars: int
-    next_offset: int | None
-    fidelity: str
-
-    @property
-    def is_full_source(self) -> bool:
-        return self.offset == 0 and self.end == self.total_chars
-
-
-def window_bounds(
-    total: int, offset: int, max_chars: int, expected_hash: str, actual_hash: str
-) -> tuple[int, int]:
-    if type(offset) is not int or not 0 <= offset <= total:
-        raise ValueError("Archive offset is outside the source.")
-    if type(max_chars) is not int or not 1 <= max_chars <= ARCHIVE_READ_WINDOW_CHARS:
-        raise ValueError(
-            f"Archive read size must be between 1 and {ARCHIVE_READ_WINDOW_CHARS} characters."
-        )
-    if expected_hash and expected_hash != actual_hash:
-        raise ArchiveVersionConflict(
-            "Archive content fingerprint differs; read the source again."
-        )
-    return offset, min(total, offset + max_chars)
-
-
 def window_from_parts(
     parts: Sequence[ArchivePartInfo],
     bodies: Mapping[str, str],
@@ -349,19 +310,6 @@ def legacy_window(
     )
 
 
-@dataclass(frozen=True)
-class ArchiveCatalogueEntry:
-    source_id: str
-    title: str
-    revision: int
-    total_chars: int
-    parts: int
-    content_hash: str | None
-    fidelity: str
-    created_at: float
-    transcript: dict[str, Any] | None = field(default=None, repr=False)
-
-
 def catalogue_entry(
     artifact_id: str,
     title: str,
@@ -395,16 +343,6 @@ def catalogue_entry(
         "legacy_rendered_text",
         created_at,
     )
-
-
-@dataclass(frozen=True)
-class ArchiveCataloguePage:
-    entries: tuple[ArchiveCatalogueEntry, ...]
-    total_sources: int
-    next_cursor: str | None
-    snapshot_hash: str
-    offset: int = 0
-    """Index of the first entry of this page within the ordered catalogue."""
 
 
 def catalogue_page(

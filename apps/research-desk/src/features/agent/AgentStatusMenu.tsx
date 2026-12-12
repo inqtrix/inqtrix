@@ -22,7 +22,7 @@ import type {
   AgentExecutionSnapshot,
   AgentSourcePolicy,
 } from './executionPolicy'
-import { kernelToolLabel } from './activityPresentation'
+import { operationName } from './presentation/operationDescriptors'
 import { resolveAgentExecutionDisplay } from './executionPolicy'
 import type { AgentRunRecord } from './model'
 import { knowledgeUseRow, webUseRow } from './runPresentation'
@@ -128,7 +128,7 @@ export function AgentStatusMenu({
   // What the run did with each source, counted where its settings line
   // counts; before a run there is nothing to count.
   const webUsed = acceptedExecution ? webUseRow(acceptedExecution, childRuns, t) : null
-  const knowledgeUsed = acceptedExecution ? knowledgeUseRow(acceptedExecution, t) : null
+  const knowledgeUsed = acceptedExecution ? knowledgeUseRow(acceptedExecution, childRuns, t) : null
   const kernelLimitKey = tier === 'schnell'
     ? 'schnell'
     : effectiveDepthDeep
@@ -189,9 +189,10 @@ export function AgentStatusMenu({
       case 'editor_patch':
         return o.rowEditorPatch
       default:
-        // An unknown gated tool surfaces under its raw name — a policy
-        // addition must never silently vanish from the overview.
-        return row.id
+        // A gated tool without a row of its own surfaces under its label
+        // (an unknown one under its raw name) — a policy addition must
+        // never silently vanish from the overview.
+        return operationName(row.id, t)
     }
   }
 
@@ -323,7 +324,7 @@ export function AgentStatusMenu({
                     label={o.rowRunGrants}
                     tone="success"
                     value={execution.toolGrants
-                      .map((tool) => kernelToolLabel(tool, t))
+                      .map((tool) => operationName(tool, t))
                       .join(', ')}
                   />
                 ) : null}

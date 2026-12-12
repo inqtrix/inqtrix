@@ -1,6 +1,6 @@
 """Extra HTTP headers an operator adds to every call of a provider.
 
-``INQTRIX_LLM_EXTRA_HEADERS``, ``INQTRIX_SEARCH_EXTRA_HEADERS``,
+``INQTRIX_<PROVIDER>_EXTRA_HEADERS``, ``INQTRIX_SEARCH_EXTRA_HEADERS``,
 ``INQTRIX_EMBEDDING_EXTRA_HEADERS`` and ``INQTRIX_RERANKER_EXTRA_HEADERS`` hold
 a JSON object of header names to text values, for example the subscription
 header of an API gateway in front of the provider. The values may be secrets, so no

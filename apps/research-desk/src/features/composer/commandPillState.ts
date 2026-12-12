@@ -2,11 +2,15 @@ import { createContext } from 'react'
 
 /**
  * What the composer knows about its capsules that a capsule cannot know
- * itself: whether the document it names is still there. A vanished capsule
- * is marked — warning tone, described, never silently dropped from the
- * request.
+ * itself: whether the document it names is still there, and a note on what
+ * it names (a skill whose owner did not save the version in force). A
+ * vanished capsule is marked — warning tone, described, never silently
+ * dropped from the request.
  */
 export type CommandPillState = {
+  /** A note per `commandPillKey`, shown after the label; the label stays
+   * the text the request sends. */
+  notes?: Readonly<Record<string, string>>
   /** `commandPillKey` of each capsule whose document is no longer available. */
   unavailable: readonly string[]
 }

@@ -114,7 +114,9 @@ test('only one note stands when two answers carry marks', async ({ page }) => {
   await expect(marks).toHaveCount(2)
   await marks.nth(0).click()
   await expect(card(page)).toHaveCount(1)
-  await marks.nth(1).scrollIntoViewIfNeeded()
+  // The note stands under its line only where the window has room below it:
+  // bring the line to the middle, wherever the page's layout left it.
+  await marks.nth(1).evaluate((element) => element.scrollIntoView({ block: 'center' }))
   await marks.nth(1).click()
   await expect(card(page)).toHaveCount(1)
   const [line, shown] = [await box(marks.nth(1)), await box(card(page))]

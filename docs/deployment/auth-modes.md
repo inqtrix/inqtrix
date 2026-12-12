@@ -46,8 +46,10 @@ Open by design in every mode, because UIs and probes need them before
 credentials exist: `/health`, `/readyz` (the readiness probe load
 balancers key on), `/v1/models`, `/v1/capabilities`, `/v1/stacks`
 (multi-stack apps), and `/api/auth/config` (pre-login discovery — the
-active mode, login methods, SSO provider name, whether
-self-registration/owner-setup apply; `no-store`). In `local` mode the
+active mode, login methods, SSO provider name, and under `registration`
+whether the first owner still has to be set up (`needs_owner`, `local` mode
+only) and whether signing in accepts invitations
+(`invitations_accepted_by_login`); `no-store`). In `local` mode the
 first-run owner gate (`GET /api/setup/status`, `POST /api/setup/owner`)
 and the login route `POST /api/auth/login/local` are necessarily open
 too. Every other route takes the principal
@@ -108,7 +110,7 @@ curl http://127.0.0.1:5100/v1/chat/completions -X POST \
 | Variable | Required | Notes |
 |---|---|---|
 | `INQTRIX_AUTH_MODE` | yes | must be `oidc` (never inferred) |
-| `INQTRIX_OIDC_ISSUER` | yes | pinned issuer URL; discovery and every id_token must echo it |
+| `INQTRIX_OIDC_ISSUER` | yes | pinned issuer URL; discovery and every id_token must name it, trailing slashes aside. The same rule decides which personal access tokens count: a new issuer starts new accounts, and the tokens of the old ones answer 401 |
 | `INQTRIX_OIDC_CLIENT_ID` | yes | OAuth client registered at the IdP |
 | `INQTRIX_OIDC_CLIENT_SECRET` | yes | confidential-client secret (the server is the OAuth client, not the browser) |
 | `INQTRIX_SESSION_SECRET` | yes | CSRF-token derivation secret; rotating it invalidates outstanding CSRF tokens, sessions survive |
@@ -185,7 +187,7 @@ Beyond the connection variables above, the claim-mapping contract:
 | `INQTRIX_OIDC_CLAIM_SEPARATORS` | space + comma | characters a string-valued group/role claim is split on (a JSON array is used as-is) |
 | `INQTRIX_OIDC_GROUPS_STRIP_PATH_PREFIX` | `false` | strip one leading `/` from group values (Keycloak full-path groups) |
 | `INQTRIX_OIDC_SKIP_EMAIL_VERIFIED` | `false` | explicitly bypass the requirement that `email_verified` is exactly `true`; missing and `false` are rejected alike, and enabling this bypass logs a warning |
-| `INQTRIX_OIDC_DISCOVERY_URL` | empty | metadata URL override; the document's `issuer` must still match `INQTRIX_OIDC_ISSUER` |
+| `INQTRIX_OIDC_DISCOVERY_URL` | empty | metadata URL override; the document's `issuer` must still match `INQTRIX_OIDC_ISSUER`, trailing slashes aside |
 | `INQTRIX_OIDC_USERINFO_FALLBACK` | `true` | fetch userinfo when the id_token lacks mapped claims (incl. the roles claim when admin elevation is configured) |
 | `INQTRIX_OIDC_PROVIDER_NAME` | empty | SSO button display name surfaced by `GET /api/auth/config` (e.g. `Okta`) |
 | `INQTRIX_OIDC_CA_CERT` | empty | PEM CA bundle for IdPs behind a private CA |
@@ -237,11 +239,10 @@ tokens. It reuses the OIDC cookie session + CSRF machinery verbatim
 under the synthetic issuer `local`; only the login transport
 differs (a server-side password check via `POST /api/auth/login/local`).
 Requires `INQTRIX_SESSION_SECRET`, `INQTRIX_PAT_PEPPER`, and the Postgres
-backend for durable accounts. Self-signup is off by default;
-`INQTRIX_LOCAL_REGISTRATION=open` only reports
-`registration.self_service: true` from `GET /api/auth/config` — no public
-signup route is mounted in either setting, so accounts are always created
-through the first-run owner setup or by an admin. Walkthrough:
+backend for durable accounts. There is no self-signup: accounts are
+created through the first-run owner setup, by an admin or through an
+invitation. The former `INQTRIX_LOCAL_REGISTRATION` is retired; a set value
+logs a warning at startup and has no effect. Walkthrough:
 [Create and manage users](create-and-manage-users.md).
 
 ## Mode `gateway`
@@ -1164,10 +1165,12 @@ limit them, and at least one must be above 0 when SCIM is off:
   through the browser once every N days.
 
 A token of an account that is not bound under the identity source (for
-example a local account from before a switch) answers 401 in this mode.
+example a local account from before a switch) answers 401 in this mode, as a
+token does in every mode when the running sign-in cannot sign its owner in
+(see [Personal access tokens](#personal-access-tokens-oidc-local-gateway)).
 Every request with a dead token that has the right secret writes an audit
-row `pat.rejected` with the reason (`ttl_cap`, `owner_inactive`,
-`foreign_issuer`, `user_disabled`, `expired` or `revoked`).
+row `pat.rejected` with the outcome `failure` and the reason (`ttl_cap`,
+`owner_inactive`, `foreign_issuer`, `user_disabled`, `expired` or `revoked`).
 
 ### Switching an existing deployment
 
@@ -1176,7 +1179,7 @@ row `pat.rejected` with the reason (`ttl_cap`, `owner_inactive`,
   account. `INQTRIX_GATEWAY_JWT_ISSUER` must equal the `iss` of the tokens
   exactly, a trailing `/` included (Entra ID v1 tokens:
   `https://sts.windows.net/<tenant-id>/`), because mode `oidc` stored the
-  raw `iss` and compared it without the trailing `/`. A difference gives
+  raw `iss` and compared it without trailing slashes. A difference gives
   `claims_invalid`, never new accounts. The identity provider must issue
   the user scope before the switch; otherwise every sign-in fails with
   `claims_invalid`. In sub-mode `header`, `INQTRIX_GATEWAY_ISSUER_KEY` may
@@ -1189,6 +1192,16 @@ row `pat.rejected` with the reason (`ttl_cap`, `owner_inactive`,
   and shares stay with the old accounts. What this means for
   administration, personal access tokens and the first admin is in
   [Administration in `gateway` mode](create-and-manage-users.md#administration-in-gateway-mode).
+- **Between `local` and `oidc`, or to a new OIDC issuer:** every person gets a
+  new account at the first sign-in under the new mode or issuer, and runs,
+  documents, workspaces and shares stay with the old accounts. The personal
+  access tokens of the old accounts answer 401 from the switch on (reason
+  `foreign_issuer`) and count again after a switch back; nothing is revoked.
+  Browser sessions of the old accounts stay valid until they expire (8 h by
+  default); disable the accounts that must lose access at once. An old admin
+  account cannot sign in under the new mode, so set up the admin role of the
+  new mode before the switch (`INQTRIX_OIDC_ADMIN_GROUPS` or
+  `INQTRIX_OIDC_ADMIN_ROLES` for `oidc`).
 - **Back from `gateway` to `local` or `oidc`:** nothing is lost; accounts,
   locks and SCIM data stay, and SCIM is not mounted outside this mode.
   Remove `INQTRIX_SCIM_ENABLED=true` and `INQTRIX_GATEWAY_RESOLVER` first:
@@ -1200,7 +1213,9 @@ row `pat.rejected` with the reason (`ttl_cap`, `owner_inactive`,
   started it. Disable the accounts that must lose access at once (an admin
   disable ends their sessions immediately), and switch all API replicas at
   the same time. In mode `local`, gateway accounts reach no new browser
-  session, since local accounts carry the issuer `local`.
+  session, since local accounts carry the issuer `local`. Personal access
+  tokens of gateway accounts answer 401 under `local` and `oidc` (reason
+  `foreign_issuer`) and count again after a switch back to `gateway`.
 
 ### Known limits
 
@@ -2063,10 +2078,20 @@ and needs no CSRF header. Token management itself is session-only: a
 PAT cannot mint or revoke PATs. Tuning: `INQTRIX_PAT_MAX_PER_USER`
 (default 10), `INQTRIX_PAT_DEFAULT_TTL_DAYS` (default 0 = no expiry).
 Tokens persist only with the postgres storage backend; the memory
-default logs a loud warning that they vanish on restart. Mode `gateway`
-adds a lifetime cap and an inactivity bound and accepts only tokens of
-accounts bound under its identity source; see
-[Revoking access](#revoking-access).
+default logs a loud warning that they vanish on restart.
+
+A token counts only while the running mode signs its owner in: in `local` an
+account with the issuer `local`, in `oidc` an account under
+`INQTRIX_OIDC_ISSUER` (trailing slashes aside, as the sign-in compares it), in
+`gateway` an account bound under the identity source. After a change of the
+mode or the issuer, the tokens of the old accounts answer 401 with the reason
+`foreign_issuer` in the log and the audit; nothing is revoked, and they count
+again after a switch back. Two cases stay out of reach of this rule, because
+the token check cannot see them: a person who gets a new subject under the
+same issuer (for example after a new app registration at the identity
+provider), and an admission rule tightened later (allowed groups or domains).
+An admin disable of those accounts ends their tokens. Mode `gateway` adds a
+lifetime cap and an inactivity bound; see [Revoking access](#revoking-access).
 
 PATs can access ordinary resource APIs according to their principal, but they
 cannot obtain a live editor collaboration lease. That transport requires the

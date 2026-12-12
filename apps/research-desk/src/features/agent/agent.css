@@ -1,0 +1,392 @@
+@layer components {
+
+  /* Agent Desk composer — source availability, one-message directives and
+     execution settings stay distinct while sharing one compact footer. The
+     container follows the actual timeline width, including a split Canvas. */
+  .agent-composer-container {
+    container: agent-composer / inline-size;
+  }
+
+  .agent-source-toggle {
+    transition:
+      background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .agent-source-toggle-label {
+    grid-template-columns: 0fr;
+    opacity: 0;
+    transform: translateX(-2px);
+    transition:
+      grid-template-columns 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 120ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .agent-source-glyph > svg {
+    transform-origin: center;
+    transition:
+      filter 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .agent-source-glyph-tracer {
+    position: absolute;
+    pointer-events: none;
+    opacity: 0;
+  }
+
+  .agent-source-glyph-web .agent-source-glyph-tracer {
+    inset: -0.125rem;
+    border: 1px solid transparent;
+    border-top-color: currentColor;
+    border-radius: 999px;
+  }
+
+  .agent-source-glyph-knowledge .agent-source-glyph-tracer {
+    right: 0.1rem;
+    bottom: -0.05rem;
+    left: 0.1rem;
+    height: 1px;
+    border-radius: 999px;
+    background: currentColor;
+    transform: scaleX(0);
+    transform-origin: left;
+  }
+
+  .agent-source-toggle:not([aria-disabled='true']):is(:hover, :focus-visible)
+    .agent-source-glyph-web > svg {
+    filter: drop-shadow(0 0 3px color-mix(in oklab, currentColor 28%, transparent));
+    transform: rotate(-8deg) scale(1.04);
+  }
+
+  .agent-source-toggle:not([aria-disabled='true']):is(:hover, :focus-visible)
+    .agent-source-glyph-web .agent-source-glyph-tracer {
+    animation: inqtrix-source-orbit 440ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .agent-source-toggle:not([aria-disabled='true']):is(:hover, :focus-visible)
+    .agent-source-glyph-knowledge > svg {
+    filter: drop-shadow(0 1px 2px color-mix(in oklab, currentColor 22%, transparent));
+    transform: translateY(-1px) scaleX(1.04);
+  }
+
+  .agent-source-toggle:not([aria-disabled='true']):is(:hover, :focus-visible)
+    .agent-source-glyph-knowledge .agent-source-glyph-tracer {
+    animation: inqtrix-knowledge-scan 360ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @container agent-composer (min-width: 704px) {
+    .agent-source-toggle:is(:hover, :focus-visible) .agent-source-toggle-label {
+      grid-template-columns: 1fr;
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  .agent-source-toggle-on {
+    animation: inqtrix-source-activate 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* OFF reads as a struck-through glyph: one diagonal in the icon's own
+     colour, so the state is visible without hovering for the label. */
+  .agent-source-glyph-off::after {
+    content: '';
+    position: absolute;
+    left: -0.05rem;
+    right: -0.05rem;
+    top: 50%;
+    height: 1.5px;
+    border-radius: 999px;
+    background: currentColor;
+    transform: rotate(-45deg);
+    pointer-events: none;
+  }
+
+  .agent-execution-rail {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    height: 1px;
+    border: 0 !important;
+    background: var(--brand);
+    box-shadow: 0 0 5px color-mix(in oklab, var(--brand) 46%, transparent);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateX(-72%) scaleX(0.3);
+  }
+
+  .agent-execution-capsule:is(:hover, :focus-within) .agent-execution-rail,
+  .agent-execution-capsule:has([data-state='open']) .agent-execution-rail {
+    animation: inqtrix-execution-route 520ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .agent-route-icon,
+  .agent-model-icon {
+    transform-origin: center;
+    transition:
+      color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      filter 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .agent-run-setup-trigger:is(:hover, :focus-visible, [data-state='open'])
+    .agent-route-icon {
+    color: var(--brand);
+    filter: drop-shadow(0 0 3px color-mix(in oklab, var(--brand) 32%, transparent));
+    transform: translateX(1px) scale(1.06);
+  }
+
+  .agent-model-trigger:is(:hover, :focus-visible, [data-state='open'])
+    .agent-model-icon {
+    color: var(--brand);
+    filter: drop-shadow(0 0 3px color-mix(in oklab, var(--brand) 32%, transparent));
+    transform: rotate(7deg) scale(1.06);
+  }
+
+  @container agent-composer (max-width: 703px) {
+    .agent-run-setup-label,
+    .agent-model-trigger-label,
+    .agent-model-trigger > svg:last-child {
+      display: none;
+    }
+
+    .agent-execution-capsule {
+      flex-shrink: 0;
+    }
+
+    .agent-run-setup-trigger,
+    .agent-model-trigger {
+      width: var(--size-control-sm);
+      min-width: var(--size-control-sm);
+      padding-inline: 0;
+    }
+  }
+
+  @container agent-composer (max-width: 575px) {
+    .agent-composer-footer,
+    .agent-composer-primary,
+    .agent-composer-actions {
+      gap: 0.25rem;
+    }
+
+    .agent-composer-quota .t-mono {
+      display: none;
+    }
+  }
+
+  @keyframes inqtrix-source-activate {
+    0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--brand) 22%, transparent); }
+    55% { box-shadow: 0 0 0 2px color-mix(in oklab, var(--brand) 14%, transparent); }
+    100% { box-shadow: 0 1px 2px var(--shadow-hairline); }
+  }
+
+  @keyframes inqtrix-source-orbit {
+    0% { opacity: 0; transform: rotate(-95deg) scale(0.72); }
+    35% { opacity: 0.8; }
+    100% { opacity: 0; transform: rotate(210deg) scale(1.08); }
+  }
+
+  @keyframes inqtrix-knowledge-scan {
+    0% { opacity: 0; transform: translateX(-28%) scaleX(0); }
+    38% { opacity: 0.9; transform: translateX(0) scaleX(0.62); }
+    100% { opacity: 0; transform: translateX(18%) scaleX(1); }
+  }
+
+  @keyframes inqtrix-execution-route {
+    0% { opacity: 0; transform: translateX(-72%) scaleX(0.28); }
+    34% { opacity: 0.9; }
+    100% { opacity: 0; transform: translateX(72%) scaleX(0.38); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .agent-source-toggle,
+    .agent-source-toggle-label {
+      transition: none;
+    }
+
+    .agent-source-toggle-on,
+    .agent-source-glyph-tracer,
+    .agent-execution-rail {
+      animation: none;
+    }
+
+    .agent-source-glyph > svg,
+    .agent-route-icon,
+    .agent-model-icon {
+      transition: none;
+    }
+
+    .agent-source-glyph-tracer,
+    .agent-execution-rail {
+      display: none;
+    }
+
+    .agent-source-glyph > svg,
+    .agent-route-icon,
+    .agent-model-icon {
+      filter: none !important;
+      transform: none !important;
+    }
+  }
+
+  .inqtrix-active-node-ring {
+    border: 1.5px solid color-mix(in oklab, var(--brand) 42%, transparent);
+    box-shadow:
+      0 0 0 1px color-mix(in oklab, var(--brand-foreground) 38%, transparent),
+      0 0 14px color-mix(in oklab, var(--brand) 24%, transparent);
+    opacity: 0;
+    transform-origin: center;
+    animation: inqtrix-active-node-ring 2.75s cubic-bezier(0.42, 0, 0.2, 1) infinite;
+    will-change: opacity, transform;
+  }
+
+  .inqtrix-active-node-ring-delayed {
+    border-color: color-mix(in oklab, var(--brand) 28%, transparent);
+    animation-delay: 1.28s;
+  }
+
+  .inqtrix-active-node-core {
+    box-shadow:
+      0 0 0 2px color-mix(in oklab, var(--brand-foreground) 68%, transparent),
+      0 0 10px color-mix(in oklab, var(--brand) 34%, transparent);
+    transform-origin: center;
+    animation: inqtrix-active-node-core 2.75s ease-in-out infinite;
+    will-change: transform;
+  }
+
+  .inqtrix-segment-breathe {
+    animation: inqtrix-segment-breathe 2s ease-in-out infinite;
+    will-change: opacity;
+  }
+
+  .inqtrix-running-dot,
+  .inqtrix-state[data-state-tone="running"]::before {
+    transform-origin: center;
+    animation: inqtrix-running-dot 2s ease-in-out infinite;
+    will-change: opacity, transform;
+  }
+
+  /* Agent pulse track: a light packet drifts along the connector between
+   * the last completed station and the active one — the Agent Desk's
+   * "working" signature. Loop = working signal only; the base color IS
+   * the visible reduced-motion end-state. */
+  .inqtrix-agent-flow {
+    background-color: color-mix(in oklab, var(--brand) 22%, transparent);
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklab, var(--brand) 72%, transparent) 50%,
+      transparent 100%
+    );
+    background-repeat: no-repeat;
+    background-size: 45% 100%;
+    animation: inqtrix-agent-flow 2.4s cubic-bezier(0.45, 0, 0.2, 1) infinite;
+    will-change: background-position;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-active-node-ring,
+    .inqtrix-active-node-core,
+    .inqtrix-segment-breathe,
+    .inqtrix-running-dot,
+    .inqtrix-agent-flow {
+      animation: none;
+    }
+
+    .inqtrix-segment-breathe {
+      opacity: 1;
+    }
+  }
+
+  /* The agent composer's inline surface. The pills are atomic nodes INSIDE the
+     prose, so this is a real editor, not a textarea — placeholder and growth
+     therefore live here instead of on an element attribute. */
+  .agent-inline-input-shell .agent-inline-input {
+    max-height: 12rem;
+    min-height: 2.5rem;
+    overflow-y: auto;
+    padding: 0.5rem;
+  }
+
+  .agent-inline-input-shell .agent-inline-input p {
+    margin: 0;
+  }
+}
+
+
+@keyframes inqtrix-active-node-ring {
+  0% {
+    opacity: 0;
+    transform: scale(0.72);
+  }
+
+  14% {
+    opacity: 0.46;
+  }
+
+  58% {
+    opacity: 0.14;
+  }
+
+  82% {
+    opacity: 0;
+    transform: scale(1.85);
+  }
+
+  100% {
+    opacity: 0;
+    transform: scale(1.85);
+  }
+}
+
+@keyframes inqtrix-active-node-core {
+  0%,
+  100% {
+    transform: scale(0.96);
+  }
+
+  46% {
+    transform: scale(1.08);
+  }
+}
+
+/* Active phase segment: calm opacity breathe (no blink, no slide). */
+@keyframes inqtrix-segment-breathe {
+  0%,
+  100% {
+    opacity: 0.42;
+  }
+
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Status dots (active phase, live indicator): soft breathing pulse. */
+@keyframes inqtrix-running-dot {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(0.85);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Agent pulse track: one light packet travels the connector, rests, repeats. */
+@keyframes inqtrix-agent-flow {
+  0% {
+    background-position: -45% 0;
+  }
+
+  70%,
+  100% {
+    background-position: 145% 0;
+  }
+}

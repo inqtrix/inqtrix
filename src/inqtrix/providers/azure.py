@@ -8,10 +8,10 @@ be logged and streamed to the UI. It authenticates with the resource's
 API key (``api_key``).
 
 Enterprise environments that route traffic through an HTTP proxy can
-set ``proxy_url`` — the provider will create an ``httpx`` client with
-that proxy and inject it into the client constructor.
+set ``proxy_url`` — the provider will create the SDK's ``httpx2`` client
+with that proxy and inject it into the client constructor.
 
-Key differences from the ``LiteLLM`` provider:
+Key properties:
 
 * Uses the Azure OpenAI **v1** endpoint format with
     ``AsyncOpenAI(base_url="https://.../openai/v1/")``.  This avoids the old
@@ -25,6 +25,8 @@ Key differences from the ``LiteLLM`` provider:
 
 from __future__ import annotations
 
+from inqtrix.providers.headers import check_extra_headers
+
 import asyncio
 import logging
 import weakref
@@ -33,7 +35,7 @@ from typing import Any, Mapping, Literal
 from openai import (
     APIStatusError,
     AsyncOpenAI,
-    DefaultAsyncHttpxClient,
+    DefaultAsyncHttpx2Client,
     OpenAIError,
     RateLimitError,
 )
@@ -72,6 +74,7 @@ from inqtrix.providers._openai_rules import (
     warn_once,
 )
 from inqtrix.providers.base import (
+    close_loop_client,
     without_provider_state,
     ChatTurn,
     LLMResponse,
@@ -173,8 +176,7 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
     Use this provider when your reasoning models are deployed on Azure
     OpenAI and you want the current v1 endpoint shape instead of the
     legacy date-based API-version flow. It is a good fit for Azure-native
-    deployments that still want the same OpenAI SDK ergonomics as
-    LiteLLM-backed providers.
+    deployments that want the OpenAI SDK ergonomics.
 
     Attributes:
         _default_model (str): Primary deployment name for reasoning calls.
@@ -219,7 +221,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
         token_budget_parameter: Literal["max_completion_tokens",
                                         "max_tokens"] = "max_completion_tokens",
         proxy_url: str | None = None,
-        timeout: float = REASONING_TIMEOUT,
         default_headers: Mapping[str, str] | None = None,
         request_params: Mapping[str, Any] | None = None,
         default_reasoning_effort: str | None = None,
@@ -284,8 +285,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
                 specific deployment still requires the older field.
             proxy_url: Optional HTTPS proxy URL. When omitted, the default
                 HTTP transport is used.
-            timeout: Default client-level timeout in seconds. The default
-                is ``60.0``.
             default_headers: Optional headers forwarded on every request,
                 for example preview feature headers.
             request_params: Optional extra parameters merged into reasoning
@@ -394,7 +393,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
             log.warning(warning)
         self._models = ModelSettings(
             reasoning_model=default_model,
-            search_model="",
             classify_model=classify_model,
             claim_extract_model=claim_extract_model,
             evaluate_model=evaluate_model,
@@ -412,11 +410,11 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
         self._client_kwargs: dict[str, Any] = {
             "base_url": self._normalize_base_url(base_url or azure_endpoint or ""),
             "api_key": api_key,
-            "timeout": timeout,
             "max_retries": 0,
         }
         if default_headers:
-            self._client_kwargs["default_headers"] = dict(default_headers)
+            # A provider sets its own key and framing: a caller's header for them is refused.
+            self._client_kwargs["default_headers"] = check_extra_headers(default_headers, setting="default_headers")
         self._proxy_url = proxy_url
         self._clients: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, AsyncOpenAI
@@ -433,15 +431,16 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
         if client is None:
             kwargs = dict(self._client_kwargs)
             if self._proxy_url:
-                import httpx
-
-                kwargs["http_client"] = DefaultAsyncHttpxClient(
-                    proxy=self._proxy_url,
-                    timeout=httpx.Timeout(kwargs["timeout"], connect=10.0),
-                )
+                # The SDK's own client: it runs on httpx2 since openai 3.x.
+                # Every request carries the timeout of its own call.
+                kwargs["http_client"] = DefaultAsyncHttpx2Client(proxy=self._proxy_url)
             client = AsyncOpenAI(**kwargs)
             self._clients[loop] = client
         return client
+
+    async def aclose(self) -> None:
+        """Close the client of the running loop; a serving process calls it at shutdown."""
+        await close_loop_client(self._clients)
 
     _normalize_base_url = staticmethod(normalize_openai_v1_base_url)
     _extract_api_error_details = staticmethod(extract_azure_api_error_details)

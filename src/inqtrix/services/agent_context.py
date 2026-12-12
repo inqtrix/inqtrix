@@ -28,7 +28,7 @@ from inqtrix.settings import AgentSettings, Settings
 log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from inqtrix.core.algorithms import AlgorithmRegistry
+    from inqtrix.harness.contracts.workflows import WorkflowRegistry
     from inqtrix.providers.base import ProviderContext
     from inqtrix.strategies import StrategyContext
 
@@ -90,7 +90,7 @@ class AgentContextResolver:
         providers: Default provider bundle (single-stack identity).
         strategies: Default strategy bundle.
         settings: Root settings carrying the default agent settings.
-        registry: Algorithm registry; its registration order drives the
+        registry: Workflow registry; its registration order drives the
             mode-validation error message, so the message stays exact
             as new algorithms register.
         stacks: Optional multi-stack registry
@@ -105,7 +105,7 @@ class AgentContextResolver:
         providers: "ProviderContext",
         strategies: "StrategyContext",
         settings: Settings,
-        registry: "AlgorithmRegistry",
+        registry: "WorkflowRegistry",
         stacks: dict[str, Any] | None = None,
         default_stack: str = "",
     ) -> None:
@@ -162,7 +162,7 @@ class AgentContextResolver:
         Explicit body modes are validated in :meth:`_parse_mode_payload`,
         but the INFERRED default (no ``mode`` field) falls back to the
         built-in ids. A custom registry that omits a built-in would
-        otherwise surface as a bare 500 at ``registry.get(...)`` time —
+        otherwise surface as a bare 500 at ``registry.workflow(...)`` time —
         an invisible failure. Mapping it to the same 400 envelope keeps
         the error wire-visible and the registry the single execution
         truth.
@@ -289,6 +289,20 @@ class AgentContextResolver:
             else self._settings.agent
         )
         overrides = parse_overrides_payload(body.get("agent_overrides"))
+        if stack_bundle is not None and overrides is not None and overrides.model:
+            offered = _offered_models(active_providers.llm)
+            if overrides.model not in offered:
+                # The picker offers only the stack's models; a run never runs another provider's model.
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": {
+                        "message": (
+                            f"Model {overrides.model!r} is not offered by the provider {stack_name!r}; "
+                            f"it offers {', '.join(sorted(offered))}."
+                        ),
+                        "type": "invalid_request_error",
+                    }},
+                )
         agent_overrides = (
             overrides.model_dump(mode="json", exclude_none=True)
             if overrides is not None
@@ -390,3 +404,13 @@ class AgentContextResolver:
         return agent_settings.model_copy(
             update={"max_question_length": len(question)}
         )
+
+
+def _offered_models(llm: Any) -> set[str]:
+    """The models a stack's LLM offers: its tier models, its default, and its picker's models."""
+    models = getattr(llm, "models", None)
+    named = {
+        getattr(models, attr, "")
+        for attr in ("tier_high_model", "tier_mid_model", "tier_fast_model", "reasoning_model")
+    }
+    return {name for name in (*named, *(getattr(llm, "selectable_models", None) or ())) if name}

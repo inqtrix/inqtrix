@@ -46,11 +46,6 @@ const DEMO_CHAT_GROUP = 'chat-group-demos'
 const DEMO_KNOWLEDGE_SESSION_ID = 'knowledge-session-demo'
 /** The run whose report opens in the Editor (a real exported report). */
 const DEMO_EDITOR_RUN_ID = 'run_1c6d7daf4c9f45a5b023693627860b61'
-/** The hand-built live run id — shared with the demo live-progress simulator
- * in ResearchDesk so the two can never drift. */
-export const DEMO_RUNNING_RUN_ID = 'RO-live-9001'
-/** Rounds the live run advertises; the simulator counts within this bound. */
-export const DEMO_RUNNING_MAX_ROUNDS = 4
 
 // Real demo content: the bundled Inqtrix project export, run through the SAME
 // import parsers the directory loader uses (one parse path, no second seed
@@ -104,7 +99,6 @@ const emptyEditorUi: EditorUiState = {
   isAssistantVisible: true,
   isCommentPanelVisible: true,
   isDiffVisible: false,
-  isTreeVisible: true,
   openDocumentIds: [],
   panelTab: 'comments',
   selectedCommentId: null,
@@ -200,6 +194,7 @@ export function createEmptyProjectState(): ProjectState {
       chatModelTier: '',
       contrastMode: 'standard',
       lastAgentTier: '',
+      modelProvider: '',
       lastResearchProfile: '',
       locale: 'de',
       theme: 'system',
@@ -221,10 +216,9 @@ export function createEmptyProjectState(): ProjectState {
     workspaceId: getOrCreateBrowserWorkspaceId(),
     ui: {
       activeFilter: 'all',
-      activeView: 'research',
+      activeView: 'agent',
       chatChainingEnabled: false,
       expandedJobId: null,
-      isAgentSessionsVisible: true,
       isChatHistoryVisible: true,
       isKnowledgeHistoryVisible: true,
       isComposerVisible: true,
@@ -326,33 +320,9 @@ export function createSeedProjectState(): ProjectState {
     fileGroups: Object.fromEntries(fileGroups.map((group) => [group.id, group])),
     fileLibrarySectionOrder: fileLibrarySections.map((section) => section.id),
     fileLibrarySections: Object.fromEntries(fileLibrarySections.map((section) => [section.id, section])),
-    indexingJobs: {
-      'vector-index-eu-recht': {
-        completedDocuments: 0,
-        currentDocumentTitle: 'Rechtsgutachten KI-Haftung',
-        jobId: 'demo-seed-eu-recht',
-        percent: 0,
-        // Incremental add: only the new (pending) rechtsgutachten runs; the
-        // three embedded members keep reading "Indexiert" (see seedVectorIndexes).
-        runningFileIds: ['file-asset-rechtsgutachten'],
-        source: 'demo',
-        startedAt: new Date(Date.now() - 4_000).toISOString(),
-        totalDocuments: 1,
-      },
-      // A second reindex waiting behind it — shows the "In Warteschlange"
-      // state on load; the simulator promotes it on its first tick. A full
-      // refresh, so its whole member set is the working set.
-      'vector-index-anbieter': {
-        completedDocuments: 0,
-        jobId: 'demo-seed-anbieter',
-        percent: 0,
-        queuePosition: 1,
-        runningFileIds: ['file-asset-perplexity-db', 'file-asset-azure-foundry', 'file-asset-bsi-kriterien'],
-        source: 'demo',
-        startedAt: new Date(Date.now() - 1_000).toISOString(),
-        totalDocuments: 3,
-      },
-    },
+    // The demo starts at rest: no index is being built until a person asks
+    // for it. A build then runs wherever they are in the app.
+    indexingJobs: {},
     knowledgeItemOrder: [knowledgeSeedItemInSession.id],
     knowledgeItems: { [knowledgeSeedItemInSession.id]: knowledgeSeedItemInSession },
     knowledgeSessionGroupMemberships: { [knowledgeSession.id]: knowledgeSessionGroup.id },
@@ -376,6 +346,7 @@ export function createSeedProjectState(): ProjectState {
       chatModelTier: '',
       contrastMode: 'standard',
       lastAgentTier: '',
+      modelProvider: '',
       lastResearchProfile: '',
       locale: 'de',
       theme: 'dark',
@@ -384,7 +355,7 @@ export function createSeedProjectState(): ProjectState {
     },
     project: {
       createdAt: seedCreatedAt,
-      name: 'Inqtrix Research Desk Demo',
+      name: 'Inqtrix Demo',
       schemaVersion: PROJECT_SCHEMA_VERSION,
       updatedAt: seedCreatedAt,
     },
@@ -400,10 +371,9 @@ export function createSeedProjectState(): ProjectState {
     workspaceId: 'ws_demo_research_desk',
     ui: {
       activeFilter: 'all',
-      activeView: 'research',
+      activeView: 'agent',
       chatChainingEnabled: false,
       expandedJobId: firstReportRunId,
-      isAgentSessionsVisible: true,
       isChatHistoryVisible: true,
       isKnowledgeHistoryVisible: true,
       isComposerVisible: true,
@@ -477,7 +447,7 @@ function seedFileAsset(
 ): FileAssetRecord {
   return {
     createdAt: seedCreatedAt,
-    extractedText: `${overrides.title} — Demo-Auszug für die Datenbank-Vorführung.`,
+    extractedText: `${overrides.title} — Demo-Auszug für die Ressourcen-Vorführung.`,
     groupId: null,
     origin: 'library',
     pageCount: null,
@@ -741,7 +711,7 @@ function seedVectorIndexes(): VectorIndexRecord[] {
   // Chunk/vector counts are derived in the UI from pageCount (helpers.ts);
   // EU-Recht intentionally carries a large collection-sized member set so the
   // database demo exercises the dense explorer layout, not just a showcase list.
-  // rechtsgutachten stays `pending` to show the "läuft" embedding state while
+  // rechtsgutachten stays `pending`: a file that waits to be taken in, while
   // the index already serves its embedded members.
   const euRechtMembers = [
     'file-asset-ai-act-volltext',
@@ -761,9 +731,9 @@ function seedVectorIndexes(): VectorIndexRecord[] {
         { fileId: 'file-asset-rechtsgutachten', state: 'pending' },
       ],
       model: 'text-embedding-3-large',
-      // A reindex is mid-flight on load (the demo "digital twin"): the
-      // local simulator advances it to done, mirroring DEMO_RUNNING_RUN_ID.
-      status: 'indexing',
+      // One file was added since the index was built: the index waits for
+      // a person to bring it up to date.
+      status: 'stale',
       title: 'EU-Recht',
       updatedAt: seedCreatedAt,
     },
@@ -784,9 +754,7 @@ function seedVectorIndexes(): VectorIndexRecord[] {
         { fileId: 'file-asset-bsi-kriterien', state: 'embedded' },
       ],
       model: 'text-embedding-3-small',
-      // Seeded queued behind EU-Recht (see indexingJobs) to surface the
-      // "In Warteschlange" state on load; the simulator promotes it.
-      status: 'indexing',
+      status: 'ready',
       title: 'Anbieter-Wissen',
       updatedAt: seedCreatedAt,
     },
@@ -832,94 +800,10 @@ function seedEditorComments(): EditorCommentThreadRecord[] {
 }
 
 function seedResearchRuns(): ResearchRunRecord[] {
-  // Real completed runs from the bundled project export, plus one live and one
-  // queued job so the demo also shows the streaming/breathing card states.
-  return [demoRunningRun(), demoQueuedRun(), ...parsedDemoRuns()]
-}
-
-/** A still-running job so the demo shows the live, breathing progress card the
- * way a real run streams — the simulative aspect kept on purpose. It is a
- * "happening now" simulation, so its timestamps are relative to the current
- * session (a few minutes ago) — not a stored creation date — which keeps the
- * runtime believable without revealing any past activity. */
-function demoRunningRun(): ResearchRunRecord {
-  const startMs = Date.now() - 230_000
-  const at = (offsetSeconds: number) =>
-    new Date(startMs + offsetSeconds * 1000).toISOString()
-  const startedAt = at(0)
-  return {
-    agentOverrides: { first_round_queries: 6, max_rounds: 4, report_profile: 'deep' },
-    createdAt: startedAt,
-    events: [
-      runEvent('RO-live-1', at(0), 'Analysiere Frage...'),
-      runEvent('RO-live-2', at(20), 'Websuche erforderlich (Aktualität: letzte 30 Tage)'),
-      runEvent('RO-live-3', at(55), "Analyseziele erkannt: 3 Teilfragen: 'Neue KI-Funktionen bei AWS', 'Neue KI-Funktionen bei Microsoft Azure', 'Neue KI-Funktionen bei Google Cloud'"),
-      runEvent('RO-live-4', at(90), 'Plane Suchanfragen (Runde 1/4)...'),
-      runEvent('RO-live-5', at(125), '6 neue Suchanfragen generiert'),
-      runEvent('RO-live-6', at(160), 'Durchsuche 6 Suchanfragen (Runde 1/4)...'),
-      runEvent('RO-live-7', at(210), 'Bewerte Informationsqualität (nach Runde 1/4)...', true),
-    ],
-    metrics: {
-      claims: 34,
-      queries: 6,
-      rounds: `1 / ${DEMO_RUNNING_MAX_ROUNDS}`,
-      sources: 48,
-    },
-    phaseState: {
-      activePhase: 'evaluation',
-      completedPhases: ['analysis', 'planning', 'search'],
-    },
-    runId: DEMO_RUNNING_RUN_ID,
-    source: 'mock',
-    stack: 'anthropic_perplexity',
-    startedAt,
-    status: 'running',
-    submittedAt: startedAt,
-    summary: {
-      title:
-        'Welche neuen KI-Funktionen haben die großen Cloud-Anbieter im Juni 2026 angekündigt?',
-    },
-  }
-}
-
-/** A queued job, to show the waiting state in the demo. Also "now"-relative
- * (just submitted) for the same reason as the running run above. */
-function demoQueuedRun(): ResearchRunRecord {
-  const submittedAt = new Date(Date.now() - 60_000).toISOString()
-  return {
-    agentOverrides: { first_round_queries: 6, max_rounds: 10, report_profile: 'compact' },
-    createdAt: submittedAt,
-    events: [],
-    metrics: { claims: 0, queries: 0, rounds: '0 / 10', sources: 0 },
-    phaseState: { activePhase: 'analysis', completedPhases: [] },
-    runId: 'RO-queued-9002',
-    source: 'mock',
-    stack: 'azure_web_search',
-    status: 'queued',
-    submittedAt,
-    summary: {
-      queueNote: 'Startet in ~2 Min',
-      title: 'Vergleich der EU-Cloud-Anbieter für vertrauliche Recherche-Workflows.',
-    },
-  }
+  // Real completed runs from the bundled project export.
+  return parsedDemoRuns()
 }
 
 function seedChatThreads(): ChatThreadRecord[] {
   return parsedDemoChats()
-}
-
-function runEvent(
-  id: string,
-  createdAt: string,
-  title: string,
-  active = false,
-) {
-  return {
-    active: active || undefined,
-    createdAt,
-    id,
-    kind: 'progress' as const,
-    severity: 'info' as const,
-    title,
-  }
 }

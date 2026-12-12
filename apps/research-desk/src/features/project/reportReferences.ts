@@ -50,28 +50,6 @@ export function normalizeReportReferences(
   return reportReferencesFromMarkdown(markdown, topSources)
 }
 
-/** The report's reference list split the way the Markdown appendix splits it:
- *  cited sources first, examined-but-uncited sources as their own list. */
-export function partitionReportReferences(references: readonly ReportReference[]): {
-  cited: ReportReference[]
-  examined: ReportReference[]
-} {
-  const cited: ReportReference[] = []
-  const examined: ReportReference[] = []
-  for (const reference of references) {
-    (reference.cited === false ? examined : cited).push(reference)
-  }
-  return { cited, examined }
-}
-
-/** The tier label with the judged or proven role behind it ("primary · official_primary"). */
-export function sourceRoleLabel(reference: Pick<ReportReference, 'tier' | 'tier_reason'>): string {
-  const reason = reference.tier_reason ?? ''
-  const [kind, role] = reason.split(':', 2)
-  if ((kind === 'model' || kind === 'structural') && role) return `${reference.tier} · ${role}`
-  return reference.tier
-}
-
 export function reportReferencesFromMarkdown(
   markdown: string,
   topSources: readonly ResearchSource[],

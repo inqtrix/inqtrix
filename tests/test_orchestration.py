@@ -1143,7 +1143,7 @@ def test_run_emits_progress_before_rate_limit_abort(monkeypatch):
     }
 
 
-def test_answer_catches_anthropic_api_error_and_falls_back():
+def test_answer_catches_anthropic_api_error_and_falls_back(caplog):
     """AnthropicAPIError in answer node must show the gathered material, not crash.
 
     Also asserts that the fallback is **never silent**:
@@ -1192,17 +1192,18 @@ def test_answer_catches_anthropic_api_error_and_falls_back():
     ]
     state["consolidated_claims"] = []
 
-    answer(
-        state,
-        providers=ProviderContext(llm=_FailingLLM(), search=_SearchStub()),
-        strategies=StrategyContext(
-            source_tiering=defaults.source_tiering,
-            claim_extraction=defaults.claim_extraction,
-            claim_consolidation=defaults.claim_consolidation,            risk_scoring=defaults.risk_scoring,
-            stop_criteria=defaults.stop_criteria,
-        ),
-        settings=settings,
-    )
+    with caplog.at_level("ERROR", logger="inqtrix"):
+        answer(
+            state,
+            providers=ProviderContext(llm=_FailingLLM(), search=_SearchStub()),
+            strategies=StrategyContext(
+                source_tiering=defaults.source_tiering,
+                claim_extraction=defaults.claim_extraction,
+                claim_consolidation=defaults.claim_consolidation,            risk_scoring=defaults.risk_scoring,
+                stop_criteria=defaults.stop_criteria,
+            ),
+            settings=settings,
+        )
 
     assert "das bisher gesammelte Material der Recherche in Rohform" in state["answer"]
     assert "[!WARNING] Kein geschriebener Bericht" in state["answer"]
@@ -1219,7 +1220,13 @@ def test_answer_catches_anthropic_api_error_and_falls_back():
     assert answer_log["_answer_fallback_kind"] == "no_fallback_model"
     reason = answer_log["_answer_fallback_reason"]
     error = reason.removeprefix("Der Bericht ließ sich nicht schreiben (").split("); ")[0]
-    assert error.startswith("AnthropicAPIError: ")
+    # The reader learns that the provider failed and its HTTP status; the
+    # exception class and the provider's own message are for the operator.
+    assert error == "Anbieterfehler, HTTP 529"
+    assert "AnthropicAPIError" not in state["answer"] and "Overloaded" not in state["answer"]
+    logged = [record.getMessage() for record in caplog.records if record.name == "inqtrix.nodes"]
+    assert [line for line in logged if "error_code=AnthropicAPIError, status=529" in line], logged
+    assert not [line for line in logged if "Overloaded" in line], logged
     assert reason == (
         f"Der Bericht ließ sich nicht schreiben ({error}); ein Ersatzmodell ist nicht eingerichtet."
     )
@@ -1234,6 +1241,7 @@ def test_answer_catches_anthropic_api_error_and_falls_back():
             progress_messages.append(item)
         elif isinstance(item, dict):
             progress_messages.append(str(item.get("text", "") or item))
+    assert not [m for m in progress_messages if "AnthropicAPIError" in m or "Overloaded" in m]
     fallback_steps = [m for m in progress_messages if "es ist kein Ersatzmodell eingerichtet" in m]
     assert fallback_steps == [
         f"Der Bericht ließ sich nicht schreiben ({error}); es ist kein Ersatzmodell "
@@ -1318,6 +1326,10 @@ def test_both_answer_models_failing_is_reported_in_the_run_language(gathered):
     while not progress_queue.empty():
         steps.append(str(progress_queue.get_nowait()[1]))
     fallback_error = answer_log["_answer_fallback_reason"].split("failed as well (")[1].removesuffix(").")
+    assert fallback_error == "provider error, HTTP 529"
+    assert "The report could not be written (provider error, HTTP 529); the backup model" in state["answer"]
+    assert "AnthropicAPIError" not in state["answer"] and "Overloaded" not in state["answer"]
+    assert not [step for step in steps if "AnthropicAPIError" in step or "Overloaded" in step]
     outcome = (
         "the answer shows the material gathered so far with a warning"
         if gathered
@@ -1326,6 +1338,64 @@ def test_both_answer_models_failing_is_reported_in_the_run_language(gathered):
     assert [step for step in steps if step.startswith("The backup model could not write the report either")] == [
         f"The backup model could not write the report either ({fallback_error}); {outcome}"
     ]
+
+
+@pytest.mark.parametrize("language", ["de", "en"])
+def test_a_provider_failure_without_a_status_is_named_without_its_class(language):
+    """A failed call that got no HTTP status (a broken connection, a timeout)
+    is a provider error for the reader, with neither class nor message."""
+
+    class _FailingLLM:
+        def __init__(self):
+            self.models = SimpleNamespace(
+                reasoning_model="primary-model",
+                effective_evaluate_model="primary-model",
+            )
+
+        def complete(self, *a, **kw):
+            raise AnthropicAPIError(
+                model="primary-model",
+                status_code=None,
+                error_type="api_connection_error",
+                message="Connection reset by peer",
+            )
+
+        def is_available(self):
+            return True
+
+    settings = AgentSettings(
+        report_profile=ReportProfile.COMPACT,
+        observability_profile="summary",
+        testing_mode=True,
+    )
+    defaults = create_default_strategies(settings)
+    state = initial_state("Was ist passiert?", progress_queue=Queue(), max_total_seconds=30)
+    state["language"] = language
+    state["all_citations"] = ["https://example.com/report"]
+    state["evidence_ledger"] = [
+        _ledger_record("ev_1", state["all_citations"][0], title="Key facts")
+    ]
+    state["consolidated_claims"] = []
+
+    answer(
+        state,
+        providers=ProviderContext(llm=_FailingLLM(), search=_SearchStub()),
+        strategies=StrategyContext(
+            source_tiering=defaults.source_tiering,
+            claim_extraction=defaults.claim_extraction,
+            claim_consolidation=defaults.claim_consolidation,
+            risk_scoring=defaults.risk_scoring,
+            stop_criteria=defaults.stop_criteria,
+        ),
+        settings=settings,
+    )
+
+    expected = {
+        "de": "Der Bericht ließ sich nicht schreiben (Anbieterfehler); ein Ersatzmodell ist nicht eingerichtet.",
+        "en": "The report could not be written (provider error); no backup model is set up.",
+    }[language]
+    assert expected in state["answer"]
+    assert "AnthropicAPIError" not in state["answer"] and "Connection reset" not in state["answer"]
 
 
 def test_answer_node_escapes_currency_dollars_like_the_agent_answers():
@@ -3917,3 +3987,22 @@ def test_answer_appendix_texts_follow_the_run_language():
         joined = "\n".join(appendix.sections)
         assert heading in joined and examined in joined and status in joined, language
         assert "ae" not in "".join(w for w in joined.split() if w.lower().startswith(("belegf", "unvollst", "ausgef")))
+
+
+def test_direct_llm_prompt_decides_softly_where_the_question_leaves_its_language_open() -> None:
+    """A lead of one function word gets the tie-break directive, never a
+    fixed one; a question without a signal gets the neutral directive."""
+    from inqtrix.prompt_language import QUESTION_LANGUAGE_DIRECTIVE, tie_break_directive_for
+
+    settings = AgentSettings(skip_search=True)
+    llm = _DirectLLMStub()
+    providers = ProviderContext(llm=llm, search=_SearchStub())
+    strategies = create_default_strategies(settings)
+    for question in (
+        "Was verlangt Measure 7.6 im Code of Practice, Kapitel Safety and Security?",
+        "Was steht in Kapitel 3?",
+    ):
+        run(question, providers=providers, strategies=strategies, settings=settings)
+    assert [prompt.split("\n\n", 1)[0] for prompt in llm.prompts] == [
+        tie_break_directive_for("en"), QUESTION_LANGUAGE_DIRECTIVE,
+    ]

@@ -1,3 +1,4 @@
+import { isEvidenceRead } from '../activityPresentation'
 import type { AgentRunRecord, AgentStepEntry } from '../model'
 
 type TaskRowRun = Pick<AgentRunRecord, 'stepLog'>
@@ -118,12 +119,10 @@ export function isSectionLine(entry: AgentStepEntry): boolean {
   return entry.kind === 'narration' && SECTION_ID.test(entry.narrationId ?? '')
 }
 
+/** A row of the evidence reads, whose consecutive rows fold into one group
+ * (its descriptor's group). */
 export function isEvidenceReadEntry(entry: AgentStepEntry): boolean {
-  return entry.kind === 'activity' && (
-    entry.activityOperation === 'evidence_read'
-    || entry.activityOperationCode === 'read_evidence'
-    || entry.label === 'read_evidence'
-  )
+  return entry.kind === 'activity' && isEvidenceRead(entry.activityOperationCode)
 }
 
 export function groupStepEntries(stepLog: readonly AgentStepEntry[]): StepFeedItem[] {

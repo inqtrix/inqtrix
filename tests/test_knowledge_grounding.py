@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from inqtrix.core.context import RunContext, RuntimeContext
-from inqtrix.core.results import RunRequest
+from inqtrix.harness.contracts.results import RunRequest
 from inqtrix.i18n import t
 from inqtrix.knowledge.algorithm import (
     KNOWLEDGE_ANSWER_INCOMPLETE,
@@ -360,7 +360,6 @@ def make_algorithm(
     settings = Settings(agent=AgentSettings())
     runtime = RuntimeContext(
         settings=settings,
-        registry=None,
         providers=ProviderContext(llm=llm, search=StubSearch()),
         strategies=None,
     )
@@ -375,7 +374,7 @@ def make_algorithm(
 
 
 def run_question(algorithm, runtime, context):
-    return algorithm.run(
+    return algorithm.run_sync(
         RunRequest(mode="knowledge", question="Wie ist die Haftung?"),
         runtime=runtime,
         context=context,
@@ -444,9 +443,9 @@ def test_unverified_quote_fails_closed_with_safe_visible_reason(caplog):
     assert "nicht veröffentlicht" in result.answer
     assert "Antwort [K1]." not in result.answer
     assert result.successful is False
-    assert result.terminal_failure is not None
+    assert result.failure_code
     assert (
-        result.terminal_failure.type
+        result.failure_code
         == GroundingFailureCode.QUOTE_UNVERIFIED.value
     )
     state = result.raw["result_state"]["knowledge_grounding"]
@@ -474,7 +473,7 @@ def test_an_unclear_question_speaks_the_interface_language_throughout():
         "Antwort [K1]."
     )
     algorithm, context, runtime, _events = make_algorithm(llm, grounding_enabled=True)
-    result = algorithm.run(
+    result = algorithm.run_sync(
         RunRequest(mode="knowledge", question=UNCLEAR_QUESTION, ui_language="de"),
         runtime=runtime,
         context=context,
@@ -491,7 +490,7 @@ def test_no_relevant_content_speaks_the_interface_language():
     algorithm, context, runtime, _events = make_algorithm(
         llm, grounding_enabled=True, seed=False,
     )
-    result = algorithm.run(
+    result = algorithm.run_sync(
         RunRequest(mode="knowledge", question=UNCLEAR_QUESTION, ui_language="de"),
         runtime=runtime,
         context=context,
@@ -526,9 +525,9 @@ def test_unparseable_shape_fails_closed_loudly(caplog):
     assert "nicht veröffentlicht" in result.answer
     assert "Antwort ohne Format [K1]." not in result.answer
     assert result.successful is False
-    assert result.terminal_failure is not None
+    assert result.failure_code
     assert (
-        result.terminal_failure.type
+        result.failure_code
         == GroundingFailureCode.FORMAT_INVALID.value
     )
     state = result.raw["result_state"]["knowledge_grounding"]
@@ -593,7 +592,7 @@ def test_refusal_path_records_no_grounding_check():
         llm, grounding_enabled=True, seed=False
     )
 
-    result = algorithm.run(
+    result = algorithm.run_sync(
         RunRequest(mode="knowledge", question="?"),
         runtime=runtime,
         context=context,
@@ -937,7 +936,7 @@ def test_unverified_quote_triggers_one_visible_regeneration(caplog):
 
     # Second attempt published; the run is a success, not a failure.
     assert result.successful is True
-    assert result.terminal_failure is None
+    assert result.failure_code == ""
     assert result.answer == "Die Haftung ist begrenzt [K1]."
     # Exactly two model calls; the retry prompt names the failed quote.
     assert len(llm.prompts) == 2
@@ -987,9 +986,9 @@ def test_both_attempts_unverified_keep_fail_closed_terminal(caplog):
     assert "nicht veröffentlicht" in result.answer
     assert "Antwort [K1]." not in result.answer
     assert result.successful is False
-    assert result.terminal_failure is not None
+    assert result.failure_code
     assert (
-        result.terminal_failure.type
+        result.failure_code
         == GroundingFailureCode.QUOTE_UNVERIFIED.value
     )
     state = result.raw["result_state"]["knowledge_grounding"]
@@ -1041,7 +1040,7 @@ def test_format_invalid_first_attempt_never_retries():
     assert len(llm.prompts) == 1
     assert result.successful is False
     assert (
-        result.terminal_failure.type
+        result.failure_code
         == GroundingFailureCode.FORMAT_INVALID.value
     )
     assert not any(
@@ -1095,7 +1094,7 @@ def test_a_declared_absence_ends_in_the_honest_refusal(
         llm, grounding_enabled=True
     )
 
-    result = algorithm.run(
+    result = algorithm.run_sync(
         RunRequest(
             mode="knowledge",
             question="Wie ist die Haftung?",
@@ -1106,7 +1105,7 @@ def test_a_declared_absence_ends_in_the_honest_refusal(
     )
 
     assert result.successful is True
-    assert result.terminal_failure is None
+    assert result.failure_code == ""
     assert result.answer == t({"language": "de"}, "knowledge_no_relevant_content")
     # One answer call: a declared absence is final, never regenerated.
     assert len(llm.prompts) == 1
@@ -1149,7 +1148,7 @@ def test_a_declared_absence_never_turns_a_quote_failure_into_a_refusal():
     assert len(llm.prompts) == 2
     assert result.successful is False
     assert (
-        result.terminal_failure.type
+        result.failure_code
         == GroundingFailureCode.QUOTE_UNVERIFIED.value
     )
     assert "keine relevanten" not in result.answer
@@ -1419,12 +1418,12 @@ def test_empty_completion_with_a_length_stop_is_incomplete_not_a_format_failure(
 
     assert len(llm.prompts) == 1
     assert result.successful is False
-    assert result.terminal_failure.type == KNOWLEDGE_ANSWER_INCOMPLETE
-    assert result.terminal_failure.type != (
+    assert result.failure_code == KNOWLEDGE_ANSWER_INCOMPLETE
+    assert result.failure_code != (
         GroundingFailureCode.FORMAT_INVALID.value
     )
-    assert "length" in result.terminal_failure.message
-    assert result.answer == result.terminal_failure.message
+    assert "length" in result.failure_message
+    assert result.answer == result.failure_message
     # The failed call is real spend: its usage stays booked.
     assert result.raw["usage"]["prompt_tokens"] == 6768
     assert result.raw["usage"]["completion_tokens"] == 306
@@ -1458,8 +1457,8 @@ def test_blank_completion_never_publishes_an_empty_answer_without_grounding():
     result = run_question(algorithm, runtime, context)
 
     assert result.successful is False
-    assert result.terminal_failure.type == KNOWLEDGE_ANSWER_INCOMPLETE
-    assert "empty" in result.terminal_failure.message
+    assert result.failure_code == KNOWLEDGE_ANSWER_INCOMPLETE
+    assert "empty" in result.failure_message
     assert result.answer.strip()
 
 
@@ -1492,7 +1491,7 @@ def test_an_incomplete_regeneration_keeps_the_first_attempts_grounding_verdict()
 
     assert len(llm.prompts) == 2
     assert result.successful is False
-    assert result.terminal_failure.type == (
+    assert result.failure_code == (
         GroundingFailureCode.QUOTE_UNVERIFIED.value
     )
     assert result.raw["usage"]["prompt_tokens"] == 82

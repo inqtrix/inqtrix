@@ -27,7 +27,6 @@ def _base_state() -> dict[str, object]:
         "answer_lang": "Deutsch",
         "evidence_overview": "",
         "allowed_citations": [],
-        "source_tier_counts": {},
         "claim_status_counts": {},
     }
 
@@ -134,7 +133,6 @@ def test_section_prompt_hint_when_no_evidence_overview():
     state["evidence_overview"] = ""
     state["allowed_citations"] = ["https://example.com/report"]
     state["claim_status_counts"] = {"verified": 0, "contested": 0, "unverified": 0}
-    state["source_tier_counts"] = {"primary": 1, "mainstream": 0, "stakeholder": 0, "unknown": 0, "low": 0}
 
     prompt = _section(state)
 
@@ -235,7 +233,6 @@ def _weak_evidence_state() -> dict[str, object]:
     state["claim_status_counts"] = {"verified": 1, "contested": 0, "unverified": 5}
     state["claim_needs_primary_total"] = 3
     state["claim_needs_primary_supported"] = 1
-    state["source_tier_counts"] = {"primary": 1, "mainstream": 1, "stakeholder": 0, "unknown": 2, "low": 0}
     state["evidence_overview"] = "RESEARCH RESULT R1\n[E1] Source"
     state["allowed_citations"] = ["https://example.com/a", "https://example.com/b"]
     state["required_aspects"] = ["Status quo", "Position der Akteure"]

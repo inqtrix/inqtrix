@@ -2,8 +2,8 @@
 
 The load stack has to answer questions the application has no instrument for:
 how long the event loop stalls, how long a request waits for a pooled connection
-and how full each pool gets, and how long a checkpoint write queues behind the
-saver's lock. These probes answer them from the outside. The application is not
+and how full each pool gets, and how long a checkpoint write takes and waits for
+the saver's pool. These probes answer them from the outside. The application is not
 changed and does not know about them; `compose.run-load.yaml` starts the process
 through this file instead of its console script.
 
@@ -87,49 +87,6 @@ class LagHistogram:
         return {"limits_ms": list(_LAG_LIMITS_MS), "counts": list(self.counts), "n": sum(self.counts), "max_ms": round(self.max_ms, 2)}
 
 
-def _writers_bucket(writers: int) -> str:
-    if writers <= 2:
-        return str(writers)
-    return "3-4" if writers <= 4 else "5+"
-
-
-class TimedLock:
-    """A lock that records how long an acquire waited and how many queued at once."""
-
-    def __init__(self, wait: Durations, inner: Any = None, by_writers: dict[str, Durations] | None = None) -> None:
-        self._inner = inner or threading.Lock()
-        self._wait = wait
-        self._by_writers = by_writers if by_writers is not None else collections.defaultdict(Durations)
-        self._guard = threading.Lock()
-        self._waiting = 0
-        self.max_waiting = 0
-
-    def acquire(self, *args: Any, **kwargs: Any) -> bool:
-        with self._guard:
-            self._waiting += 1
-            writers = self._waiting
-            self.max_waiting = max(self.max_waiting, writers)
-        started = time.perf_counter()
-        try:
-            return self._inner.acquire(*args, **kwargs)
-        finally:
-            waited = (time.perf_counter() - started) * 1000
-            self._wait.add(waited)
-            self._by_writers[_writers_bucket(writers)].add(waited)
-            with self._guard:
-                self._waiting -= 1
-
-    def release(self) -> None:
-        self._inner.release()
-
-    def __enter__(self) -> "TimedLock":
-        self.acquire()
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.release()
-
-
 class PoolProbe:
     """Wait and occupancy of one SQLAlchemy queue pool.
 
@@ -182,9 +139,7 @@ class Probes:
         self.loop_lag = LagHistogram()
         self.pools: dict[int, PoolProbe] = {}
         self.null_pool_connects = 0
-        self.saver_lock_wait = Durations()
-        self.saver_lock_wait_by_writers: dict[str, Durations] = collections.defaultdict(Durations)
-        self.saver_locks: list[TimedLock] = []
+        self.savers = 0
         self.checkpoint_put = Durations()
         self.checkpoint_put_writes = Durations()
         self.psycopg_pools: list[Any] = []
@@ -215,10 +170,7 @@ class Probes:
             "statements": self.statements,
             "heartbeat_late": self.heartbeat_late.summary(),
             "saver": {
-                "instances": len(self.saver_locks),
-                "lock_wait": self.saver_lock_wait.summary(),
-                "lock_wait_by_writers": {key: value.summary() for key, value in sorted(self.saver_lock_wait_by_writers.items())},
-                "max_waiting": max((lock.max_waiting for lock in self.saver_locks), default=0),
+                "instances": self.savers,
                 "put": self.checkpoint_put.summary(),
                 "put_writes": self.checkpoint_put_writes.summary(),
             },
@@ -290,32 +242,35 @@ def install_statement_probe(probes: Probes) -> Callable[..., None]:
 
 
 def install_saver_probes(probes: Probes) -> None:
-    """Time the checkpoint saver's lock and writes, and watch its connection pool."""
-    from langgraph.checkpoint.postgres import PostgresSaver
-    from psycopg_pool import ConnectionPool
+    """Count the checkpoint savers, time their writes, and watch their connection pools.
 
-    original_init = PostgresSaver.__init__
-    original_put = PostgresSaver.put
-    original_put_writes = PostgresSaver.put_writes
-    original_pool_init = ConnectionPool.__init__
+    The saver writes on the process loop. A kernel thread's sync write waits for
+    that same coroutine, so timing the async methods covers both callers. With
+    its pool the saver takes no lock; the pool's queue is the wait to watch.
+    """
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+    from psycopg_pool import AsyncConnectionPool
 
-    def timed_init(self: Any, *args: Any, **kwargs: Any) -> None:
+    original_init = AsyncPostgresSaver.__init__
+    original_aput = AsyncPostgresSaver.aput
+    original_aput_writes = AsyncPostgresSaver.aput_writes
+    original_pool_init = AsyncConnectionPool.__init__
+
+    def counted_init(self: Any, *args: Any, **kwargs: Any) -> None:
         original_init(self, *args, **kwargs)
-        lock = TimedLock(probes.saver_lock_wait, self.lock, probes.saver_lock_wait_by_writers)
-        self.lock = lock
-        probes.saver_locks.append(lock)
+        probes.savers += 1
 
-    def timed_put(self: Any, *args: Any, **kwargs: Any) -> Any:
+    async def timed_aput(self: Any, *args: Any, **kwargs: Any) -> Any:
         started = time.perf_counter()
         try:
-            return original_put(self, *args, **kwargs)
+            return await original_aput(self, *args, **kwargs)
         finally:
             probes.checkpoint_put.add((time.perf_counter() - started) * 1000)
 
-    def timed_put_writes(self: Any, *args: Any, **kwargs: Any) -> Any:
+    async def timed_aput_writes(self: Any, *args: Any, **kwargs: Any) -> Any:
         started = time.perf_counter()
         try:
-            return original_put_writes(self, *args, **kwargs)
+            return await original_aput_writes(self, *args, **kwargs)
         finally:
             probes.checkpoint_put_writes.add((time.perf_counter() - started) * 1000)
 
@@ -323,10 +278,10 @@ def install_saver_probes(probes: Probes) -> None:
         original_pool_init(self, *args, **kwargs)
         probes.psycopg_pools.append(self)
 
-    PostgresSaver.__init__ = timed_init
-    PostgresSaver.put = timed_put
-    PostgresSaver.put_writes = timed_put_writes
-    ConnectionPool.__init__ = watched_pool_init
+    AsyncPostgresSaver.__init__ = counted_init
+    AsyncPostgresSaver.aput = timed_aput
+    AsyncPostgresSaver.aput_writes = timed_aput_writes
+    AsyncConnectionPool.__init__ = watched_pool_init
 
 
 def install_loop_probe(probes: Probes) -> None:

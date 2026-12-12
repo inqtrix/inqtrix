@@ -88,7 +88,7 @@ def record(**overrides) -> SkillRecord:
         ),
         deliverable="talking_points",
         allowed_tools=("search_project_knowledge",),
-        requires_plan="never",
+        requires_plan="always",
         invocation="model_allowed",
         argument_hint="Anlass",
         model_tier="mid",
@@ -221,3 +221,55 @@ async def test_matching_precondition_updates_stale_one_conflicts(repository):
             expected_revision=created.revision,
             actor_user_id=OWNER_ID,
         )
+
+
+@pytest.mark.asyncio
+async def test_the_writer_is_the_actor_of_each_write(repository):
+    """Creating stamps the owner, each update the signed-in actor, never the record handed in."""
+    from inqtrix.auth.permissions import SharePermission
+    from inqtrix.storage.identity_orm import resource_shares
+    from inqtrix.storage.identity_postgres import PostgresIdentityBackend
+
+    created = await repository.create(record(updated_by_user_id=STRANGER_ID))
+    assert created.updated_by_user_id == OWNER_ID
+    assert (await repository.get(created.id, tenant_id="default")).updated_by_user_id == OWNER_ID
+    factory = repository._session_factory
+    identity = PostgresIdentityBackend(session_factory=factory, app_role=APP_ROLE)
+    try:
+        (pending,) = await identity.create_shares(
+            tenant_id="default",
+            resource_type="skill_template",
+            resource_id=created.id,
+            owner_user_id=OWNER_ID,
+            granted_by_user_id=OWNER_ID,
+            invitees=((STRANGER_ID, SharePermission.EDIT),),
+        )
+        assert await identity.accept_share_by_id(
+            tenant_id="default",
+            share_id=pending.id,
+            recipient_user_id=STRANGER_ID,
+            owner_user_id=OWNER_ID,
+        ) is not None
+        by_editor = await repository.update(
+            replace(created, title="Vom Mitbearbeiter", updated_by_user_id=OWNER_ID),
+            expected_revision=created.revision,
+            actor_user_id=STRANGER_ID,
+        )
+        assert by_editor.updated_by_user_id == STRANGER_ID
+        assert (await repository.get(created.id, tenant_id="default")).updated_by_user_id == STRANGER_ID
+        by_owner = await repository.update(
+            replace(by_editor, updated_by_user_id=STRANGER_ID),
+            expected_revision=by_editor.revision,
+            actor_user_id=OWNER_ID,
+        )
+        assert by_owner.updated_by_user_id == OWNER_ID
+        assert (await repository.get(created.id, tenant_id="default")).updated_by_user_id == OWNER_ID
+    finally:
+        async with factory() as session:
+            async with session.begin():
+                await session.execute(
+                    resource_shares.delete().where(
+                        resource_shares.c.resource_type == "skill_template",
+                        resource_shares.c.resource_id == created.id,
+                    )
+                )

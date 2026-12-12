@@ -75,7 +75,10 @@ session/CSRF/PAT/user-mirror machinery verbatim. The built-in providers of
 `local` and `gateway` are built this way: `LocalAuthProvider` passes
 `client=None` and differs only in its login route and a synthetic issuer, and
 `GatewayAuthProvider` passes `client=None` and starts its sessions from the
-API gateway's assertion instead of a login route. Read those for the pattern:
+API gateway's assertion instead of a login route. A subclass that passes a
+token verifier gives it the issuer of its own sign-in (`sign_in_issuer`, a
+`SignInIssuer` from `inqtrix.auth.directory`); the built-in providers refuse a
+verifier with another one at construction. Read those for the pattern:
 
 - [`src/inqtrix/auth/local.py`](../../src/inqtrix/auth/local.py)
 - [`src/inqtrix/auth/gateway.py`](../../src/inqtrix/auth/gateway.py)

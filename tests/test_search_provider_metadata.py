@@ -3,8 +3,8 @@
 Each in-tree search provider must expose a stable, operator-friendly
 identifier via ``search_model``. The ABC default is intentionally loud
 (``"<ClassName>(unknown)"``) so a missing override surfaces immediately
-in the ``GET /health`` payload rather than silently leaking the global
-``Settings.models.search_model`` default.
+in the ``GET /v1/stacks`` payload rather than silently leaking the global
+``SEARCH_MODEL`` setting.
 """
 
 from __future__ import annotations

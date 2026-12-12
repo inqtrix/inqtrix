@@ -1251,6 +1251,62 @@ def test_extra_provider_headers_are_forbidden_in_non_secret_config(
     assert _trace(trace) == []
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+        "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+        "LANGFUSE_SALT",
+        "LANGFUSE_ENCRYPTION_KEY",
+        "LANGFUSE_REPLAY_AUTH",
+        "INQTRIX_EXAMPLE_AUTHORIZATION",
+    ],
+)
+def test_observability_secrets_are_forbidden_in_non_secret_config(
+    name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The OTLP headers embed Basic-auth keys; salt, encryption key, the replay pair and an
+    # authorization header are secrets whose names end in no generic suffix.
+    root, stack_env, secrets_env, _ = _project(tmp_path)
+    trace = _install_fake_docker(tmp_path, monkeypatch)
+    secret = "SyntheticObservabilitySecretMustRemainPrivate"
+    stack_env.write_text(
+        stack_env.read_text(encoding="utf-8") + f"{name}={secret}\n",
+        encoding="utf-8",
+    )
+
+    assert main([*_arguments(root, stack_env, secrets_env), "status"]) == 2
+    error = capsys.readouterr().err
+    assert name in error
+    assert secret not in error
+    assert _trace(trace) == []
+
+
+@pytest.mark.parametrize(
+    "name", ["INQTRIX_GATEWAY_JWT_PUBLIC_KEY_FILE", "LANGFUSE_INIT_PROJECT_PUBLIC_KEY"]
+)
+def test_a_public_key_may_stand_in_the_visible_config(
+    name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A path to a public key and a key id that travels with its secret are no secrets; the
+    # output masks the id all the same.
+    root, stack_env, secrets_env, _ = _project(tmp_path)
+    _install_fake_docker(tmp_path, monkeypatch)
+    stack_env.write_text(
+        stack_env.read_text(encoding="utf-8") + f"{name}=pk-visible\n",
+        encoding="utf-8",
+    )
+
+    assert main([*_arguments(root, stack_env, secrets_env), "status"]) == 0
+
+
 def test_volume_deletion_requires_exact_project_confirmation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

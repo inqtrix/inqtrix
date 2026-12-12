@@ -32,6 +32,32 @@ function statusMarkup() {
 }
 
 describe('EditorCollaborationStatus', () => {
+  it('names the document its state belongs to, and none without a session', () => {
+    const status = (documentId: string | null) => renderToStaticMarkup(
+      <LocaleProvider initialLocale="de">
+        <EditorCollaborationStatus
+          collaborationExpected
+          model={buildEditorCollaborationStatusModel({
+            access: 'edit',
+            active: true,
+            canEdit: true,
+            connectionStatus: 'connected',
+            documentId,
+            durabilityStatus: 'saved',
+            participants: [],
+            synced: true,
+          })}
+          variant="inspector"
+        />
+      </LocaleProvider>,
+    )
+
+    expect(status('doc-7')).toMatch(
+      /<div(?=[^>]*role="status")(?=[^>]*data-editor-open-document-id="doc-7")(?=[^>]*data-editor-status-kind="saved")[^>]*>/,
+    )
+    expect(status(null)).not.toContain('data-editor-open-document-id')
+  })
+
   it('announces projection confirmation and every participant while previewing only three', () => {
     const markup = statusMarkup()
 

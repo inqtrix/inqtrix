@@ -11,6 +11,9 @@ transcript.
 
 from __future__ import annotations
 
+from inqtrix.knowledge.algorithm import knowledge_workflow
+from tests._workflows import awaited_runner
+
 import asyncio
 import json
 from types import SimpleNamespace
@@ -26,17 +29,15 @@ import inqtrix.agents.kernel.algorithm as kernel_algorithm
 import inqtrix.research.web_research as web_research_module
 from inqtrix.agents.context_sources import MATERIAL_DEPENDENCIES
 from inqtrix.agents.kernel.algorithm import _checkpointed_tool_use_counts, _knowledge_scope_names
+from inqtrix.plugins.knowledge.operations import CollectionSummary, CollectionsListOutput
 from inqtrix.agents.kernel.deps import set_kernel_deps
-from inqtrix.agents.kernel.policy import interrupt_config_for
-from inqtrix.agents.kernel.tools import (
-    SOURCE_TOOL_FAILURE_PREFIXES,
-    SOURCE_USES,
-    ChildScope,
-    knowledge_child_refusal,
-    submit_or_find_child,
-)
+from inqtrix.agents.kernel.projections.children import SOURCE_USES, knowledge_child_refusal
+from inqtrix.harness.contracts.errors import SOURCE_TOOL_FAILURE_PREFIXES
 from inqtrix.agents.source_policy import kernel_tool_allowed, require_kernel_tool_allowed
-from inqtrix.core.results import AgentResult, SourcePolicy
+from inqtrix.harness.contracts.results import RunResult, SourcePolicy
+from inqtrix.harness import tool_presentations
+from tests._catalog import answering, declared_catalog, gate_table
+from tests.test_capabilities import ANON, HOST
 from tests.agents.test_kernel_child_runs import (
     ScriptedToolLLM,
     _text_turn,
@@ -46,6 +47,7 @@ from tests.agents.test_kernel_child_runs import (
     make_client,
     wait_status,
 )
+from tests._process_loop import run_on_configured_loop
 
 _DUTIES = "Welche Pflichten nennt die Richtlinie für Betreiber?"
 _DEADLINES = "Welche Fristen nennt die Richtlinie?"
@@ -74,26 +76,22 @@ class _Knowledge:
     unless a subclass names another: it records what each child was asked
     and with which settings, and answers with what the test hands it."""
 
-    id = "knowledge"
-    display_name = "Knowledge"
-    contract_version = 1
-
-    def __init__(self, *, answer: str = "", retrieval: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, *, answer: str = "", retrieval: dict[str, Any] | None = None, searches: int | None = None
+    ) -> None:
         self.answer = answer
+        self.searches = searches
         self.retrieval = retrieval or {"degradations": []}
         self.requests: list[Any] = []
         self.models: list[dict[str, str]] = []
 
-    def capabilities(self) -> dict[str, Any]:
-        return {}
-
-    def run(self, request: Any, *, runtime: Any, context: Any) -> AgentResult:
+    def run(self, request: Any, *, runtime: Any, context: Any) -> RunResult:
         self.requests.append(request)
         self.models.append({
             key: getattr(context.agent_settings, key) for key in ("model", "model_tier", "effort")
         })
         answer = self.answer or f"Zu „{request.question}“: Punkt eins [K1], Punkt zwei [K3]."
-        return AgentResult(answer=answer, raw={
+        return RunResult(answer=answer, raw={
             "answer": answer,
             "usage": {"prompt_tokens": 5, "completion_tokens": 3},
             "result_state": {
@@ -102,6 +100,7 @@ class _Knowledge:
                 "report_references": [dict(reference) for reference in _REFERENCES],
                 "all_citations": [reference["url"] for reference in _REFERENCES],
                 "knowledge_retrieval": self.retrieval,
+                **({"knowledge_queries": self.searches} if self.searches is not None else {}),
             },
         })
 
@@ -114,6 +113,8 @@ def _run(
     tier: str = "tief",
     selection: dict[str, str] | None = None,
     source_policy: dict[str, str] | None = None,
+    question: str = "Was verlangt die Richtlinie?",
+    ui_language: str = "",
 ) -> dict[str, Any]:
     """One agent run whose model sends one batch of *assignments*, through the API.
 
@@ -138,10 +139,11 @@ def _run(
 
     monkeypatch.setattr(web_research_module, "run_web_graph", recording_child_graph)
     if knowledge is not None:
-        monkeypatch.setitem(client.container.registry._items, "knowledge", knowledge)
+        monkeypatch.setitem(client.container.registry._items, "knowledge", knowledge_workflow(awaited_runner(knowledge)))
     with client:
         response = client.post("/v1/runs", json={
-            "question": "Was verlangt die Richtlinie?",
+            "question": question,
+            **({"ui_language": ui_language} if ui_language else {}),
             "mode": "agent_kernel",
             "autonomy": "autonomous",
             "tool_directives": ["web_research"],
@@ -172,6 +174,12 @@ def _run(
             if event["type"] == "inqtrix.agent.tool.finished" and event["data"]["tool"] == "delegate_batch"
         ],
         "children": children,
+        # What the parent's feed learned of each child, the snapshot its settings line counts from.
+        "child_snapshots": [
+            event["data"].get("snapshot") or {}
+            for event in events
+            if event["type"] == "inqtrix.agent.child.progress"
+        ],
         "researched": researched,
         "counts": summary["snapshot"]["execution"]["tool_use_counts"],
         "offered": sorted(tool["function"]["name"] for tool in (llm.chat_calls[0].get("tools") or [])),
@@ -253,27 +261,29 @@ def test_each_assignment_of_a_mixed_batch_runs_as_one_child_and_reports_in_its_p
     assert [_DUTIES in blocks[0], "Kindbericht zu: Aktuelle Urteile" in blocks[1], _DEADLINES in blocks[2]] == [True] * 3
 
 
-def test_all_assignments_of_a_batch_are_submitted_before_its_one_park(monkeypatch) -> None:
-    """The batch submits every child, then parks once: children of one batch
-    run at the same time. Parking after the first submission would end in
-    the same children and report, one after the other."""
-    import inqtrix.agents.kernel.tools as kernel_tools
+def test_all_assignments_of_a_batch_are_submitted_before_it_waits_for_them(monkeypatch) -> None:
+    """The batch submits every child, then waits for all of them at once:
+    children of one batch run at the same time. Waiting after the first
+    submission would park on that child and start the next one only after
+    it, one after the other. Children that are already done when the batch
+    waits need no park, so the wait is counted, not the park."""
+    import inqtrix.harness.children as bound_children
 
     submitted: list[str] = []
-    seen_at_park: list[int] = []
-    submit = kernel_tools.submit_or_find_child
-    park = kernel_tools.interrupt
+    seen_at_wait: list[int] = []
+    submit = bound_children.submit_child_once
+    wait = bound_children.await_outcomes
 
-    def counting_submit(*args: Any, **kwargs: Any) -> Any:
-        submitted.append(str(kwargs.get("origin_key")))
-        return submit(*args, **kwargs)
+    async def counting_submit(ctx: Any, port: Any, request: Any) -> str:
+        submitted.append(request.origin_key)
+        return await submit(ctx, port, request)
 
-    def counting_park(value: Any) -> Any:
-        seen_at_park.append(len(submitted))
-        return park(value)
+    async def counting_wait(ctx: Any, port: Any, child_run_ids: Any) -> Any:
+        seen_at_wait.append(len(submitted))
+        return await wait(ctx, port, child_run_ids)
 
-    monkeypatch.setattr(kernel_tools, "submit_or_find_child", counting_submit)
-    monkeypatch.setattr(kernel_tools, "interrupt", counting_park)
+    monkeypatch.setattr(bound_children, "submit_child_once", counting_submit)
+    monkeypatch.setattr(bound_children, "await_outcomes", counting_wait)
 
     run = _run(monkeypatch, [
         {"objective": _DUTIES, "mode": "knowledge"},
@@ -281,7 +291,7 @@ def test_all_assignments_of_a_batch_are_submitted_before_its_one_park(monkeypatc
     ], knowledge=_Knowledge())
 
     assert sorted(child["mode"] for child in run["children"]) == ["knowledge", "knowledge"]
-    assert seen_at_park and seen_at_park[0] == 2
+    assert seen_at_wait and seen_at_wait[0] == 2
 
 
 def test_a_server_without_the_knowledge_mode_starts_no_child_of_the_batch(monkeypatch) -> None:
@@ -310,16 +320,16 @@ def test_a_run_with_knowledge_switched_off_starts_no_knowledge_child(monkeypatch
     assert _marks(run["reply"]) == 1
 
 
-def _scope(
-    *, collections: frozenset[str] | None, executes: bool | None, run_service: Any = None, resolver: Any = None,
-) -> ChildScope:
-    if resolver is None and executes is not None:
-        resolver = SimpleNamespace(executes=lambda mode: executes and mode == "knowledge")
-    return ChildScope(
-        run_id="run_parent", run_service=run_service or object(), resolver=resolver, principal=None, workspace_id=None,
-        session_id="", stack_name="", source_policy=SourcePolicy(), model_overrides={},
-        knowledge_collection_ids=collections, knowledge_scope_explicit=False, knowledge_scope=None,
-        tier="tief", depth="",
+def _parent(*, collections: frozenset[str] | None, executes: bool | None) -> Any:
+    """The segment state a knowledge child is refused from: its boundary and its resolver."""
+    resolver = (
+        SimpleNamespace(executes=lambda mode: executes and mode == "knowledge")
+        if executes is not None
+        else None
+    )
+    return SimpleNamespace(
+        execution=SimpleNamespace(pins=SimpleNamespace(knowledge_collection_ids=collections)),
+        resolver=resolver,
     )
 
 
@@ -340,34 +350,7 @@ def test_a_knowledge_child_needs_a_collection_in_reach_and_the_knowledge_mode(
     """With an explicitly empty boundary the child would answer "nothing
     relevant" without a search: the agent would read an absence nobody
     looked for."""
-    assert knowledge_child_refusal(_scope(collections=collections, executes=executes)) == refusal
-
-
-def test_a_knowledge_child_gets_the_collections_of_its_parent_beside_its_profile() -> None:
-    """The profile and the boundary travel in one field of the child's
-    request. A child that got the profile alone would have no collection
-    to search; one that got the boundary alone, the wrong width."""
-    submitted: dict[str, Any] = {}
-
-    class _Resolver:
-        def resolve(self, payload: dict[str, Any]) -> Any:
-            return SimpleNamespace(knowledge_filters=dict(payload.get("knowledge_filters") or {}))
-
-    class _Runs:
-        run_store = SimpleNamespace(children=lambda run_id: [])
-
-        def submit(self, **arguments: Any) -> dict[str, Any]:
-            submitted.update(arguments)
-            return {"run_id": "run_child"}
-
-    scope = _scope(collections=frozenset({"col_b", "col_a"}), executes=True, run_service=_Runs(), resolver=_Resolver())
-    child = submit_or_find_child(
-        scope, origin_key="call:0", mode="knowledge", question=_DUTIES, agent_overrides={},
-        autonomy="autonomous", knowledge_profile="gruendlich",
-    )
-    filters = submitted["resolved"].knowledge_filters
-    assert child == {"run_id": "run_child"}
-    assert (filters["profile"], filters["collection_ids"]) == ("gruendlich", ["col_a", "col_b"])
+    assert knowledge_child_refusal(_parent(collections=collections, executes=executes)) == refusal
 
 
 def test_a_time_window_on_a_knowledge_assignment_starts_no_child(monkeypatch) -> None:
@@ -558,7 +541,7 @@ def _gates(
     *knowledge_batch*: the user granted, for the run, a batch whose card
     named the collections.
     """
-    when = interrupt_config_for("balanced")["delegate_batch"]["when"]
+    when = gate_table("balanced")["delegate_batch"]["when"]
     try:
         set_kernel_deps(SimpleNamespace(
             tool_grants=frozenset(grants), knowledge_scope_explicit=explicit, knowledge_batch_granted=knowledge_batch,
@@ -625,12 +608,12 @@ def _two_batches(monkeypatch: pytest.MonkeyPatch, first: list[dict[str, Any]], s
         _text_turn("Antwort auf Basis der Unteraufträge."),
     ])
     client = make_client(monkeypatch, llm)
-    monkeypatch.setitem(client.container.registry._items, "knowledge", _Knowledge())
+    monkeypatch.setitem(client.container.registry._items, "knowledge", knowledge_workflow(awaited_runner(_Knowledge())))
     # The test server has no collection catalog; the card names the
     # collections by the real rule, read from a stand-in catalog.
     naming = kernel_algorithm._knowledge_scope_names
-    monkeypatch.setattr(kernel_algorithm, "_knowledge_scope_names", lambda _deps, actions: naming(
-        SimpleNamespace(capability_registry=_Catalog(["Richtlinien"]), capability_context=None), actions,
+    monkeypatch.setattr(kernel_algorithm, "_knowledge_scope_names", lambda _deps, actions, shown: naming(
+        _Catalog(["Richtlinien"]).deps(), actions, shown,
     ))
     with client:
         response = client.post("/v1/runs", json={
@@ -672,7 +655,7 @@ def test_a_run_grant_at_a_research_batch_still_asks_at_a_knowledge_batch(monkeyp
 def test_a_knowledge_batch_grant_leaves_the_agents_own_search_asking() -> None:
     """The grant covers batches. The agent's own search over a scope
     nobody chose still asks for itself."""
-    when = interrupt_config_for("balanced")["search_project_knowledge"]["when"]
+    when = gate_table("balanced")["search_project_knowledge"]["when"]
     try:
         set_kernel_deps(SimpleNamespace(
             tool_grants=frozenset({"delegate_batch"}), knowledge_scope_explicit=False, knowledge_batch_granted=True,
@@ -716,10 +699,18 @@ class _Catalog:
     def __init__(self, names: list[str]) -> None:
         self.names = names
         self.asked = 0
+        self.registry = answering({"knowledge.collections.list": self._list}, host=HOST)
 
-    async def invoke(self, capability_id: str, payload: dict[str, Any], _context: object) -> Any:
+    async def _list(self, payload: Any, context: Any) -> CollectionsListOutput:
         self.asked += 1
-        return SimpleNamespace(collections=[SimpleNamespace(name=name) for name in self.names])
+        return CollectionsListOutput(collections=[
+            CollectionSummary(id=f"kc_{index}", name=name, embedding_model="stub", document_count=0)
+            for index, name in enumerate(self.names)
+        ])
+
+    def deps(self) -> SimpleNamespace:
+        """The two fields the card's naming reads."""
+        return SimpleNamespace(plugin_registry=self.registry, execution=ANON)
 
 
 @pytest.mark.parametrize(
@@ -737,6 +728,59 @@ def test_the_card_of_a_batch_with_a_knowledge_assignment_names_the_collections(
     """The user decides about a search in project knowledge; the card says
     in which collections, as it does for the agent's own knowledge search."""
     catalog = _Catalog(["Verträge", "Richtlinien"])
-    deps = SimpleNamespace(capability_registry=catalog, capability_context=None)
+    deps = catalog.deps()
     action = {"tool": "delegate_batch", "args": {"assignments": assignments}}
-    assert (_knowledge_scope_names(deps, [action]), catalog.asked) == (names, asked)
+    shown = tool_presentations(declared_catalog())
+    assert (run_on_configured_loop(_knowledge_scope_names(deps, [action], shown)), catalog.asked) == (names, asked)
+
+
+def test_the_card_names_the_collections_exactly_where_the_descriptor_declares_them():
+    """The interface reads the facts of a card from the published descriptor; the card is built from
+    the same declaration, so the two cannot drift. A batch names them for a knowledge assignment."""
+    shown = tool_presentations(declared_catalog())
+    declaring = sorted(tool for tool, presentation in shown.items() if "knowledge_scope" in presentation.gate_context)
+
+    for tool in shown:
+        args = {"assignments": _KNOWLEDGE_BATCH} if tool == "delegate_batch" else {}
+        names = run_on_configured_loop(_knowledge_scope_names(_Catalog(["Verträge"]).deps(), [{"tool": tool, "args": args}], shown))
+        assert (names is not None) == (tool in declaring), tool
+    assert declaring == ["analyze_document", "delegate_batch", "read_project_document", "search_project_knowledge"]
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("What does the report say about revenue?", "en"),
+    ("Fasse Kapitel 3 zusammen.", "de"),
+])
+def test_a_knowledge_child_answers_in_the_language_its_parent_decided(monkeypatch, question, expected) -> None:
+    """The child's report appears on the parent's surface, so it gets the
+    parent's decision as its interface language, not the raw one the user's
+    desk sent; a research child reads its own question and gets none."""
+    from inqtrix.services.run_service import RunService
+
+    sent: list[tuple[str, str]] = []
+    original = RunService.asubmit
+
+    async def recording(self, **kwargs):
+        if kwargs.get("kind") == "agent_child":
+            sent.append((kwargs["resolved"].mode, kwargs.get("ui_language", "")))
+        return await original(self, **kwargs)
+
+    monkeypatch.setattr(RunService, "asubmit", recording)
+    knowledge = _Knowledge()
+    _run(monkeypatch, [
+        {"objective": _DUTIES, "mode": "knowledge"},
+        {"objective": "Neue Rechtsprechung zur Richtlinie", "mode": "research"},
+    ], knowledge=knowledge, question=question, ui_language="de")
+    assert sorted(sent) == sorted([("knowledge", expected), ("research", "")])
+    (request,) = knowledge.requests
+    assert request.ui_language == expected
+
+
+def test_the_parent_learns_the_searches_its_knowledge_child_ran(monkeypatch):
+    """A knowledge child names its searches in its snapshot, and the parent's feed carries them on.
+
+    The settings line read "Wissen 0 Suchen" for a turn whose knowledge
+    assignments searched twice: the count stopped at the child.
+    """
+    run = _run(monkeypatch, [{"objective": _DUTIES, "mode": "knowledge"}], knowledge=_Knowledge(searches=2))
+    assert [snapshot.get("knowledge_queries") for snapshot in run["child_snapshots"]][-1] == 2

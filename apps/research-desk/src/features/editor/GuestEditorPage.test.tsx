@@ -33,7 +33,7 @@ describe('the notice a guest sees once access through the link has ended', () =>
 
   it('names the latest changes as lost when they were not saved', () => {
     expect(endedMarkup('de', true)).toContain(
-      'Ihre letzten Änderungen konnten nicht mehr gespeichert werden und sind verloren.',
+      'Deine letzten Änderungen konnten nicht mehr gespeichert werden und sind verloren.',
     )
   })
 
@@ -99,7 +99,7 @@ describe('the landing page of a link that cannot be opened', () => {
     const de = landingMarkup('unavailable')
     const en = landingMarkup('unavailable', 'en')
 
-    expect(de).toContain('Der Link kann gerade nicht geprüft werden. Bitte versuchen Sie es später erneut.')
+    expect(de).toContain('Der Link kann gerade nicht geprüft werden. Bitte versuch es später erneut.')
     expect(de).not.toContain('ungültig')
     expect(en).toContain('The link cannot be checked right now. Please try again later.')
     expect(en).not.toContain('invalid')

@@ -1,7 +1,7 @@
 """Tests for SSE streaming helpers.
 
-Streaming now dispatches through the AlgorithmRegistry: ``stream_response`` runs
-``algorithm.run`` with a per-request ``RunContext``. Graph-backed modes reach the
+Streaming now dispatches through the WorkflowRegistry: ``stream_response`` runs
+``workflow.runner.run`` with a per-request ``RunContext``. Graph-backed modes reach the
 LangGraph engine at the single seam ``inqtrix.research.web_research.run_web_graph``
 (the same one the non-streamed path and native runs use), so these tests patch
 THAT global and dispatch a real ``WebResearchAlgorithm``. The wire assertions
@@ -11,14 +11,17 @@ that the OpenAI SSE output stays byte-stable across the convergence.
 
 from __future__ import annotations
 
+from inqtrix.research.web_research import research_workflow
+
+from tests._workflows import workflow_of
+
 import asyncio
 import json
 import time
 
 import pytest
 
-from inqtrix.core.results import RunRequest
-from inqtrix.research.web_research import WebResearchAlgorithm
+from inqtrix.harness.contracts.results import RunRequest
 from inqtrix.server.streaming import guarded_stream, stream_response
 from inqtrix.settings import AgentSettings
 from inqtrix.server.execution import ExecutionLanes
@@ -55,7 +58,7 @@ async def test_stream_response_includes_progress_by_default(monkeypatch):
     chunks = await _collect(
         stream_response(
             "Meine Frage",
-            algorithm=WebResearchAlgorithm(),
+            workflow=research_workflow(),
             runtime=None,
             run_request=_run_request(),
             providers=None,
@@ -84,7 +87,7 @@ async def test_stream_response_can_omit_progress(monkeypatch):
     chunks = await _collect(
         stream_response(
             "Meine Frage",
-            algorithm=WebResearchAlgorithm(),
+            workflow=research_workflow(),
             runtime=None,
             run_request=_run_request(),
             providers=None,
@@ -128,7 +131,7 @@ async def test_stream_response_emits_model_resolution_metadata(monkeypatch):
     chunks = await _collect(
         stream_response(
             "Meine Frage",
-            algorithm=WebResearchAlgorithm(),
+            workflow=research_workflow(),
             runtime=None,
             run_request=_run_request(),
             providers=None,
@@ -172,7 +175,7 @@ async def test_guarded_stream_passes_include_progress(monkeypatch):
             "Meine Frage",
             "",
             asyncio.Semaphore(1),
-            algorithm=WebResearchAlgorithm(),
+            workflow=research_workflow(),
             runtime=None,
             run_request=_run_request(),
             providers=None,
@@ -195,28 +198,25 @@ async def test_stream_response_dispatches_event_only_algorithm_answer_only():
     between. Proves streaming dispatches ANY registry algorithm, not just the
     graph-backed ones — the core of the registry-first convergence.
     """
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
 
     class _EventOnlyAlgorithm:
         """Mimics KnowledgeAlgorithm: emits only via event_sink (unused here),
-        never touches progress_queue, returns a full AgentResult synchronously."""
+        never touches progress_queue, returns a full RunResult synchronously."""
 
-        def capabilities(self) -> dict:
-            return {"supports_chat_completions": True}
 
         def run(self, request, *, runtime, context):
             # No progress_queue writes; event_sink is None on the chat surface.
             assert context.event_sink is None
-            return AgentResult(
+            return RunResult(
                 answer="Belegte Antwort.",
-                result_type="knowledge_result",
                 raw={"answer": "Belegte Antwort.", "result_state": {}, "usage": {}},
             )
 
     chunks = await _collect(
         stream_response(
             "Meine Frage",
-            algorithm=_EventOnlyAlgorithm(),
+            workflow=workflow_of(_EventOnlyAlgorithm()),
             runtime=None,
             run_request=_run_request(),
             providers=None,
@@ -235,19 +235,16 @@ async def test_stream_response_dispatches_event_only_algorithm_answer_only():
 @pytest.mark.asyncio
 async def test_stream_response_never_marks_returned_terminal_failure_as_stop():
     """Rejected Knowledge output is a visible SSE error, never an answer."""
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
 
     safe_reason = "The required evidence block could not be verified safely."
 
     class _RejectedKnowledgeAlgorithm:
-        def capabilities(self) -> dict:
-            return {"supports_chat_completions": True}
 
         def run(self, request, *, runtime, context):
             del request, runtime, context
-            return AgentResult(
+            return RunResult(
                 answer=safe_reason,
-                result_type="knowledge_result",
                 raw={
                     "answer": safe_reason,
                     "usage": {"prompt_tokens": 9, "completion_tokens": 4},
@@ -263,7 +260,7 @@ async def test_stream_response_never_marks_returned_terminal_failure_as_stop():
     chunks = await _collect(
         stream_response(
             "Question",
-            algorithm=_RejectedKnowledgeAlgorithm(),
+            workflow=workflow_of(_RejectedKnowledgeAlgorithm(), "knowledge"),
             runtime=None,
             run_request=_run_request("Question"),
             providers=None,
@@ -312,7 +309,7 @@ async def test_stream_response_returns_timeout_chunk(monkeypatch):
     chunks = await _collect(
         stream_response(
             "Meine Frage",
-            algorithm=WebResearchAlgorithm(),
+            workflow=research_workflow(),
             runtime=None,
             run_request=_run_request(),
             providers=None,
@@ -355,7 +352,7 @@ async def test_a_stream_timeout_is_a_warning_line(
         await _collect(
             stream_response(
                 "Meine Frage",
-                algorithm=WebResearchAlgorithm(),
+                workflow=research_workflow(),
                 runtime=None,
                 run_request=_run_request(),
                 providers=None,

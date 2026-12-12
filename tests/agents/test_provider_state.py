@@ -12,7 +12,7 @@ import ast
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -35,6 +35,7 @@ from inqtrix.providers.base import (
     redact_thinking,
 )
 from tests._sdk_doubles import serve_sdk_calls
+from tests._process_loop import run_on_configured_loop
 
 SECRET = "THINKING-SENTINEL-4471"
 STATE = {
@@ -65,6 +66,10 @@ class _Provider(LLMProvider):
         self.calls.append({"messages": messages, **kwargs})
         return self._turns.pop(0)
 
+    async def achat(self, messages: list[dict[str, Any]], **kwargs: Any) -> ChatTurn:  # type: ignore[override]
+        """The awaited turn the bridge sends: :meth:`chat`, with the keywords a sync twin passes on."""
+        return self.chat(messages, **{name: value for name, value in kwargs.items() if value is not None})
+
 
 def _tool_turn(call_id: str = "toolu_1", state: dict[str, Any] | None = STATE) -> ChatTurn:
     return ChatTurn(
@@ -78,9 +83,9 @@ def _tool_turn(call_id: str = "toolu_1", state: dict[str, Any] | None = STATE) -
 
 def test_the_provider_state_rides_on_its_message_and_back_to_the_provider() -> None:
     provider = _Provider([_tool_turn()])
-    model = build_tool_chat_model(provider)
+    model = build_tool_chat_model(provider.achat)
 
-    message = model.invoke([HumanMessage(content="question")])
+    message = run_on_configured_loop(model.ainvoke([HumanMessage(content="question")]))
 
     assert message.additional_kwargs[PROVIDER_STATE_KWARG] == STATE
     (assistant,) = messages_to_openai([message])
@@ -91,7 +96,7 @@ def test_tool_choice_none_reaches_the_provider() -> None:
     assert provider_tool_choice("none") == "none"
     provider = _Provider([ChatTurn(text="Answer.", finish_reason="stop", model="m")])
 
-    build_tool_chat_model(provider).invoke([HumanMessage(content="q")], tool_choice="none")
+    run_on_configured_loop(build_tool_chat_model(provider.achat).ainvoke([HumanMessage(content="q")], tool_choice="none"))
 
     assert provider.calls[0]["tool_choice"] == "none"
 
@@ -104,7 +109,7 @@ def test_a_tool_call_id_the_conversation_already_carries_gets_a_new_one() -> Non
     ]
     provider = _Provider([_tool_turn(call_id="call_0", state=None)])
 
-    message = build_tool_chat_model(provider).invoke(history)
+    message = run_on_configured_loop(build_tool_chat_model(provider.achat).ainvoke(history))
 
     assert [call["id"] for call in message.tool_calls] == ["call_0_1"]
 
@@ -119,9 +124,22 @@ def test_an_id_the_thread_carries_outside_the_view_gets_a_new_one() -> None:
     view = [HumanMessage(content="Summary of the conversation so far: the user answered.")]
     provider = _Provider([_tool_turn(call_id="call_0", state=None)])
 
-    message = build_tool_chat_model(provider).invoke(view, **{THREAD_CALL_IDS: frozenset({"call_0"})})
+    message = run_on_configured_loop(build_tool_chat_model(provider.achat).ainvoke(view, **{THREAD_CALL_IDS: frozenset({"call_0"})}))
 
     assert [call["id"] for call in message.tool_calls] == ["call_0_1"]
+
+
+class _TurnRequest:
+    """The model request a turn's hook sees: the thread's state and the model settings."""
+
+    def __init__(self, state: dict[str, Any], model_settings: dict[str, Any]) -> None:
+        self.state, self.model_settings = state, model_settings
+
+    def override(self, **changes: Any) -> "_TurnRequest":
+        clone = _TurnRequest(self.state, self.model_settings)
+        for name, value in changes.items():
+            setattr(clone, name, value)
+        return clone
 
 
 def test_a_model_turn_hands_the_bridge_the_ids_of_the_whole_thread() -> None:
@@ -129,16 +147,7 @@ def test_a_model_turn_hands_the_bridge_the_ids_of_the_whole_thread() -> None:
 
     from inqtrix.agents.kernel.middleware import KernelModelTurnMiddleware
 
-    class _Request:
-        def __init__(self, state: dict[str, Any], model_settings: dict[str, Any]) -> None:
-            self.state, self.model_settings = state, model_settings
-
-        def override(self, **changes: Any) -> "_Request":
-            clone = _Request(self.state, self.model_settings)
-            for name, value in changes.items():
-                setattr(clone, name, value)
-            return clone
-
+    _Request = _TurnRequest
     thread = [
         HumanMessage(content="q"),
         AIMessage(content="", tool_calls=[{"id": "call_0", "name": "ask_user", "args": {}, "type": "tool_call"}]),
@@ -146,13 +155,44 @@ def test_a_model_turn_hands_the_bridge_the_ids_of_the_whole_thread() -> None:
     ]
     seen: list[Any] = []
 
-    def handler(request: _Request) -> Any:
+    async def handler(request: _Request) -> Any:
         seen.append(request.model_settings.get(THREAD_CALL_IDS))
         return SimpleNamespace(result=[AIMessage(content="ok")])
 
-    KernelModelTurnMiddleware().wrap_model_call(_Request({"messages": thread}, {}), handler)
+    run_on_configured_loop(KernelModelTurnMiddleware().awrap_model_call(_Request({"messages": thread}, {}), handler))
 
     assert seen == [frozenset({"call_0"})]
+
+
+def test_a_model_turn_the_run_stopped_ends_its_row_as_cancelled() -> None:
+    """The stop of a run cancels the turn in flight: its row says so, never ``failed``."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from inqtrix.agents.kernel.deps import set_kernel_deps
+    from inqtrix.agents.kernel.middleware import KernelModelTurnMiddleware
+
+    rows: list[str] = []
+
+    async def aemit(_event_type: str, payload: dict[str, Any]) -> None:
+        rows.append(payload["status"])
+
+    async def stopped(_request: _TurnRequest) -> Any:
+        raise asyncio.CancelledError()
+
+    async def turn() -> bool:
+        try:
+            await KernelModelTurnMiddleware().awrap_model_call(_TurnRequest({"messages": []}, {}), stopped)
+        except asyncio.CancelledError:
+            return True
+        return False
+
+    set_kernel_deps(SimpleNamespace(aemit=aemit))  # type: ignore[arg-type]
+    try:
+        assert run_on_configured_loop(turn())
+    finally:
+        set_kernel_deps(None)
+    assert rows == ["started", "cancelled"]
 
 
 def test_a_rejected_batch_takes_ids_new_to_the_thread() -> None:
@@ -214,12 +254,12 @@ def test_no_kernel_module_dumps_a_message_but_through_the_one_serializer() -> No
 def test_the_compaction_archive_keeps_the_provider_state_out() -> None:
     written: list[str] = []
     deps = MagicMock(context_sources_available=True)
-    deps.append_private_context_archive.side_effect = (
-        lambda title, text, messages, representation: written.append(text) or "src_1"
+    deps.append_private_context_archive = AsyncMock(
+        side_effect=lambda title, text, messages, representation: written.append(text) or "src_1"
     )
     message = AIMessage(content="text", additional_kwargs={PROVIDER_STATE_KWARG: STATE})
 
-    InqtrixCompactionMiddleware._archive(deps, (message,))
+    run_on_configured_loop(InqtrixCompactionMiddleware._archive(deps, (message,)))
 
     assert written and SECRET not in written[0]
 

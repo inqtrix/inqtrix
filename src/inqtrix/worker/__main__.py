@@ -40,15 +40,10 @@ from typing import Any, Callable
 
 from inqtrix import aio
 from inqtrix.logging_config import configure_logging, log_status_line
-from inqtrix.providers import create_providers
 from inqtrix.runs.postgres_store import PostgresRunStore
 from inqtrix.runs.valkey_queue import ValkeyRunQueue
 from inqtrix.server.container import build_container
 from inqtrix.settings import Settings, check_retired_settings
-from inqtrix.strategies import (
-    create_default_strategies,
-    resolve_claim_extract_model,
-)
 from inqtrix.worker.indexing_loop import IndexingWorkerLoop
 from inqtrix.worker.loop import (
     BaseWorkerLoop,
@@ -591,8 +586,8 @@ def _compose_worker(
         # queue=None here is CLAIM-MODE wiring (the ValkeyRunQueue goes
         # to the WorkerLoop, not the store), not in-process ownership —
         # without the explicit recover_orphans=False the store would
-        # infer no-queue mode and blanket-fail every queued/running run
-        # of the deployment on worker start ("Verwaister Run ...").
+        # infer no-queue mode and blanket-fail every open run of the
+        # deployment on worker start ("Verwaister Run ...").
         # Crash recovery in queue mode is stream reclaim + the TTL
         # sweeps, never the orphan sweep.
         queue=None,
@@ -618,7 +613,7 @@ def _compose_worker(
         # The per-user cap is an ADMISSION bound firing in submit() --
         # and the worker DOES call submit(): an agent run executing
         # here submits its child runs through this very store
-        # (kernel/tools.py delegate paths -> run_service.submit). Child
+        # (the kernel's delegate projections -> run_service.submit). Child
         # runs count against the parent's user, so the cap governs
         # worker-side child submission exactly as it does API-side
         # submission. It does NOT re-check already-admitted runs the
@@ -710,20 +705,19 @@ def _compose_worker(
         url=settings.queue.valkey_url, consumer=worker_id
     )
 
-    providers = create_providers(settings)
-    strategies = create_default_strategies(
-        settings.agent,
-        llm=providers.llm,
-        claim_extract_model=resolve_claim_extract_model(
-            providers.llm,
-            fallback=settings.models.effective_claim_extract_model,
-        ),
-        claim_extract_timeout=settings.agent.claim_extract_timeout,
-    )
+    # The same stacks as the API from the same settings: a run resolves to the
+    # stack the API stored, on whichever worker claims it.
+    from inqtrix.server.stacks import stacks_from_settings
+
+    stacks, default_stack = stacks_from_settings(settings)
+    providers = stacks[default_stack].providers
+    strategies = stacks[default_stack].strategies
     container = build_container(
         providers=providers,
         strategies=strategies,
         settings=settings,
+        stacks=stacks,
+        default_stack=default_stack,
         semaphore_factory=lambda: asyncio.Semaphore(
             settings.server.max_concurrent
         ),
@@ -901,6 +895,9 @@ async def _serve(worker: _Worker) -> None:
             sum(_effective_loop_widths(settings, loops)) + settings.queue.blocking_pool_size
         ),
     )
+    if container.agent_checkpointer is not None:
+        # The saver binds this loop; the claim loops start after it.
+        await container.agent_checkpointer.aopen()
     stop_event = asyncio.Event()
     retention_stop = asyncio.Event()
     loop_failure: list[Exception] = []
@@ -1025,6 +1022,10 @@ async def _serve(worker: _Worker) -> None:
     if drained:
         for store in worker.stores:
             await _close_at_shutdown(worker_id, "job store", store.aclose)
+        if container.agent_checkpointer is not None:
+            await _close_at_shutdown(
+                worker_id, "agent checkpointer", container.agent_checkpointer.aclose
+            )
     # Flush the last span batch before exit (BatchSpanProcessor would
     # otherwise drop it — the documented SIGTERM span-loss window).
     from inqtrix.observability.otel import shutdown_tracing

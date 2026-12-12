@@ -1,7 +1,6 @@
-import { readFileSync } from 'node:fs'
-import path from 'node:path'
-
 import { describe, expect, it } from 'vitest'
+
+import { stylesheet } from '@/styles/productSources'
 
 import {
   MERMAID_ADAPTIVE_MIN_WIDTH,
@@ -233,9 +232,9 @@ describe('finalizeMermaidSvg', () => {
   })
 })
 
-describe('globals.css coupling', () => {
+describe('stylesheet coupling', () => {
   it('styles no mermaid-internal class the render probe does not pin', () => {
-    const css = readFileSync(path.resolve(__dirname, '../../styles/globals.css'), 'utf8')
+    const css = stylesheet()
     const rules = css.match(/\.inqtrix-mermaid svg[^{]*\{/g) ?? []
     expect(rules.length).toBeGreaterThan(0)
     const classes = new Set<string>()

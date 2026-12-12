@@ -16,6 +16,7 @@ from inqtrix.parity._types import (
     DEFAULT_RUNS_DIR,
     DEFAULT_TIMEOUT,
     HEALTH_ENDPOINT,
+    STACKS_ENDPOINT,
     TEST_ENDPOINT,
     QuestionSpec,
 )
@@ -279,6 +280,14 @@ def _http_json(
         return json.loads(response.read().decode(charset))
 
 
+def default_stack_models(stacks: dict[str, Any]) -> dict[str, Any]:
+    """The model names of the server's default stack, as ``GET /v1/stacks`` lists them."""
+    for stack in stacks.get("stacks") or []:
+        if stack.get("name") == stacks.get("default"):
+            return stack.get("models") or {}
+    return {}
+
+
 def run_questions_via_http(
     *,
     endpoint: str,
@@ -293,6 +302,12 @@ def run_questions_via_http(
     except (urllib_error.HTTPError, urllib_error.URLError, json.JSONDecodeError, OSError, ValueError) as exc:
         health = {}
         health_probe_error = str(exc)
+    models: dict[str, Any] = {}
+    stacks_probe_error = ""
+    try:
+        models = default_stack_models(_http_json(f"{endpoint}{STACKS_ENDPOINT}", timeout=15))
+    except (urllib_error.HTTPError, urllib_error.URLError, json.JSONDecodeError, OSError, ValueError) as exc:
+        stacks_probe_error = str(exc)
 
     results: list[dict[str, Any]] = []
     for question in questions:
@@ -309,15 +324,17 @@ def run_questions_via_http(
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "endpoint": endpoint,
             "agent_version": health.get("status", "unknown"),
-            "reasoning_model": health.get("reasoning_model", ""),
-            "search_model": health.get("search_model", ""),
-            "classify_model": health.get("classify_model", ""),
-            "claim_extract_model": health.get("claim_extract_model", ""),
-            "evaluate_model": health.get("evaluate_model", ""),
+            "reasoning_model": models.get("reasoning_model", ""),
+            "search_model": models.get("search_model", ""),
+            "classify_model": models.get("classify_model", ""),
+            "claim_extract_model": models.get("claim_extract_model", ""),
+            "evaluate_model": models.get("evaluate_model", ""),
             "testing_mode": health.get("testing_mode", False),
         },
         "results": results,
     }
     if health_probe_error:
         meta["meta"]["health_probe_error"] = health_probe_error
+    if stacks_probe_error:
+        meta["meta"]["stacks_probe_error"] = stacks_probe_error
     return meta

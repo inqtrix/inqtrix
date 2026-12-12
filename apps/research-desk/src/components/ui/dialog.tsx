@@ -9,7 +9,9 @@ import { cn } from '@/lib/utils'
 type DialogProps = {
   contentClassName?: string
   contentProps?: Omit<React.ComponentPropsWithoutRef<'div'>, 'children' | 'className'>
-  children: ReactNode
+  /** What the dialog holds below its title. A question that needs no more
+   * than its title, its description and its buttons has none. */
+  children?: ReactNode
   className?: string
   /** Localised name of the close button. */
   closeLabel: string
@@ -17,6 +19,9 @@ type DialogProps = {
   /** When false, overlay-click and Esc do NOT close (e.g. mid-submit). */
   dismissable?: boolean
   footer?: ReactNode
+  /** What takes the focus when the dialog opens, such as its one field; by
+   * default its first control. */
+  initialFocusRef?: React.RefObject<HTMLElement | null>
   onClose: () => void
   open: boolean
   /** Where the focus goes when the dialog closes; by default the element
@@ -26,8 +31,9 @@ type DialogProps = {
 }
 
 /**
- * Hand-built modal dialog (overlay surface tier: `rounded-xl` + `shadow-lg`),
- * modelled on the share dialog but extracted as the shared primitive.
+ * Hand-built modal dialog. It lies over the app like a window and takes the
+ * window's radius and shadow (`rounded-window`, `shadow-window`); modelled on
+ * the share dialog but extracted as the shared primitive.
  * Accessibility: focus moves into the panel on open and is trapped
  * with Tab/Shift+Tab, Esc closes (when dismissable), and focus returns to
  * the previously-focused element on unmount. Wrap the children in a
@@ -42,6 +48,7 @@ export function Dialog({
   description,
   dismissable = true,
   footer,
+  initialFocusRef,
   onClose,
   open,
   returnFocusTarget,
@@ -49,12 +56,15 @@ export function Dialog({
 }: DialogProps) {
   const panelRef = React.useRef<HTMLDivElement>(null)
   const titleId = React.useId()
-  useModalFocusTrap({ dismissable, onClose, open, panelRef, returnFocusTarget })
+  useModalFocusTrap({ dismissable, initialFocusRef, onClose, open, panelRef, returnFocusTarget })
 
   if (!open) return null
+  // Without content there is no body: the buttons follow the title, under
+  // the one line that closes the head.
+  const hasBody = children !== undefined && children !== null && children !== false
   return createPortal((
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-background/75 px-4 py-8 backdrop-blur"
+      className="fixed inset-0 z-(--layer-overlay) flex items-start justify-center overflow-y-auto px-4 py-8 inqtrix-veil"
       onMouseDown={(event) => {
         if (dismissable && event.target === event.currentTarget) onClose()
       }}
@@ -63,7 +73,7 @@ export function Dialog({
         aria-labelledby={titleId}
         aria-modal="true"
         className={cn(
-          'w-full max-w-lg overflow-hidden rounded-xl border border-border bg-background shadow-lg',
+          'w-full max-w-lg overflow-hidden rounded-window border border-border bg-background shadow-window',
           className,
         )}
         ref={panelRef}
@@ -81,16 +91,21 @@ export function Dialog({
           </div>
           <button
             aria-label={closeLabel}
-            className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface hover:text-foreground"
+            className="flex size-control-sm shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface hover:text-foreground inqtrix-focus"
             onClick={onClose}
             type="button"
           >
             <X className="icon-sm" />
           </button>
         </div>
-        <div {...contentProps} className={cn('px-4 py-4', contentClassName)}>{children}</div>
+        {hasBody ? (
+          <div {...contentProps} className={cn('px-4 py-4', contentClassName)} data-dialog-body>{children}</div>
+        ) : null}
         {footer ? (
-          <div className="flex items-center justify-end gap-2 border-t border-border px-4 py-3">
+          <div
+            className={cn('flex items-center justify-end gap-2 px-4 py-3', hasBody && 'border-t border-border')}
+            data-dialog-foot
+          >
             {footer}
           </div>
         ) : null}

@@ -35,11 +35,16 @@ import {
   rememberBrowserWorkspaceId,
 } from './workspaceId'
 import { EMPTY_CANVAS_STATE } from '@/features/canvas/types'
+import { FRAME_VIEWS, type AppView } from '@/features/researchDesk/types'
+import { isLocale } from '@/i18n/locales'
+import { isContrastMode, isThemeMode, isThemePreset, isUserBubbleTone } from '@/theme/themes'
 import { normalizePanelLayout } from './panelLayout'
 import { buildZip } from './zip'
 import { readerError } from '@/api/requestErrorText'
+import { foldToAscii } from '@/lib/asciiFold'
 import {
   lastAgentTierOf,
+  modelProviderOf,
   lastResearchProfileOf,
 } from '@/features/account/accountPreferencesSync'
 
@@ -608,7 +613,6 @@ function buildProjectStateFromFiles({
       expandedJobId: researchRunOrder.includes((ui as Record<string, unknown>).expandedJobId as string)
         ? (ui as Record<string, unknown>).expandedJobId as string
         : researchRunOrder[0] ?? null,
-      isAgentSessionsVisible: booleanOrDefault((ui as Record<string, unknown>).isAgentSessionsVisible, true),
       isChatHistoryVisible: booleanOrDefault((ui as Record<string, unknown>).isChatHistoryVisible, true),
       isKnowledgeHistoryVisible: booleanOrDefault((ui as Record<string, unknown>).isKnowledgeHistoryVisible, true),
       isComposerVisible: booleanOrDefault((ui as Record<string, unknown>).isComposerVisible, true),
@@ -842,7 +846,6 @@ function editorUiFromManifest(
     isAssistantVisible: booleanOrDefault(record.isAssistantVisible ?? record.is_assistant_visible, true),
     isCommentPanelVisible: booleanOrDefault(record.isCommentPanelVisible ?? record.is_comment_panel_visible, true),
     isDiffVisible: booleanOrDefault(record.isDiffVisible ?? record.is_diff_visible, false),
-    isTreeVisible: booleanOrDefault(record.isTreeVisible ?? record.is_tree_visible, true),
     openDocumentIds: safeActiveDocumentId
       ? addUniqueStrings(openDocumentIds, safeActiveDocumentId)
       : openDocumentIds,
@@ -1440,7 +1443,7 @@ function uniqueProjectDirectoryName(projectName: string) {
 }
 
 function safeName(value: string) {
-  return value
+  return foldToAscii(value)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
@@ -1477,16 +1480,8 @@ function filterOrDefault(value: unknown) {
   return 'all'
 }
 
-function viewOrDefault(value: unknown) {
-  if (
-    value === 'chat'
-    || value === 'database'
-    || value === 'editor'
-    || value === 'knowledge'
-    || value === 'prompt-library'
-    || value === 'settings'
-  ) return value
-  return 'research'
+function viewOrDefault(value: unknown): AppView {
+  return FRAME_VIEWS.has(value as AppView) ? value as AppView : 'agent'
 }
 
 function preferencesOrDefault(value: unknown): ProjectState['preferences'] {
@@ -1504,6 +1499,7 @@ function preferencesOrDefault(value: unknown): ProjectState['preferences'] {
     // (`preferencesWithLastChoicesKept`).
     lastAgentTier: lastAgentTierOf(preferences.lastAgentTier),
     lastResearchProfile: lastResearchProfileOf(preferences.lastResearchProfile),
+    modelProvider: modelProviderOf(preferences.modelProvider),
     locale: localeOrDefault(preferences.locale),
     theme: themeOrDefault(preferences.theme),
     themePreset: themePresetOrDefault(preferences.themePreset),
@@ -1521,38 +1517,23 @@ function modelTierPreferenceOrDefault(
 }
 
 function localeOrDefault(value: unknown): ProjectState['preferences']['locale'] {
-  return value === 'en' || value === 'de' ? value : 'de'
+  return isLocale(value) ? value : 'de'
 }
 
 function contrastModeOrDefault(value: unknown): ProjectState['preferences']['contrastMode'] {
-  return value === 'high' ? value : 'standard'
+  return isContrastMode(value) ? value : 'standard'
 }
 
 function themeOrDefault(value: unknown): ProjectState['preferences']['theme'] {
-  return value === 'light' || value === 'dark' || value === 'system'
-    ? value
-    : 'system'
+  return isThemeMode(value) ? value : 'system'
 }
 
 function themePresetOrDefault(value: unknown): ProjectState['preferences']['themePreset'] {
-  return value === 'petrol'
-    || value === 'standard'
-    || value === 'slate'
-    || value === 'graphite'
-    || value === 'sage'
-    ? value
-    : 'petrol'
+  return isThemePreset(value) ? value : 'petrol'
 }
 
 function userBubbleToneOrDefault(value: unknown): ProjectState['preferences']['userBubbleTone'] {
-  return value === 'gray'
-    || value === 'mint'
-    || value === 'orange'
-    || value === 'sky'
-    || value === 'violet'
-    || value === 'ink'
-    ? value
-    : 'gray'
+  return isUserBubbleTone(value) ? value : 'gray'
 }
 
 function pendingReportRunIdOrDefault(

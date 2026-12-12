@@ -610,6 +610,70 @@ def test_bound_upload_persists_file_and_section_placement(tmp_path):
     assert detail["prepared_text"] == ""
 
 
+# The form contract of the upload, held across FastAPI versions: from 0.147
+# on, missing Boolean form fields, empty scalars and file inputs nobody chose
+# are read differently, so what this endpoint receives is pinned here.
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        pytest.param({}, {"text_truncated": False, "page_count": None}, id="omitted"),
+        pytest.param(
+            {"text_truncated": "true", "page_count": "3"},
+            {"text_truncated": True, "page_count": 3},
+            id="sent",
+        ),
+        pytest.param({"text_truncated": "false"}, {"text_truncated": False, "page_count": None}, id="false"),
+    ],
+)
+def test_the_bound_upload_keeps_its_form_defaults_and_reads_what_it_is_sent(tmp_path, extra, expected):
+    client, _ = make_files_client(tmp_path, parser_setting="none")
+    with client:
+        _create_section(client, "fsec_up", sub="user-a")
+        response = _upload_bound(client, sub="user-a", extra=extra)
+
+    assert response.status_code == 201, response.text
+    asset = response.json()["asset"]
+    assert {name: asset[name] for name in expected} == expected
+    assert asset["origin"] == "library"
+
+
+@pytest.mark.parametrize(
+    ("extra", "status", "expected"),
+    [
+        # An empty field of a browser form reads as not sent.
+        pytest.param({"page_count": ""}, 201, {"page_count": None}, id="empty-page-count"),
+        pytest.param({"text_truncated": ""}, 201, {"text_truncated": False}, id="empty-flag"),
+        pytest.param({"page_count": "drei"}, 422, None, id="not-a-number"),
+    ],
+)
+def test_the_bound_upload_answers_an_empty_or_wrong_form_field_as_pinned(tmp_path, extra, status, expected):
+    client, _ = make_files_client(tmp_path, parser_setting="none")
+    with client:
+        _create_section(client, "fsec_up", sub="user-a")
+        response = _upload_bound(client, sub="user-a", extra=extra)
+
+    assert response.status_code == status, response.text
+    if expected is not None:
+        asset = response.json()["asset"]
+        assert {name: asset[name] for name in expected} == expected
+
+
+def test_an_upload_without_a_chosen_file_is_refused(tmp_path):
+    client, _ = make_files_client(tmp_path, parser_setting="none")
+    with client:
+        missing = client.post("/v1/files", data={"title": "x"}, headers={SUB_HEADER: "user-a"})
+        unchosen = client.post(
+            "/v1/files",
+            files={"file": ("", b"", "application/octet-stream")},
+            headers={SUB_HEADER: "user-a"},
+        )
+
+    assert missing.status_code == 422, missing.text
+    assert unchosen.status_code == 422, unchosen.text
+
+
 def test_bound_upload_returns_202_while_canonical_parse_is_queued(tmp_path):
     client, _ = make_files_client(
         tmp_path,

@@ -8,6 +8,7 @@ so a stop there waited for the call to finish.
 
 from __future__ import annotations
 
+import inspect
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -22,6 +23,7 @@ from inqtrix.providers.base import LLMResponse, ProviderContext
 from inqtrix.search_result import GroundedSearchResult
 from inqtrix.settings import AgentSettings
 from inqtrix.strategies import create_default_strategies
+from tests._process_loop import run_on_configured_loop
 
 
 class _Search:
@@ -108,14 +110,22 @@ def test_an_engine_binds_the_probe_for_its_whole_run(
         seen.append(provider_base._cancel_probe.get())
         return "result"
 
-    monkeypatch.setattr(engine, inner, body)
+    async def awaited_body(self: Any, request: Any, *, runtime: Any, context: Any) -> str:
+        return body(self, request, runtime=runtime, context=context)
+
+    # The kernel's body is awaited on the loop; the knowledge pipeline runs on the transition lane.
+    monkeypatch.setattr(engine, inner, awaited_body if inspect.iscoroutinefunction(getattr(engine, inner)) else body)
     cancel = threading.Event()
 
-    result = object.__new__(engine).run(
-        object(), runtime=object(), context=SimpleNamespace(cancel_token=cancel)
-    )
+    async def run_and_read_after() -> tuple[Any, Any]:
+        result = await object.__new__(engine).run(
+            object(), runtime=object(), context=SimpleNamespace(cancel_token=cancel)
+        )
+        return result, provider_base._cancel_probe.get()
+
+    result, after = run_on_configured_loop(run_and_read_after())
 
     assert result == "result"
     (bound,) = seen
     assert bound is not None and bound.probe == cancel.is_set
-    assert provider_base._cancel_probe.get() is None
+    assert after is None

@@ -25,7 +25,7 @@ from inqtrix.server.reference_documents import (
     ReferenceDocument,
     render_reference_documents,
 )
-from inqtrix.settings import AgentSettings, ModelSettings, ServerSettings, Settings
+from inqtrix.settings import AgentSettings, ServerSettings, Settings
 
 _VALID_JSON = json.dumps(
     {
@@ -104,7 +104,6 @@ def _make_client(
 ) -> tuple[TestClient, _CapturingLLM]:
     active_llm = llm or _CapturingLLM()
     settings = Settings(
-        models=ModelSettings(),
         agent=agent_settings or AgentSettings(),
         server=server_settings or ServerSettings(),
     )

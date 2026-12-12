@@ -4,7 +4,7 @@ the composed rule text it stored for the mission's resume is never handed out.""
 from __future__ import annotations
 
 
-from inqtrix.agents.control_ports import ApprovalRecord, public_decision_payload
+from inqtrix.harness.contracts.ports import ApprovalRecord, public_decision_payload
 
 
 def _decision(payload: dict) -> ApprovalRecord:

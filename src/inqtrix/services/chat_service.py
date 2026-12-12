@@ -1,4 +1,4 @@
-"""Non-streaming chat-completion execution via the algorithm registry.
+"""Non-streaming chat-completion execution via the workflow registry.
 
 The streaming path stays in :mod:`inqtrix.server.streaming` (its
 generator owns the SSE lifecycle, disconnect watcher, and semaphore
@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse
 
 from inqtrix.core.constants import MODEL_NAME
 from inqtrix.core.context import RunContext, RuntimeContext
-from inqtrix.core.results import RunRequest
+from inqtrix.harness.contracts.results import RunRequest
 from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
 from inqtrix.services.agent_context import ResolvedAgentContext
 from inqtrix.services.request_parsing import request_timeout_seconds
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from concurrent.futures import Executor
 
     from inqtrix.auth.principal import Principal
-    from inqtrix.core.algorithms import AlgorithmRegistry
+    from inqtrix.harness.contracts.workflows import WorkflowRegistry
 
 log = logging.getLogger(__name__)
 
@@ -47,8 +47,8 @@ class ChatService:
     """Execute non-streaming chat completions through the registry.
 
     Args:
-        registry: The algorithm registry; the resolved request mode
-            selects the algorithm.
+        registry: The workflow registry; the resolved request mode
+            selects the workflow.
         runtime: App-level runtime context handed through to the
             algorithm.
     """
@@ -56,7 +56,7 @@ class ChatService:
     def __init__(
         self,
         *,
-        registry: "AlgorithmRegistry",
+        registry: "WorkflowRegistry",
         runtime: RuntimeContext,
     ) -> None:
         self._registry = registry
@@ -107,7 +107,7 @@ class ChatService:
             :class:`JSONResponse` carrying the historical error
             envelope on timeout/agent failure/client abort.
         """
-        algorithm = self._registry.get(resolved.mode)
+        workflow = self._registry.workflow(resolved.mode)
         run_request = RunRequest(
             mode=resolved.mode,
             question=question,
@@ -139,7 +139,7 @@ class ChatService:
                         lanes.ai,
                         chat_thread_call(
                             partial(
-                                algorithm.run,
+                                workflow.runner.run_sync,
                                 run_request,
                                 runtime=self._runtime,
                                 context=run_context,
@@ -236,8 +236,7 @@ class ChatService:
                 )
                 response.inqtrix_usage = dict(usage)  # type: ignore[attr-defined]
                 return response
-            terminal_failure = agent_result.terminal_failure
-            if terminal_failure is not None:
+            if agent_result.failure_code:
                 # The algorithm deliberately returned usage plus a safe
                 # diagnostic, not a successful completion.  Do not package it
                 # as choices[0]/finish_reason=stop: that would erase the shared
@@ -246,8 +245,8 @@ class ChatService:
                     status_code=502,
                     content={
                         "error": {
-                            "message": terminal_failure.message,
-                            "type": terminal_failure.type,
+                            "message": agent_result.failure_message,
+                            "type": agent_result.failure_code,
                         }
                     },
                 )

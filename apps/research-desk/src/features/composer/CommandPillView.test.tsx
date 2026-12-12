@@ -80,8 +80,8 @@ describe('a document capsule says which document it is and in what state', () =>
     // Chat: BookOpen = rule, FileText = research report. One symbol must
     // not mean two things on the same desk.
     const html = pill('report', 'CO2-Flottengrenzwerte')
-    expect(html).toContain('lucide-file-text')
-    expect(html).not.toContain('lucide-book-open')
+    expect(html).toContain('data-icon="FileText"')
+    expect(html).not.toContain('data-icon="BookOpen"')
   })
 
   it('names a report, a canvas document and the editing target', () => {
@@ -111,6 +111,16 @@ describe('a document capsule says which document it is and in what state', () =>
     // Another capsule of the same kind is unaffected.
     expect(outer(pill('report', 'Marktbericht', { unavailable: ['report:r9'] }, 'r1')))
       .not.toContain('data-command-pill-unavailable')
+  })
+
+  it('adds what the composer knows of its skill, after the sent label', () => {
+    // The label is the text the request sends; the note stands beside it.
+    const note = translations.de.skills.lastEditorOther
+    const html = pill('skill', 'memo', { notes: { 'skill:id-1': note }, unavailable: [] })
+    expect(html).toContain(`· ${note}`)
+    expect(html).toContain('data-command-pill-label="memo"')
+    expect(ariaLabel(html)).toBe(`Skill: memo (${note}), mit Rücktaste entfernen`)
+    expect(pill('skill', 'memo', { notes: { 'skill:id-2': note }, unavailable: [] })).not.toContain(note)
   })
 
   it('speaks English for an English desk', () => {

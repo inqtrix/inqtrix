@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.exceptions import (
     AgentCancelled,
     AgentContextArchiveError,
@@ -80,10 +80,10 @@ class RunExecutionFailure(RuntimeError):
 class _RunFailureHandle(Protocol):
     """Minimal terminal surface shared by memory and fenced run handles."""
 
-    def fail(self, message: str, *, error_type: str = "server_error") -> None:
+    async def fail(self, message: str, *, error_type: str = "server_error") -> None:
         """Persist a failed terminal state."""
 
-    def cancel(self, reason: str = "cancelled") -> None:
+    async def cancel(self, reason: str = "cancelled") -> None:
         """Persist a cancelled terminal state."""
 
 
@@ -217,15 +217,16 @@ def classify_execution_failure(
     return fallback
 
 
-def terminate_native_run(
+async def terminate_native_run(
     handle: _RunFailureHandle,
     exc: BaseException,
 ) -> str:
     """Persist one exception through the shared native terminal contract.
 
-    Client cancellation remains a cancelled run. Every other exception is a
-    failed run carrying the stable type that the parent agent scheduler reads
-    from the child summary.
+    Client cancellation remains a cancelled run, and so does a run whose
+    stored request this release no longer reads (``workflow_contract_changed``):
+    the run did not fail, its contract changed. Every other exception is a
+    failed run carrying the stable type its parent reads from the child's row.
 
     Args:
         handle: In-memory or fenced durable run handle.
@@ -234,20 +235,22 @@ def terminate_native_run(
     Returns:
         Stable failure code applied to the terminal transition.
     """
-    error_type = classify_execution_failure(exc)
-    if error_type == "client_requested_cancel":
-        handle.cancel("client_requested_cancel")
-    else:
-        handle.fail(sanitize_error(exc), error_type=error_type)
-        # The run root span is still current here (the worker's finally
-        # closes it AFTER this terminal write, without exception info) —
-        # mark it so a failed segment never renders as a clean run.
-        from inqtrix.observability import semconv
-        from inqtrix.observability.otel import (
-            enrich_current_span,
-            mark_current_span_error,
-        )
+    # The run root span is still current here (the worker's finally closes
+    # it AFTER this terminal write, without exception info): the end marks
+    # it, so a failed segment never renders as a clean run, and a stop
+    # replaces the outcome an end that began as a completion set before.
+    from inqtrix.observability import semconv
+    from inqtrix.observability.otel import (
+        enrich_current_span,
+        mark_current_span_error,
+    )
 
+    error_type = classify_execution_failure(exc)
+    if error_type in ("client_requested_cancel", "workflow_contract_changed"):
+        await handle.cancel(error_type)
+        enrich_current_span({semconv.INQTRIX_OUTCOME: semconv.OUTCOME_CANCELLED})
+    else:
+        await handle.fail(sanitize_error(exc), error_type=error_type)
         mark_current_span_error(error_type)
         enrich_current_span({semconv.INQTRIX_OUTCOME: semconv.OUTCOME_FAILED})
     return error_type

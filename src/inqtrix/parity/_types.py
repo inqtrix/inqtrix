@@ -18,6 +18,7 @@ DEFAULT_ENDPOINT = "http://127.0.0.1:5100"
 DEFAULT_TIMEOUT = MAX_TOTAL_SECONDS + REQUEST_WAIT_MARGIN_SECONDS
 TEST_ENDPOINT = "/v1/test/run"
 HEALTH_ENDPOINT = "/health"
+STACKS_ENDPOINT = "/v1/stacks"
 
 DEFAULT_QUESTIONS_FILE = PROJECT_ROOT / "tests" / "integration" / "questions.json"
 DEFAULT_BASELINES_DIR = PROJECT_ROOT / "tests" / "integration" / "baselines"

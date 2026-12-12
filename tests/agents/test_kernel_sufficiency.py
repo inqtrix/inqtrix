@@ -24,6 +24,8 @@ from inqtrix.agents.kernel.middleware import (
 )
 from inqtrix.providers.base import LLMProvider
 from inqtrix.settings import AgentPlatformSettings
+from tests._process_loop import run_on_configured_loop
+from tests.agents._agent_helpers import record_events
 
 JUDGED_EVENT = "inqtrix.agent.sufficiency.judged"
 
@@ -111,7 +113,7 @@ def make_deps(
         }
     }
     if events is not None:
-        deps.event_sink = lambda kind, payload: events.append((kind, payload))
+        record_events(deps, events)
     return deps
 
 
@@ -123,6 +125,11 @@ def _clear_deps():
 
 def _state(messages: list[Any] | None = None) -> dict[str, Any]:
     return {"messages": list(messages or [])}
+
+
+def _judged(state: dict[str, Any]) -> dict[str, Any] | None:
+    """The gate's hook as the graph awaits it; the judge runs on the transition lane."""
+    return run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model(state, None))
 
 
 def _nudge_message(state_uses: int) -> HumanMessage:
@@ -138,7 +145,7 @@ def test_gate_nudges_when_covered():
     deps = make_deps(llm, events=events)
     set_kernel_deps(deps)
 
-    update = KernelSufficiencyMiddleware().before_model(_state(), None)
+    update = _judged(_state())
 
     assert update is not None
     (message,) = update["messages"]
@@ -172,7 +179,7 @@ def test_gate_names_gaps_when_partial():
     )
     set_kernel_deps(make_deps(llm))
 
-    update = KernelSufficiencyMiddleware().before_model(_state(), None)
+    update = _judged(_state())
 
     assert update is not None
     (message,) = update["messages"]
@@ -185,13 +192,13 @@ def test_gate_is_free_below_threshold():
     llm = StructuredJudgeLLM()
     set_kernel_deps(make_deps(llm, web_uses=2))
 
-    assert KernelSufficiencyMiddleware().before_model(_state(), None) is None
+    assert _judged(_state()) is None
     assert llm.structured_calls == []
 
     # Deep raises the threshold: 3 uses stay below the deep minimum.
     deep_llm = StructuredJudgeLLM()
     set_kernel_deps(make_deps(deep_llm, web_uses=3, depth="deep"))
-    assert KernelSufficiencyMiddleware().before_model(_state(), None) is None
+    assert _judged(_state()) is None
     assert deep_llm.structured_calls == []
 
 
@@ -203,13 +210,13 @@ def test_gate_latches_on_state_and_caps_judgements():
     # turn without new source evidence) -> no second call.
     latched = _state([_nudge_message(3)])
     assert (
-        KernelSufficiencyMiddleware().before_model(latched, None) is None
+        _judged(latched) is None
     )
     assert llm.structured_calls == []
 
     # New evidence beyond the latched state -> judged again...
     set_kernel_deps(make_deps(llm, web_uses=4))
-    update = KernelSufficiencyMiddleware().before_model(latched, None)
+    update = _judged(latched)
     assert update is not None
     assert len(llm.structured_calls) == 1
 
@@ -218,7 +225,7 @@ def test_gate_latches_on_state_and_caps_judgements():
     set_kernel_deps(make_deps(capped_llm, web_uses=9))
     capped = _state([_nudge_message(3), _nudge_message(5)])
     assert (
-        KernelSufficiencyMiddleware().before_model(capped, None) is None
+        _judged(capped) is None
     )
     assert capped_llm.structured_calls == []
 
@@ -226,12 +233,12 @@ def test_gate_latches_on_state_and_caps_judgements():
 def test_gate_skips_schnell_and_disabled():
     schnell_llm = StructuredJudgeLLM()
     set_kernel_deps(make_deps(schnell_llm, tier="schnell"))
-    assert KernelSufficiencyMiddleware().before_model(_state(), None) is None
+    assert _judged(_state()) is None
     assert schnell_llm.structured_calls == []
 
     off_llm = StructuredJudgeLLM()
     set_kernel_deps(make_deps(off_llm, gate=False))
-    assert KernelSufficiencyMiddleware().before_model(_state(), None) is None
+    assert _judged(_state()) is None
     assert off_llm.structured_calls == []
 
 
@@ -239,7 +246,7 @@ def test_unvalidated_judgement_emits_event_without_nudge(monkeypatch):
     """No-silent-fallback: a reply that never validates stays visible in
     the event stream, and the loop continues unadvised."""
     from inqtrix.agents.kernel import cognition
-    from inqtrix.agents.patterns._structured import StructuredOutcome
+    from inqtrix.harness.contracts.model import StructuredOutcome
 
     events: list[tuple[str, dict[str, Any]]] = []
     llm = StructuredJudgeLLM()
@@ -254,7 +261,7 @@ def test_unvalidated_judgement_emits_event_without_nudge(monkeypatch):
         ),
     )
 
-    assert KernelSufficiencyMiddleware().before_model(_state(), None) is None
+    assert _judged(_state()) is None
     judged = [payload for kind, payload in events if kind == JUDGED_EVENT]
     assert judged == [
         {"marker": "prompt_json_invalid", "nudge": False, "tool_uses": 3}
@@ -268,7 +275,7 @@ def test_provider_crash_degrades_loudly_but_nonfatally():
     llm = StructuredJudgeLLM(error=RuntimeError("Provider explodierte"))
     set_kernel_deps(make_deps(llm, events=events))
 
-    assert KernelSufficiencyMiddleware().before_model(_state(), None) is None
+    assert _judged(_state()) is None
     judged = [payload for kind, payload in events if kind == JUDGED_EVENT]
     assert judged == [{"marker": "error", "nudge": False, "tool_uses": 3}]
 

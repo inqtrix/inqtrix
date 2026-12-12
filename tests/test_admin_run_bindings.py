@@ -23,6 +23,7 @@ from inqtrix.server.routers.auth import build_auth_router
 from inqtrix.settings import AuthSettings, ServerSettings, Settings, StorageSettings
 from tests.contract._app import StubSearch
 from tests.test_knowledge_routes import KnowledgeStubLLM
+from tests._run_bodies import on_lane
 
 OWNER = ("owner@example.com", "correct-horse-battery")
 ROUTE = "/v1/admin/system/run-bindings"
@@ -96,7 +97,7 @@ def test_the_list_names_the_contracts_and_the_runs_outside_a_version() -> None:
 
     store = container.run_service.run_store
     running = store.submit(
-        question="q", stack_name="default", work=blocking,
+        question="q", stack_name="default", work=on_lane(blocking),
         mode="research", workflow_contract=1,
     )["run_id"]
     assert started.wait(timeout=5)
@@ -175,7 +176,7 @@ def test_the_cancel_ends_only_the_runs_this_server_cannot_run() -> None:
 
     store = container.run_service.run_store
     running = store.submit(
-        question="q", stack_name="default", work=blocking,
+        question="q", stack_name="default", work=on_lane(blocking),
         mode="research", workflow_contract=contract + 1,
     )["run_id"]
     assert started.wait(timeout=5)

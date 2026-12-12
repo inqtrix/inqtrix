@@ -70,45 +70,6 @@ function memberBlock(member: ChatMessageAttachmentRecord): string {
   return [`Title: ${member.title}`, member.contentMarkdown].join('\n')
 }
 
-/**
- * Inline the attached context blocks into the user message.
- *
- * Emits one numbered block per logical reference unit (a file group's members
- * merge into a single `[N]` block, sub-headed per document) so the block numbers
- * line up with the `[N]` markers the composer wrote into the instruction. The
- * aggregate size guardrail is the visible >50%-context warning above the
- * composer; here each member only carries its own per-document cap.
- *
- * Material that earlier messages of the conversation attached follows in a
- * section of its own, headed by its `@` label and without a number: the
- * numbers belong to the pills of the current message, and an earlier block
- * that took one would shift them away from the `[N]` the user wrote.
- */
-export function contentWithAttachmentContext(
-  contentMarkdown: string,
-  attachments: ChatMessageAttachmentRecord[],
-  earlier: readonly ChatMessageAttachmentRecord[] = [],
-): string {
-  const sections: string[] = []
-  if (attachments.length > 0) sections.push(renderAttachmentContextBlocks(attachments))
-  if (earlier.length > 0) {
-    sections.push([
-      'Attached to earlier messages of this conversation:',
-      '',
-      groupAttachmentUnits([...earlier]).map((unit) => unitBlock(unit, null)).join('\n\n'),
-    ].join('\n'))
-  }
-
-  return [
-    'Use the attached Inqtrix chat context blocks for this answer.',
-    '',
-    sections.join('\n\n'),
-    '',
-    'User message:',
-    contentMarkdown,
-  ].join('\n')
-}
-
 export function renderAttachmentContextBlocks(
   attachments: ChatMessageAttachmentRecord[],
 ): string {

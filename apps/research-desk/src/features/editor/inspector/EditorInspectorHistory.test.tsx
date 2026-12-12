@@ -48,6 +48,7 @@ function historyMarkup(
           collaborationActive
           collaborationStatus={{
             active: true,
+            documentId: null,
             hasUnconfirmedLocalChanges: false,
             kind: 'saved',
             nextReconnectAt: null,

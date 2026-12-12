@@ -432,6 +432,82 @@ def test_the_repository_declares_its_copied_code_where_it_lies():
     # Reading the list proves every declared path and license file exists
     # and each license stands next to its code: a copy that moved or went
     # without the list fails here, not only when the notices are refreshed.
-    assert {"shadcn/ui", "Lucide icon data", "Lucide icon files"} <= {
-        entry.name for entry in entries
+    assert {"shadcn/ui"} <= {entry.name for entry in entries}
+
+
+_EXTRA_LOCK = """
+version = 1
+
+[[package]]
+name = "inqtrix"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "parser", extra = ["pdf"] },
+]
+
+[package.optional-dependencies]
+agent = [
+    { name = "agent-runtime" },
+]
+docs = [
+    { name = "doc-tool" },
+]
+
+[[package]]
+name = "parser"
+version = "1.0.0"
+
+[package.optional-dependencies]
+pdf = [
+    { name = "pdf-reader" },
+]
+word = [
+    { name = "word-reader" },
+]
+
+[[package]]
+name = "pdf-reader"
+version = "1.0.0"
+
+[[package]]
+name = "word-reader"
+version = "1.0.0"
+
+[[package]]
+name = "agent-runtime"
+version = "1.0.0"
+
+[[package]]
+name = "doc-tool"
+version = "1.0.0"
+"""
+
+
+def test_the_packages_an_extra_brings_in_are_listed_and_image_extras_ship(tmp_path):
+    """``parser[pdf]`` brings the packages of the parser's ``pdf`` extra, not
+    those of its other extras; an extra the API image installs counts as
+    runtime, another one as development."""
+    generator = _load_generator()
+    (tmp_path / "uv.lock").write_text(_EXTRA_LOCK, encoding="utf-8")
+
+    entries = generator.collect_python_entries(
+        tmp_path, metadata_provider=lambda _name: {"License-Expression": "MIT"}
+    )
+
+    assert {(entry.name, entry.dependency_surface) for entry in entries} == {
+        ("parser", "python"),
+        ("pdf-reader", "python"),
+        ("agent-runtime", "python"),
+        ("doc-tool", "python-dev"),
     }
+
+
+def test_the_extras_counted_as_runtime_are_the_ones_the_api_image_installs():
+    generator = _load_generator()
+    dockerfile = (Path(__file__).resolve().parents[1] / "deploy" / "docker" / "Dockerfile.api").read_text(
+        encoding="utf-8"
+    )
+
+    assert set(re.findall(r"--extra ([a-z0-9-]+)", dockerfile)) == set(generator.IMAGE_EXTRAS)
+

@@ -12,11 +12,13 @@ Resolution order (``resolve_answer_language``): an explicit classification
 (the research classifier reports the question language) wins, then a
 confident detection of the question text, then the UI language the client
 reported, then, without one, a detection that accepts a lead of one function
-word. The UI language only breaks a tie: its directive asks for the
-language of the question first and names the UI language for the case the
-question leaves open. When nothing is known the directive is
-language-neutral — "answer in the language of the question" — and the caller
-sees that in ``source`` so the fallback is never silent.
+word (``weak``). The UI language and a weak detection only break a tie:
+their directive asks for the language of the question first and names the
+decided language for the case the question leaves open; a fixed directive
+("ALWAYS respond in X") follows only a confident signal. When nothing is
+known the directive is language-neutral — "answer in the language of the
+question" — and the caller sees that in ``source`` so the fallback is never
+silent.
 """
 
 from __future__ import annotations
@@ -91,7 +93,7 @@ QUESTION_LANGUAGE_DIRECTIVE = (
 )
 """The neutral directive used when the answer language could not be resolved."""
 
-_UI_FALLBACK_DIRECTIVES: dict[str, str] = {
+_TIE_BREAK_DIRECTIVES: dict[str, str] = {
     "de": (
         "Antworte in der Sprache der Frage, unabhängig von der Sprache der "
         "Recherche-Ergebnisse oder der Anweisungen in diesem Prompt; ist sie "
@@ -106,8 +108,9 @@ _UI_FALLBACK_DIRECTIVES: dict[str, str] = {
         "never ae/oe/ue/ss."
     ),
 }
-"""The directive when only the UI language is known, in the UI language: the
-question's own language comes first, the UI language breaks the tie."""
+"""The directive when the question leaves its language open, in the language
+that breaks the tie (the UI language, or a lead of one function word): the
+question's own language comes first."""
 
 
 HEADINGS: dict[str, dict[str, str]] = {
@@ -302,12 +305,12 @@ def directive_for(language: str | None) -> str:
     )
 
 
-def ui_fallback_directive_for(language: str) -> str:
-    """The directive for a question without a clear language, answered in the
-    UI language ``language`` only where the question leaves it open."""
+def tie_break_directive_for(language: str) -> str:
+    """The directive for a question without a clear language, answered in
+    ``language`` only where the question leaves it open."""
     code = normalize_language_code(language)
-    if code in _UI_FALLBACK_DIRECTIVES:
-        return _UI_FALLBACK_DIRECTIVES[code]
+    if code in _TIE_BREAK_DIRECTIVES:
+        return _TIE_BREAK_DIRECTIVES[code]
     name = (LANGUAGE_NAMES_EN.get(code) if code else None) or (
         code if code else language.strip()
     )
@@ -325,12 +328,15 @@ class AnswerLanguage:
     code: str | None
     source: str
     """``classified`` (question classifier), ``detected`` (confident text
-    heuristic), ``ui`` (client-reported UI language) or ``unresolved``."""
+    heuristic), ``ui`` (client-reported UI language), ``weak`` (a lead of one
+    function word, without a UI language) or ``unresolved``."""
 
     @property
     def directive(self) -> str:
-        if self.source == "ui" and self.code:
-            return ui_fallback_directive_for(self.code)
+        """The fixed directive for a confident decision, the tie-break
+        directive for ``ui`` and ``weak``, the neutral one without a code."""
+        if self.source in ("ui", "weak") and self.code:
+            return tie_break_directive_for(self.code)
         return directive_for(self.code)
 
 
@@ -357,9 +363,10 @@ def resolve_answer_language(
         return AnswerLanguage(code=code, source="ui")
     # Without an interface language a lead of one function word still
     # decides, a weak signal beating none: a short German question stays
-    # German. Where the client sends the interface language, it outranks
-    # that signal, which a German question around English titles tips.
+    # German, under the tie-break directive, never a fixed one. Where the
+    # client sends the interface language, it outranks that signal, which a
+    # German question around English titles tips.
     detected = detect_ui_language_confident(question, lead=1)
     if detected:
-        return AnswerLanguage(code=detected, source="detected")
+        return AnswerLanguage(code=detected, source="weak")
     return AnswerLanguage(code=None, source="unresolved")

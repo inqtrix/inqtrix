@@ -1,4 +1,4 @@
-"""Native run submission through the algorithm registry.
+"""Native run submission through the workflow registry.
 
 Owns the run work-callable behind the ``POST /v1/runs`` route: it
 dispatches the resolved mode through
@@ -11,20 +11,36 @@ runs router — the store already is the in-memory repository.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from collections.abc import Awaitable
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
+from inqtrix import aio
 from inqtrix.core.context import RunContext, RuntimeContext
-from inqtrix.core.results import (
+from inqtrix.harness.contracts.segments import (
+    FINALIZE_TIMEOUT_SECONDS,
+    BodyStop,
+    SegmentBinding,
+    SegmentClosing,
+)
+from inqtrix.harness.contracts.results import (
     CanvasContext,
     RunRequest,
     SourcePolicy,
-    WebRecency,
     WorkHandover,
 )
-from inqtrix.execution_authority import AuthorizationRevoked, guard_provider_context
-from inqtrix.execution_failures import RunExecutionFailure, classify_execution_failure
+from inqtrix.harness.contracts.evidence import WebRecency
+from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
+from inqtrix.execution_authority import guard_provider_context
+from inqtrix.services.execution_context import SegmentAuthority, segment_binding
+from inqtrix.execution_failures import (
+    RunExecutionFailure,
+    classify_execution_failure,
+    terminate_native_run,
+)
 from inqtrix.quota.models import QuotaDimension, QuotaSubject, consumed_tokens
 from inqtrix.result import ResearchResult, reported_usage
 from inqtrix.services.agent_answer_publisher import AgentAnswerPublisher
@@ -35,7 +51,8 @@ from inqtrix.harness.contracts.events import RUN_TRACE_EVENT
 if TYPE_CHECKING:
     from inqtrix.agents.control_ports import AgentControlStore
     from inqtrix.auth.principal import Principal
-    from inqtrix.core.algorithms import AgentAlgorithm, AlgorithmRegistry
+    from inqtrix.harness.contracts.workflows import WorkflowDefinition
+    from inqtrix.harness.contracts.workflows import WorkflowRegistry
     from inqtrix.runs.memory_store import RunStore
     from inqtrix.runs.records import RunHandle
     from inqtrix.services.execution_dependency_authority import (
@@ -46,10 +63,10 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def execute_run_request(
+async def execute_run_request(
     handle: "RunHandle",
     *,
-    algorithm: "AgentAlgorithm",
+    workflow: "WorkflowDefinition",
     run_request: RunRequest,
     resolved: ResolvedAgentContext,
     runtime: RuntimeContext,
@@ -61,14 +78,18 @@ def execute_run_request(
     authority_check: Callable[[], None] | None = None,
     answer_publisher: AgentAnswerPublisher | None = None,
     trace_root: bool = True,
+    segment: SegmentBinding | None = None,
 ) -> None:
     """Execute one resolved run request against its algorithm.
 
-    The single execution body shared by the in-process run thread and
-    the queue worker: dispatches the algorithm, honours cancellation
+    The single execution body shared by the run stores' in-process dispatch
+    and the queue worker, awaited on the process loop: dispatches the algorithm, honours cancellation
     observed at graph node boundaries, shapes the export payload, and
     drives the handle lifecycle (answer deltas, snapshot, completion).
-    Exceptions propagate to the caller, which owns the failure path.
+    From the body on, the frame writes every end itself, a failure
+    included, books the segment's usage and then runs what the body left
+    for the segment's end (:class:`SegmentClosing`). A failure before the
+    body propagates to the caller, which writes it.
 
     Args:
         handle: Store-backed run handle (events, complete, cancel).
@@ -80,8 +101,8 @@ def execute_run_request(
             which carry the explicit quota account in *quota_subject*
             instead.
         quota_service: Optional usage meter. When wired (quotas on), the
-            run's real LLM-token consumption is booked through its
-            synchronous bridge AFTER execution (non-fatal — a recording
+            run's real LLM-token consumption is booked AFTER execution
+            (non-fatal — a recording
             failure never loses the run), and the per-run token budget
             aborts a runaway run at a node boundary. ``None`` for
             unmetered deployments — byte-identical to the historical
@@ -97,15 +118,18 @@ def execute_run_request(
         answer_publisher: Shared durable publisher for native Agent Desk
             modes.  Those modes fail loudly when it is absent; other modes
             retain the event-only answer lifecycle.
+        segment: The segment the dispatch started, with its awaited authority
+            probe; ``None`` where no run store dispatched the execution, which
+            then carries no *authority_check*.
     """
     mode = str(getattr(run_request, "mode", "") or "") or "-"
     log.info("Run %s segment started (mode=%s).", handle.run_id, mode)
     started = time.monotonic()
     ended = "status=failed"
     try:
-        ended = _execute_run_segment(
+        ended = await _execute_run_segment(
             handle,
-            algorithm=algorithm,
+            workflow=workflow,
             run_request=run_request,
             resolved=resolved,
             runtime=runtime,
@@ -117,6 +141,7 @@ def execute_run_request(
             authority_check=authority_check,
             answer_publisher=answer_publisher,
             trace_root=trace_root,
+            segment=segment,
         )
     except BaseException as exc:
         code = classify_execution_failure(exc)
@@ -136,10 +161,10 @@ def execute_run_request(
         )
 
 
-def _execute_run_segment(
+async def _execute_run_segment(
     handle: "RunHandle",
     *,
-    algorithm: "AgentAlgorithm",
+    workflow: "WorkflowDefinition",
     run_request: RunRequest,
     resolved: ResolvedAgentContext,
     runtime: RuntimeContext,
@@ -151,11 +176,12 @@ def _execute_run_segment(
     authority_check: Callable[[], None] | None = None,
     answer_publisher: AgentAnswerPublisher | None = None,
     trace_root: bool = True,
+    segment: SegmentBinding | None = None,
 ) -> str:
     """The body of :func:`execute_run_request`.
 
-    Returns how the segment ended, for its end line; an exception leaves
-    the classification to the caller.
+    Returns how the segment ended, for its end line; an exception before
+    the body leaves the classification to the caller.
     """
     t0 = time.monotonic()
 
@@ -169,8 +195,7 @@ def _execute_run_segment(
     from inqtrix.observability.otel import (
         current_trace_id_hex,
         enrich_current_span,
-        mark_current_span_error,
-        operation_span,
+        record_current_span_content,
     )
 
     subject_user_id = (
@@ -220,7 +245,8 @@ def _execute_run_segment(
     )
     enrich_current_span(
         {
-            semconv.LANGFUSE_TRACE_NAME: f"run:{run_mode}",
+            # Only the run the user started names the trace its children share.
+            **({semconv.LANGFUSE_TRACE_NAME: f"run:{run_mode}"} if trace_root else {}),
             semconv.LANGFUSE_USER_ID: (
                 stable_pseudonym("usr", subject_user_id)
                 if subject_user_id is not None
@@ -242,18 +268,31 @@ def _execute_run_segment(
             **trace_metadata,
         }
     )
+    # The question, a child's assignment: the segment's input and, for the run the
+    # user started, the trace's. Content, so only under the content policy.
+    question = str(getattr(run_request, "question", "") or "")
+    record_current_span_content(
+        {
+            semconv.LANGFUSE_OBSERVATION_INPUT: question,
+            **({semconv.LANGFUSE_TRACE_INPUT: question} if trace_root else {}),
+        }
+    )
     # Persist the trace id as a durable run event so the admin surface
     # and the trace-export API can find the trace WITHOUT a lookup —
     # emitted once per execution segment (retries overwrite by recency).
     trace_id_hex = current_trace_id_hex()
-    emit_event = getattr(handle, "emit", None)
+    emit_event = getattr(handle, "aemit", None)
     if trace_id_hex is not None and callable(emit_event):
-        emit_event(RUN_TRACE_EVENT, {"trace_id": trace_id_hex})
+        await emit_event(RUN_TRACE_EVENT, {"trace_id": trace_id_hex})
 
     providers = resolved.providers
     if authority_check is not None:
-        authority_check()
-        providers = guard_provider_context(providers, authority_check)
+        await _check_authority(segment)
+        providers = guard_provider_context(
+            providers,
+            authority_check,
+            acheck=segment.authority if segment is not None else None,
+        )
 
     run_context = RunContext(
         providers=providers,
@@ -264,6 +303,7 @@ def _execute_run_segment(
         workspace_id=workspace_id,
         cancel_token=handle.cancel_event,
         event_sink=handle.emit,
+        aevent_sink=handle.aemit,
         # Opt-in hard per-run token cap (0 = off). Independent of the
         # monthly token quota: it bounds a single run, the quota blocks
         # the next one. The optional narrowing comes only from trusted
@@ -274,15 +314,139 @@ def _execute_run_segment(
         ),
         park=handle.wait,
         authority_check=authority_check,
+        segment=segment,
         # Children inherit the parent's provider stack through the
         # resolver — same inheritance rule as workspace_id.
         stack_name=getattr(resolved, "stack_name", "") or "",
+        child_workflows=workflow.child_workflows,
     )
-    agent_result = algorithm.run(
-        run_request,
-        runtime=runtime,
-        context=run_context,
+    closing = segment.closing if segment is not None else SegmentClosing()
+    stop = segment.stop if segment is not None else BodyStop()
+
+    async def book(reported: Any) -> None:
+        # The body fills the usage slot while it runs: read it at the end.
+        await _book_segment_usage(
+            handle.run_id, quota_service, quota_subject, principal, closing.usage, reported
+        )
+
+    # The body runs as a task of its own: a stop of the run cancels the body, never this frame.
+    # While the body waits on the transition lane, the stop reaches it only through the signal.
+    body = asyncio.get_running_loop().create_task(
+        workflow.runner.run(run_request, runtime=runtime, context=run_context),
+        name=f"inqtrix-run-body-{handle.run_id}",
+        context=aio.with_lane_entry(stop.on_legacy_lane),
     )
+    stop.bind(body)
+    unwatch = handle.cancel_event.watch(stop)
+    try:
+        try:
+            agent_result = await body
+        finally:
+            unwatch()
+    except asyncio.CancelledError:
+        # Only the stop this frame made ends the run here; any other cancel leaves the
+        # segment as it is (a shutdown keeps the checkpoint for the redelivery), but what
+        # the segment spent still counts: a redelivered segment books only its own spend.
+        current = asyncio.current_task()
+        if not stop.requested or (current is not None and current.cancelling()):
+            await _book_despite_cancel(book)
+            raise
+        ended = await _end_stopped(handle, closing, book, budget=False)
+    except AgentCancelled as exc:
+        # A stop the body saw itself: on the transition lane, or at a model boundary.
+        ended = await _end_stopped(handle, closing, book, budget=isinstance(exc, AgentTokenBudgetExceeded))
+    except Exception as exc:  # noqa: BLE001 — the frame writes every end of the body
+        await book(None)
+        ended = await _end_failed(handle, exc)
+    else:
+        await book(agent_result.raw.get("usage"))
+        try:
+            ended = await _end_returned(
+                handle,
+                agent_result,
+                workflow=workflow,
+                run_request=run_request,
+                resolved=resolved,
+                authority_check=authority_check,
+                segment=segment,
+                answer_publisher=answer_publisher,
+                trace_root=trace_root,
+                started=t0,
+            )
+        except Exception as exc:  # noqa: BLE001 — the frame writes every end of the body
+            ended = await _end_failed(handle, exc)
+    if closing.close_thread is not None and not handle.parked and handle.terminal_landed:
+        await _close_after_terminal(handle.run_id, closing.close_thread)
+    return ended
+
+
+async def _end_stopped(
+    handle: "RunHandle",
+    closing: SegmentClosing,
+    book: Callable[[Any], Awaitable[None]],
+    *,
+    budget: bool,
+) -> str:
+    """The run was stopped: its open calls end, its spend counts, its record goes out, then its end.
+
+    A token budget stops the run as failed, every other stop cancels it. The record comes
+    before the terminal write: the run's event log ends with its terminal event.
+    """
+    from inqtrix.observability import semconv
+    from inqtrix.observability.otel import enrich_current_span, mark_current_span_error
+
+    final = "failed" if budget else "cancelled"
+    if closing.open_calls is not None:
+        await _closing_step(handle.run_id, "open_calls", closing.open_calls)
+    await book(None)
+    if closing.outcome_record is not None:
+        await _closing_step(handle.run_id, "outcome", partial(closing.outcome_record, final))
+    if budget:
+        await handle.fail(
+            "The run reached the server-side token budget.",
+            error_type="token_budget_exceeded",
+        )
+        mark_current_span_error("token_budget_exceeded")
+        enrich_current_span({semconv.INQTRIX_OUTCOME: semconv.OUTCOME_FAILED})
+        return "status=failed, failure_code=token_budget_exceeded"
+    await handle.cancel("client_requested_cancel")
+    enrich_current_span({semconv.INQTRIX_OUTCOME: semconv.OUTCOME_CANCELLED})
+    return "status=cancelled"
+
+
+async def _closing_step(run_id: str, name: str, step: Callable[[], Awaitable[None]]) -> None:
+    """One step of a segment's end, in a span of its own; a failure is named and the next step runs."""
+    from inqtrix.observability.otel import operation_span
+
+    try:
+        with operation_span(f"inqtrix.run.{name}"):
+            await step()
+    except Exception:  # noqa: BLE001 — a closing step never stops the next one
+        log.warning("Run %s: closing step %s failed.", run_id, name, exc_info=True)
+
+
+async def _end_returned(
+    handle: "RunHandle",
+    agent_result: Any,
+    *,
+    workflow: "WorkflowDefinition",
+    run_request: RunRequest,
+    resolved: ResolvedAgentContext,
+    authority_check: Callable[[], None] | None,
+    segment: SegmentBinding | None,
+    answer_publisher: AgentAnswerPublisher | None,
+    trace_root: bool,
+    started: float,
+) -> str:
+    """The end of a body that returned: park, cancel, failure or the published answer and its completion."""
+    from inqtrix.observability import semconv
+    from inqtrix.observability.otel import (
+        enrich_current_span,
+        mark_current_span_error,
+        operation_span,
+        record_current_span_content,
+    )
+
     result = agent_result.raw
     result_state = result.get("result_state", {}) or {}
     # The LLM tokens (plus folded search-agent tokens) go to trace
@@ -331,61 +495,40 @@ def _execute_run_segment(
             ),
         }
     )
-    # Book the LLM tokens this run actually consumed before any early
-    # return: a budget-cancelled, client-cancelled, or PARKED run still
-    # spent what it spent, and that spend must count toward the monthly
-    # quota (it is what blocks the NEXT submission).
-    if quota_service is not None:
-        quota_account = (
-            quota_subject
-            if quota_subject is not None
-            else quota_service.subject_for(principal)
-        )
-        quota_service.record_blocking(
-            quota_account,
-            QuotaDimension.LLM_TOKENS,
-            consumed_tokens(result.get("usage")),
-        )
     if handle.parked:
         # The algorithm parked the run (agent interrupt): the segment is
         # over, the store retained the closure/payload for the resume —
         # completing or cancelling here would destroy the wait.
+        enrich_current_span({semconv.INQTRIX_WAITING_FOR: handle.waiting_for})
         return "status=parked"
     if handle.cancel_event.is_set():
-        handle.cancel("client_requested_cancel")
+        await handle.cancel("client_requested_cancel")
         return "status=cancelled"
     if agent_result.cancelled:
         if agent_result.cancel_reason == "token_budget_exceeded":
-            handle.fail(
+            await handle.fail(
                 "The run reached the server-side token budget.",
                 error_type="token_budget_exceeded",
             )
             mark_current_span_error("token_budget_exceeded")
             enrich_current_span({semconv.INQTRIX_OUTCOME: semconv.OUTCOME_FAILED})
             return "status=failed, failure_code=token_budget_exceeded"
-        handle.cancel(
+        await handle.cancel(
             agent_result.cancel_reason or "client_requested_cancel"
         )
         return "status=cancelled"
 
-    terminal_failure = result_state.get("_terminal_failure")
-    if isinstance(terminal_failure, dict):
-        raise RunExecutionFailure(
-            str(terminal_failure.get("type") or "server_error"),
-            str(
-                terminal_failure.get("message")
-                or "The algorithm reported a terminal execution failure."
-            ),
-        )
+    if agent_result.failure_code:
+        raise RunExecutionFailure(agent_result.failure_code, agent_result.failure_message)
 
     research_result = ResearchResult.from_raw(
         result,
         source_tiering=getattr(resolved.strategies, "source_tiering", None),
     )
-    segment_elapsed = round(time.monotonic() - t0, 2)
+    segment_elapsed = round(time.monotonic() - started, 2)
     total_elapsed_reader = getattr(handle, "total_elapsed_seconds", None)
     total_elapsed = (
-        round(float(total_elapsed_reader()), 2)
+        round(float(await total_elapsed_reader()), 2)
         if callable(total_elapsed_reader)
         else segment_elapsed
     )
@@ -416,15 +559,16 @@ def _execute_run_segment(
         "scope": scope,
     }
     if authority_check is not None:
-        authority_check()
+        await _check_authority(segment)
     mode = str(getattr(run_request, "mode", "") or "")
+    if not workflow.research_metrics:
+        _prune_uncollected_agent_metrics(payload)
     if getattr(run_request, "work_profile", ""):
         # An internal role run: its outcome is the typed work result in the
         # payload. It has no answer to publish and none to stream — a role
         # that reached a user surface would be a second, unreviewed voice.
-        _prune_uncollected_agent_metrics(payload)
+        pass
     elif mode == "agent_kernel":
-        _prune_uncollected_agent_metrics(payload)
         if answer_publisher is None:
             raise RunExecutionFailure(
                 "answer_publication_unavailable",
@@ -442,35 +586,139 @@ def _execute_run_segment(
             "inqtrix.answer.publish",
             {semconv.INQTRIX_ANSWER_BYTES: len((answer or "").encode("utf-8"))},
         ):
-            answer_publisher.publish(
+            await answer_publisher.publish(
                 handle,
                 answer,
                 references=exported_references,
                 question=run_request.question,
+                ui_language=run_request.ui_language,
             )
     else:
         with operation_span(
             "inqtrix.answer.publish",
             {semconv.INQTRIX_ANSWER_BYTES: len((answer or "").encode("utf-8"))},
         ):
-            handle.emit_answer(answer)
+            await handle.emit_answer(answer)
     if authority_check is not None:
-        authority_check()
-    current_node = str(algorithm.capabilities().get("terminal_node", "answer"))
+        await _check_authority(segment)
     with operation_span("inqtrix.run.complete"):
-        handle.complete(
+        await handle.complete(
             payload,
+            # The run completed: its last snapshot says so, whatever its engine kept in its state.
             snapshot=build_run_snapshot(
-                result_state,
-                current_node=current_node,
+                {**result_state, "done": True},
+                current_node=workflow.terminal_node,
                 last_message="completed",
             ),
         )
+    # The answer the segment published: its output and, for the run the user started,
+    # the trace's. Content, so only under the content policy.
+    record_current_span_content(
+        {
+            semconv.LANGFUSE_OBSERVATION_OUTPUT: answer,
+            **({semconv.LANGFUSE_TRACE_OUTPUT: answer} if trace_root else {}),
+        }
+    )
     from inqtrix.observability.trace_scores import record_run_scores
 
     if getattr(handle, "terminal_landed", True):
         record_run_scores(mode, result_state, trace_root=trace_root)
     return "status=completed"
+
+
+async def _book_despite_cancel(book: Callable[[Any], Awaitable[None]]) -> None:
+    """Book the segment's usage while its frame is being cancelled (a shutdown).
+
+    Shielded, so a second cancel cannot cut the write short; such a cancel still ends the frame at
+    once, and the frame re-raises the first one right after the booking.
+    """
+    try:
+        await asyncio.shield(book(None))
+    except Exception:  # noqa: BLE001 — the booking step logs its own failure; the cancel goes on
+        log.warning("Usage of a segment cancelled by a shutdown could not be booked.", exc_info=True)
+
+
+async def _book_segment_usage(
+    run_id: str,
+    quota_service: "QuotaService | None",
+    quota_subject: "QuotaSubject | None",
+    principal: "Principal | None",
+    usage: Any,
+    reported: Any,
+) -> None:
+    """Closing step ``quota``: what the segment spent counts, however it ended.
+
+    A parked, cancelled or failed segment spent what it spent, and that spend blocks
+    the next submission. The body's live count comes first; without one, the usage
+    its result reports. A body that raised without a live count books nothing.
+    """
+    if quota_service is None:
+        return
+
+    async def record() -> None:
+        spent = usage() if usage is not None else reported
+        if spent is None:
+            return
+        account = (
+            quota_subject if quota_subject is not None else quota_service.subject_for(principal)
+        )
+        await quota_service.record_subject(
+            account, QuotaDimension.LLM_TOKENS, consumed_tokens(spent)
+        )
+
+    await _closing_step(run_id, "quota", record)
+
+
+async def _end_failed(handle: "RunHandle", exc: Exception) -> str:
+    """The body, or the end after it, raised: the frame writes the run's end itself.
+
+    A stop that reached the end after the body returned (the answer's publication) and a
+    changed contract cancel the run; neither is a failure, and neither is logged as one.
+    """
+    code = await terminate_native_run(handle, exc)
+    if code in ("client_requested_cancel", "workflow_contract_changed"):
+        return f"status=cancelled, error_type={type(exc).__name__}"
+    log.error("Run %s failed.", handle.run_id, exc_info=exc)
+    return f"status=failed, failure_code={code}, error_type={type(exc).__name__}"
+
+
+#: The rest of ended segments that outlived the frame's wait; drained at shutdown.
+_SEGMENT_REST: set[asyncio.Task[None]] = set()
+
+
+async def _close_after_terminal(run_id: str, close_thread: Callable[[], Awaitable[None]]) -> None:
+    """Closing step ``close_thread``, after the run's terminal write has landed.
+
+    It runs as a task of its own: the frame waits for it up to
+    ``FINALIZE_TIMEOUT_SECONDS``, then lets it go on, and the shutdown waits for it. The
+    run has ended; where closing fails, its thread stays until removal.
+    """
+    task = asyncio.get_running_loop().create_task(
+        _closing_step(run_id, "close_thread", close_thread), name=f"inqtrix-segment-rest-{run_id}"
+    )
+    _SEGMENT_REST.add(task)
+    task.add_done_callback(_SEGMENT_REST.discard)
+    done, _pending = await asyncio.wait({task}, timeout=FINALIZE_TIMEOUT_SECONDS)
+    if not done:
+        log.warning(
+            "Run %s: closing step close_thread still runs after %.0f s; it goes on in the background.",
+            run_id,
+            FINALIZE_TIMEOUT_SECONDS,
+        )
+
+
+async def drain_segment_rest() -> None:
+    """Wait until the rest of every ended segment on this loop has run."""
+    loop = asyncio.get_running_loop()
+    while pending := {task for task in _SEGMENT_REST if task.get_loop() is loop}:
+        await asyncio.wait(pending)
+
+
+async def _check_authority(segment: SegmentBinding | None) -> None:
+    """One safepoint of the segment: the awaited probe of the segment its dispatch started."""
+    if segment is None:
+        raise RuntimeError("An authority check needs the segment its dispatch started.")
+    await segment.authority()
 
 
 #: Research metrics an AGENT run genuinely produces. Everything else in
@@ -540,11 +788,11 @@ def _effective_budget(run_cap: int, override: int | None) -> int:
 
 
 class RunService:
-    """Submit native runs that execute via the algorithm registry.
+    """Submit native runs that execute via the workflow registry.
 
     Args:
-        registry: The algorithm registry; the resolved request mode
-            selects the algorithm executed by the run worker.
+        registry: The workflow registry; the resolved request mode
+            selects the workflow the run worker executes.
         runtime: App-level runtime context handed through to the
             algorithm.
         run_store: The in-memory run registry/queue that owns
@@ -562,7 +810,7 @@ class RunService:
     def __init__(
         self,
         *,
-        registry: "AlgorithmRegistry",
+        registry: "WorkflowRegistry",
         runtime: RuntimeContext,
         run_store: "RunStore",
         quota_service: "QuotaService | None" = None,
@@ -595,7 +843,7 @@ class RunService:
         """Shared native Agent Desk answer publisher, when configured."""
         return self._answer_publisher
 
-    def submit(
+    def _submission(
         self,
         *,
         question: str,
@@ -628,8 +876,9 @@ class RunService:
         handover: WorkHandover | None = None,
         incognito: bool = False,
         ui_language: str = "",
+        time_zone: str = "",
     ) -> dict[str, Any]:
-        """Queue one native run and return its public summary.
+        """Everything the run store needs to queue one native run.
 
         Args:
             question: Normalized research question.
@@ -717,16 +966,19 @@ class RunService:
                 body, which every execution boundary reads: its spans
                 carry no content, and the run store deletes it after the
                 short incognito retention.
-            ui_language: Interface language of a knowledge ask
-                (``de``/``en``), the answer language where the question's
-                own language is unclear. Persisted in the replay body only
-                when set; empty for every other run.
+            ui_language: Interface language of a knowledge ask or an agent
+                run (``de``/``en``), the answer language where the
+                question's own language is unclear; for a knowledge child
+                of an agent run the parent run's decided language.
+                Persisted in the replay body only when set; empty for
+                every other run.
+            time_zone: IANA time zone of the run's user as the server
+                checked it, for a child run its parent's zone; the date
+                in the run's prompts follows it. Persisted in the replay
+                body only when set; empty means the operator's zone.
 
-        Raises:
-            inqtrix.runs.records.RunQueueFull: When the waiting queue
-                has no free slot (the router maps this to HTTP 429).
         """
-        algorithm = self._registry.get(resolved.mode)
+        workflow = self._registry.workflow(resolved.mode)
         normalized_source_policy = (
             source_policy
             if isinstance(source_policy, SourcePolicy)
@@ -779,32 +1031,25 @@ class RunService:
             work_profile=work_profile,
             handover=handover,
             ui_language=ui_language,
+            time_zone=time_zone,
         )
 
-        def _work(handle: "RunHandle") -> None:
-            effective_principal = handle.effective_principal(principal)
-            has_scoped_actor = (
-                effective_principal is not None
-                and effective_principal.user_id is not None
+        async def _work(handle: "RunHandle") -> None:
+            effective_principal = await handle.effective_principal(principal)
+            # The worker's probe: the run is checked also without an actor,
+            # and a segment with an actor never runs without the authorizer.
+            authority = SegmentAuthority(
+                run_store=self._run_store,
+                run_id=handle.run_id,
+                authorizer=self._dependency_authorizer,
+                request=run_request,
+                principal=effective_principal,
+                owner_user_id=await self._run_store.aowner_user_id(handle.run_id),
             )
 
-            def _check_authority() -> None:
-                self._run_store.check_execution_authority(handle.run_id)
-                if self._dependency_authorizer is None:
-                    # Only reachable for a scoped actor (see the gate
-                    # below): silently skipping the actor and pinned
-                    # dependency probes would be a fallback, not a check.
-                    raise AuthorizationRevoked(
-                        "run execution has no dependency authorizer"
-                    )
-                self._dependency_authorizer.check(
-                    run_request,
-                    effective_principal,
-                )
-
-            execute_run_request(
+            await execute_run_request(
                 handle,
-                algorithm=algorithm,
+                workflow=workflow,
                 run_request=run_request,
                 resolved=resolved,
                 runtime=self._runtime,
@@ -812,11 +1057,10 @@ class RunService:
                 quota_service=self._quota_service,
                 token_budget=token_budget,
                 workspace_id=workspace_id,
-                authority_check=(
-                    _check_authority if has_scoped_actor else None
-                ),
+                authority_check=authority.check if authority.scoped else None,
                 answer_publisher=self._answer_publisher,
                 trace_root=not (parent_run_id or parent_task_id),
+                segment=segment_binding(handle, authority),
             )
 
         # Everything a worker process needs to re-resolve and execute
@@ -834,6 +1078,7 @@ class RunService:
                 **({"session_id": session_id} if session_id else {}),
                 **({"incognito": True} if incognito else {}),
                 **({"ui_language": ui_language} if ui_language else {}),
+                **({"time_zone": time_zone} if time_zone else {}),
                 **({"document_id": document_id} if document_id else {}),
                 **(
                     {"response_form": response_form}
@@ -926,7 +1171,7 @@ class RunService:
                 ),
             },
         }
-        return self._run_store.submit(
+        return dict(
             question=question,
             stack_name=resolved.stack_name or "default",
             work=_work,
@@ -953,7 +1198,7 @@ class RunService:
                 ),
             },
             mode=resolved.mode,
-            workflow_contract=algorithm.contract_version,
+            workflow_contract=workflow.contract_version,
             workspace_id=workspace_id,
             created_by_user_id=principal.user_id if principal is not None else None,
             created_by_tenant_id=(
@@ -969,3 +1214,18 @@ class RunService:
             session_id=session_id,
             origin_key=origin_key or None,
         )
+
+    def submit(self, **kwargs: Any) -> dict[str, Any]:
+        """Queue one native run from a thread and return its public summary.
+
+        The arguments are those of :meth:`_submission`.
+
+        Raises:
+            inqtrix.runs.records.RunQueueFull: When the waiting queue
+                has no free slot (the router maps this to HTTP 429).
+        """
+        return self._run_store.submit(**self._submission(**kwargs))
+
+    async def asubmit(self, **kwargs: Any) -> dict[str, Any]:
+        """Queue one native run from a coroutine on the process loop; see :meth:`submit`."""
+        return await self._run_store.asubmit(**self._submission(**kwargs))

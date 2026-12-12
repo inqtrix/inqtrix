@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 
 import pytest
 import pytest_asyncio
@@ -632,3 +633,60 @@ async def test_unowned_deletion_does_not_require_a_user_notification() -> None:
         assert await _session_row("as_unowned_notification") == {}
     finally:
         await store.aclose()
+
+
+async def _created_at(operation_id: str) -> float:
+    engine = build_engine(TEST_DATABASE_URL)
+    try:
+        factory = build_session_factory(engine)
+        async with factory() as session:
+            return float(
+                await session.scalar(
+                    select(deletion_operations.c.created_at).where(
+                        deletion_operations.c.operation_id == operation_id
+                    )
+                )
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_restart_sweep_never_ends_an_operation_this_process_created() -> None:
+    """Only operations created before the store was built belong to the
+    earlier process, however late the sweep runs."""
+    await _seed_session("as_earlier")
+    await _seed_session("as_own")
+    producer = _store(queue=_SilentQueue(), worker_id="previous-process")
+    try:
+        earlier = await _submit_session_deletion(producer, "as_earlier")
+    finally:
+        await producer.aclose()
+    successor = _store(queue=None, dispatch_timeout_seconds=10_000.0, worker_id="new-process")
+    # Queued by this process's time, while its sweep has not run yet.
+    later = _store(queue=_SilentQueue(), worker_id="new-process-producer")
+    try:
+        own = await _submit_session_deletion(later, "as_own")
+
+        assert (await _get(successor, earlier))["status"] == DeletionOperationStatus.DELETE_FAILED.value
+        assert (await _get(successor, own))["status"] == DeletionOperationStatus.QUEUED.value
+    finally:
+        await later.aclose()
+        await successor.aclose()
+
+
+@pytest.mark.asyncio
+async def test_an_operation_created_while_the_clock_lags_the_store_still_counts_as_its_own() -> None:
+    """The stamp of a new operation never lies before the store's
+    construction, whatever the wall clock does."""
+    await _seed_session("as_clock")
+    store = _store(queue=_SilentQueue(), worker_id="clock-lag")
+    try:
+        # Equivalent to a wall clock that jumped back after the build.
+        store._own_rows_since = time.time() + 30
+        operation_id = await _submit_session_deletion(store, "as_clock")
+
+        assert await _created_at(operation_id) >= store._own_rows_since
+    finally:
+        await store.aclose()
+

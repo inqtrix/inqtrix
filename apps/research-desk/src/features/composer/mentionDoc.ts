@@ -22,11 +22,6 @@ export function pillKindToRef(kind: MentionPillKind, id: string): ChatContextRef
   }
 }
 
-/** Whether a reference kind is positional (rendered as a `[N]` pill). */
-export function isPillKind(kind: ChatContextReferenceRecord['kind']): kind is MentionPillKind {
-  return kind === 'file-asset' || kind === 'file-group' || kind === 'research-report'
-}
-
 /**
  * Serialize a TipTap document (JSON) to plain text. Each mention pill is replaced
  * via `pillToText`, which receives the pill's kind/id/label and its 0-based

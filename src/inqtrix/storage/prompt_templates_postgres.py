@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from collections.abc import Sequence
@@ -61,6 +62,7 @@ def _record_from_row(row: Any) -> PromptTemplateRecord:
         revision=int(row.revision),
         created_at=row.created_at,
         updated_at=row.updated_at,
+        updated_by_user_id=row.updated_by_user_id,
     )
 
 
@@ -101,6 +103,7 @@ class PostgresPromptTemplateRepository:
         )
 
     async def create(self, record: PromptTemplateRecord) -> PromptTemplateRecord:
+        record = replace(record, updated_by_user_id=record.owner_user_id)
         async with self._session(record.tenant_id) as session:
             if record.owner_user_id is not None and not await lock_active_users(
                 session,
@@ -122,6 +125,7 @@ class PostgresPromptTemplateRepository:
                     revision=record.revision,
                     created_at=record.created_at,
                     updated_at=record.updated_at,
+                    updated_by_user_id=record.updated_by_user_id,
                 )
             )
             await append_resource_effects(
@@ -198,6 +202,7 @@ class PostgresPromptTemplateRepository:
                         revision=record.revision,
                         created_at=record.created_at,
                         updated_at=record.updated_at,
+                        updated_by_user_id=record.owner_user_id,
                     )
                 )
         return True
@@ -331,6 +336,7 @@ class PostgresPromptTemplateRepository:
                         include_in_autocomplete=record.include_in_autocomplete,
                         revision=expected_revision + 1,
                         updated_at=now,
+                        updated_by_user_id=actor_user_id,
                     )
                     .returning(prompt_templates)
                 )

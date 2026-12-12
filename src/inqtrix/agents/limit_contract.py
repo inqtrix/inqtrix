@@ -14,13 +14,14 @@ checkpointed remain non-recoverable typed stops.
 from __future__ import annotations
 
 import re
+import uuid
 from dataclasses import dataclass
-from collections.abc import Mapping
-from typing import Any, Callable, Literal
+from collections.abc import Collection, Mapping
+from typing import Any, Literal
 
 from inqtrix.i18n import t
-from inqtrix.agents.control_ports import (
-    AgentControlStore,
+from inqtrix.agents.control_ports import AgentControlStore
+from inqtrix.harness.contracts.ports import (
     ClarificationNotFound,
     ClarificationRecord,
 )
@@ -95,12 +96,11 @@ def next_extended_limit(*, current: int, ceiling: int, required: int = 0) -> int
     return min(ceiling, max(current * 2, required))
 
 
-def create_or_get_limit_gate(
+async def create_or_get_limit_gate(
     control: AgentControlStore,
     *,
     run_id: str,
     gate: AgentLimitGate,
-    run_async: Callable[[Any], Any],
     language: str,
 ) -> tuple[ClarificationRecord, bool]:
     """Create the deterministic clarification once; return ``(row, created)``.
@@ -112,9 +112,7 @@ def create_or_get_limit_gate(
 
     clarification_id = gate.clarification_id(run_id)
     try:
-        return run_async(
-            control.get_clarification(run_id, clarification_id)
-        ), False
+        return await control.get_clarification(run_id, clarification_id), False
     except ClarificationNotFound:
         pass
 
@@ -187,7 +185,7 @@ def create_or_get_limit_gate(
         options=tuple(options),
         default_assumption=t(words, "agent_limit_default_assumption"),
     )
-    return run_async(control.create_clarification(record)), True
+    return await control.create_clarification(record), True
 
 
 def parse_limit_gate(record: ClarificationRecord) -> AgentLimitGate | None:
@@ -235,20 +233,19 @@ def recorded_limit_choice(record: ClarificationRecord) -> LimitChoice | None:
     return aliases.get(raw)  # type: ignore[return-value]
 
 
-def effective_extended_limit(
+async def effective_extended_limit(
     control: AgentControlStore,
     *,
     run_id: str,
     kind: LimitKind,
     base: int,
     ceiling: int,
-    run_async: Callable[[Any], Any],
 ) -> int:
     """Fold answered extension rows into one bounded effective limit."""
 
     effective = max(1, int(base))
     hard_ceiling = max(effective, int(ceiling))
-    records = run_async(control.list_clarifications(run_id))
+    records = await control.list_clarifications(run_id)
     for record in reversed(records):
         gate = parse_limit_gate(record)
         if gate is None or gate.kind != kind:
@@ -262,15 +259,14 @@ def effective_extended_limit(
     return effective
 
 
-def latest_terminal_limit_choice(
+async def latest_terminal_limit_choice(
     control: AgentControlStore,
     *,
     run_id: str,
-    run_async: Callable[[Any], Any],
 ) -> tuple[AgentLimitGate, LimitChoice, ClarificationRecord] | None:
     """Return the newest explicit partial/cancel choice, if any."""
 
-    for record in run_async(control.list_clarifications(run_id)):
+    for record in await control.list_clarifications(run_id):
         gate = parse_limit_gate(record)
         choice = recorded_limit_choice(record)
         if gate is not None and choice in {
@@ -281,43 +277,51 @@ def latest_terminal_limit_choice(
     return None
 
 
-def effective_tool_grants(
+async def effective_tool_grants(
     control: AgentControlStore,
     *,
     run_id: str,
-    run_async: Callable[[Any], Any],
+    decided_by: "uuid.UUID | None",
+    always_gated: Collection[str],
 ) -> frozenset[str]:
     """Fold approved run-wide tool grants into one per-segment set.
+
+    A run-wide grant counts only in the segments of the person who gave it:
+    the decision row names who decided, and only the rows *decided_by* the
+    segment's actor count (in the modes without user accounts, the rows
+    without a decider). A grant one editor gave never opens a gate for the
+    owner, and the owner's never for another editor.
 
     Mirrors :func:`effective_extended_limit`: the decided approval row is
     the durable decision record, folded fresh at every segment start. A
     grant is exactly an ``approve`` on a ``kind="tool"`` gate whose
     ``decision_payload`` carries ``approval_scope == "run"``; the granted
-    names are the action tools of that gate. ``ALWAYS_GATED_TOOLS`` are
-    excluded by construction — the service refuses to store such a grant,
-    and this fold refuses to honor one that slipped in anyway.
+    names are the action tools of that gate. The tools gated in every mode
+    (*always_gated*, as the catalog declares them) are excluded by
+    construction — the service refuses to store such a grant, and this fold
+    refuses to honor one that slipped in anyway.
     """
-    from inqtrix.agents.kernel.policy import ALWAYS_GATED_TOOLS
-
     granted: set[str] = set()
-    records = run_async(control.list_approvals(run_id))
+    records = await control.list_approvals(run_id)
     for record in records:
         if record.kind != "tool" or record.decision != "approve":
             continue
         if dict(record.decision_payload).get("approval_scope") != "run":
             continue
+        if record.decided_by_user_id != decided_by:
+            continue
         for action in record.payload.get("actions") or []:
             name = str(action.get("tool") or "")
-            if name and name not in ALWAYS_GATED_TOOLS:
+            if name and name not in always_gated:
                 granted.add(name)
     return frozenset(granted)
 
 
-def knowledge_batch_granted(
+async def knowledge_batch_granted(
     control: AgentControlStore,
     *,
     run_id: str,
-    run_async: Callable[[Any], Any],
+    decided_by: "uuid.UUID | None",
 ) -> bool:
     """Whether the user granted, for the run, a batch that searches project knowledge.
 
@@ -327,14 +331,18 @@ def knowledge_batch_granted(
     (``knowledge_scope`` in the gate payload): the user then saw the
     boundary the assignments search and approved such batches for the rest
     of the run. A grant given at a batch of research alone named no
-    collections and covers no knowledge assignment.
+    collections and covers no knowledge assignment. Like the tool grants it
+    counts only in the segments of the person who gave it.
     """
-    from inqtrix.agents.source_policy import BATCH_TOOL_NAME, batch_reaches_knowledge
+    from inqtrix.agents.source_policy import BATCH_TOOL_NAME
+    from inqtrix.harness import batch_reaches_knowledge
 
-    for record in run_async(control.list_approvals(run_id)):
+    for record in await control.list_approvals(run_id):
         if record.kind != "tool" or record.decision != "approve":
             continue
         if dict(record.decision_payload).get("approval_scope") != "run":
+            continue
+        if record.decided_by_user_id != decided_by:
             continue
         if record.payload.get("knowledge_scope") is None:
             continue

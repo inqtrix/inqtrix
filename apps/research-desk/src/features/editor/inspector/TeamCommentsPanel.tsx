@@ -33,8 +33,11 @@ import type {
   EditorCollaborationCommentThread,
 } from '@/api/inqtrixClient'
 import { useLocale } from '@/i18n/LocaleProvider'
+import { countLabel } from '@/i18n/plural'
 import { cn } from '@/lib/utils'
 import type { CollaborationCommentsHandle } from '../useCollaborationComments'
+import { intlLocale } from '@/lib/time'
+import { translations, type TranslationDictionary } from '@/i18n/translations'
 
 type TeamCommentsPanelProps = {
   assistantAvailable?: boolean
@@ -48,87 +51,6 @@ type TeamCommentsPanelProps = {
   selectedThreadId: string | null
 }
 
-const copy = {
-  de: {
-    allResolved: 'Keine erledigten Diskussionen.',
-    allOpen: 'Keine offenen Diskussionen.',
-    allFiltered: 'Keine Kommentare entsprechen diesem Filter.',
-    comment: 'Kommentar',
-    comments: 'Kommentare',
-    actions: 'Kommentaraktionen',
-    cancel: 'Abbrechen',
-    deleted: 'Beitrag gelöscht',
-    edit: 'Bearbeiten',
-    edited: 'bearbeitet',
-    filter: 'Kommentarfilter',
-    mention: 'Person erwähnen',
-    mentions: 'Erwähnungen',
-    messageActions: 'Beitragsaktionen',
-    noParticipants: 'Keine weiteren Teilnehmenden',
-    next: 'Nächster Kommentar',
-    loadMore: 'Weitere laden',
-    newest: 'Neueste Aktivität',
-    open: 'Offen',
-    orphaned: 'Nicht mehr verankert',
-    position: 'Dokumentposition',
-    previous: 'Vorheriger Kommentar',
-    reopen: 'Wieder öffnen',
-    oneReply: 'Antwort',
-    replies: 'Antworten',
-    reply: 'Antworten …',
-    resolve: 'Auflösen',
-    resolved: 'Erledigt',
-    search: 'Kommentare durchsuchen',
-    sort: 'Sortierung',
-    save: 'Speichern',
-    send: 'Antwort senden',
-    useWithAssistant: 'Mit Assistenz verwenden',
-    viewOnly: 'Sie können diese Diskussionen lesen, aber nicht bearbeiten.',
-    unread: 'Ungelesen',
-    delete: 'Löschen',
-    deleteThread: 'Kommentar löschen',
-  },
-  en: {
-    allResolved: 'No resolved discussions.',
-    allOpen: 'No open discussions.',
-    allFiltered: 'No comments match this filter.',
-    comment: 'comment',
-    comments: 'Comments',
-    actions: 'Comment actions',
-    cancel: 'Cancel',
-    deleted: 'Message deleted',
-    edit: 'Edit',
-    edited: 'edited',
-    filter: 'Comment filters',
-    mention: 'Mention a person',
-    mentions: 'Mentions',
-    messageActions: 'Message actions',
-    noParticipants: 'No other participants',
-    next: 'Next comment',
-    loadMore: 'Load more',
-    newest: 'Newest activity',
-    open: 'Open',
-    orphaned: 'No longer anchored',
-    position: 'Document position',
-    previous: 'Previous comment',
-    reopen: 'Reopen',
-    oneReply: 'reply',
-    replies: 'Replies',
-    reply: 'Reply…',
-    resolve: 'Resolve',
-    resolved: 'Resolved',
-    search: 'Search comments',
-    sort: 'Sort',
-    save: 'Save',
-    send: 'Send reply',
-    useWithAssistant: 'Use with assistant',
-    viewOnly: 'You can read these discussions but cannot change them.',
-    unread: 'Unread',
-    delete: 'Delete',
-    deleteThread: 'Delete comment',
-  },
-} as const
-
 export function TeamCommentsPanel({
   assistantAvailable = true,
   canComment,
@@ -141,7 +63,7 @@ export function TeamCommentsPanel({
   selectedThreadId,
 }: TeamCommentsPanelProps) {
   const { locale } = useLocale()
-  const labels = copy[locale]
+  const labels = translations[locale].teamComments
   const [filter, setFilter] = useState<
     'mentions' | 'open' | 'orphaned' | 'resolved' | 'unread'
   >('open')
@@ -253,7 +175,7 @@ export function TeamCommentsPanel({
     <div className="flex h-full min-h-0 flex-col">
       <div className="space-y-2 border-b border-border px-3 py-2">
         <div className="flex min-w-0 items-center gap-1">
-          <div className="grid min-w-0 flex-1 grid-cols-2 gap-0.5 rounded-md bg-muted/60 p-0.5">
+          <div className="grid h-control-sm min-w-0 flex-1 grid-cols-2 gap-0.5 rounded-md bg-accent p-0.5">
             <FilterButton
               active={filter === 'open'}
               count={counts.open}
@@ -301,7 +223,7 @@ export function TeamCommentsPanel({
             <Search className="icon-sm pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
             <Input
               aria-label={labels.search}
-              className="h-8 pl-7"
+              className="h-control-sm pl-7"
               onChange={(event) => setQuery(event.target.value)}
               placeholder={labels.search}
               value={query}
@@ -325,12 +247,9 @@ export function TeamCommentsPanel({
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
-        <div className="flex h-7 items-center justify-between">
+        <div className="flex h-control-sm items-center justify-between">
           <span className="t-meta-sm text-muted-foreground">
-            {filtered.length}{' '}
-            {filtered.length === 1
-              ? labels.comment.toLocaleLowerCase(locale)
-              : labels.comments.toLocaleLowerCase(locale)}
+            {countLabel(filtered.length, labels.commentCountOne, labels.commentCount)}
           </span>
           <div className="flex items-center gap-0.5">
             <Button
@@ -445,7 +364,7 @@ function ThreadCard({
   isOrphaned: boolean
   isSelected: boolean
   isUnread: boolean
-  labels: typeof copy.de | typeof copy.en
+  labels: TranslationDictionary['teamComments']
   locale: 'de' | 'en'
   onSelect: () => void
   onUseWithAssistant: () => void
@@ -573,10 +492,7 @@ function ThreadCard({
           ))}
           {!isSelected && thread.messages.length > 1 ? (
             <p className="t-hint mt-1 text-muted-foreground">
-              {thread.messages.length - 1}{' '}
-              {thread.messages.length === 2
-                ? labels.oneReply.toLocaleLowerCase(locale)
-                : labels.replies.toLocaleLowerCase(locale)}
+              {countLabel(thread.messages.length - 1, labels.replyCountOne, labels.replyCount)}
             </p>
           ) : null}
         </div>
@@ -612,17 +528,19 @@ function ThreadCard({
                   participants={comments.participants}
                   selected={mentions}
                 />
-                <button
+                <Button
                   aria-label={labels.send}
-                  className="inline-grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40 disabled:hover:bg-transparent"
+                  className="shrink-0"
                   disabled={!draft.trim() || pending}
                   onClick={submitReply}
+                  size="icon"
                   type="button"
+                  variant="ghost"
                 >
                   {pending
-                    ? <LoaderCircle className="icon-sm animate-spin" />
-                    : <CornerDownLeft className="size-3.5" />}
-                </button>
+                    ? <LoaderCircle className="animate-spin" />
+                    : <CornerDownLeft />}
+                </Button>
               </div>
             </div>
             {/* The chosen names only when there are any: an empty mention row
@@ -650,7 +568,7 @@ function CommentMessage({
 }: {
   comments: CollaborationCommentsHandle
   isReply: boolean
-  labels: typeof copy.de | typeof copy.en
+  labels: TranslationDictionary['teamComments']
   locale: 'de' | 'en'
   message: EditorCollaborationCommentMessage
   thread: EditorCollaborationCommentThread
@@ -697,7 +615,7 @@ function CommentMessage({
               type="button"
               variant="ghost"
             >
-              {labels.cancel}
+              {translations[locale].common.cancel}
             </Button>
             <Button
               disabled={!draft.trim() || pending}
@@ -712,7 +630,7 @@ function CommentMessage({
               size="sm"
               type="button"
             >
-              {labels.save}
+              {translations[locale].common.save}
             </Button>
           </div>
         </div>
@@ -735,7 +653,7 @@ function CommentMessage({
                 <DropdownMenuTrigger asChild>
                   <Button
                     aria-label={labels.messageActions}
-                    className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+                    className="shrink-0"
                     size="icon"
                     type="button"
                     variant="ghost"
@@ -760,7 +678,7 @@ function CommentMessage({
                       )}
                     >
                       <Trash2 className="icon-sm" />
-                      {labels.delete}
+                      {translations[locale].common.delete}
                     </DropdownMenuItem>
                   ) : null}
                 </DropdownMenuContent>
@@ -794,7 +712,7 @@ function MentionPicker({
   participants,
   selected,
 }: {
-  labels: typeof copy.de | typeof copy.en
+  labels: TranslationDictionary['teamComments']
   onChange: (selected: string[]) => void
   participants: readonly EditorCollaborationCommentActor[]
   selected: readonly string[]
@@ -804,7 +722,7 @@ function MentionPicker({
         <DropdownMenuTrigger asChild>
           <Button
             aria-label={labels.mention}
-            className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+            className="shrink-0"
             size="icon"
             type="button"
             variant="ghost"
@@ -887,9 +805,9 @@ function FilterButton({
     <button
       aria-pressed={active}
       className={cn(
-        't-meta-sm flex h-7 items-center justify-center gap-1 rounded-[5px] px-2',
+        't-meta-sm flex h-full items-center justify-center gap-1 rounded-sm px-2 inqtrix-focus',
         active
-          ? 'bg-background text-foreground shadow-sm'
+          ? 'bg-card text-foreground shadow-thumb'
           : 'text-muted-foreground hover:text-foreground',
       )}
       onClick={onClick}
@@ -903,7 +821,7 @@ function FilterButton({
 
 function relativeTime(timestamp: number, locale: 'de' | 'en'): string {
   const seconds = Math.round(timestamp - Date.now() / 1_000)
-  const formatter = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' })
+  const formatter = new Intl.RelativeTimeFormat(intlLocale(locale), { numeric: 'auto' })
   if (Math.abs(seconds) < 60) return formatter.format(seconds, 'second')
   const minutes = Math.round(seconds / 60)
   if (Math.abs(minutes) < 60) return formatter.format(minutes, 'minute')

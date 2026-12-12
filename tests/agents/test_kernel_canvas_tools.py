@@ -20,6 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from inqtrix.providers.base import ChatTurn, LLMProvider, ToolCallRequest
+from tests.agents._agent_helpers import VisibleRuns
 from inqtrix.server.routes import create_router, register_routes
 from inqtrix.settings import (
     AgentPlatformSettings,
@@ -29,6 +30,7 @@ from inqtrix.settings import (
     Settings,
     StorageSettings,
 )
+from tests._process_loop import run_on_configured_loop
 
 
 class ScriptedToolLLM(LLMProvider):
@@ -88,7 +90,6 @@ def make_client(llm: ScriptedToolLLM, *, max_tool_calls: int = 30) -> TestClient
     app = FastAPI()
     router = create_router()
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -454,7 +455,7 @@ def test_a_document_is_read_with_the_labels_it_uses():
     """
     from inqtrix.agents.control_memory import MemoryAgentControlStore
     from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import bound_kernel_tools, kernel_segment
 
     store = MemoryAgentControlStore()
     asyncio.run(store.upsert_artifact(
@@ -468,14 +469,18 @@ def test_a_document_is_read_with_the_labels_it_uses():
         llm=None, model=None, reasoning_effort=None, timeout=1,
     )
     deps.session_id = "sess_labels"
-    set_kernel_deps(deps)
+    deps.run_service = SimpleNamespace(run_store=VisibleRuns("run_mission"))
+    set_kernel_deps(kernel_segment(deps))
     try:
-        own = deps.register_references(
+        own = run_on_configured_loop(deps.register_references(
             [{"url": "https://example.org/anderes", "title": "Anderes Thema"}]
-        )[0]
+        ))[0]
         assert own["label"] == "W1"
-        read_canvas = next(t for t in build_kernel_tools() if t.name == "read_canvas")
-        reply = read_canvas.invoke({"artifact_id": "art_labels_memo"})
+        read_canvas = next(t for t in bound_kernel_tools() if t.name == "read_canvas")
+        reply = read_canvas.invoke({
+            "type": "tool_call", "name": "read_canvas", "id": "call_labels",
+            "args": {"artifact_id": "art_labels_memo"},
+        }).content
     finally:
         set_kernel_deps(None)
     cited = next(
@@ -951,14 +956,179 @@ def test_the_receipt_stands_when_the_documents_cannot_be_read(caplog):
 
     from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
 
-    def unreadable(_deps):
+    async def unreadable(_deps):
         raise OSError("store is gone")
 
     algorithm = SimpleNamespace(_current_run_canvases=unreadable)
     deps = SimpleNamespace(run_id="run_partial")
 
     with caplog.at_level("WARNING", logger="inqtrix.agents.kernel.algorithm"):
-        titles = KernelAgentAlgorithm._documents_for_the_receipt(algorithm, deps)
+        titles = run_on_configured_loop(KernelAgentAlgorithm._documents_for_the_receipt(algorithm, deps))
 
     assert titles == []
     assert "names no documents: OSError" in caplog.text
+
+
+def test_a_canvas_write_receipts_exactly_the_one_revision_it_stored():
+    """The review reads which revisions a run wrote from these receipts:
+    a create and an update name the document and the revision each wrote,
+    the replay of an already stored create names the revision 1 that very
+    call wrote, whatever revision the document holds by now, and every
+    call that wrote nothing carries none."""
+    from langchain_core.messages import ToolMessage
+
+    from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.agents.kernel.deps import KernelDeps, run_coro, set_kernel_deps
+    from inqtrix.agents.kernel.projections.canvas import CANVAS_WRITE_RECORD
+    from tests._catalog import bound_kernel_tools, kernel_segment
+
+    store = MemoryAgentControlStore()
+    deps = KernelDeps(
+        run_id="run_receipt", session_id="sess-receipt", control=store,
+        platform=AgentPlatformSettings(), llm=None, model=None, reasoning_effort=None,
+        timeout=5.0, run_service=SimpleNamespace(run_store=VisibleRuns("run_receipt")),
+    )
+    set_kernel_deps(kernel_segment(deps))
+    tool = {item.name: item for item in bound_kernel_tools()}["write_canvas"]
+
+    def call(call_id: str, **args: Any) -> ToolMessage:
+        return tool.invoke({
+            "type": "tool_call", "name": "write_canvas", "id": call_id,
+            "args": {"title": "Memo", "content_markdown": "# V1", **args},
+        })
+
+    try:
+        created = call("call_create")
+        [artifact_id] = [record["artifact_id"] for record in created.artifact.values()]
+        updated = call("call_update", content_markdown="# V2", artifact_id=artifact_id, expected_revision=1)
+        conflict = call("call_stale", content_markdown="# V3", artifact_id=artifact_id, expected_revision=1)
+        missing = call("call_missing", artifact_id="art_missing", expected_revision=1)
+        refused = call("call_refused", content_markdown="# V3 [K3–K5]")
+        # The person saves between the create and its replay.
+        run_coro(store.upsert_artifact(
+            run_id="run_receipt", session_id="sess-receipt", kind="deliverable",
+            title="Memo", status="ready", content_markdown="# Nutzerfassung", payload={},
+            refs=[], updated_by="user", artifact_id=artifact_id, expected_revision=2,
+        ))
+        replayed = call("call_create")
+        deps.work_profile = SimpleNamespace(name="reader", allowed_tools=frozenset())
+        blocked = call("call_blocked")
+    finally:
+        set_kernel_deps(None)
+
+    assert [message.artifact for message in (created, updated, replayed)] == [
+        {CANVAS_WRITE_RECORD: {"artifact_id": artifact_id, "from_revision": 0, "revision": 1}},
+        {CANVAS_WRITE_RECORD: {"artifact_id": artifact_id, "from_revision": 1, "revision": 2}},
+        {CANVAS_WRITE_RECORD: {"artifact_id": artifact_id, "from_revision": 0, "revision": 1}},
+    ]
+    # The replay took the branch of an already stored create, and its text
+    # keeps the revision the document holds now.
+    assert replayed.content == f"Canvas document already exists: {artifact_id} (revision 3)."
+    # A call that wrote nothing carries no receipt. The conflict reads word for word as
+    # before the tool was generated and ends as an error; what the kernel refuses before
+    # the write keeps its words and ends as an error too, and a call the role's guard
+    # refuses ends as an error in the kernel's words.
+    assert conflict.content == (
+        "Revision conflict: the document is at revision 2, not 1. Read the current state before you update it."
+    )
+    assert [
+        (message.content.split(" ")[0], message.status, message.artifact)
+        for message in (conflict, missing, refused, blocked)
+    ] == [("Revision", "error", None), ("Canvas", "error", None), ("Evidence", "error", None), ("Tool", "error", None)]
+    assert blocked.content == (
+        "Tool blocked: Tool write_canvas is not part of the 'reader' role. Mention this restriction in the answer."
+    )
+
+
+def test_a_replayed_create_sends_its_event_again_only_while_the_document_is_as_it_wrote_it():
+    """A crash between the create and its event lost the event. The replay sends it again, the same,
+    while the document stands at the revision the call wrote; once anyone wrote after it, that
+    write sent its own event, and a replay naming the newer state would credit it to the agent."""
+    from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.agents.kernel.deps import KernelDeps, run_coro, set_kernel_deps
+    from inqtrix.harness.contracts.events import ARTIFACT_CREATED_EVENT
+    from tests._catalog import bound_kernel_tools, kernel_segment
+
+    store = MemoryAgentControlStore()
+    events: list = []
+    deps = KernelDeps(
+        run_id="run_replay", session_id="sess-replay", control=store,
+        platform=AgentPlatformSettings(), llm=None, model=None, reasoning_effort=None,
+        timeout=5.0, run_service=SimpleNamespace(run_store=VisibleRuns("run_replay")),
+    )
+    deps.event_sink = lambda kind, payload: events.append((kind, dict(payload)))
+    set_kernel_deps(kernel_segment(deps))
+    tool = {item.name: item for item in bound_kernel_tools()}["write_canvas"]
+
+    def create(call_id: str):
+        return tool.invoke({
+            "type": "tool_call", "name": "write_canvas", "id": call_id,
+            "args": {"title": "Memo", "content_markdown": "# V1"},
+        })
+
+    try:
+        created = create("call_create")
+        [artifact_id] = [record["artifact_id"] for record in created.artifact.values()]
+        create("call_create")
+        as_written = [payload for kind, payload in events if kind == ARTIFACT_CREATED_EVENT]
+        # The person saves after the create; a later replay leaves the document's events alone.
+        run_coro(store.upsert_artifact(
+            run_id="run_replay", session_id="sess-replay", kind="deliverable",
+            title="Memo", status="ready", content_markdown="# Nutzerfassung", payload={},
+            refs=[], updated_by="user", artifact_id=artifact_id, expected_revision=1,
+        ))
+        create("call_create")
+    finally:
+        set_kernel_deps(None)
+
+    first, replayed = as_written
+    # The same event, but for the write's line delta, which a read does not know: absent, never zero.
+    delta = {"lines_added", "lines_removed"}
+    assert {key: value for key, value in first.items() if key not in delta} == replayed
+    assert delta <= set(first)
+    assert (replayed["artifact_id"], replayed["revision"], replayed["updated_by"]) == (artifact_id, 1, "agent")
+    assert [payload for kind, payload in events if kind == ARTIFACT_CREATED_EVENT] == as_written
+
+
+def test_a_replayed_create_after_a_rename_sends_no_event():
+    """A rename changes the title without a new revision: a replay that sent its event again would
+    credit the person's title to the agent."""
+    from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.agents.kernel.deps import KernelDeps, run_coro, set_kernel_deps
+    from inqtrix.harness.contracts.events import ARTIFACT_CREATED_EVENT
+    from tests._catalog import bound_kernel_tools, kernel_segment
+
+    store = MemoryAgentControlStore()
+    events: list = []
+    deps = KernelDeps(
+        run_id="run_rename", session_id="sess-rename", control=store,
+        platform=AgentPlatformSettings(), llm=None, model=None, reasoning_effort=None,
+        timeout=5.0, run_service=SimpleNamespace(run_store=VisibleRuns("run_rename")),
+    )
+    deps.event_sink = lambda kind, payload: events.append((kind, dict(payload)))
+    set_kernel_deps(kernel_segment(deps))
+    tool = {item.name: item for item in bound_kernel_tools()}["write_canvas"]
+
+    def create():
+        return tool.invoke({
+            "type": "tool_call", "name": "write_canvas", "id": "call_create",
+            "args": {"title": "Memo", "content_markdown": "# V1"},
+        })
+
+    async def _direct(write):
+        return write(None)
+
+    try:
+        created = create()
+        [artifact_id] = [record["artifact_id"] for record in created.artifact.values()]
+        renamed = run_coro(store.rename_artifact(
+            run_id="run_rename", artifact_id=artifact_id, title="Umbenannt", authorize=_direct,
+        ))
+        replayed = create()
+    finally:
+        set_kernel_deps(None)
+
+    assert (renamed.revision, renamed.title) == (1, "Umbenannt")
+    assert replayed.content == f"Canvas document already exists: {artifact_id} (revision 1)."
+    # Only the create's own event: the renamed state is no state the call wrote.
+    assert [payload["title"] for kind, payload in events if kind == ARTIFACT_CREATED_EVENT] == ["Memo"]

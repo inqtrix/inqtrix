@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import unicodedata
@@ -12,7 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
-from inqtrix.agents.patterns._structured import structured_call
+from inqtrix.providers.gateway import structured_call
 from inqtrix.constants import SESSION_TITLE_CONCURRENCY
 from inqtrix.model_routing import describe_resolution
 from inqtrix.prompt_language import resolve_answer_language
@@ -24,6 +25,7 @@ TITLE_MAX_WORDS = 6
 TITLE_TIMEOUT_SECONDS = 8.0
 TITLE_MAX_OUTPUT_TOKENS = 512
 TITLE_REQUESTS_PER_MINUTE = 6
+_FIRST_WORDS = re.compile(rf"\s*(?:\S+\s+){{{TITLE_MAX_WORDS - 1}}}\S+")
 ANNOUNCING_PREFIXES = frozenset({"title", "titel", "thema", "topic", "betreff", "subject"})
 """Words a model puts before a colon to announce its own output.
 
@@ -42,6 +44,18 @@ class SessionTitle(BaseModel):
             'prefix such as "Title:", without quotes and without a final full stop.'
         ),
     )
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def cut_after_six_words(cls, value: Any) -> Any:
+        """Keep a longer label up to its sixth word instead of discarding it.
+
+        The cut drops the separators and spaces it ends on; every other
+        rule still applies to what is left.
+        """
+        if not isinstance(value, str) or len(value.split()) <= TITLE_MAX_WORDS:
+            return value
+        return _FIRST_WORDS.match(value).group().rstrip(",;:-–— ")
 
     @field_validator("title")
     @classmethod

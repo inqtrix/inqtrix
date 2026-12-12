@@ -22,7 +22,6 @@ from inqtrix.providers.base import (
     UntrustedContentRuleProvider,
     validate_reasoning_effort,
 )
-from inqtrix.providers.litellm import LiteLLM
 from inqtrix.providers.tracing import TracingLLMProvider
 from inqtrix.settings import ModelSettings
 
@@ -45,19 +44,12 @@ def _azure() -> AzureOpenAILLM:
     )
 
 
-def _litellm_effort(effort: str, model: str) -> dict[str, object]:
-    kwargs: dict[str, object] = {}
-    LiteLLM._apply_reasoning_effort(kwargs, effort, model=model)
-    return kwargs
-
-
 def test_off_goes_out_as_none_where_the_card_knows_it() -> None:
     """Leaving the field out would run GPT-6 at its default ``medium``."""
     out = _azure()._apply_call_reasoning_effort(
         {"model": "gpt-6.1-terra", "reasoning_effort": "medium"}, "none", use_model="gpt-6.1-terra"
     )
     assert out["reasoning_effort"] == "none"
-    assert _litellm_effort("none", "openai/gpt-6-luna") == {"reasoning_effort": "none"}
 
 
 @pytest.mark.parametrize("model", ["gpt-4o", "gpt-4.1", "claude-opus-4-8"])
@@ -67,7 +59,6 @@ def test_off_stays_out_where_no_openai_card_knows_none(model: str) -> None:
         {"model": model, "reasoning_effort": "medium"}, "none", use_model=model
     )
     assert "reasoning_effort" not in out
-    assert _litellm_effort("none", model) == {}
 
 
 def test_max_where_the_model_has_no_max_runs_at_xhigh_with_one_warning(caplog) -> None:
@@ -83,19 +74,12 @@ def test_max_where_the_model_has_no_max_runs_at_xhigh_with_one_warning(caplog) -
     warnings = [r.getMessage() for r in caplog.records if "gpt-5.4" in r.getMessage()]
     assert len(warnings) == 1
     assert "runs at 'xhigh'" in warnings[0]
-    assert _litellm_effort("max", "openai/gpt-5.4") == {"reasoning_effort": "xhigh"}
 
 
 def test_a_responses_model_keeps_max() -> None:
     """The Responses API takes ``max``, so the call carries it."""
     out = _azure()._apply_call_reasoning_effort({}, "max", use_model="gpt-6.1-terra")
     assert out["reasoning_effort"] == "max"
-
-
-def test_a_graded_level_goes_through_unchanged_for_models_without_openai_rules() -> None:
-    """The gateway decides for every other model, and rejects what it cannot honor visibly."""
-    assert _litellm_effort("max", "claude-opus-4-8") == {"reasoning_effort": "max"}
-    assert _litellm_effort("high", "gpt-4o") == {"reasoning_effort": "high"}
 
 
 @pytest.mark.parametrize(
@@ -137,7 +121,6 @@ def test_the_levels_are_those_the_models_api_can_send(chat_card_with_max) -> Non
     assert az.reasoning_levels(model="gpt-5.4") == _CHAT_LEVELS
     assert az.reasoning_levels(model="gpt-6.1-terra") == _TERRA_LEVELS
     assert az.reasoning_levels(model="my-gpt4o-deployment") is None
-    assert LiteLLM(api_key="k").reasoning_levels(model="claude-opus-4-8") is None
 
 
 def test_the_catalogue_offers_only_the_levels_the_provider_can_send(chat_card_with_max) -> None:
@@ -194,7 +177,6 @@ def test_off_runs_at_the_weakest_level_where_the_model_cannot_switch_off(model: 
     messages = [r.getMessage() for r in caplog.records]
     assert any("cannot be switched off" in message and model in message for message in messages)
     assert not any("reasoning disabled" in message for message in messages)
-    assert _litellm_effort("none", f"openai/{model}") == {"reasoning_effort": weakest}
 
 
 def test_a_step_below_the_weakest_level_turns_reasoning_off_where_the_card_knows_none() -> None:
@@ -203,15 +185,14 @@ def test_a_step_below_the_weakest_level_turns_reasoning_off_where_the_card_knows
 
 
 def test_a_configured_model_without_a_card_is_named_once_at_start(monkeypatch, caplog) -> None:
-    from types import SimpleNamespace
-
     from inqtrix import providers
+    from inqtrix.settings import AzureProfileSettings
 
     monkeypatch.setattr(providers, "_warned_without_card", set())
-    settings = SimpleNamespace(models=ModelSettings(reasoning_model="prod-terra", tier_fast_model="gpt-6-luna"))
+    profile = AzureProfileSettings(high_model="prod-terra", mid_model="prod-terra", fast_model="gpt-6-luna")
     with caplog.at_level(logging.WARNING, logger="inqtrix.providers"):
-        providers._common_llm_model_kwargs(settings, None)
-        providers._common_llm_model_kwargs(settings, None)
+        providers._profile_model_kwargs(profile)
+        providers._profile_model_kwargs(profile)
     named = [r.getMessage() for r in caplog.records if "has no model card" in r.getMessage()]
     assert len(named) == 1
     assert "'prod-terra'" in named[0]

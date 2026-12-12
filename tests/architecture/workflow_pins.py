@@ -2,10 +2,11 @@
 
 A stored run resumes only into the shape that wrote it: the nodes and edges of
 its graph, its state channels, the tools its open calls name together with their
-argument schemas, the kinds of interrupt it can park on, the types its
-checkpoints may hold beyond LangGraph's safe set, and the marker lines its
-transcript is read back from. This module reads
-that shape from the graphs the algorithms compile and compares two shapes.
+argument schemas, in every variant and over all of them, and, for a tool generated from
+an operation, the operation's spec version, the kinds of interrupt it can park on, the types its checkpoints may hold
+beyond LangGraph's safe set, and the marker lines its transcript is read back from.
+This module reads that shape from the graphs the algorithms compile and compares two
+shapes.
 
 A break of the shape raises the workflow's ``contract_version``; an added tool
 is no break, because a stored run resumes with it
@@ -57,14 +58,12 @@ def _container() -> Any:
     from inqtrix.settings import (
         AgentPlatformSettings,
         AgentSettings,
-        ModelSettings,
         ServerSettings,
         Settings,
         StorageSettings,
     )
 
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
@@ -143,11 +142,9 @@ def graph_tools(graph: Any) -> dict[str, str]:
 
 def kernel_interrupts() -> dict[str, list[str]]:
     """The interrupt kinds the kernel parks on, with the payload keys each needs."""
-    from inqtrix.agents.kernel.interrupts import (
-        CHILDREN_INTERRUPT,
-        CLARIFICATION_INTERRUPT,
-        translate_kernel_interrupt,
-    )
+    from inqtrix.harness.contracts.workflows import CHILDREN_INTERRUPT
+    from inqtrix.agents.kernel.interrupts import translate_kernel_interrupt
+    from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT
 
     payloads = (
         {"kind": CLARIFICATION_INTERRUPT, "id": "probe"},
@@ -167,41 +164,147 @@ def kernel_interrupts() -> dict[str, list[str]]:
     return kinds
 
 
+def tool_versions() -> dict[str, int]:
+    """The spec version of every tool generated from an operation, by tool name.
+
+    Read from the declarations of every first-party plugin, which the tools are
+    generated from: a plugin the start leaves out still names its tools.
+    """
+    from tests._catalog import declared_catalog
+
+    return {
+        spec.model_tool.name: spec.version for spec in declared_catalog().operations() if spec.model_tool is not None
+    }
+
+
+def graph_reducers(graph: Any) -> dict[str, str]:
+    """The function that folds each state channel's writes, by its qualified name.
+
+    A channel's class says how it stores; two reducers under one class fold the same
+    writes into another state, and a stored run would resume into that state.
+    """
+    reducers: dict[str, str] = {}
+    for name, channel in sorted(graph.channels.items()):
+        # A delta channel names its function ``reducer``, a binary-operator channel ``operator``.
+        operator = getattr(channel, "reducer", None) or getattr(channel, "operator", None)
+        if operator is not None:
+            qualified = getattr(operator, "__qualname__", type(operator).__qualname__)
+            reducers[name] = f"{getattr(operator, '__module__', type(operator).__module__)}.{qualified}"
+    return reducers
+
+
+def resume_formats() -> dict[str, str]:
+    """A fixed example of every format a stored run resumes through, so a change of one is seen.
+
+    The flag that says a turn's skill inputs were resolved, the digest of a call's
+    arguments that marks its attempt, the id a clarification of ``ask_user`` gets,
+    the id under which a parked gate finds its approval again, the stamp of the
+    rules a parked approval was asked under (a resumed run compares it with the stamp
+    of its own process), the id of a limit card with what every segment start reads
+    back from it, and the id of a clarification that asks a skill's missing inputs.
+    """
+    from dataclasses import asdict
+
+    from inqtrix.agents.kernel.algorithm import _tool_approval_id
+    from inqtrix.agents.kernel.interrupts import ask_user_clarification_id
+    from inqtrix.harness.contracts.markers import SKILL_INPUTS_RESOLVED_FLAG
+    from inqtrix.agents.limit_contract import AgentLimitGate, parse_limit_gate
+    from inqtrix.harness import gate_stamp_entry
+    from inqtrix.harness import interrupt_config_hash
+    from inqtrix.harness.contracts.operations import ApprovalRule, GateMode
+    from inqtrix.harness.dispatch import args_sha256
+    from inqtrix.plugins.skills.inputs import skill_round_id
+
+    # A condition enters the stamp by its module and its name only; ``json.dumps`` stands in for
+    # one because it has the same name in every process and however this module runs.
+    rule = ApprovalRule(
+        strict=GateMode.GATE,
+        balanced=GateMode.GATE_UNLESS_GRANTED,
+        autonomous=GateMode.FREE,
+        when=json.dumps,  # type: ignore[arg-type]
+        user_conditional=True,
+    )
+    limit_id = AgentLimitGate(kind="tool_calls", current=30, proposed=45, ceiling=60, used=30).clarification_id(
+        "run_0123456789abcdef"
+    )
+    limit_read = parse_limit_gate(SimpleNamespace(clarification_id=limit_id))  # type: ignore[arg-type]
+    return {
+        "skill_inputs_resolved_flag": SKILL_INPUTS_RESOLVED_FLAG,
+        "args_sha256": args_sha256({"query": "Marktlage Wärmepumpen 2026", "limit": 3, "window": {"b": [1, 2], "a": None}}),
+        "ask_user_clarification_id": ask_user_clarification_id("run_example", "call_example"),
+        "tool_approval_id": _tool_approval_id("run_0123456789abcdef", "0123456789abcdef0123"),
+        "gate_stamp": interrupt_config_hash(
+            "balanced", {"probe_read": gate_stamp_entry(rule, "balanced", "probe.read", 2)}
+        ),
+        "limit_card_id": f"{limit_id} {json.dumps(asdict(limit_read) if limit_read else None, sort_keys=True)}",
+        "skill_inputs_clarification_id": skill_round_id(
+            "run_0123456789abcdef", "skill:sk_example:call_example", 1
+        ),
+    }
+
+
 def current_shapes() -> dict[str, dict[str, Any]]:
     """The shape of every checkpointed workflow, as its algorithm compiles it."""
-    from inqtrix.agents.kernel.work_profiles import _PROFILES
-    from inqtrix.core.results import SourcePolicy
+    from inqtrix.agents.work_profiles import _PROFILES
+    from inqtrix.harness.contracts.results import SourcePolicy
 
     registry = _container().registry
-    kernel = registry.get("agent_kernel")
+    definition = registry.workflow("agent_kernel")
+    kernel = definition.runner
     graphs: dict[str, Any] = {}
     tools: dict[str, str] = {}
-    variants = [(autonomy, autonomy, None) for autonomy in _KERNEL_AUTONOMY]
-    variants += [
-        (f"profile:{name}", "strict", profile) for name, profile in sorted(_PROFILES.items())
+    variant_tools: dict[str, dict[str, str]] = {}
+    reducers: dict[str, dict[str, str]] = {}
+    # A run whose web or knowledge is switched off runs, and resumes, in a graph of its own with fewer tools.
+    policies = [
+        ("", SourcePolicy()),
+        (":web_off", SourcePolicy(web="disabled")),
+        (":knowledge_off", SourcePolicy(knowledge="disabled")),
+        (":sources_off", SourcePolicy(web="disabled", knowledge="disabled")),
     ]
-    for label, autonomy, profile in variants:
+    variants = [
+        (f"{autonomy}{suffix}", autonomy, None, policy)
+        for autonomy in _KERNEL_AUTONOMY
+        for suffix, policy in policies
+    ]
+    variants += [
+        (f"profile:{name}{suffix}", "strict", profile, policy)
+        for name, profile in sorted(_PROFILES.items())
+        for suffix, policy in policies
+    ]
+    for label, autonomy, profile, policy in variants:
         graph = kernel._compiled_graph(
-            autonomy, source_policy=SourcePolicy(), max_tool_calls=30, profile=profile
+            autonomy, source_policy=policy, max_tool_calls=30, profile=profile
         )
         graphs[label] = graph_shape(graph)
-        tools.update(graph_tools(graph))
+        variant_tools[label] = graph_tools(graph)
+        reducers[label] = graph_reducers(graph)
+        tools.update(variant_tools[label])
     # The checkpointer's type list is part of what a stored run resumes into.
     from inqtrix.agents.checkpointing import CHECKPOINT_TYPES
 
     checkpoint_types = [list(entry) for entry in sorted(CHECKPOINT_TYPES)]
-    from inqtrix.agents.kernel.tools import EDITOR_READ_MARKER, SKILL_LOADED_MARKER
+    from inqtrix.agents.kernel.projections.editor import EDITOR_READ_MARKER
+    from inqtrix.harness.contracts.markers import SKILL_LOADED_MARKER
 
     return {
         "agent_kernel": {
-            "contract_version": kernel.contract_version,
+            "contract_version": definition.contract_version,
             "graphs": graphs,
             "tools": dict(sorted(tools.items())),
+            # A variant that loses a tool another variant keeps leaves the union
+            # unchanged: a run stored by that variant would still not resume.
+            "variant_tools": dict(sorted(variant_tools.items())),
+            "tool_versions": {
+                name: version for name, version in sorted(tool_versions().items()) if name in tools
+            },
             "interrupts": kernel_interrupts(),
             "checkpoint_types": checkpoint_types,
             # A resumed segment restores active skills and read receipts from
             # these lines of the stored transcript.
             "transcript_markers": [SKILL_LOADED_MARKER, EDITOR_READ_MARKER],
+            "reducers": dict(sorted(reducers.items())),
+            "resume_formats": resume_formats(),
         },
     }
 
@@ -213,10 +316,38 @@ def compare(pinned: dict[str, Any], current: dict[str, Any]) -> tuple[str, list[
     was written by it. Everything else that differs is a break: a node, an
     edge, a channel or its kind in a variant, a variant that disappeared, an
     interrupt kind, the types a checkpoint may hold, the format of a
-    transcript marker, and a tool that disappeared or changed its arguments.
+    transcript marker, a tool that disappeared or changed its arguments, in all
+    variants or in one of them, a tool whose operation raised its spec version,
+    a channel's reducer, and the example of a format a run resumes through that
+    changed or disappeared. A spec version, the tools or reducers of a variant,
+    the resume formats or one of them recorded for the first time are an
+    addition: the format was in force before, only its example is new.
     """
     breaks: list[str] = []
     additions: list[str] = []
+    pinned_reducers = pinned.get("reducers")
+    current_reducers = current.get("reducers", {})
+    if pinned_reducers is None:
+        additions += ["reducers recorded"] if current_reducers else []
+    else:
+        for variant, folded in pinned_reducers.items():
+            held = current_reducers.get(variant)
+            if held is not None and held != folded:
+                breaks.append(f"reducers of {variant} changed")
+        additions += [
+            f"reducers of {variant} recorded" for variant in current_reducers if variant not in pinned_reducers
+        ]
+    pinned_formats = pinned.get("resume_formats")
+    current_formats = current.get("resume_formats", {})
+    if pinned_formats is None:
+        additions += ["resume formats recorded"] if current_formats else []
+    else:
+        for name, example in pinned_formats.items():
+            if name not in current_formats:
+                breaks.append(f"resume format {name} removed")
+            elif current_formats[name] != example:
+                breaks.append(f"resume format {name} changed")
+        additions += [f"resume format {name} recorded" for name in current_formats if name not in pinned_formats]
     pinned_graphs = pinned.get("graphs", {})
     current_graphs = current.get("graphs", {})
     for variant, shape in pinned_graphs.items():
@@ -242,6 +373,33 @@ def compare(pinned: dict[str, Any], current: dict[str, Any]) -> tuple[str, list[
             breaks.append(f"tool {name} changed its arguments")
     additions += [
         f"tool {name} added" for name in current_tools if name not in pinned_tools
+    ]
+    pinned_variant_tools = pinned.get("variant_tools", {})
+    current_variant_tools = current.get("variant_tools", {})
+    for variant, variant_pins in pinned_variant_tools.items():
+        held = current_variant_tools.get(variant)
+        if held is None:
+            continue
+        for name, schema in variant_pins.items():
+            if name not in held:
+                breaks.append(f"tool {name} removed from {variant}")
+            elif held[name] != schema:
+                breaks.append(f"tool {name} changed its arguments in {variant}")
+        additions += [f"tool {name} added to {variant}" for name in held if name not in variant_pins]
+    additions += [
+        f"tools of {variant} recorded"
+        for variant in current_variant_tools
+        if variant not in pinned_variant_tools
+    ]
+    pinned_versions = pinned.get("tool_versions", {})
+    current_versions = current.get("tool_versions", {})
+    for name, version in pinned_versions.items():
+        if name in current_versions and current_versions[name] != version:
+            breaks.append(f"tool {name} changed its spec version")
+    additions += [
+        f"tool {name} recorded its spec version"
+        for name in current_versions
+        if name not in pinned_versions
     ]
     if breaks:
         return BREAK, breaks

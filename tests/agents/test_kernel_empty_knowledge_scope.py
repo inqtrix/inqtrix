@@ -17,22 +17,23 @@ import asyncio
 import pytest
 
 from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
-from inqtrix.agents.kernel.tools import build_kernel_tools
-from inqtrix.capabilities.catalog.knowledge import (
+from inqtrix.plugins.knowledge.operations import (
     KnowledgeSearchInput,
     KnowledgeSearchOutput,
     KnowledgeSearchWarning,
-    build_knowledge_capabilities,
+    build_handlers,
 )
-from inqtrix.capabilities.contracts import CapabilityContext
 from inqtrix.auth.principal import Principal
+from tests._catalog import answering_whole
+from tests._segments import SegmentsHost
+from tests._process_loop import run_on_configured_loop
+
+HOST = SegmentsHost()
+ANON = HOST.open(principal=Principal(user_id=None, kind="anonymous"))
 
 
-def _search_definition(service: object):
-    for definition in build_knowledge_capabilities(service):  # type: ignore[arg-type]
-        if definition.id == "knowledge.search":
-            return definition
-    raise AssertionError("knowledge.search capability missing")
+def _search_handler(service: object):
+    return build_handlers(service, HOST)["knowledge.search"]  # type: ignore[arg-type]
 
 
 class _UnusedService:
@@ -46,14 +47,14 @@ class _UnusedService:
 
 
 def test_empty_boundary_reports_its_reason_instead_of_bare_no_hits():
-    definition = _search_definition(_UnusedService())
-    context = CapabilityContext(
+    search = _search_handler(_UnusedService())
+    context = HOST.open(
         principal=Principal(user_id=None, kind="anonymous"),
         knowledge_collection_ids=frozenset(),
     )
 
     output = asyncio.run(
-        definition.handler(KnowledgeSearchInput(query="Frist?"), context)
+        search(KnowledgeSearchInput(query="Frist?"), context)
     )
 
     assert output.hits == []
@@ -62,19 +63,20 @@ def test_empty_boundary_reports_its_reason_instead_of_bare_no_hits():
     assert "nothing to search" in output.warnings[0].message
 
 
-class _StubRegistry:
-    """Registry returning one prepared knowledge.search output."""
+def _answering(output: KnowledgeSearchOutput):
+    """A plugin catalog whose knowledge.search returns one prepared output."""
 
-    def __init__(self, output: KnowledgeSearchOutput):
-        self._output = output
+    async def search(_payload, _context) -> KnowledgeSearchOutput:
+        return output
 
-    async def invoke(self, _capability_id: str, _payload: dict, _context: object):
-        return self._output
+    return answering_whole("knowledge", {"knowledge.search": search}, host=HOST)
 
 
 def _run_tool(output: KnowledgeSearchOutput) -> str:
-    tools = {getattr(t, "name", ""): t for t in build_kernel_tools()}
-    search = tools["search_project_knowledge"]
+    from tests._catalog import kernel_tools
+
+    registry = _answering(output)
+    search = {tool.name: tool for tool in kernel_tools(registry)}["search_project_knowledge"]
     deps = KernelDeps(
         run_id="run_p10_k4",
         control=None,  # type: ignore[arg-type]
@@ -83,11 +85,14 @@ def _run_tool(output: KnowledgeSearchOutput) -> str:
         model=None,
         reasoning_effort=None,
         timeout=1.0,
-        capability_registry=_StubRegistry(output),
+        plugin_registry=registry,
+        execution=ANON,
     )
     try:
         set_kernel_deps(deps)
-        return search.invoke({"query": "Frist?"})
+        return run_on_configured_loop(search.ainvoke({
+            "type": "tool_call", "id": "call_empty", "name": "search_project_knowledge", "args": {"query": "Frist?"},
+        })).content
     finally:
         set_kernel_deps(None)
 

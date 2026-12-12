@@ -1,9 +1,9 @@
-"""Tool-calling bridge from ``LLMProvider.chat`` to LangChain.
+"""Tool-calling bridge from an awaited chat turn to LangChain.
 
 The kernel loop (LangChain's agent loop) drives a ``BaseChatModel`` that
 must EMIT ``AIMessage.tool_calls``. This bridge translates LangChain
-messages to the OpenAI chat shape, calls the provider's native
-:meth:`~inqtrix.providers.base.LLMProvider.chat`, and maps the returned
+messages to the OpenAI chat shape, awaits one chat turn (the kernel's goes
+through the run's model gateway on the process loop), and maps the returned
 :class:`~inqtrix.providers.base.ChatTurn` back — including tool calls,
 whose provider ids pass through verbatim (they are frozen into the
 checkpointed message, which is what makes the kernel's deterministic
@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import json
 import contextvars
+from collections.abc import Awaitable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable
 
-from inqtrix.constants import REASONING_TIMEOUT
+from inqtrix.agents.harness import AGENT_EXTRA_HINT
 from inqtrix.exceptions import (
     AgentModelCapacityError,
     AgentRequiredToolCallMissing,
@@ -31,13 +32,9 @@ from inqtrix.exceptions import (
     AgentToolArgumentsError,
     ModelCapacityReason,
 )
-from inqtrix.providers.base import PROVIDER_STATE_FIELD, counted_input_tokens, provider_attempt_timeout
+from inqtrix.providers.base import PROVIDER_STATE_FIELD, counted_input_tokens
 if TYPE_CHECKING:
-    from inqtrix.providers.base import LLMProvider
-
-_IMPORT_HINT = (
-    "Der Agent-Kernel braucht das 'agent'-Extra (uv sync --extra agent)."
-)
+    from inqtrix.providers.base import ChatTurn
 
 KERNEL_MODEL_IDENTIFIER = "kernel"
 """Model name in error reports when neither the call nor the provider names one."""
@@ -45,6 +42,9 @@ KERNEL_MODEL_IDENTIFIER = "kernel"
 UsageHook = Callable[[int, int], None]
 """Receives ``(prompt_tokens, completion_tokens)`` after every
 generation — the kernel's per-segment usage accumulator."""
+
+ChatCall = Callable[..., Awaitable["ChatTurn"]]
+"""One awaited chat turn: ``(messages, *, tools, tool_choice)``, the messages in the OpenAI chat shape."""
 
 REJECTED_TOOL_ARGUMENTS_FLAG = "inqtrix_rejected_tool_arguments"
 """Server-authored reply metadata: this is model feedback, not a tool execution."""
@@ -258,24 +258,15 @@ def _message_text(message: Any) -> str:
     return str(content)
 
 
-def build_tool_chat_model(
-    llm: "LLMProvider",
-    *,
-    model: str | None = None,
-    reasoning_effort: str | None = None,
-    timeout: float = REASONING_TIMEOUT,
-    usage_hook: UsageHook | None = None,
-) -> Any:
-    """Wrap *llm* as a tool-calling LangChain ``BaseChatModel``.
+def build_tool_chat_model(chat: ChatCall, *, usage_hook: UsageHook | None = None) -> Any:
+    """Wrap the awaited chat turn *chat* as a tool-calling LangChain ``BaseChatModel``.
+
+    The model runs only awaited (``ainvoke``, ``astream``): the kernel's graph
+    runs on the process loop.
 
     Args:
-        llm: The Inqtrix provider; must pass ``supports_tool_calls()``
-            (the kernel's registration gate checks that — this bridge
-            surfaces the provider's loud ``NotImplementedError``
-            otherwise, never an empty answer).
-        model: Optional provider model override (tier resolution result).
-        reasoning_effort: Optional effort override, forwarded verbatim.
-        timeout: Per-call timeout in seconds.
+        chat: Sends one turn; a provider without native tool calls raises its
+            loud ``NotImplementedError``, never an empty answer.
         usage_hook: Per-generation token callback (segment accounting).
 
     Raises:
@@ -291,7 +282,7 @@ def build_tool_chat_model(
             convert_to_openai_tool,
         )
     except ImportError as exc:  # pragma: no cover - env-dependent
-        raise RuntimeError(_IMPORT_HINT) from exc
+        raise RuntimeError(AGENT_EXTRA_HINT) from exc
 
     class _InqtrixToolChatModel(BaseChatModel):
         """Tool-calling LangChain adapter over one ``LLMProvider``."""
@@ -304,7 +295,10 @@ def build_tool_chat_model(
             formatted = [convert_to_openai_tool(tool) for tool in tools]
             return self.bind(tools=formatted, **kwargs)
 
-        def _generate(
+        def _generate(self, messages: list[BaseMessage], stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
+            raise NotImplementedError("The kernel's model runs only awaited, on the process loop.")
+
+        async def _agenerate(
             self,
             messages: list[BaseMessage],
             stop: list[str] | None = None,
@@ -313,20 +307,17 @@ def build_tool_chat_model(
         ) -> ChatResult:
             tool_choice = provider_tool_choice(kwargs.get("tool_choice"))
             try:
-                turn = llm.chat(
+                turn = await chat(
                     messages_to_openai(list(messages)),
                     tools=kwargs.get("tools") or None,
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    timeout=provider_attempt_timeout(timeout),
-                    **({"tool_choice": tool_choice} if tool_choice else {}),
+                    tool_choice=tool_choice,
                 )
             except (AgentToolArgumentsError, AgentRequiredToolCallMissing) as exc:
                 _book_turn(exc.turn, usage_hook)
                 raise
             except ContextOverflowError as exc:
                 raise AgentModelCapacityError(
-                    model or KERNEL_MODEL_IDENTIFIER,
+                    KERNEL_MODEL_IDENTIFIER,
                     "llm_chat",
                     "Provider rejected the input context size.",
                     reason=ModelCapacityReason.CONTEXT_WINDOW,
@@ -335,7 +326,7 @@ def build_tool_chat_model(
             _book_turn(turn, usage_hook)
             if not turn.text.strip() and not turn.tool_calls:
                 raise AgentStructuredOutputError(
-                    turn.model or model or KERNEL_MODEL_IDENTIFIER,
+                    turn.model or KERNEL_MODEL_IDENTIFIER,
                     "chat_turn",
                     "Provider returned neither text nor tool calls.",
                 )

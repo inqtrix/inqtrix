@@ -128,7 +128,7 @@ def test_a_failing_callback_is_logged_and_the_retry_stays_unreported(caplog) -> 
 
 
 def test_a_structured_call_without_a_sink_leaves_the_outer_retry_log_in_place() -> None:
-    from inqtrix.agents.patterns._structured import observe_bound_model_retries
+    from inqtrix.providers.gateway import observe_bound_model_retries
 
     outer: list[dict[str, object]] = []
     with observe_retries("model", outer.append):
@@ -154,7 +154,6 @@ _OLD_NOTICE_SURFACE = (
         "inqtrix.providers.azure_web_search:AzureFoundryWebSearch",
         "inqtrix.providers.base:ConfiguredLLMProvider",
         "inqtrix.providers.bedrock:BedrockLLM",
-        "inqtrix.providers.litellm:LiteLLM",
         "inqtrix.providers.perplexity:PerplexitySearch",
         "inqtrix.providers.rerankers:CohereRerank",
         "inqtrix.providers.rerankers:LLMReranker",

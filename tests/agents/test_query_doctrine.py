@@ -13,16 +13,17 @@ from __future__ import annotations
 
 
 
-from inqtrix.agents.kernel.tools import build_kernel_tools
-from inqtrix.agents.prompts import build_agent_kernel_system_prompt
+
 from inqtrix.prompt_language import QUESTION_LANGUAGE_DIRECTIVE, directive_for
+from inqtrix.prompt_language import AnswerLanguage
+from tests._catalog import kernel_system_prompt
 
 DOCTRINE = "self-contained, naturally phrased evidence question"
 ANTI_KEYWORD = "no keyword chain"
 
 
 def test_kernel_answer_closure_keeps_requested_next_steps_and_relevant_limits():
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     assert "without unsolicited follow-up offers" in prompt
     assert "without reproducing internal run rules" in prompt
     assert "Explicitly requested next steps" in prompt
@@ -31,7 +32,7 @@ def test_kernel_answer_closure_keeps_requested_next_steps_and_relevant_limits():
 
 
 def test_kernel_system_prompt_carries_the_doctrine() -> None:
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     assert DOCTRINE in prompt
     assert ANTI_KEYWORD in prompt
     assert "SEARCH QUERY" not in prompt
@@ -43,7 +44,10 @@ def test_kernel_system_prompt_carries_the_doctrine() -> None:
 
 
 def test_web_instant_tool_description_carries_the_doctrine() -> None:
-    tools = build_kernel_tools()
+    from tests._catalog import StandIn, catalog, kernel_tools
+    from tests.test_capabilities import HOST
+
+    tools = kernel_tools(catalog(host=HOST, search=StandIn("search")))
     web_instant = next(tool for tool in tools if tool.name == "web_instant")
     # The docstring wraps lines; compare the flowed text, not the wrapping.
     description = " ".join(web_instant.description.split())
@@ -59,11 +63,11 @@ def test_the_revision_prompt_demands_the_target_language_s_orthography():
     directive with the rule is the FIRST line of the revision prompt."""
     from inqtrix.agents.prompts import build_deep_revision_prompt
 
-    prompt = build_deep_revision_prompt("Frage", "{}", [], language="de")
+    prompt = build_deep_revision_prompt("Frage", "{}", [], answer_language=AnswerLanguage("de", "detected"))
     assert prompt.split("\n", 1)[0] == directive_for("de")
     assert "Umlauten (ä, ö, ü, ß)" in prompt
     assert "nie als ae/oe/ue/ss" in prompt
-    neutral = build_deep_revision_prompt("Frage", "{}", [])
+    neutral = build_deep_revision_prompt("Frage", "{}", [], answer_language=AnswerLanguage(None, "unresolved"))
     assert neutral.split("\n", 1)[0] == QUESTION_LANGUAGE_DIRECTIVE
 
 
@@ -73,7 +77,7 @@ def test_kernel_output_routing_decides_by_form_not_by_length() -> None:
     as a self-contained artifact. Length is not a measure of
     document-worthiness — the form of the result is.
     """
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     assert "no matter how long the answer turns out" in prompt
     assert "Length is not a criterion" in prompt
     assert "a long explanation stays an explanation" in prompt
@@ -89,7 +93,7 @@ def test_kernel_output_routing_keeps_the_document_text_out_of_the_chat() -> None
     updating alike, and "short" carries a countable bound instead of an
     adjective.
     """
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     assert "Whenever you write or update a canvas document" in prompt
     assert "at most three sentences" in prompt
     assert "You never repeat the document text in the chat" in prompt
@@ -100,7 +104,7 @@ def test_kernel_output_routing_keeps_its_document_addressing_rules() -> None:
     wish of the user outranks every criterion, an existing document is
     addressed through the session context's expected_revision rather than
     by artifact_id, and an unclear target is asked about, not guessed."""
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     assert "An explicit wish of the user always overrides these criteria" in prompt
     assert "expected_revision from the session context" in prompt
     assert "never by the artifact_id" in prompt

@@ -26,7 +26,7 @@ not yet select a completely different algorithm or graph topology from the
 public API.
 
 The HTTP serving layer adds a second procedure on top of this loop: `mode=knowledge`
-is dispatched by the algorithm registry to a separate `KnowledgeAlgorithm` (retrieval
+is dispatched by the workflow registry to a separate `KnowledgeAlgorithm` (retrieval
 over the deployment's own documents), not the five-node graph. It returns the same raw
 result shape, so run serialization and the SSE stream are shared. See
 [Knowledge engine](knowledge-engine.md).
@@ -266,6 +266,8 @@ Each API and worker process has one event loop: the API runs on uvicorn's, the w
 | `aio.run_blocking` | short blocking or CPU-heavy work; it is also the loop's default executor, so `asyncio.to_thread` lands here | `INQTRIX_BLOCKING_POOL_SIZE` |
 | `aio.run_provider_blocking` | long synchronous provider calls, so that a slow provider never queues in front of short work | `INQTRIX_PROVIDER_POOL_SIZE` |
 | `aio.run_legacy_segment`, `aio.start_legacy_segment` | a whole synchronous engine or job body, until that engine is async, and short synchronous services an async caller needs | one per job slot of the process, plus `INQTRIX_BLOCKING_POOL_SIZE` for those short services |
+
+A run segment is a task on the loop: its frame, from the handle and the authority checks to the answer publication, the quota booking and the terminal write, is awaited there. From the body on, the frame writes every end itself, also when the body raised: it books the segment's spend, publishes a completed answer, writes the terminal state, and only after a terminal write that landed lets the body close its thread (`SegmentClosing` in `harness/contracts/segments.py`; the kernel archives its transcript there where the segment did not, then deletes the checkpoint). A park keeps the thread, and so does a segment whose terminal write another attempt fenced out. The close runs as a task the frame waits for up to `FINALIZE_TIMEOUT_SECONDS`; one that runs longer goes on, and the worker's drain and the API's shutdown wait for it (`drain_segment_rest`). A failing closing step logs its name and the next step still runs. The body runs as a task of its own. A stop of the run (its `CancelSignal`) cancels that task, and the cancel reaches the provider request in flight; the frame then ends the calls the body had started and not ended, books the spend, sends the run's outcome record and writes `cancelled` before it closes the thread. A body that waits on the transition lane learns of the stop only through the signal: a thread cannot be cancelled, so the stop waits until the body leaves the lane (every `aio.run_legacy_segment` in the body counts, `BodyStop.on_legacy_lane`). A cancel the frame did not make, such as a shutdown, ends the segment without closing work and keeps the checkpoint for the redelivery. A synchronous engine runs its own body on `aio.run_legacy_segment` through `inqtrix.legacy_lane.LegacyLaneRunner` until it is async; indexing and deletion jobs still run their whole body on the lane.
 
 Synchronous code reaches the loop through `aio.call_from_thread`. It raises on a loop thread, which would wait for itself, on a `run_blocking` thread, whose pool could end up waiting for itself. Without a configured loop it starts the library's own background loop, as a script or notebook needs; a process owner therefore configures its loop before anything reaches the bridge.
 

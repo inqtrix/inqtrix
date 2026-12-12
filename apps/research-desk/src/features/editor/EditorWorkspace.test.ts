@@ -13,12 +13,16 @@ import {
   EditorDocumentRecoveryNotice,
   EditorRecoveryBar,
   editorRecoveryMarkdown,
+  EditorFileTree,
   recoverySnapshotMarkdown,
   trackRecoveryTextOfEditor,
 } from './EditorWorkspace'
 import type { Editor } from '@tiptap/react'
 
+import { TooltipProvider } from '@/components/ui/tooltip'
 import type { EditorDocumentRecord } from '@/features/project/types'
+import { LocaleProvider } from '@/i18n/LocaleProvider'
+import { editorCopy } from './editorCopy'
 
 describe('recovery copy of unconfirmed changes', () => {
   const liveEditor = (text: string) => {
@@ -265,7 +269,7 @@ describe('editor recovery markdown', () => {
     expect(onCopy).not.toContain('data-collaboration-recovery-copy')
     const onOriginal = render('original')
     expect(onOriginal).toContain('data-collaboration-recovery-copy')
-    expect(onOriginal).toContain('Ihr nicht gespeicherter Stand wurde als Wiederherstellungskopie abgelegt.')
+    expect(onOriginal).toContain('Dein nicht gespeicherter Stand wurde als Wiederherstellungskopie abgelegt.')
     expect(onOriginal).toMatch(/<button[^>]*>Kopie öffnen<\/button>/)
     expect(onOriginal).not.toContain('data-editor-recovery-artifact')
     expect(render('unrelated')).toBe('')
@@ -380,5 +384,41 @@ describe('team discussion hand-over wiring', () => {
     const baseStart = source.indexOf('const editorContextBase = useMemo(')
     expect(source.slice(baseStart, source.indexOf('}, [', baseStart)))
       .toContain('for (const discussion of discussions) {')
+  })
+})
+
+describe('the document list the shell draws in the sidebar', () => {
+  const shared: EditorDocumentRecord = {
+    access: { mode: 'shared', permission: 'view' },
+    contentMarkdown: '# Geteilt',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    folderId: null,
+    id: 'doc-shared',
+    revision: 1,
+    source: 'blank',
+    title: 'Geteilt.md',
+    updatedAt: '2026-01-02T00:00:00.000Z',
+  }
+  const render = (onDocumentDetails?: (document: EditorDocumentRecord) => void) => {
+    const list = createElement(TooltipProvider, null, createElement(EditorFileTree, {
+      activeDocumentId: null,
+      copy: editorCopy.de,
+      dispatch: () => undefined,
+      documents: [shared],
+      folders: [],
+      onDocumentDetails,
+      pinnedDocumentIds: [],
+      reportOptions: [],
+      runningDocumentId: null,
+      sortMode: 'manual',
+    }))
+    return renderToStaticMarkup(createElement(LocaleProvider, { children: list, initialLocale: 'de' }))
+  }
+
+  it('offers the details of a shared document only while the open Editor can show them', () => {
+    expect(render(() => undefined)).toContain('aria-label="Dokumentdetails: Geteilt.md"')
+    const onPage = render()
+    expect(onPage).toContain('>Geteilt.md<')
+    expect(onPage).not.toContain('Dokumentdetails')
   })
 })

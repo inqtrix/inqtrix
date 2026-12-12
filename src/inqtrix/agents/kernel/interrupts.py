@@ -21,17 +21,12 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-CLARIFICATION_INTERRUPT = "clarification"
-"""Origin A: an ``ask_user`` round backed by a clarification row."""
+from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT
+from inqtrix.harness.contracts.workflows import CHILDREN_INTERRUPT
 
 TOOL_APPROVAL_INTERRUPT = "tool_approval"
 """Origin B: a HITL gate backed by a ``kind="tool"``
 approval row; the policy gates map its resume."""
-
-CHILDREN_INTERRUPT = "children"
-"""Origin C: a child-run tool parked slot-free; NO control row backs it
-(the child RUN rows are the truth) — the store wakes the parent when
-the last child terminates."""
 
 
 def ask_user_clarification_id(run_id: str, tool_call_id: str) -> str:
@@ -47,18 +42,6 @@ def ask_user_clarification_id(run_id: str, tool_call_id: str) -> str:
     """
     digest = hashlib.sha1(tool_call_id.encode("utf-8")).hexdigest()[:8]
     return f"clr_{run_id[-12:]}_ask_{digest}"
-
-
-def deliverable_artifact_id(run_id: str, tool_call_id: str) -> str:
-    """The DETERMINISTIC artifact id of one ``write_canvas`` create.
-
-    Same full-id hashing rationale as :func:`ask_user_clarification_id`
-    (provider ids share constant prefixes): a resume re-execution of the
-    creating tool call lands on the same row instead of duplicating the
-    deliverable.
-    """
-    digest = hashlib.sha1(tool_call_id.encode("utf-8")).hexdigest()[:8]
-    return f"art_{run_id[-12:]}_del_{digest}"
 
 
 def translate_kernel_interrupt(payload: Any) -> tuple[str, dict[str, Any]]:

@@ -17,7 +17,6 @@ Required environment variables
 At least one of the following stacks must have its env vars present,
 otherwise startup raises ``RuntimeError``:
 
-* ``litellm_perplexity``        → ``LITELLM_API_KEY``
 * ``anthropic_perplexity``      → ``ANTHROPIC_API_KEY`` + ``PERPLEXITY_API_KEY``
 * ``bedrock_perplexity``        → ``PERPLEXITY_API_KEY`` (AWS via profile or ``AWS_BEARER_TOKEN_BEDROCK``)
 * ``azure_openai_perplexity``   → ``AZURE_OPENAI_API_KEY`` +
@@ -67,7 +66,6 @@ from inqtrix import (
     AzureFoundryWebSearch,
     AzureOpenAILLM,
     BedrockLLM,
-    LiteLLM,
     PerplexitySearch,
     ReportProfile,
 )
@@ -77,7 +75,6 @@ from inqtrix.server.security import resolve_tls_paths
 from inqtrix.server.stacks import StackBundle, create_multi_stack_app
 from inqtrix.settings import (
     AgentSettings,
-    ModelSettings,
     ServerSettings,
     Settings,
     check_retired_settings,
@@ -96,43 +93,6 @@ log = logging.getLogger("inqtrix")
 def _has(*names: str) -> bool:
     """Return True iff every given env var is set and non-empty."""
     return all(bool(os.environ.get(name, "").strip()) for name in names)
-
-
-def _build_litellm_perplexity() -> tuple[str, StackBundle] | None:
-    if not _has("LITELLM_API_KEY", "PERPLEXITY_API_KEY"):
-        return None
-    api_key = os.environ["LITELLM_API_KEY"].strip()
-    base_url = os.environ.get("LITELLM_BASE_URL", "http://localhost:4000/v1").strip()
-    return "litellm_perplexity", StackBundle(
-        providers=ProviderContext(
-            llm=LiteLLM(
-                api_key=api_key,
-                base_url=base_url,
-                # classify_model="claude-sonnet-4.6",
-                # evaluate_model="claude-sonnet-4.6",
-                # Three model tiers (LiteLLM model aliases). Nodes map:
-                # answer -> high, plan/evaluate/direct_chat -> mid,
-                # classify/claim_extract -> fast. A per-node <node>_model arg
-                # overrides the tier.
-                #
-                # tier_*_effort goes out as the OpenAI-compatible
-                # reasoning_effort field; whether it takes effect depends on
-                # the model behind the gateway.
-                # See docs/architecture/websearch/nodes.md
-                # Fallback + reasoning_model identity on /health & /v1/stacks
-                # (= high tier); the tiers below are the active routing.
-                default_model="claude-opus-4.6-agent",
-                tier_high_model="claude-opus-4.6-agent",
-                tier_mid_model="claude-sonnet-4.6",
-                tier_fast_model="claude-haiku-4.5",
-            ),
-            search=PerplexitySearch(
-                api_key=os.environ["PERPLEXITY_API_KEY"].strip(),
-                base_url="https://api.perplexity.ai",
-            ),
-        ),
-        description="LiteLLM proxy (Claude Opus 4.6) + Perplexity Sonar Pro",
-    )
 
 
 def _build_anthropic_perplexity() -> tuple[str, StackBundle] | None:
@@ -287,7 +247,6 @@ def _build_azure_foundry_web_search() -> tuple[str, StackBundle] | None:
 # Iteration order is also the search order for the implicit default
 # stack: the first stack that successfully builds wins.
 _STACK_BUILDERS = (
-    _build_litellm_perplexity,
     _build_anthropic_perplexity,
     _build_bedrock_perplexity,
     _build_azure_openai_perplexity,
@@ -353,7 +312,6 @@ def _build_settings() -> Settings:
         search_cache_ttl=3600,
     )
     return Settings(
-        models=ModelSettings(),
         agent=agent,
         server=ServerSettings(),
     )

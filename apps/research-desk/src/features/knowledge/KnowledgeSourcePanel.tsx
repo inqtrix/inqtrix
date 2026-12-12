@@ -5,15 +5,13 @@ import {
   useRef,
   useState,
 } from 'react'
-import { BadgeCheck, ChevronDown, ChevronLeft, ChevronUp, ExternalLink, FileText, PanelRightClose } from '@/components/icons'
+import { BadgeCheck, ChevronDown, ChevronUp, ExternalLink, FileText } from '@/components/icons'
 import { Button } from '@/components/ui/button'
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { cn } from '@/lib/utils'
 import type { KnowledgeDocumentText } from '@/features/researchRuns/types'
-import type { KnowledgeReferenceRecord, KnowledgeThreadItemRecord } from '@/features/project/types'
 import { OriginalFileTab } from '@/features/files/OriginalFileTab'
 import { useActiveMatchScroll } from '@/features/scroll/useActiveMatchScroll'
 import { viewerErrorText } from './viewerErrorText'
@@ -23,16 +21,9 @@ import {
   type HighlightRange,
 } from './highlight'
 import { excerptHighlightRanges, HighlightedExcerpt } from './CitationExcerpt'
-import {
-  activeCitationGroup,
-  citationKey,
-  citationViews,
-  firstOpenableCitation,
-  groupCitationsByDocument,
-} from './citations'
-import { CitationGroupList } from './CitationRow'
 import type { DocumentViewerTarget, KnowledgeDataSource } from './types'
 import { useFileAccessProbe } from './useFileAccessProbe'
+import { fill } from '@/i18n/fill'
 
 /** "Beleg" = the cited excerpt (the retrieved chunk, highlighted); "document" =
  * the full extracted text with span highlight; "source" = the original PDF
@@ -44,146 +35,6 @@ type DocumentState =
   | { kind: 'loading' }
   | { kind: 'error'; message: string }
   | { kind: 'ready'; document: KnowledgeDocumentText }
-
-/**
- * Right-hand LAYOUT panel for the knowledge Ask view (the counterpart of the
- * Research Desk's `ReportPanel`): embedded beside the conversation, not a popup.
- * It stays focused on cited sources and document reading; Ask run steps are
- * shown inline with their Q&A entry.
- *
- * `item` is null in Find mode (only the reader); `target` is the
- * document currently open in the reader.
- */
-export function KnowledgeSourcePanel({
-  dataSource,
-  item,
-  onClose,
-  onSelectReference,
-  target,
-}: {
-  dataSource: KnowledgeDataSource
-  item: KnowledgeThreadItemRecord | null
-  /** Closes the panel. The shared header toggle owns this on desktop, but the
-   * panel keeps its own close because on mobile the panel is a full overlay
-   * (absolute inset-0 z-30) that occludes that header toggle — same occlusion
-   * case as the report panel's fullscreen mode. */
-  onClose: () => void
-  onSelectReference: (reference: KnowledgeReferenceRecord) => void
-  target: DocumentViewerTarget | null
-}) {
-  const { t } = useLocale()
-  const references = item?.answer?.references ?? []
-  const quotes = item?.answer?.quotes ?? []
-  // Snippet-first rows grouped by document: the supporting passage leads, the
-  // filename appears once per document (no stack of identical names).
-  const citationGroups = groupCitationsByDocument(
-    citationViews(references, quotes, t.knowledge.viewerSection),
-  )
-  const activeKey = target ? citationKey(target.documentId, target.chunkIndex) : null
-
-  // Document-centric Belege: with a source open the list scopes to that one
-  // document (its passages); "Alle Belege" returns to the full list without
-  // closing the reader. The reset reacts to the active KEY (document + chunk),
-  // not only documentId — switching to another passage of the SAME document
-  // changes only the chunk and must re-focus too.
-  const [showAllSources, setShowAllSources] = useState(false)
-  useEffect(() => {
-    setShowAllSources(false)
-  }, [activeKey])
-
-  const scopedGroup = target && !showAllSources
-    ? activeCitationGroup(citationGroups, target.documentId)
-    : null
-  const visibleGroups = scopedGroup ? [scopedGroup] : citationGroups
-  const canReturnToAllSources = Boolean(scopedGroup) && citationGroups.length > 1
-
-  function focusReference(reference: KnowledgeReferenceRecord) {
-    setShowAllSources(false)
-    onSelectReference(reference)
-  }
-
-  // The occurrence list (back-to-all-sources affordance + grouped citations),
-  // shared by the split layout and the no-reader layout.
-  const listContent = (
-    <div className="px-3 py-2">
-      {canReturnToAllSources && (
-        <button
-          className="mb-1.5 flex w-full items-center gap-1 rounded-md px-1.5 py-1 text-left t-meta-sm text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
-          onClick={() => setShowAllSources(true)}
-          type="button"
-        >
-          <ChevronLeft className="icon-xs shrink-0" />
-          {t.knowledge.panelAllSources}
-        </button>
-      )}
-      <CitationGroupList
-        activeDocumentId={target?.documentId ?? null}
-        activeKey={activeKey}
-        groups={visibleGroups}
-        onOpen={(view) => focusReference(view.reference)}
-        onOpenDocument={(group) => {
-          const view = firstOpenableCitation(group)
-          if (view) focusReference(view.reference)
-        }}
-      />
-    </div>
-  )
-
-  return (
-    <aside className="flex h-full w-full min-w-0 flex-col border-l border-border bg-background">
-      <div className="flex inqtrix-panel-header items-center justify-between gap-2 border-b border-border px-3">
-        <h2 className="truncate t-section text-foreground">{t.knowledge.panelSources}</h2>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              aria-label={t.knowledge.panelCollapse}
-              className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
-              onClick={onClose}
-              size="icon"
-              type="button"
-              variant="ghost"
-            >
-              <PanelRightClose className="size-4" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="left">{t.knowledge.panelCollapse}</TooltipContent>
-        </Tooltip>
-      </div>
-
-      <div className="flex min-h-0 flex-1 flex-col">
-        {references.length > 0 && target ? (
-          // List + reader share the panel via a draggable vertical split, so the
-          // reader never starves the occurrence list of height and the user can
-          // choose the balance (the same primitive as the other modes' splits).
-          // The list scrolls independently (type="auto" surfaces the scrollbar
-          // whenever the occurrences overflow).
-          <ResizablePanelGroup className="min-h-0 flex-1" orientation="vertical">
-            <ResizablePanel className="flex min-h-0 flex-col overflow-hidden" defaultSize="38%" minSize="20%">
-              <ScrollArea className="min-h-0 flex-1" type="auto">
-                {listContent}
-              </ScrollArea>
-            </ResizablePanel>
-            <ResizableHandle aria-label={t.knowledge.panelResizeVertical} orientation="vertical" />
-            <ResizablePanel className="flex min-h-0 flex-col overflow-hidden" defaultSize="62%" minSize="30%">
-              <DocumentReader collectionLabel={target.collectionLabel} dataSource={dataSource} target={target} />
-            </ResizablePanel>
-          </ResizablePanelGroup>
-        ) : references.length > 0 ? (
-          // No reader open: the occurrence list fills the panel.
-          <ScrollArea className="min-h-0 flex-1" type="auto">
-            {listContent}
-          </ScrollArea>
-        ) : target ? (
-          <DocumentReader collectionLabel={target.collectionLabel} dataSource={dataSource} target={target} />
-        ) : (
-          <div className="flex flex-1 items-center justify-center px-6 text-center">
-            <p className="t-meta text-muted-foreground">{t.knowledge.panelPickSource}</p>
-          </div>
-        )}
-      </div>
-    </aside>
-  )
-}
 
 /**
  * The citation reader. Default "Beleg" tab shows the EXACT retrieved chunk with
@@ -293,7 +144,7 @@ export function DocumentReader({
 
   const title = documentState.kind === 'ready' ? documentState.document.title : target.title ?? ''
   const sectionLabel = typeof target.chunkIndex === 'number'
-    ? t.knowledge.viewerSection.replace('{n}', String(target.chunkIndex + 1))
+    ? fill(t.knowledge.viewerSection, { n: String(target.chunkIndex + 1) })
     : null
   const subtitle = [collectionLabel, sectionLabel].filter(Boolean).join(' · ')
 
@@ -357,7 +208,7 @@ export function DocumentReader({
         {readerTabs.length > 1 && (
           <div
             className={cn(
-              'mt-2 grid h-7 min-w-36 rounded-md bg-surface p-0.5',
+              'mt-2 grid h-control-sm min-w-36 rounded-md bg-accent p-0.5',
               readerTabs.length === 3 ? 'grid-cols-3' : 'grid-cols-2',
             )}
           >
@@ -365,9 +216,9 @@ export function DocumentReader({
               <button
                 aria-pressed={tab === tabKey}
                 className={cn(
-                  'inline-flex items-center justify-center rounded px-2 text-xs font-medium transition-colors',
+                  'inline-flex items-center justify-center rounded-sm px-2 text-xs font-medium transition-colors inqtrix-focus',
                   tab === tabKey
-                    ? 'bg-background text-foreground shadow-[0_1px_2px_var(--shadow-hairline)]'
+                    ? 'bg-card text-foreground shadow-thumb'
                     : 'text-muted-foreground hover:text-foreground',
                 )}
                 key={tabKey}
@@ -394,7 +245,6 @@ export function DocumentReader({
             </span>
             <Button
               aria-label={t.knowledge.viewerPrevMatch}
-              className="size-6 text-muted-foreground hover:text-foreground"
               onClick={() => setActiveMatch((current) => (current - 1 + matches.length) % matches.length)}
               size="icon"
               type="button"
@@ -404,7 +254,6 @@ export function DocumentReader({
             </Button>
             <Button
               aria-label={t.knowledge.viewerNextMatch}
-              className="size-6 text-muted-foreground hover:text-foreground"
               onClick={() => setActiveMatch((current) => (current + 1) % matches.length)}
               size="icon"
               type="button"

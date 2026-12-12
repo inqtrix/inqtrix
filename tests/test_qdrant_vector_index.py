@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -483,6 +485,57 @@ async def test_hybrid_search_sends_bm25_inference_document() -> None:
     assert document.text == "Verpflegungspauschale"
     assert document.model == "Qdrant/bm25"
     assert document.options == {"language": "german", "max_token_len": 40}
+
+
+@pytest.mark.parametrize("store_class", [QdrantVectorIndex, QdrantKnowledgeStore])
+def test_searches_from_many_threads_share_the_stores_client_safely(monkeypatch, store_class) -> None:
+    """Parallel knowledge runs search through the one client a store holds, from several threads
+    at once. The client must hand each BM25 document to the server unchanged and never through
+    state the threads share: a shared embedder there failed a parallel run with
+    ``KeyError('Qdrant/bm25')``. Only the transport is stubbed; the client is the real one."""
+    import inqtrix.knowledge.stores.qdrant_store as module
+
+    monkeypatch.setattr(module, "_require_server_side_bm25", lambda _client, *, context: None)
+    store = store_class(url="http://127.0.0.1:1")
+    sent: list[object] = []
+
+    def transport(**request):
+        sent.append(request["prefetch"][0].query)
+        return SimpleNamespace(points=[])
+
+    monkeypatch.setattr(store._client._client, "query_points", transport)
+    models = qdrant_client.models
+    failures: list[str] = []
+
+    def search() -> None:
+        for _ in range(100):
+            try:
+                store._client.query_points(
+                    collection_name="chunks",
+                    prefetch=[
+                        models.Prefetch(
+                            query=store._bm25.query("Verpflegungspauschale"), using="sparse", limit=5
+                        )
+                    ],
+                    query=models.FusionQuery(fusion=models.Fusion.RRF),
+                    limit=5,
+                )
+            except Exception as exc:  # noqa: BLE001 - every failed search is counted
+                failures.append(f"{type(exc).__name__}: {exc}")
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads as often as a busy worker can
+    try:
+        threads = [threading.Thread(target=search) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert failures == [], f"{len(failures)} of 800 searches failed, e.g. {sorted(set(failures))[:3]}"
+    assert len(sent) == 800
+    assert {(type(document).__name__, document.model) for document in sent} == {("Document", "Qdrant/bm25")}
 
 
 class _VersionClient:

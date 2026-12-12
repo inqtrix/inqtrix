@@ -17,6 +17,7 @@ from inqtrix.citation_labels import (
     malformed_citations,
     segment_is_new,
     unescape_citations,
+    unescape_citations_at,
     without_citations,
 )
 
@@ -342,3 +343,59 @@ QUOTE = "Die Frist beträgt 30 Tage, wie das Gesetz sagt [K3]. Danach gilt **X**
 )
 def test_what_counts_as_a_new_segment(quote, text, new):
     assert any(segment_is_new(segment, quote) for segment in citation_segments(text)) is new
+
+
+def test_only_the_brackets_inside_the_spans_are_written_raw():
+    text = "Alt \\[K1\\] hier; neu \\[K2\\] dort."
+    start = text.index("neu")
+
+    unescaped, spans = unescape_citations_at(text, [(start, len(text))])
+
+    assert unescaped == "Alt \\[K1\\] hier; neu [K2] dort."
+    assert [unescaped[begin:end] for begin, end in spans] == ["neu [K2] dort."]
+    assert unescape_citations_at(text, []) == (text, [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Code `\\[K1\\]` bleibt.",
+        "```\n\\[K1\\]\n```\n",
+        "Formel $x_1 = \\[K1\\]$ bleibt.",
+        "Mehr [siehe \\[K1\\]](https://example.org) dazu.",
+        "Quelle https://example.org/\\[K1\\] bleibt.",
+        "Studie \\[K1\\](2020).",
+    ],
+)
+def test_a_bracket_inside_a_span_is_read_where_it_stands(text):
+    """A span covers characters, not a reading: in code, a closed formula, the
+    text of a link, a bare URL or before ``(`` the bracket keeps its bytes, as
+    it does in the whole text."""
+    assert unescape_citations_at(text, [(0, len(text))]) == (text, [(0, len(text))])
+
+
+def test_brackets_back_to_back_gain_their_space_and_every_span_moves():
+    text = "Erst \\[K1\\]\\[W2\\] dann Rest."
+    first = (text.index("Erst"), text.index(" dann"))
+    rest = (text.index("Rest"), len(text))
+
+    unescaped, spans = unescape_citations_at(text, [first, rest])
+
+    assert unescaped == "Erst [K1] [W2] dann Rest."
+    assert [unescaped[begin:end] for begin, end in spans] == ["Erst [K1] [W2]", "Rest."]
+
+
+def test_a_span_that_ends_inside_a_bracket_ends_after_what_replaced_it():
+    text = "a \\[K1\\] b"
+    start = text.index("\\[")
+
+    unescaped, spans = unescape_citations_at(text, [(start, start + 3)])
+
+    assert (unescaped, [unescaped[begin:end] for begin, end in spans]) == ("a [K1] b", ["[K1]"])
+
+
+def test_the_families_decide_inside_a_span_too():
+    text = "Eigen \\[E1\\]."
+
+    assert unescape_citations_at(text, [(0, len(text))])[0] == text
+    assert unescape_citations_at(text, [(0, len(text))], DELEGATED_FAMILIES)[0] == "Eigen [E1]."

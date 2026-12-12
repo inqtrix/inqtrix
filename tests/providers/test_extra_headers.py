@@ -1,4 +1,4 @@
-"""Extra HTTP headers from ``INQTRIX_LLM_EXTRA_HEADERS`` / ``INQTRIX_SEARCH_EXTRA_HEADERS``.
+"""Extra HTTP headers from ``INQTRIX_<PROVIDER>_EXTRA_HEADERS`` / ``INQTRIX_SEARCH_EXTRA_HEADERS``.
 
 The values may be secrets (a gateway's subscription key), so every check
 here also proves that no message and no log line carries one.
@@ -14,16 +14,25 @@ import pytest
 
 from inqtrix.providers import create_providers
 from inqtrix.providers.anthropic import AnthropicLLM
+from inqtrix.providers.azure import AzureOpenAILLM
 from inqtrix.providers.azure_web_search import AzureFoundryWebSearch
-from inqtrix.providers.embeddings import AzureOpenAIEmbeddings, LiteLLMEmbeddings
+from inqtrix.providers.embeddings import AzureOpenAIEmbeddings, OpenAICompatibleEmbeddings
 from inqtrix.providers.headers import RESERVED_HEADERS, parse_extra_headers
-from inqtrix.providers.litellm import LiteLLM
+from inqtrix.providers.perplexity import PerplexitySearch
 from inqtrix.providers.rerankers import CohereRerank
 from inqtrix.server.container import build_knowledge_context
-from inqtrix.settings import KnowledgeSettings, ModelSettings, ProviderSettings, Settings
+from inqtrix.settings import (
+    AnthropicProfileSettings,
+    AzureProfileSettings,
+    BedrockProfileSettings,
+    KnowledgeSettings,
+    ProviderSettings,
+    Settings,
+)
+from tests.providers._sdk_transport import sdk_async_client, sdk_client
 
 SECRET = "gw-SECRET-7f3a"
-SETTING = "INQTRIX_LLM_EXTRA_HEADERS"
+SETTING = "INQTRIX_AZURE_EXTRA_HEADERS"
 
 
 def _refused(raw: str) -> str:
@@ -107,15 +116,25 @@ def test_authentication_and_framing_headers_are_refused(name: str, spelling) -> 
 # --- the factory ---------------------------------------------------------------
 
 
-def _settings(**providers: object) -> Settings:
-    return Settings(providers=ProviderSettings(**providers), models=ModelSettings(reasoning_model="R"))
-
-
 _LLM = {
-    "litellm": {},
     "anthropic": {"anthropic_api_key": "k"},
     "azure": {"azure_openai_endpoint": "https://t.openai.azure.com/", "azure_openai_api_key": "k"},
+    "bedrock": {"aws_region": "eu-central-1"},
 }
+_PROFILE = {
+    "anthropic": AnthropicProfileSettings,
+    "azure": AzureProfileSettings,
+    "bedrock": BedrockProfileSettings,
+}
+
+
+def _settings(llm: str = "azure", *, llm_headers: str = "", **providers: object) -> Settings:
+    """One listed LLM provider whose profile carries *llm_headers*."""
+    profile = _PROFILE[llm](high_model="H", mid_model="M", fast_model="F", extra_headers=llm_headers)
+    return Settings(
+        providers=ProviderSettings(llm_providers=[llm], **{**_LLM[llm], **providers}),
+        **{f"{llm}_profile": profile},
+    )
 _SEARCH = {
     "perplexity": {},
     "azure_foundry": {
@@ -134,18 +153,19 @@ def _sent_headers(provider: object) -> dict[str, str]:
         return provider._client_kwargs.get("default_headers", {})
 
 
-@pytest.mark.parametrize("selector", sorted(_LLM))
-def test_the_llm_headers_reach_the_selected_llm_and_no_search(
+@pytest.mark.parametrize("selector", ["anthropic", "azure"])
+def test_the_llm_headers_reach_their_provider_and_no_search(
     selector: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     raw = json.dumps({"X-Gateway-Key": SECRET})
 
     with caplog.at_level(logging.INFO, logger="inqtrix"):
-        ctx = create_providers(_settings(llm_provider=selector, llm_extra_headers=raw, **_LLM[selector]))
+        ctx = create_providers(_settings(selector, llm_headers=raw))
 
     assert _sent_headers(ctx.llm)["X-Gateway-Key"] == SECRET
     assert "X-Gateway-Key" not in _sent_headers(ctx.search)
-    assert f"{SETTING} adds 1 header(s) to every {selector} call: X-Gateway-Key" in caplog.text
+    setting = f"INQTRIX_{selector.upper()}_EXTRA_HEADERS"
+    assert f"{setting} adds 1 header(s) to every {selector} call: X-Gateway-Key" in caplog.text
     assert SECRET not in caplog.text
 
 
@@ -170,7 +190,7 @@ def test_an_invalid_setting_stops_the_start_without_its_value(caplog: pytest.Log
     raw = '{"X-Gateway-Key": "' + SECRET + '"'
 
     with pytest.raises(RuntimeError, match=SETTING) as stop:
-        create_providers(_settings(llm_extra_headers=raw))
+        create_providers(_settings(llm_headers=raw))
 
     assert SECRET not in str(stop.value)
     assert stop.value.__cause__ is None and stop.value.__suppress_context__
@@ -178,10 +198,8 @@ def test_an_invalid_setting_stops_the_start_without_its_value(caplog: pytest.Log
 
 
 def test_bedrock_refuses_the_headers_instead_of_dropping_them() -> None:
-    with pytest.raises(RuntimeError, match="not supported with INQTRIX_LLM_PROVIDER=bedrock"):
-        create_providers(
-            _settings(llm_provider="bedrock", llm_extra_headers=json.dumps({"X-Gateway-Key": SECRET}))
-        )
+    with pytest.raises(RuntimeError, match="INQTRIX_BEDROCK_EXTRA_HEADERS is not supported for the provider bedrock"):
+        create_providers(_settings("bedrock", llm_headers=json.dumps({"X-Gateway-Key": SECRET})))
 
 
 # --- on the wire ---------------------------------------------------------------
@@ -206,13 +224,13 @@ def test_the_openai_client_sends_the_headers_with_every_request() -> None:
             },
         )
 
-    llm = LiteLLM(
+    llm = AzureOpenAILLM(
         api_key="test-key",
-        base_url="http://gateway.test/v1",
+        base_url="http://gateway.test/openai/v1/",
         default_model="m",
         default_headers={"X-Gateway-Key": SECRET},
     )
-    llm._client_kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(gateway))
+    llm._client_kwargs["http_client"] = sdk_async_client(gateway)
 
     assert llm.complete("eins") == "ok"
     assert llm.complete("zwei") == "ok"
@@ -233,7 +251,7 @@ def test_the_anthropic_request_carries_the_headers_and_keeps_its_key() -> None:
 
     llm = AnthropicLLM(
         api_key="real-key",
-        default_headers={"X-Gateway-Key": SECRET, "X-API-KEY": "other", "user-agent": "gateway-agent"},
+        default_headers={"X-Gateway-Key": SECRET, "user-agent": "gateway-agent"},
     )
     llm._client_kwargs["transport"] = httpx.MockTransport(gateway)
 
@@ -246,13 +264,12 @@ def test_the_anthropic_request_carries_the_headers_and_keeps_its_key() -> None:
     assert request.headers.get_list("content-type") == ["application/json"]
 
 
-@pytest.mark.parametrize("spelling", ["api-key", "API-Key"])
-def test_the_foundry_project_key_wins_over_any_api_key_header(spelling: str) -> None:
+def test_the_foundry_search_sends_its_project_key_beside_a_gateway_header() -> None:
     search = AzureFoundryWebSearch(
         project_endpoint="https://p.services.ai.azure.com/api/projects/p",
         agent_name="web-search",
         api_key="project-key",
-        default_headers={spelling: "other", "X-Gateway-Key": SECRET},
+        default_headers={"X-Gateway-Key": SECRET},
     )
 
     assert search._client_kwargs["default_headers"] == {"X-Gateway-Key": SECRET, "api-key": "project-key"}
@@ -276,14 +293,14 @@ def _embedding_requests(embeddings: object) -> list[httpx.Request]:
         return httpx.Response(200, json=_EMBEDDING)
 
     embeddings._client = embeddings._client.with_options(
-        http_client=httpx.Client(transport=httpx.MockTransport(gateway))
+        http_client=sdk_client(gateway)
     )
     assert embeddings.embed_query("Frage") == [0.1, 0.2]
     return requests
 
 
 def test_both_embedding_clients_send_the_headers() -> None:
-    litellm = LiteLLMEmbeddings(
+    compatible = OpenAICompatibleEmbeddings(
         api_key="key", base_url="http://gateway.test/v1", default_headers={"X-Gateway-Key": SECRET}
     )
     azure = AzureOpenAIEmbeddings(
@@ -292,7 +309,7 @@ def test_both_embedding_clients_send_the_headers() -> None:
         default_headers={"X-Gateway-Key": SECRET},
     )
 
-    (sent,) = _embedding_requests(litellm)
+    (sent,) = _embedding_requests(compatible)
     assert sent.headers["x-gateway-key"] == SECRET
     (sent,) = _embedding_requests(azure)
     assert sent.headers["x-gateway-key"] == SECRET
@@ -309,6 +326,8 @@ def test_the_embedding_headers_reach_the_built_embeddings(
         embedding_extra_headers=json.dumps({"X-Gateway-Key": SECRET}),
         embedding_azure_endpoint="https://resource.openai.azure.com",
         embedding_azure_api_key="azure-key",
+        embedding_base_url="http://127.0.0.1:9/v1",
+        embedding_api_key="k",
     )
 
     with caplog.at_level(logging.INFO, logger="inqtrix"):
@@ -347,7 +366,7 @@ def test_the_cohere_reranker_sends_the_headers_and_keeps_its_key() -> None:
         api_key="rerank-key",
         base_url="https://rerank.example",
         default_model="rerank-v3.5",
-        default_headers={"X-Gateway-Key": SECRET, "authorization": "other"},
+        default_headers={"X-Gateway-Key": SECRET},
     )
     reranker._client_kwargs["transport"] = httpx.MockTransport(gateway)
 
@@ -357,9 +376,13 @@ def test_the_cohere_reranker_sends_the_headers_and_keeps_its_key() -> None:
     assert sent.headers.get_list("authorization") == ["Bearer rerank-key"]
 
 
+_EMBEDDING_ENDPOINT = {"embedding_base_url": "http://127.0.0.1:9/v1", "embedding_api_key": "k"}
+
+
 def _cohere_knowledge(**overrides: object) -> KnowledgeSettings:
     return KnowledgeSettings(
         enabled=True,
+        **_EMBEDDING_ENDPOINT,
         reranker_provider="cohere",
         reranker_base_url="https://rerank.example",
         reranker_api_key="rerank-key",
@@ -399,6 +422,7 @@ def test_the_llm_reranker_says_that_it_ignores_the_rerank_headers(
         enabled=True,
         reranker_provider="llm",
         reranker_extra_headers=json.dumps({"X-Gateway-Key": SECRET}),
+        **_EMBEDDING_ENDPOINT,
     )
     llm = create_providers(_settings()).llm
 
@@ -452,6 +476,7 @@ def test_rerank_headers_without_a_reranker_say_that_they_are_ignored(
         enabled=True,
         reranker_provider="none",
         reranker_extra_headers=json.dumps({"X-Gateway-Key": SECRET}),
+        **_EMBEDDING_ENDPOINT,
     )
 
     with caplog.at_level(logging.WARNING, logger="inqtrix"):
@@ -476,3 +501,56 @@ def test_knowledge_headers_with_knowledge_off_say_that_they_are_ignored(
     for setting in ("INQTRIX_EMBEDDING_EXTRA_HEADERS", "INQTRIX_RERANKER_EXTRA_HEADERS"):
         assert f"{setting} is set but the knowledge engine is off" in caplog.text
     assert SECRET not in caplog.text
+
+
+def test_the_start_is_refused_while_the_sdk_reads_headers_from_the_environment(monkeypatch) -> None:
+    """The OpenAI SDK sends the headers of ``OPENAI_CUSTOM_HEADERS`` with every
+    call, past the reserved names; the settings refuse to start, naming the
+    variable and never its value."""
+    secret = "Bearer refused-value-7f3a"
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", f"Authorization: {secret}")
+
+    with pytest.raises(ValueError) as refusal:
+        ProviderSettings()
+
+    assert "OPENAI_CUSTOM_HEADERS is set" in str(refusal.value)
+    assert "refused-value-7f3a" not in str(refusal.value)
+
+
+def test_an_empty_sdk_header_variable_does_not_stop_the_start(monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", " ")
+
+    ProviderSettings()
+
+
+
+_BUILT_IN_CODE = {
+    "azure-llm": lambda headers: AzureOpenAILLM(
+        azure_endpoint="https://resource.openai.azure.com", api_key="key", default_headers=headers
+    ),
+    "anthropic-llm": lambda headers: AnthropicLLM(api_key="key", default_headers=headers),
+    "perplexity-search": lambda headers: PerplexitySearch("key", default_headers=headers),
+    "foundry-search": lambda headers: AzureFoundryWebSearch(
+        project_endpoint="https://p.services.ai.azure.com/api/projects/p",
+        agent_name="web-search",
+        api_key="key",
+        default_headers=headers,
+    ),
+    "azure-embeddings": lambda headers: AzureOpenAIEmbeddings(
+        api_key="key", azure_endpoint="https://resource.openai.azure.com", default_headers=headers
+    ),
+    "compatible-embeddings": lambda headers: OpenAICompatibleEmbeddings(
+        api_key="key", base_url="http://gateway.test/v1", default_headers=headers
+    ),
+    "cohere-rerank": lambda headers: CohereRerank(
+        api_key="key", base_url="https://rerank.example", default_model="rerank-v3.5", default_headers=headers
+    ),
+}
+
+
+@pytest.mark.parametrize("name", ["Authorization", "api-key", "Content-Type"])
+@pytest.mark.parametrize("adapter", sorted(_BUILT_IN_CODE))
+def test_a_provider_built_in_code_refuses_a_header_it_sets_itself(adapter: str, name: str) -> None:
+    """One rule for both ways: built in code as from the environment, a provider sets its own key and framing."""
+    with pytest.raises(ValueError, match=name):
+        _BUILT_IN_CODE[adapter]({name: "other", "X-Gateway-Key": SECRET})

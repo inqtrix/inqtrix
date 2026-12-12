@@ -92,7 +92,7 @@ export function useSessionDeletionApi({
       return true
     }
     callbacksRef.current.onState(expectedSessionId, {
-      error: carriedErrorText(operation.error, readerTexts().fileLibrary.deletionFailed),
+      error: carriedErrorText(operation.error, readerTexts().common.deleteFailed),
       operationId: operation.operation_id,
       stage: operation.stage,
       status: operation.status === 'delete_failed' ? 'delete_failed' : 'deleting',

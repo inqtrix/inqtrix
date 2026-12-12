@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from inqtrix.runtime_logging import make_record_id
 from inqtrix.domains import placement_kind
 from inqtrix.scoring import SUPPORTED_STATUSES
+from inqtrix.text import shorten_visibly
 from inqtrix.urls import domain_from_url, normalize_url
 
 # Evidence content (snippets, passages, claims, the per-query synthesis) is
@@ -877,10 +878,7 @@ def _optional_nonnegative_int(value: Any) -> int | None:
 
 
 def _bounded_text(text: Any, limit: int) -> str:
-    normalized = " ".join(str(text or "").split())
-    if len(normalized) <= limit:
-        return normalized
-    return f"{normalized[:limit].rstrip()}..."
+    return shorten_visibly(text, limit, marker="...")
 
 
 def _full_text(text: Any) -> str:

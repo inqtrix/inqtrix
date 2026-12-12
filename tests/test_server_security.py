@@ -16,7 +16,7 @@ from inqtrix.server.security import (
     make_cors_middleware_kwargs,
     resolve_tls_paths,
 )
-from inqtrix.settings import AgentSettings, ModelSettings, ServerSettings, Settings
+from inqtrix.settings import AgentSettings, ServerSettings, Settings
 
 
 # ------------------------------------------------------------------ #
@@ -43,7 +43,6 @@ class _DummySearch:
 
 def _make_settings(**server_kwargs) -> Settings:
     return Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=ServerSettings(**server_kwargs),
     )

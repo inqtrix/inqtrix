@@ -1,17 +1,193 @@
 """The ONE build of the kernel graph: LangChain ``create_agent`` with the kernel's state.
 
 The kernel loop is the framework's agent loop; this module assembles it from
-the kernel's middleware stack and :class:`inqtrix.agents.kernel.state.KernelState`.
+the kernel's middleware, composed by place (:func:`compose_middleware`), and
+:class:`inqtrix.agents.kernel.state.KernelState`.
 The rest of the agent runtime calls the seam functions below and can be tested
 by monkeypatching them.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from enum import StrEnum
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+
+AGENT_EXTRA_HINT = "The agent kernel requires the 'agent' extra (uv sync --extra agent)."
+"""The one message for a missing ``agent`` extra; every place that needs the
+agent runtime raises it."""
+
+KERNEL_WORKFLOW = "agent_kernel"
+"""The workflow whose graph :func:`build_kernel_agent` builds."""
+
+
+class MiddlewareSlot(StrEnum):
+    """The places a middleware takes in a graph, outermost first.
+
+    A wrapping place encloses the model call or a tool call and adds no graph node. A node place adds
+    the hook nodes before or after the model; their names stand in the checkpoint and so in the
+    workflow contract.
+    """
+
+    TOOL_VISIBLE = "tool_visible"
+    TOOL_RAW = "tool_raw"
+    MODEL_LOGICAL = "model_logical"
+    NODE_BEFORE_MODEL = "node_before_model"
+    NODE_AFTER_MODEL = "node_after_model"
+    MODEL_PHYSICAL = "model_physical"
+
+
+WRAPPING_SLOTS = frozenset(
+    {MiddlewareSlot.TOOL_VISIBLE, MiddlewareSlot.TOOL_RAW, MiddlewareSlot.MODEL_LOGICAL, MiddlewareSlot.MODEL_PHYSICAL}
+)
+"""The places that wrap a call."""
+
+NODE_HOOKS = (
+    "before_agent", "abefore_agent", "before_model", "abefore_model",
+    "after_model", "aafter_model", "after_agent", "aafter_agent",
+)
+"""The hooks that add a graph node when a middleware overrides them."""
+
+
+class MiddlewareSlotError(ValueError):
+    """A middleware at a wrapping place overrides a hook that adds a graph node."""
+
+
+@dataclass(frozen=True, slots=True)
+class MiddlewareContribution:
+    """One middleware of the runtime at its place.
+
+    Attributes:
+        contribution_id: The middleware's ``name``, the prefix of its graph nodes.
+        slot: Its place.
+        order: Ascending within the place. Among wraps the lower one is outer; in a node place the
+            hooks stand in this order, and LangChain runs those after the model in reverse.
+        workflows: The workflows whose graph it belongs to.
+        factory: Builds the middleware, once per composed graph.
+    """
+
+    contribution_id: str
+    slot: MiddlewareSlot
+    order: int
+    workflows: frozenset[str]
+    factory: Callable[[], Any]
+
+
+def check_slots(contributions: Iterable[MiddlewareContribution]) -> None:
+    """Refuse a contribution at a wrapping place whose middleware adds a graph node.
+
+    Every contribution is the runtime's own code, so the composition test runs this over the real
+    list; composing checks nothing.
+
+    Raises:
+        MiddlewareSlotError: Names the contribution, its place and the hooks that would add nodes.
+    """
+    from langchain.agents.middleware import AgentMiddleware
+
+    for contribution in contributions:
+        built = type(contribution.factory())
+        hooks = [hook for hook in NODE_HOOKS if getattr(built, hook) is not getattr(AgentMiddleware, hook)]
+        if contribution.slot in WRAPPING_SLOTS and hooks:
+            raise MiddlewareSlotError(
+                f"{contribution.contribution_id} wraps at {contribution.slot.value} "
+                f"but adds graph nodes through {', '.join(hooks)}."
+            )
+
+
+def compose_middleware(workflow_id: str, contributions: Iterable[MiddlewareContribution]) -> list[Any]:
+    """The middleware of *workflow_id*'s graph: by place from the outside in, by order within a place."""
+    places = list(MiddlewareSlot)
+    chosen = sorted(
+        (contribution for contribution in contributions if workflow_id in contribution.workflows),
+        key=lambda contribution: (places.index(contribution.slot), contribution.order),
+    )
+    return [contribution.factory() for contribution in chosen]
+
+
+def kernel_contributions(
+    *,
+    conversation: bool,
+    max_tool_calls: int | None,
+    uncounted_tools: frozenset[str],
+    context_keep_messages: int | None,
+    interrupt_on: Mapping[str, Any] | None,
+    turn_middleware: Sequence[Any],
+) -> list[MiddlewareContribution]:
+    """The kernel graph's middleware, each at its place.
+
+    Outermost, the span encloses every tool layer that can change a result (a trace records the call
+    it is handed), and the model turn's activity brackets everything the model boundary does, a
+    compaction pass included; recovery retries the provider call innermost. Before the model, the
+    plugins' turn hooks run, then the sufficiency nudge, always compiled in so the per-turn super-step
+    price stays constant (the recursion ceilings are priced against it). After the model the approval
+    gates run first, before any hook that can park the run before the tools; then the tool budget;
+    then the child batch guard, which answers every halting call of a turn but one before anything
+    dispatches; last the planner, with the kernel's own texts instead of the library's, which ask for
+    a turn of its own per ticked step.
+
+    Args:
+        conversation: Whether the graph serves a conversation. A role graph (typed result) has no
+            planner: its prompt asks for a closing text answer, which a role never gives, and without
+            its node a role's turn costs one super-step less.
+        max_tool_calls: Run-wide tool-call ceiling; ``None`` builds no budget.
+        uncounted_tools: Call names that spend no budget (a role's typed result).
+        context_keep_messages: Newest messages a compaction keeps; ``None`` builds no compaction.
+        interrupt_on: Tool name to approval config; empty builds no approval gate.
+        turn_middleware: The plugins' steps before every model turn, as the composition root built
+            them from their turn hooks.
+    """
+    from langchain.agents.middleware import TodoListMiddleware
+
+    from inqtrix.agents.kernel.compaction import InqtrixCompactionMiddleware
+    from inqtrix.agents.kernel.middleware import (
+        KernelApprovalMiddleware,
+        KernelChildBatchGuardMiddleware,
+        KernelModelTurnMiddleware,
+        KernelSufficiencyMiddleware,
+        KernelToolBudgetMiddleware,
+        KernelToolSpanMiddleware,
+    )
+    from inqtrix.agents.kernel.model_recovery import KernelModelRecoveryMiddleware
+    from inqtrix.agents.prompts import KERNEL_TODO_SYSTEM_PROMPT, KERNEL_TODO_TOOL_DESCRIPTION
+
+    def placed(slot: MiddlewareSlot, order: int, contribution_id: str, factory: Callable[[], Any]) -> MiddlewareContribution:
+        return MiddlewareContribution(contribution_id, slot, order, frozenset({KERNEL_WORKFLOW}), factory)
+
+    contributions = [
+        placed(MiddlewareSlot.TOOL_VISIBLE, 0, KernelToolSpanMiddleware.__name__, KernelToolSpanMiddleware),
+        placed(MiddlewareSlot.MODEL_LOGICAL, 0, KernelModelTurnMiddleware.__name__, KernelModelTurnMiddleware),
+        *(
+            placed(MiddlewareSlot.NODE_BEFORE_MODEL, 0, middleware.name, partial(_given, middleware))
+            for middleware in turn_middleware
+        ),
+        placed(MiddlewareSlot.NODE_BEFORE_MODEL, 1, KernelSufficiencyMiddleware.name, KernelSufficiencyMiddleware),
+        placed(MiddlewareSlot.NODE_AFTER_MODEL, 1, KernelChildBatchGuardMiddleware.name, KernelChildBatchGuardMiddleware),
+        placed(MiddlewareSlot.MODEL_PHYSICAL, 1, KernelModelRecoveryMiddleware.__name__, KernelModelRecoveryMiddleware),
+    ]
+    if conversation:
+        planner = partial(
+            TodoListMiddleware, system_prompt=KERNEL_TODO_SYSTEM_PROMPT, tool_description=KERNEL_TODO_TOOL_DESCRIPTION
+        )
+        contributions.append(placed(MiddlewareSlot.NODE_AFTER_MODEL, 0, TodoListMiddleware.__name__, planner))
+    if max_tool_calls is not None:
+        budget = partial(KernelToolBudgetMiddleware, max_tool_calls, uncounted_tools=uncounted_tools)
+        contributions.append(placed(MiddlewareSlot.NODE_AFTER_MODEL, 2, KernelToolBudgetMiddleware.name, budget))
+    if context_keep_messages is not None:
+        compaction = partial(InqtrixCompactionMiddleware, keep_messages=context_keep_messages)
+        contributions.append(placed(MiddlewareSlot.MODEL_PHYSICAL, 0, InqtrixCompactionMiddleware.__name__, compaction))
+    if interrupt_on:
+        approval = partial(KernelApprovalMiddleware, interrupt_on=dict(interrupt_on))
+        contributions.append(placed(MiddlewareSlot.NODE_AFTER_MODEL, 3, KernelApprovalMiddleware.name, approval))
+    return contributions
+
+
+def _given(middleware: Any) -> Any:
+    """A middleware the composition root built already."""
+    return middleware
 
 
 def build_kernel_agent(
@@ -24,6 +200,7 @@ def build_kernel_agent(
     max_tool_calls: int | None = None,
     context_keep_messages: int | None = None,
     response_format: Any = None,
+    turn_middleware: "Sequence[Any]" = (),
 ) -> Any:
     """Assemble the kernel loop — the ONE ``create_agent`` call.
 
@@ -36,7 +213,7 @@ def build_kernel_agent(
         system_prompt: Full German kernel system prompt.
         interrupt_on: Tool-name -> HITL config mapping for policy gates;
             ``None``/empty omits the HITL middleware entirely (auto
-            policy). It is the last entry of the stack. Payload/resume
+            policy). Its node runs first after the model. Payload/resume
             shapes are frozen by the contract tests.
         checkpointer: LangGraph checkpointer; REQUIRED for park/resume
             (``thread_id=run_id``). ``None`` is only for throwaway
@@ -58,11 +235,13 @@ def build_kernel_agent(
             planner (``write_todos``): the planner's prompt asks for a
             closing text answer, which a role never gives. ``None`` for the
             conversational kernel, which keeps the planner.
+        turn_middleware: The plugins' steps before every model turn, as the
+            composition root built them from their turn hooks; each is a node
+            under the name its hook gives.
 
     Returns:
-        The compiled graph (sync ``stream``/``invoke`` only — never
-        ``ainvoke``; async paths are the documented upstream bug surface
-        on LiteLLM/Azure).
+        The compiled graph, driven only awaited (``astream``): its hooks,
+        tools and model are coroutines on the process loop.
 
     Raises:
         RuntimeError: LangChain is not installed (missing ``agent`` extra).
@@ -70,71 +249,23 @@ def build_kernel_agent(
     try:
         from langchain.agents import create_agent
     except ImportError as exc:  # pragma: no cover - env-dependent
-        raise RuntimeError(
-            "The agent kernel requires the 'agent' extra (uv sync --extra agent)."
-        ) from exc
-    from langchain.agents.middleware import HumanInTheLoopMiddleware, TodoListMiddleware
+        raise RuntimeError(AGENT_EXTRA_HINT) from exc
 
-    from inqtrix.agents.kernel.middleware import KernelSkillInputMiddleware
+    _trace_bookkeeping_in_place()
+
     from inqtrix.agents.kernel.state import KernelState
 
-    from inqtrix.agents.kernel.middleware import (
-        KernelChildBatchGuardMiddleware,
-        KernelModelTurnMiddleware,
-        KernelSufficiencyMiddleware,
-        KernelToolSpanMiddleware,
+    middleware = compose_middleware(
+        KERNEL_WORKFLOW,
+        kernel_contributions(
+            conversation=response_format is None,
+            max_tool_calls=max_tool_calls,
+            uncounted_tools=result_call_names(response_format),
+            context_keep_messages=context_keep_messages,
+            interrupt_on=interrupt_on,
+            turn_middleware=turn_middleware,
+        ),
     )
-
-    middleware: list[Any] = [
-        # First entry, so its tool wrap encloses every layer that can
-        # change a tool result (a trace records the call it is handed). It
-        # has no model hook, so the model chain below is unchanged.
-        KernelToolSpanMiddleware(),
-        # Outermost wrap so the model-turn activity brackets EVERYTHING the
-        # model boundary does (incl. a compaction pass). wrap_model_call
-        # only — a node-creating hook would re-price the pinned supersteps.
-        KernelModelTurnMiddleware(),
-        # The planner serves the conversation's task list. A role graph
-        # (typed result) has none: its prompt tells the model to close with
-        # a text answer, which a role must never give, and its after_model
-        # node is one super-step less per turn (the role ceiling priced with
-        # the conversational constant stays on the safe side).
-        *([TodoListMiddleware()] if response_format is None else []),
-        KernelSkillInputMiddleware(),
-        # The advisory sufficiency nudge is always compiled
-        # in — the runtime flag short-circuits inside the hook, so the
-        # per-turn super-step price stays constant across deployments
-        # (the recursion ceilings are priced against it).
-        KernelSufficiencyMiddleware(),
-        # Pre-dispatch: >1 child-tool calls in ONE model turn would each
-        # submit-then-interrupt and trip the multi-interrupt guard AFTER
-        # the submissions (orphaned children) — the guard rewrites the
-        # batch into corrective ToolMessages before anything dispatches.
-        KernelChildBatchGuardMiddleware(),
-    ]
-    if max_tool_calls is not None:
-        from inqtrix.agents.kernel.middleware import (
-            KernelToolBudgetMiddleware,
-        )
-
-        middleware.append(
-            KernelToolBudgetMiddleware(
-                max_tool_calls, uncounted_tools=result_call_names(response_format)
-            )
-        )
-    if context_keep_messages is not None:
-        from inqtrix.agents.kernel.compaction import InqtrixCompactionMiddleware
-
-        middleware.append(
-            InqtrixCompactionMiddleware(keep_messages=context_keep_messages)
-        )
-    from inqtrix.agents.kernel.model_recovery import KernelModelRecoveryMiddleware
-
-    middleware.append(KernelModelRecoveryMiddleware())
-    if interrupt_on:
-        # Last entry, so the policy gates keep their place among the
-        # after-model hooks.
-        middleware.append(HumanInTheLoopMiddleware(interrupt_on=dict(interrupt_on)))
     return create_agent(
         chat_model,
         system_prompt=system_prompt,
@@ -144,6 +275,28 @@ def build_kernel_agent(
         checkpointer=checkpointer,
         state_schema=KernelState,
     )
+
+
+def _trace_bookkeeping_in_place() -> None:
+    """Keep LangSmith's bookkeeping around the middleware hooks on the calling thread.
+
+    ``create_agent`` wraps every ``awrap_model_call`` and ``awrap_tool_call`` in
+    LangSmith's ``traceable``. Its async wrapper hands the start and the end of its run
+    record to the loop's default executor at every call. Inqtrix traces with
+    OpenTelemetry: with LangSmith tracing off, both steps only touch memory and run in
+    place, so a model call or a tool call takes no executor thread. Where LangSmith
+    tracing is on, its own way stays. The setting is LangSmith's runtime override and
+    holds for the process.
+    """
+    import langsmith
+    from langsmith.utils import tracing_is_enabled
+
+    async def in_place(default: Any, ctx: Any, func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        if ctx.run(tracing_is_enabled):
+            return await default(ctx, func, *args, **kwargs)
+        return ctx.run(func, *args, **kwargs)
+
+    langsmith.set_runtime_overrides(aio_to_thread=in_place)
 
 
 def result_call_names(response_format: Any) -> frozenset[str]:

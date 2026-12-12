@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "ACTIVE_INDEXING_STATUSES",
     "ACTIVE_INDEXING_STATUS_VALUES",
+    "INDEXING_INVALIDATION_SCOPE",
     "IndexingExecutionSpec",
     "FencedIndexingJobHandle",
     "IndexingJobConflict",
@@ -119,6 +120,10 @@ ACTIVE_INDEXING_STATUS_VALUES = tuple(
     status.value for status in ACTIVE_INDEXING_STATUSES
 )
 """Database-ready representation of :data:`ACTIVE_INDEXING_STATUSES`."""
+
+INDEXING_INVALIDATION_SCOPE = "indexing"
+"""The invalidation scope of every job state, the same in both stores: on it the
+web app refreshes only the lists a job can change, not every list."""
 
 TERMINAL_INDEXING_EVENTS = frozenset(
     {

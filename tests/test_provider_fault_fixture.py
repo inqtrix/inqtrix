@@ -6,13 +6,15 @@ import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from openai import InternalServerError, RateLimitError
 
 from inqtrix.agents.kernel.deps import set_kernel_deps
 from inqtrix.observability.context import bind_purpose
+from tests._catalog import declared_tool_names
+from tests._process_loop import run_on_configured_loop
 
 spec = importlib.util.spec_from_file_location(
     "provider_fault_fixture", Path(__file__).parent / "verification/fixtures/provider-faults.py"
@@ -29,24 +31,24 @@ def clear_context():
 
 def test_unmarked_requests_and_other_purposes_pass_through_verbatim():
     fixture = fixture_module.ProviderFaults("inqv-fixture-isolation")
-    original = Mock(return_value=object())
+    original = AsyncMock(return_value=object())
     kwargs = {"model": "fixture", "messages": [{"role": "user", "content": "ordinary question"}]}
     set_kernel_deps(SimpleNamespace(question="ordinary question"))
     with bind_purpose("agent_kernel"):
-        assert fixture.dispatch(original, kwargs) is original.return_value
-    original.assert_called_once_with(**kwargs)
+        assert run_on_configured_loop(fixture.adispatch(original, kwargs)) is original.return_value
+    original.assert_awaited_once_with(**kwargs)
     assert fixture.counts == {}
     question = "inqv-fixture-isolation MARKE2 diagnostic"
     kwargs["messages"][0]["content"] = question
     set_kernel_deps(SimpleNamespace(question=question))
     with bind_purpose("session_title"):
-        assert fixture.dispatch(original, kwargs) is original.return_value
+        assert run_on_configured_loop(fixture.adispatch(original, kwargs)) is original.return_value
     assert fixture.counts == {}
 
 
 def test_marker_in_old_history_cannot_select_a_different_current_case():
     fixture = fixture_module.ProviderFaults("inqv-fixture-history")
-    original = Mock()
+    original = AsyncMock()
     question = "inqv-fixture-history MARKE5 diagnostic"
     set_kernel_deps(SimpleNamespace(question=question))
     kwargs = {"model": "fixture", "messages": [{"role": "user", "content": (
@@ -54,13 +56,13 @@ def test_marker_in_old_history_cannot_select_a_different_current_case():
     )}]}
     with bind_purpose("agent_kernel"):
         with pytest.raises(InternalServerError):
-            fixture.dispatch(original, kwargs)
+            run_on_configured_loop(fixture.adispatch(original, kwargs))
         with pytest.raises(RateLimitError):
-            fixture.dispatch(original, kwargs)
-        response = fixture.dispatch(original, kwargs)
+            run_on_configured_loop(fixture.adispatch(original, kwargs))
+        response = run_on_configured_loop(fixture.adispatch(original, kwargs))
     assert "erfolgreich fortgesetzt" in response.choices[0].message.content
     assert fixture.counts == {"transport": 3}
-    original.assert_not_called()
+    original.assert_not_awaited()
 
 
 @pytest.mark.parametrize("marker, reads, fact", [
@@ -70,35 +72,74 @@ def test_marker_in_old_history_cannot_select_a_different_current_case():
 def test_archive_fixture_reveals_the_answer_only_after_real_continuation_reads(marker, reads, fact):
     from inqtrix.agents.control_memory import MemoryAgentControlStore
     from inqtrix.agents.kernel.deps import KernelDeps
-    from inqtrix.agents.kernel.tools import build_kernel_tools
     from inqtrix.settings import AgentPlatformSettings
+    from tests._catalog import bound_kernel_tools, kernel_segment
 
     fixture = fixture_module.ProviderFaults("inqv-fixture-archive")
     question = f"inqv-fixture-archive {marker} Read the prepared source."
     deps = KernelDeps(
         run_id="run_fixture_archive", question=question, control=MemoryAgentControlStore(),
         platform=AgentPlatformSettings(), llm=None, model=None, reasoning_effort=None, timeout=1,
+        tool_names=declared_tool_names(),
     )
-    set_kernel_deps(deps)
-    read = next(tool for tool in build_kernel_tools() if tool.name == "read_canvas")
-    original = Mock(return_value="real answer")
+    set_kernel_deps(kernel_segment(deps))
+    generated = next(tool for tool in bound_kernel_tools() if tool.name == "read_canvas")
+    original = AsyncMock(return_value="real answer")
     kwargs = {"model": "fixture", "messages": [{"role": "user", "content": question}]}
-    with bind_purpose("agent_kernel"):
+
+    async def model_and_tool_turns():
+        # The model call runs on the loop like the adapter's, the read like the kernel's tool node.
         for index in range(reads):
             assert fact not in json.dumps(kwargs["messages"])
-            response = fixture.dispatch(original, kwargs)
+            response = await fixture.adispatch(original, kwargs)
             call = response.choices[0].message.tool_calls[0]
             assert call.function.name == "read_canvas"
             arguments = json.loads(call.function.arguments)
             if marker == "MARKE11" and index == 1:
                 assert arguments["offset"] > 60_000
                 assert len(arguments["content_hash"]) == 64
-            result = read.invoke(arguments)
+            result = (await generated.ainvoke({
+                "type": "tool_call", "name": "read_canvas", "id": "call_fixture_read", "args": arguments,
+            })).content
             assert not result.startswith("Tool error")
             kwargs["messages"].append({"role": "tool", "content": result})
         assert fact in json.dumps(kwargs["messages"])
-        assert fixture.dispatch(original, kwargs) == "real answer"
-    original.assert_called_once_with(**kwargs)
+        assert await fixture.adispatch(original, kwargs) == "real answer"
+
+    with bind_purpose("agent_kernel"):
+        run_on_configured_loop(model_and_tool_turns())
+    original.assert_awaited_once_with(**kwargs)
+
+
+def test_the_fixture_reaches_the_sdk_client_of_the_azure_adapter(monkeypatch):
+    """The adapters build their SDK client per event loop. The hook on a
+    ``provider._client`` found no client there, and the recovery profile
+    injected no fault into an Azure run."""
+    import inqtrix.providers as providers
+    from openai import PermissionDeniedError
+
+    from inqtrix.providers.azure import AzureOpenAILLM
+
+    adapter = AzureOpenAILLM(
+        base_url="http://127.0.0.1:9/openai/v1/", api_key="fixture-key", default_model="fixture"
+    )
+    monkeypatch.setattr(providers, "_make_azure_openai", lambda *a, **kw: adapter)
+    monkeypatch.setattr(providers, "_build_search_provider", Mock())
+    fixture = fixture_module.ProviderFaults("inqv-fixture-azure")
+    fixture.install()
+    provider = providers._make_azure_openai(None, None, profile=None)
+    question = "inqv-fixture-azure MARKE6 diagnostic"
+
+    async def marked_call():
+        set_kernel_deps(SimpleNamespace(question=question))
+        with bind_purpose("agent_kernel"):
+            return await provider._async_client().chat.completions.create(
+                model="fixture", messages=[{"role": "user", "content": question}]
+            )
+
+    with pytest.raises(PermissionDeniedError):
+        run_on_configured_loop(marked_call())
+    assert fixture.counts == {"access_denied": 1}
 
 
 def test_synthetic_bulk_search_is_limited_to_its_current_verification_assignment(monkeypatch):
@@ -109,7 +150,7 @@ def test_synthetic_bulk_search_is_limited_to_its_current_verification_assignment
     live = GroundedSearchResult(answer="Ordinary provider response")
     search = SimpleNamespace(search=Mock(return_value=live))
     monkeypatch.setattr(providers, "_build_search_provider", lambda *a, **kw: search)
-    monkeypatch.setattr(providers, "_build_llm_provider", Mock())
+    monkeypatch.setattr(providers, "_make_azure_openai", Mock())
     fixture.install()
     instrumented = providers._build_search_provider(None, None)
     set_kernel_deps(SimpleNamespace(question="inqv-fixture-bulk-search MARKE15 Diagnose"))

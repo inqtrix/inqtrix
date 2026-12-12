@@ -7,6 +7,7 @@ import functools
 import re
 from typing import Any
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 from urllib.parse import (
     SplitResult,
     quote,
@@ -238,9 +239,27 @@ def scrub_credential_urls(text: str) -> str:
     )
 
 
-def today() -> str:
-    """Current date as string."""
-    return datetime.date.today().strftime("%d. %B %Y")
+def today(time_zone: str = "") -> str:
+    """The current date in the IANA *time_zone*, as prompts state it.
+
+    Empty reads the server's own clock (UTC in the images).
+    """
+    if not time_zone:
+        return datetime.date.today().strftime("%d. %B %Y")
+    return datetime.datetime.now(ZoneInfo(time_zone)).strftime("%d. %B %Y")
+
+
+def is_time_zone(name: object) -> bool:
+    """Whether *name* is an IANA time zone this server knows (``Europe/Berlin``)."""
+    if not isinstance(name, str) or not name or len(name) > 64:
+        return False
+    try:
+        ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        # ZoneInfoNotFoundError is a KeyError; a path outside the zone
+        # database is a ValueError.
+        return False
+    return True
 
 
 def normalize_url(url: str) -> str:

@@ -181,7 +181,6 @@ def build_evaluate_format_suffix(*, event_mode: bool, aspect_count: int) -> str:
 # ---------------------------------------------------------------------------
 
 # Canonical compact claim renderer used by prompts and default strategies.
-# Callers may override via the ``claims_prompt_view_fn`` key in *state_data*.
 
 
 def default_claims_prompt_view(

@@ -19,14 +19,14 @@ from inqtrix.nodes import (
 )
 from inqtrix.observability.otel import operation_span
 from inqtrix.providers.base import ProviderContext
-from inqtrix.providers.litellm import LiteLLM
+from inqtrix.providers.azure import AzureOpenAILLM
 from inqtrix.server.overrides import AgentOverridesRequest, apply_overrides
 from inqtrix.settings import AgentSettings
 from inqtrix.state import initial_state
 
 
 def _providers(**model_kwargs) -> ProviderContext:
-    llm = LiteLLM(api_key="k", **model_kwargs)
+    llm = AzureOpenAILLM(azure_endpoint="https://t.openai.azure.com/", api_key="k", **model_kwargs)
     return ProviderContext(llm=llm, search=None)
 
 

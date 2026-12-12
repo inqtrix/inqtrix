@@ -19,12 +19,22 @@ const fallback: ProjectPreferences = {
   lastAgentTier: '',
   lastResearchProfile: '',
   locale: 'en',
+  modelProvider: '',
   theme: 'system',
   themePreset: 'standard',
   userBubbleTone: 'gray',
 }
 
 describe('accountPreferencesSync', () => {
+  it('carries the chosen model provider both ways and drops a value without the shape of a stack name', () => {
+    expect(serverAccountPreferencesPayload({ ...fallback, modelProvider: 'anthropic' }, 1).model_provider)
+      .toBe('anthropic')
+    expect(preferencesFromServer({ ...serverAccountPreferencesPayload(fallback, 1), model_provider: 'azure' }, fallback)
+      .modelProvider).toBe('azure')
+    expect(preferencesFromServer({ ...serverAccountPreferencesPayload(fallback, 1), model_provider: 'Not A Stack' }, fallback)
+      .modelProvider).toBe('')
+  })
+
   it.each(['petrol', 'standard', 'slate', 'graphite', 'sage'] as const)(
     'round-trips %s without replacing an existing account choice', (preset) => {
       const local = { ...fallback, themePreset: preset }
@@ -45,6 +55,7 @@ describe('accountPreferencesSync', () => {
       agent_model_tier: 'fast',
       last_research_profile: 'compact',
       last_agent_tier: 'tief',
+      model_provider: 'anthropic',
       updated_at: 1_700_000_000,
     }
     const prefs = preferencesFromServer(server, fallback)
@@ -56,6 +67,7 @@ describe('accountPreferencesSync', () => {
       lastAgentTier: 'tief',
       lastResearchProfile: 'compact',
       locale: 'de',
+      modelProvider: 'anthropic',
       theme: 'dark',
       themePreset: 'sage',
       userBubbleTone: 'mint',
@@ -73,6 +85,7 @@ describe('accountPreferencesSync', () => {
       agent_model_tier: 'fast',
       last_research_profile: 'compact',
       last_agent_tier: 'tief',
+      model_provider: 'anthropic',
       updated_at: 42,
     })
   })

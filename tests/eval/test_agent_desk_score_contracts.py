@@ -5,13 +5,15 @@ boundary and score projection. They can detect lost/mislabelled judgements;
 they cannot establish that a model's judgement or answer is correct.
 """
 
+from tests._workflows import workflow_of
 from types import SimpleNamespace
 
 import pytest
 
-from inqtrix.core.results import AgentResult
+from inqtrix.harness.contracts.results import RunResult
 from inqtrix.services.run_service import execute_run_request
 from tests.test_run_service_execution import _CompletedHandle
+from inqtrix import aio
 
 pytestmark = pytest.mark.eval
 
@@ -96,17 +98,17 @@ def test_published_algorithm_judgements_reach_trace_without_default_metrics(
     class Algorithm:
         def run(self, request, *, runtime, context):
             assert request.question == question
-            return AgentResult(
+            return RunResult(
                 answer="Done",
                 raw={"answer": "Done", "usage": {}, "result_state": state},
             )
 
-        def capabilities(self):
-            return {"terminal_node": "answer"}
+    async def publish(*_: object, **__: object) -> None:
+        return None
 
-    execute_run_request(
+    aio.call_from_thread(execute_run_request(
         handle,
-        algorithm=Algorithm(),
+        workflow=workflow_of(Algorithm(), mode),
         run_request=SimpleNamespace(mode=mode, question=question),
         resolved=SimpleNamespace(
             providers=SimpleNamespace(),
@@ -118,8 +120,8 @@ def test_published_algorithm_judgements_reach_trace_without_default_metrics(
         ),
         principal=None,
         trace_root=trace_root,
-        answer_publisher=SimpleNamespace(publish=lambda *_, **__: None),
-    )
+        answer_publisher=SimpleNamespace(publish=publish),
+    ))
     assert recorded == [
         {
             "inqtrix.scores_ready": True,

@@ -32,15 +32,12 @@ from inqtrix.settings import AgentSettings
 
 def test_web_policy_per_tier_matches_the_table():
     schnell = derive_web_research_policy(depth="normal", tier="schnell")
-    assert schnell.allowed is False
     assert schnell.profile is None
 
     gruendlich = derive_web_research_policy(depth="normal", tier="gruendlich")
-    assert gruendlich.allowed is True
     assert gruendlich.profile == "schnell"
 
     tief = derive_web_research_policy(depth="deep", tier="tief")
-    assert tief.allowed is True
     assert tief.profile == "compact"
 
 
@@ -49,7 +46,6 @@ def test_web_policy_without_tier_keeps_depth_profiles():
         derive_web_research_policy(depth="deep", tier=None)
     )
     normal = derive_web_research_policy(depth="normal")
-    assert normal.allowed is True
     assert normal.profile == "compact"
 
 

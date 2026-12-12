@@ -83,3 +83,13 @@ def test_a_research_child_hands_its_section_position_to_the_parent() -> None:
     assert projected["snapshot"]["writing_section"] == 2
     assert projected["snapshot"]["sections_total"] == 4
     assert projected["snapshot"]["total_queries"] == 6
+
+
+def test_an_attempt_marker_of_a_child_stays_in_its_own_stream() -> None:
+    """The marker counts the attempts of a call; no feed shows it, a role
+    child's included, and a reader that does not know it skips it."""
+    from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT
+
+    marker = {"invocation_id": "call_1", "operation_id": "editor.patch.propose", "attempt": 1}
+    assert not should_project_child_event(TOOL_ATTEMPT_EVENT, marker)
+    assert not should_project_child_event(TOOL_ATTEMPT_EVENT, marker, work_profile="review")

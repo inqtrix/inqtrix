@@ -26,7 +26,7 @@ describe('the rejection bar', () => {
     )
 
     expect(markup).toContain('role="alert"')
-    expect(markup).toContain('Ihr lokaler Stand bleibt als Sicherung erhalten, bis Sie das Dokument neu laden.')
+    expect(markup).toContain('Dein lokaler Stand bleibt als Sicherung erhalten, bis du das Dokument neu lädst.')
     expect(markup).toContain('>Sicherung herunterladen</button>')
     expect(markup).toContain('>Neu laden</button>')
   })
@@ -66,7 +66,7 @@ describe('the recovery copy notice', () => {
 
     expect(markup).toContain('role="status"')
     expect(markup).not.toContain('role="alert"')
-    expect(markup).toContain('Ihr nicht gespeicherter Stand wurde als Wiederherstellungskopie abgelegt.')
+    expect(markup).toContain('Dein nicht gespeicherter Stand wurde als Wiederherstellungskopie abgelegt.')
     expect(markup).toMatch(/<button[^>]*>Kopie öffnen<\/button>/)
   })
 

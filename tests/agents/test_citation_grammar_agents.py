@@ -8,13 +8,14 @@ a slash, a prose join) is repaired, handed back or marked, never lost.
 
 from __future__ import annotations
 
+
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from inqtrix.agents.kernel.review_edits import apply_review_edits
-from inqtrix.agents.markdown import normalize_agent_markdown, normalize_writer_markdown
+from inqtrix.markdown_text import normalize_agent_markdown, normalize_writer_markdown
 from inqtrix.agents.phase_models import DeepRevisionBundle
 from inqtrix.agents.report_quality import (
     CitationValidationFailed,
@@ -26,6 +27,9 @@ from inqtrix.agents.report_quality import (
 from inqtrix.citation_labels import CITATION_FORMAT
 from inqtrix.providers.base import StructuredLLMResponse
 from tests.agents.test_review_contract import finding, locate
+from inqtrix.prompt_language import resolve_answer_language
+from tests._process_loop import run_on_configured_loop
+from tests._catalog import kernel_system_prompt
 
 LEDGER = [
     {"label": "K2", "reference_id": "ref_k2"},
@@ -221,7 +225,7 @@ def test_the_review_rereads_a_label_cited_only_in_a_group():
 
 
 def test_a_childs_groups_links_and_renames_translate_in_one_pass():
-    from inqtrix.agents.kernel.tools import translate_child_citations
+    from inqtrix.agents.kernel.projections.children import translate_child_citations
 
     translated = translate_child_citations(
         "A [W1, W3]. B [E3](https://a.example). C [W9].",
@@ -238,15 +242,14 @@ def test_every_agent_writer_is_told_the_one_citation_form():
     from inqtrix.agents.prompts import (
         agent_answer_system_prompt,
         build_agent_citation_repair_prompt,
-        build_agent_kernel_system_prompt,
         build_deep_revision_prompt,
     )
 
     surfaces = {
         "answer": agent_answer_system_prompt(),
-        "kernel": build_agent_kernel_system_prompt(),
+        "kernel": kernel_system_prompt(),
         "repair": build_agent_citation_repair_prompt("Text", allowed_labels=["K1"]),
-        "deep_revision": build_deep_revision_prompt("Auftrag", "Bundle", []),
+        "deep_revision": build_deep_revision_prompt("Auftrag", "Bundle", [], answer_language=AnswerLanguage(None, "unresolved")),
     }
     for name, text in surfaces.items():
         assert text.count(CITATION_FORMAT) == 1, name
@@ -255,28 +258,29 @@ def test_every_agent_writer_is_told_the_one_citation_form():
 # -- the kernel's canvas ----------------------------------------------------- #
 
 from tests.agents.test_kernel_evidence_read import deps  # noqa: E402,F401 (fixture)
+from inqtrix.prompt_language import AnswerLanguage
 
 
 def test_a_canvas_with_an_unreadable_citation_is_handed_back(deps):  # noqa: F811
     pytest.importorskip("langchain")
     from inqtrix.agents.kernel.deps import run_coro, set_kernel_deps
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import bound_kernel_tools, kernel_segment
 
-    first, second = deps.register_references([
+    first, second = run_on_configured_loop(deps.register_references([
         {"url": "https://example.org/a", "title": "A"},
         {"url": "https://example.org/b", "title": "B"},
-    ])
-    set_kernel_deps(deps)
-    tool = next(t for t in build_kernel_tools() if t.name == "write_canvas")
+    ]))
+    set_kernel_deps(kernel_segment(deps))
+    tool = next(t for t in bound_kernel_tools() if t.name == "write_canvas")
     ids = [first["reference_id"], second["reference_id"]]
-    reply = tool.func(title="Bericht", content_markdown="Beleg [W1–W2].",
-                      tool_call_id="unreadable", reference_ids=ids)
+    reply = run_on_configured_loop(tool.coroutine(title="Bericht", content_markdown="Beleg [W1–W2].",
+                      tool_call_id="unreadable", reference_ids=ids)).content
     assert "cannot be read: [W1–W2]" in reply
     assert "not saved" in reply
     artifacts, _ = run_coro(deps.control.list_artifacts(deps.run_id, kind="deliverable"))
     assert artifacts == []
-    tool.func(title="Bericht", content_markdown="Beleg [W1, W2].",
-              tool_call_id="grouped", reference_ids=ids)
+    run_on_configured_loop(tool.coroutine(title="Bericht", content_markdown="Beleg [W1, W2].",
+              tool_call_id="grouped", reference_ids=ids))
     artifacts, _ = run_coro(deps.control.list_artifacts(deps.run_id, kind="deliverable"))
     saved, _ = run_coro(deps.control.get_artifact(deps.run_id, artifacts[0].artifact_id))
     assert saved.content_markdown == "Beleg [W1] [W2]."
@@ -298,7 +302,8 @@ def test_the_kernel_answer_repairs_an_unreadable_bracket():
     llm = _RepairLLM("Satz [K2] [W7].")
     events: list[tuple[str, dict]] = []
     stub = SimpleNamespace(
-        user_text=lambda: "", question="Frage", check_abort=lambda: None, llm=llm,
+        user_text=lambda: "", question="Frage", answer_language=resolve_answer_language("Frage"),
+        check_abort=lambda: None, llm=llm,
         model=None, reasoning_effort=None, timeout=5.0,
         book_usage=lambda *_args: None, emit=lambda name, data: events.append((name, data)),
     )
@@ -350,7 +355,8 @@ def test_a_repair_that_drops_an_unreadable_only_citation_keeps_the_ledger_off():
     )
 
     stub = SimpleNamespace(
-        user_text=lambda: "", question="Frage", check_abort=lambda: None,
+        user_text=lambda: "", question="Frage", answer_language=resolve_answer_language("Frage"),
+        check_abort=lambda: None,
         llm=_RepairLLM("Der Markt wächst stark."), model=None, reasoning_effort=None,
         timeout=5.0, book_usage=lambda *_args: None, emit=lambda *_args: None,
     )
@@ -381,7 +387,7 @@ def test_the_review_reads_each_output_on_its_own():
 
 
 def test_a_childs_unreadable_bracket_is_marked_before_translation():
-    from inqtrix.agents.kernel.tools import translate_child_citations
+    from inqtrix.agents.kernel.projections.children import translate_child_citations
 
     translated = translate_child_citations(
         "Werte steigen [E3–E5]. Und [E1].", {"E1": "W4"}, marker="unbelegt"
@@ -390,7 +396,7 @@ def test_a_childs_unreadable_bracket_is_marked_before_translation():
 
 
 def test_a_child_label_the_parent_keeps_maps_to_itself():
-    from inqtrix.agents.kernel.tools import child_label_mapping, translate_child_citations
+    from inqtrix.agents.kernel.projections.children import child_label_mapping, translate_child_citations
 
     raw = [{"label": "W1", "url": "a"}, {"label": "W2", "url": "b"}]
     registered = {"a": {"label": "W1"}, "b": {"label": "W5"}}

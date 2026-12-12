@@ -8,11 +8,14 @@
  * `t_count` in `inqtrix/i18n.py`; the two sides must agree, because a
  * server label and a desk label can stand in the same line.
  */
+
+import { fill } from '@/i18n/fill'
+
 export function countLabel(
   count: number,
   one: string,
   other: string,
   shown: string = String(count),
 ): string {
-  return (count === 1 ? one : other).replaceAll('{count}', () => shown)
+  return fill((count === 1 ? one : other), { count: shown })
 }

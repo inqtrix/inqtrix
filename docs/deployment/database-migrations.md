@@ -647,6 +647,89 @@ from its list.
 tool is not recorded, and the rewritten lists are valid for the previous
 revision too. Back up the database before the upgrade.
 
+### Who saved a skill's current version (`0103_skill_last_editor`)
+
+A recipient with an edit grant may rewrite a skill's text, and the owner's
+model activates the owner's `model_allowed` skills on its own. From this
+revision on every write records its writer in
+`skill_templates.updated_by_user_id` (the owner on create, the signed-in
+user on update), and the owner's model activates a skill on its own only in
+a version the owner saved. The column refers to `users(id)` with
+`ON DELETE RESTRICT`; erasing an account clears the writer on other people's
+skills first, and the text stays with its owner.
+
+Who saved an existing version was never recorded. Only a skill nobody saved
+after creating it (`updated_at = created_at`) is known to be its owner's own
+version, so only such rows get the owner as their writer, in every tenant.
+Every other skill with an owner stays unrecorded: the owner's model no
+longer activates it on its own, and the skill library marks it, until the
+owner saves it once. The owner may still attach it to a run. The migration
+job logs both counts, as a `WARNING` when `model_allowed` skills are among
+the unrecorded ones:
+
+```text
+Skills whose last editor is not recorded: 5, of them model_allowed: 2. Their owner's model no longer activates them on its own until the owner saves them once.
+```
+
+Without such skills it logs the counts at `INFO`. To know the numbers before
+the upgrade, count on the old schema:
+
+```sql
+-- skills whose owner's model stops activating them on its own
+SELECT count(*) FROM skill_templates
+WHERE owner_user_id IS NOT NULL AND invocation = 'model_allowed' AND updated_at <> created_at;
+-- skills the library marks until their owner saves them
+SELECT count(*) FROM skill_templates
+WHERE owner_user_id IS NOT NULL AND updated_at <> created_at;
+```
+
+**Downgrade.** The downgrade drops the foreign key and the column, and with
+them every recorded writer. After a new upgrade every skill saved after its
+creation is unrecorded again, including the ones their owners took over in
+between; no skill text is lost. The previous code does not record writers,
+so a version saved under it would keep its old writer: code and schema go
+back together, and the readiness check holds the API until both match. Back
+up the database before the upgrade.
+
+### Who saved a library rule's current version (`0104_prompt_template_last_editor`)
+
+A recipient with an edit grant may rewrite a library rule's text, and the
+owner attaches the rule to runs as a requirement in the owner's name. From
+this revision on every write records its writer in
+`prompt_templates.updated_by_user_id` (the owner on create and on the stock
+seed, the signed-in user on update), and the requirement frame of an own rule
+says when another user saved its current version:
+`[Rule: <label> (own rule, last edited by another user)]`. The column refers
+to `users(id)` with `ON DELETE RESTRICT`; erasing an account clears the writer
+on other people's rules first, and the text stays with its owner.
+
+Who saved an existing version was never recorded. Only a rule nobody saved
+after creating it (`updated_at = created_at`) is known to be its owner's own
+version, so only such rows get the owner as their writer, in every tenant.
+Every other rule with an owner stays unrecorded until the owner saves it once;
+until then its frame reads `[Rule: <label> (own rule, last editor not
+recorded)]`. A stored run keeps the frame it was composed with. The migration
+job logs the count at `INFO`:
+
+```text
+Library rules whose last editor is not recorded: 3. Their frame says so until their owner saves them once.
+```
+
+To know the number before the upgrade, count on the old schema:
+
+```sql
+SELECT count(*) FROM prompt_templates
+WHERE owner_user_id IS NOT NULL AND updated_at <> created_at;
+```
+
+**Downgrade.** The downgrade drops the foreign key and the column, and with
+them every recorded writer. After a new upgrade every rule saved after its
+creation is unrecorded again, including the ones their owners took over in
+between; no rule text is lost. The previous code does not record writers,
+so a version saved under it would keep its old writer: code and schema go
+back together, and the readiness check holds the API until both match. Back
+up the database before the upgrade.
+
 ## Readiness and incident diagnosis
 
 Runtime readiness validates more than `SELECT 1`: the database must be at the

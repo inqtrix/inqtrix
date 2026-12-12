@@ -14,8 +14,8 @@ import pathlib
 
 import pytest
 
-from inqtrix.agents.artifact_names import NAMED_ARTIFACT_KINDS
-from inqtrix.agents.control_ports import ARTIFACT_KINDS
+from inqtrix.artifact_names import NAMED_ARTIFACT_KINDS
+from inqtrix.harness.contracts.ports import ARTIFACT_KINDS
 from inqtrix.agents.reader_surfaces import (
     MACHINERY_ARTIFACT_KINDS,
     MODEL_TEXT_GUARDED,

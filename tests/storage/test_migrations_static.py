@@ -306,6 +306,74 @@ def test_execution_authority_migration_installs_import_and_reindex_contracts(
     assert "'queued', 'running', 'cancelling'" in statements
 
 
+def test_skill_last_editor_migration_keeps_the_writer_of_an_erased_account_restricted(
+    monkeypatch,
+) -> None:
+    """The writer column refers to users with ON DELETE RESTRICT, in plain DDL.
+
+    Neither the migration test nor the erasure test can see the rule: the
+    erasure clears the column before the user row goes. With CASCADE an
+    erasure would take the owner's skill along, with SET NULL a stray
+    delete would pass unnoticed.
+    """
+    migration = importlib.import_module(
+        "inqtrix.storage.migrations.versions.0103_skill_last_editor"
+    )
+    executed: list[str] = []
+
+    class Counts:
+        def execute(self, statement):
+            executed.append(str(statement))
+            return self
+
+        def one(self):
+            return (0, 0)
+
+    monkeypatch.setattr(migration.op, "execute", executed.append)
+    monkeypatch.setattr(migration.op, "get_bind", Counts)
+
+    migration.upgrade()
+
+    statements = "\n".join(str(statement) for statement in executed)
+    assert "IF NOT EXISTS" not in statements
+    assert "ADD COLUMN updated_by_user_id uuid NULL" in statements
+    assert "REFERENCES users(id) ON DELETE RESTRICT" in statements
+    assert "updated_at = created_at" in statements
+
+
+def test_rule_last_editor_migration_keeps_the_writer_of_an_erased_account_restricted(
+    monkeypatch,
+) -> None:
+    """The same rule as for skills: RESTRICT in plain DDL, the backfill only for first versions.
+
+    With CASCADE an erasure would take the owner's rule along, with SET NULL a
+    stray delete would pass unnoticed; the erasure clears the column first.
+    """
+    migration = importlib.import_module(
+        "inqtrix.storage.migrations.versions.0104_prompt_template_last_editor"
+    )
+    executed: list[str] = []
+
+    class Count:
+        def execute(self, statement):
+            executed.append(str(statement))
+            return self
+
+        def scalar_one(self):
+            return 0
+
+    monkeypatch.setattr(migration.op, "execute", executed.append)
+    monkeypatch.setattr(migration.op, "get_bind", Count)
+
+    migration.upgrade()
+
+    statements = "\n".join(str(statement) for statement in executed)
+    assert "IF NOT EXISTS" not in statements
+    assert "ALTER TABLE prompt_templates ADD COLUMN updated_by_user_id uuid NULL" in statements
+    assert "REFERENCES users(id) ON DELETE RESTRICT" in statements
+    assert "updated_at = created_at" in statements
+
+
 def test_agent_task_cancellation_migration_keeps_one_task_status_constraint(
     monkeypatch,
 ) -> None:

@@ -3,6 +3,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useLocale } from '@/i18n/LocaleProvider'
 import { cn } from '@/lib/utils'
 import { citationKey, type CitationDocumentGroup, type CitationView } from './citations'
+import { fill } from '@/i18n/fill'
 
 /**
  * One citation row: the supporting passage (primary) over a quiet metadata line
@@ -23,7 +24,7 @@ export function CitationRow({
 }) {
   const { t } = useLocale()
   const pageLabel = view.pageNumber != null
-    ? t.knowledge.citationPage.replace('{n}', String(view.pageNumber))
+    ? fill(t.knowledge.citationPage, { n: String(view.pageNumber) })
     : null
   const meta = [showTitle ? view.title : null, view.sectionLabel, pageLabel].filter(Boolean).join(' · ')
   return (
@@ -156,7 +157,7 @@ function DocumentGroupHeader({
   return (
     <button
       className={cn(
-        'flex min-h-6 w-full min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-accent/60',
+        'flex min-h-control-sm w-full min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-accent/60 inqtrix-focus',
         active && 'bg-brand-subtle/60',
       )}
       onClick={() => onOpenDocument?.(group)}

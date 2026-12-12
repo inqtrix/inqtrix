@@ -38,6 +38,19 @@ Over HTTPS, leave secure cookies ON — that is the default. **Never** set
 `INQTRIX_OIDC_INSECURE_DEV_COOKIES=true` in production; it drops the `Secure`
 flag and the `__Host-` prefix and exists only for `http://localhost` dev.
 
+Serve the app to browsers over HTTP/2 when people work in several tabs. Over
+HTTP/1.1 a browser opens at most six connections to one origin, and all its
+tabs share them. Each open tab holds a long-lived event stream, and one more
+for every running run or indexing job it shows, so three tabs with a running
+run can hold all six. Every further request from that browser, page loads
+included, then waits until a stream ends or the request times out. Over
+HTTP/2 the streams share one connection, and the limit becomes the number of
+concurrent streams the ingress allows on it, which the HTTP/2 standard
+recommends to be at least 100. Browsers
+speak HTTP/2 only over TLS, and the bundled Python gateway and the nginx edge
+speak HTTP/1.1, also when the gateway terminates TLS itself, so HTTP/2 comes
+from the ingress or load balancer in front of them.
+
 ## Secrets
 
 These must be set to real, high-entropy values and, for multi-replica
@@ -75,14 +88,14 @@ logs everyone out.
 
 Knowledge in production keeps its vectors in Qdrant
 (`INQTRIX_VECTOR_BACKEND=qdrant`, `--profile knowledge`). The default
-`memory` index suits a one-process trial only: it has no size limit, lives
-inside one process and is empty after every restart, while Postgres keeps the
-documents, so searches miss everything indexed before a restart until each
-collection is rebuilt, which embeds every chunk again. With the knowledge
-engine on, the start is refused when that index would sit beside Valkey
-workers or more than one declared replica (`INQTRIX_REPLICA_COUNT`), and
-beside Postgres it logs a `WARNING` at startup; treat that line as a release
-blocker. Memory is no fallback for an outage either: when Qdrant stops
+`memory` index suits a one-process trial without Postgres only: it has no size
+limit, lives inside one process and is empty after every restart; beside
+Postgres, which keeps the documents, searches would miss everything indexed
+before a restart until each collection is rebuilt, which embeds every chunk
+again. With the knowledge engine on, the start is refused when that index
+would sit beside Valkey workers, more than one declared replica
+(`INQTRIX_REPLICA_COUNT`) or Postgres. Memory is no fallback for an outage
+either: when Qdrant stops
 answering, knowledge is reported unavailable (a run, `POST /v1/runs`, that
 asks for knowledge is refused with HTTP 503 `knowledge_store_unavailable`;
 `/v1/chat/completions` has no such admission, so a knowledge request there

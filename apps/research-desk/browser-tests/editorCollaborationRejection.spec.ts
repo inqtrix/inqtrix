@@ -58,7 +58,7 @@ test('a change the service rejects keeps the local state as a read-only backup u
     await expect.poll(() => editorText(suggester)).toContain(`${seed}MARKE1`)
     const bar = suggester.page.locator('[data-collaboration-update-rejected]')
     await expect(bar).toHaveAttribute('role', 'alert')
-    await expect(bar).toContainText('Ihr lokaler Stand bleibt als Sicherung erhalten, bis Sie das Dokument neu laden.')
+    await expect(bar).toContainText('Dein lokaler Stand bleibt als Sicherung erhalten, bis du das Dokument neu lädst.')
     expect(stack.storeText(documentId, 'final')).not.toContain('MARKE1')
     await suggester.page.screenshot({ path: testInfo.outputPath('rejected-change-backup.png') })
 
@@ -143,7 +143,7 @@ test('a suggest-mode Enter in the middle of a paragraph is refused in the editor
     await expectRefusedLocally(
       suggester,
       sentBefore,
-      'Im Modus „Vorschlagen“ kann ein neuer Absatz nur am Ende eines Absatzes beginnen. Setzen Sie den Cursor ans Absatzende.',
+      'Im Modus „Vorschlagen“ kann ein neuer Absatz nur am Ende eines Absatzes beginnen. Setze den Cursor ans Absatzende.',
     )
     expect(await editorText(suggester)).toBe(`${seed}Second paragraph`)
     await suggester.page.screenshot({ path: testInfo.outputPath('refused-split.png') })
@@ -197,7 +197,7 @@ test("typing in suggest mode directly behind another person's pending suggestion
     await expectRefusedLocally(
       suggester,
       sentBefore,
-      'Diese Änderung würde einen offenen Vorschlag einer anderen Person verändern. Ändern Sie an anderer Stelle oder warten Sie, bis über den Vorschlag entschieden ist.',
+      'Diese Änderung würde einen offenen Vorschlag einer anderen Person verändern. Ändere an anderer Stelle oder warte, bis über den Vorschlag entschieden ist.',
     )
     expect(await editorText(suggester)).toBe(`${seed}MARKE2Second paragraph`)
 

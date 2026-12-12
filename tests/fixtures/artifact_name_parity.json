@@ -7,11 +7,11 @@
     },
     {
       "title": "Marktbericht Q3 — Übersicht",
-      "slug": "marktbericht-q3-ubersicht"
+      "slug": "marktbericht-q3-uebersicht"
     },
     {
       "title": "Märktbericht",
-      "slug": "marktbericht"
+      "slug": "maerktbericht"
     },
     {
       "title": "PROJEKTSTATUSBERICHT V2",
@@ -19,7 +19,7 @@
     },
     {
       "title": "  Führungs-Résumé (final)!  ",
-      "slug": "fuhrungs-resume-final"
+      "slug": "fuehrungs-resume-final"
     },
     {
       "title": "",
@@ -35,7 +35,19 @@
     },
     {
       "title": "straße & maß",
-      "slug": "stra-e-ma"
+      "slug": "strasse-mass"
+    },
+    {
+      "title": "Öffentliche Ladepunkte in Deutschland",
+      "slug": "oeffentliche-ladepunkte-in-deutschland"
+    },
+    {
+      "title": "Müller und König",
+      "slug": "mueller-und-koenig"
+    },
+    {
+      "title": "GROẞE MAẞE",
+      "slug": "grosse-masse"
     },
     {
       "title": "Café à la crème",
@@ -95,13 +107,18 @@
         ],
         [
           "a3",
+          "Maerktbericht"
+        ],
+        [
+          "a4",
           "Märktbericht"
         ]
       ],
       "expected": {
         "a1": "marktbericht.md",
         "a2": "marktbericht-2.md",
-        "a3": "marktbericht-3.md"
+        "a3": "maerktbericht.md",
+        "a4": "maerktbericht-2.md"
       }
     },
     {

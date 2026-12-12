@@ -17,6 +17,7 @@ import {
   updateEditorShareLink,
 } from '@/api/inqtrixClient'
 import { Button } from '@/components/ui/button'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { collaborationCommandId } from '@/features/editor/collaborationCrypto'
 import { cn } from '@/lib/utils'
 import type {
@@ -25,6 +26,8 @@ import type {
 } from './types'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { readerError } from '@/api/requestErrorText'
+import { intlLocale } from '@/lib/time'
+import { translations } from '@/i18n/translations'
 
 const PERMISSIONS: EditorShareLinkPermission[] = [
   'view',
@@ -340,36 +343,40 @@ export function EditorGuestLinksSection({
       </div>
 
       <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-1.5">
-        <select
-          aria-label={locale === 'de' ? 'Berechtigung' : 'Permission'}
-          className="h-8 min-w-0 rounded-md border border-border bg-background px-2 text-xs"
-          onChange={(event) =>
-            setPermission(event.target.value as EditorShareLinkPermission)}
+        <Select
+          onValueChange={(value) => setPermission(value as EditorShareLinkPermission)}
           value={permission}
         >
-          {PERMISSIONS.map((value) => (
-            <option key={value} value={value}>{permissionLabel(value)}</option>
-          ))}
-        </select>
-        <select
-          aria-label={locale === 'de' ? 'Ablauf' : 'Expiry'}
-          className="h-8 min-w-0 rounded-md border border-border bg-background px-2 text-xs"
-          onChange={(event) => setTtlSeconds(Number(event.target.value))}
-          value={ttlSeconds}
+          <SelectTrigger aria-label={translations[locale].guestLinks.permission} className="min-w-0">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {PERMISSIONS.map((value) => (
+              <SelectItem key={value} value={value}>{permissionLabel(value)}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Select
+          onValueChange={(value) => setTtlSeconds(Number(value))}
+          value={String(ttlSeconds)}
         >
-          {EXPIRIES.map((expiry) => (
-            <option key={expiry.seconds} value={expiry.seconds}>
-              {locale === 'de' ? expiry.labelDe : expiry.labelEn}
-            </option>
-          ))}
-        </select>
+          <SelectTrigger aria-label={translations[locale].guestLinks.expiry} className="min-w-0">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {EXPIRIES.map((expiry) => (
+              <SelectItem key={expiry.seconds} value={String(expiry.seconds)}>
+                {locale === 'de' ? expiry.labelDe : expiry.labelEn}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <Button
-          className="h-8 bg-brand px-2.5 text-xs text-brand-foreground hover:bg-brand/90"
           disabled={status === 'creating'}
           onClick={() => void create()}
-          size="sm"
+          type="button"
         >
-          <Plus className="size-3.5" />
+          <Plus />
           {copy.add}
         </Button>
       </div>
@@ -415,7 +422,7 @@ export function EditorGuestLinksSection({
                   </span>
                 </div>
                 <p className="truncate t-meta-sm text-muted-foreground">
-                  {copy.expires} {new Intl.DateTimeFormat(locale, {
+                  {copy.expires} {new Intl.DateTimeFormat(intlLocale(locale), {
                     dateStyle: 'medium',
                     timeStyle: 'short',
                   }).format(new Date(link.expires_at * 1000))}
@@ -425,50 +432,58 @@ export function EditorGuestLinksSection({
                   {copy.sessions} {link.session_count}
                 </p>
               </div>
-              <select
-                aria-label={locale === 'de' ? 'Berechtigung ändern' : 'Change permission'}
-                className="h-7 max-w-28 rounded-md border border-border bg-background px-1.5 text-xs opacity-70 focus:opacity-100 group-hover:opacity-100"
+              <Select
                 disabled={busyId === link.id}
-                onChange={(event) => void mutate(
-                  link,
-                  event.target.value as EditorShareLinkPermission,
-                )}
+                onValueChange={(value) => void mutate(link, value as EditorShareLinkPermission)}
                 value={link.permission}
               >
-                {PERMISSIONS.map((value) => (
-                  <option key={value} value={value}>{permissionLabel(value)}</option>
-                ))}
-              </select>
-              <button
+                <SelectTrigger
+                  aria-label={translations[locale].guestLinks.changePermission}
+                  className="w-auto max-w-28 opacity-70 focus:opacity-100 group-hover:opacity-100"
+                  density="table"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {PERMISSIONS.map((value) => (
+                    <SelectItem key={value} value={value}>{permissionLabel(value)}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Button
                 aria-label={copy.rotate}
-                className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
                 disabled={busyId === link.id}
                 onClick={() => void mutate(link, 'rotate')}
+                size="icon"
                 title={copy.rotate}
                 type="button"
+                variant="ghost"
               >
-                <RotateCcw className="size-3.5" />
-              </button>
-              <button
+                <RotateCcw />
+              </Button>
+              <Button
                 aria-label={copy.rotateToken}
-                className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
                 disabled={busyId === link.id}
                 onClick={() => void mutate(link, 'rotate-token')}
+                size="icon"
                 title={copy.rotateToken}
                 type="button"
+                variant="ghost"
               >
-                <Repeat2 className="size-3.5" />
-              </button>
-              <button
+                <Repeat2 />
+              </Button>
+              <Button
                 aria-label={copy.revoke}
-                className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-destructive"
+                className="hover:text-destructive"
                 disabled={busyId === link.id}
                 onClick={() => void mutate(link, 'revoke')}
+                size="icon"
                 title={copy.revoke}
                 type="button"
+                variant="ghost"
               >
-                <Trash2 className="size-3.5" />
-              </button>
+                <Trash2 />
+              </Button>
             </div>
           </div>
         ))}
@@ -537,14 +552,16 @@ function SecretCard({
         ) : null}
       </div>
       {onCopyBoth ? (
-        <button
-          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded bg-background/75 px-2 py-1.5 t-meta text-foreground hover:bg-background"
+        <Button
+          className="mt-2 w-full"
           onClick={onCopyBoth}
+          size="sm"
           type="button"
+          variant="outline"
         >
-          <Copy className="size-3.5" />
+          <Copy />
           {copied === 'both' ? copy.copied : copy.copyBoth}
-        </button>
+        </Button>
       ) : null}
     </div>
   )
@@ -567,17 +584,17 @@ function SecretRow({
     <div className="grid grid-cols-[4rem_minmax(0,1fr)_auto] items-center gap-2 rounded bg-background/75 px-2 py-1.5">
       <span className="t-meta-sm text-muted-foreground">{label}</span>
       <code className="truncate text-xs text-foreground">{value}</code>
-      <button
-        className={cn(
-          'grid size-6 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground',
-          copied && 'text-brand',
-        )}
+      <Button
+        aria-label={copied ? copiedLabel : label}
+        className={cn(copied && 'text-brand hover:text-brand')}
         onClick={onCopy}
+        size="icon"
         title={copied ? copiedLabel : label}
         type="button"
+        variant="ghost"
       >
-        <Copy className="size-3.5" />
-      </button>
+        <Copy />
+      </Button>
     </div>
   )
 }

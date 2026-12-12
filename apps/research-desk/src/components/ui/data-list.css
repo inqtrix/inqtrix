@@ -1,0 +1,392 @@
+@layer components {
+  /* A list with a head row: one thing per row, the same facts in the same
+     columns. Head and rows share the list's columns, so a fact stands under
+     its name at any width. The place decides which columns show: a wide place
+     all of them, one with room those not marked for a wide place, a narrow
+     one only those without a mark; the list carries a template for each. A
+     row is 36 px high and lies on the page's ground with a hairline to the
+     next; under the pointer, checked or open it carries the quiet ground of a
+     chosen row, the open one a mark of the brand at its start. */
+  .inqtrix-list {
+    --list-columns: var(--list-wide);
+    display: grid;
+    grid-template-columns: var(--list-columns);
+    column-gap: 12px;
+    min-width: 0;
+
+    @variant midsize-place {
+      --list-columns: var(--list-roomy);
+    }
+
+    @variant narrow-place {
+      --list-columns: var(--list-narrow);
+    }
+  }
+
+  /* The column of the checks: the check's 16 px and the 8 px a row leaves
+     free at its start (a row's padding is taken from its outer columns). */
+  .inqtrix-list[data-selectable] {
+    grid-template-columns: 1.5rem var(--list-columns);
+  }
+
+  .inqtrix-list-group,
+  .inqtrix-list-head,
+  .inqtrix-list-row {
+    display: grid;
+    grid-template-columns: subgrid;
+    grid-column: 1 / -1;
+  }
+
+  .inqtrix-list-head,
+  .inqtrix-list-row {
+    align-items: center;
+    padding-inline: 8px;
+  }
+
+  .inqtrix-list-head {
+    min-height: 1.75rem;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .inqtrix-list-row {
+    position: relative;
+    min-height: 2.25rem;
+    border-radius: var(--radius-md);
+    transition: background-color var(--motion-control);
+  }
+
+  /* The hairline to the next row. */
+  .inqtrix-list-row:not(:last-child)::after {
+    position: absolute;
+    inset-inline: 0;
+    bottom: -1px;
+    height: 1px;
+    background: color-mix(in oklab, var(--border) 70%, transparent);
+    content: "";
+    pointer-events: none;
+  }
+
+  .inqtrix-list-row:hover,
+  .inqtrix-list-row[aria-selected="true"],
+  .inqtrix-list-row[aria-current="true"] {
+    background: var(--accent);
+  }
+
+  /* The mark of the open row: a straight line of the brand at its start,
+     2 px wide and 20 px high. */
+  .inqtrix-list-row[aria-current="true"] {
+    background-image: linear-gradient(var(--brand), var(--brand));
+    background-position: left center;
+    background-repeat: no-repeat;
+    background-size: 2px 1.25rem;
+  }
+
+  .inqtrix-list-row[data-muted] {
+    opacity: 0.55;
+  }
+
+  /* A row may open in place: right under it stand the few things one reads
+     and sets about its thing. The open row keeps the quiet ground of a chosen
+     row and what it shows lies on the same ground, so the two read as one
+     block with the hairline below it; the sign at the row's end turns. What
+     it shows starts where the row's name starts (the row's 8 px, the tile's
+     24 px and the 10 px between them). */
+  .inqtrix-list-row[data-open] {
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+    background: var(--accent);
+  }
+
+  .inqtrix-list-row[data-open]::after {
+    content: none;
+  }
+
+  .inqtrix-list-detail-row {
+    position: relative;
+    grid-column: 1 / -1;
+    border-radius: 0 0 var(--radius-md) var(--radius-md);
+    background: var(--accent);
+    animation: inqtrix-window-fade var(--duration-fade) both;
+  }
+
+  .inqtrix-list-detail-row:not(:last-child)::after {
+    position: absolute;
+    inset-inline: 0;
+    bottom: -1px;
+    height: 1px;
+    background: color-mix(in oklab, var(--border) 70%, transparent);
+    content: "";
+    pointer-events: none;
+  }
+
+  .inqtrix-list-detail {
+    padding: 2px 8px 10px calc(8px + 1.5rem + 10px);
+  }
+
+  .inqtrix-list-chevron {
+    width: 0.875rem;
+    height: 0.875rem;
+    flex: none;
+    color: var(--muted-foreground);
+    transition: rotate var(--motion-control);
+  }
+
+  .inqtrix-list-row[data-open] .inqtrix-list-chevron {
+    rotate: 180deg;
+  }
+
+  /* A fact in what an open row shows: its name, then its value. One that has
+     a column of its own in a wider place shows here only below that width. */
+  .inqtrix-list-fact {
+    display: inline-flex;
+    min-width: 0;
+    align-items: baseline;
+    gap: 6px;
+  }
+
+  .inqtrix-list-fact[data-until] {
+    display: none;
+
+    @variant narrow-place {
+      display: inline-flex;
+    }
+  }
+
+  .inqtrix-list-fact[data-until="wide"] {
+    @variant midsize-place {
+      display: inline-flex;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-list-detail-row {
+      animation: none;
+    }
+
+    .inqtrix-list-chevron {
+      transition: none;
+    }
+  }
+
+  .inqtrix-list-cell {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 10px;
+  }
+
+  /* The name of a row that has no other fact takes the row to its end, also
+     through the columns other rows of the list fill; where rows can be
+     checked, it begins after the check. */
+  .inqtrix-list-cell[data-wide] {
+    grid-column: 1 / -1;
+  }
+
+  .inqtrix-list[data-selectable] .inqtrix-list-cell[data-wide] {
+    grid-column: 2 / -1;
+  }
+
+  .inqtrix-list-cell[data-from] {
+    @variant narrow-place {
+      display: none;
+    }
+  }
+
+  .inqtrix-list-cell[data-from="wide"] {
+    @variant midsize-place {
+      display: none;
+    }
+  }
+
+  /* A cell that gives way where the place is wide shows in a place with room
+     alone: there one fact stands for several columns of the wide place. */
+  .inqtrix-list-cell[data-until="wide"] {
+    display: none;
+
+    @variant midsize-place {
+      display: flex;
+    }
+  }
+
+  /* What an open row shows may take the list's columns: it then lays itself
+     out on them, with the row's 8 px at either end, so that the setting of a
+     fact stands under the fact's column. */
+  .inqtrix-list-detail-row[data-aligned],
+  .inqtrix-list-detail-row[data-aligned] > .inqtrix-list-detail {
+    display: grid;
+    grid-template-columns: subgrid;
+  }
+
+  .inqtrix-list-detail-row[data-aligned] {
+    padding-inline: 8px;
+  }
+
+  .inqtrix-list-detail-row[data-aligned] > .inqtrix-list-detail {
+    grid-column: 1 / -1;
+    padding-inline: 0;
+  }
+
+  /* The name's button opens the row's thing and covers the whole row; what
+     else can be pressed in the row lies above it. */
+  .inqtrix-list-name {
+    display: flex;
+    min-width: 0;
+    flex: 1;
+    flex-direction: column;
+    outline: none;
+    text-align: start;
+  }
+
+  .inqtrix-list-name::after {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    content: "";
+  }
+
+  .inqtrix-list-row .inqtrix-list-name::after {
+    border-radius: var(--radius-md);
+  }
+
+  .inqtrix-list-name:focus-visible::after {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset-inset);
+  }
+
+  .inqtrix-list-cell :is(button, a, input, [role="combobox"]):not(.inqtrix-list-name) {
+    position: relative;
+    z-index: 1;
+  }
+
+  /* A row's check: 16 px, shown under the pointer, on a checked row and, once
+     a row is checked, on all of them; where no pointer can rest, always. */
+  .inqtrix-list-check {
+    display: grid;
+    flex: none;
+    width: 1rem;
+    height: 1rem;
+    place-items: center;
+    border: 1px solid color-mix(in oklab, var(--foreground) 32%, transparent);
+    border-radius: var(--radius-sm);
+    background: var(--card);
+    color: transparent;
+    opacity: 0;
+    transition: opacity var(--motion-control);
+  }
+
+  .inqtrix-list-check > svg {
+    width: 0.75rem;
+    height: 0.75rem;
+  }
+
+  .inqtrix-list-check-some {
+    width: 0.5rem;
+    height: 2px;
+    border-radius: var(--radius-xs);
+    background: currentColor;
+  }
+
+  .inqtrix-list-check:is([aria-checked="true"], [aria-checked="mixed"]) {
+    border-color: var(--brand);
+    background: var(--brand);
+    color: var(--brand-foreground);
+  }
+
+  .inqtrix-list-check:is([aria-checked="true"], [aria-checked="mixed"], :focus-visible),
+  .inqtrix-list[data-selecting] .inqtrix-list-check,
+  .inqtrix-list-head:hover .inqtrix-list-check,
+  .inqtrix-list-row:hover .inqtrix-list-check,
+  .inqtrix-list-row:focus-within .inqtrix-list-check {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .inqtrix-list-check {
+      opacity: 1;
+    }
+  }
+
+  .inqtrix-list-check:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+  }
+
+  /* How far a job on a row's thing has come: a 2 px line of the brand along
+     the row's lower edge. Where that is not known, a part of the line runs. */
+  .inqtrix-list-row[data-progress]::before {
+    position: absolute;
+    inset-inline-start: 0;
+    bottom: 0;
+    width: calc(var(--list-progress, 0) * 100%);
+    height: 2px;
+    border-radius: var(--radius-xs);
+    background: var(--brand);
+    content: "";
+    pointer-events: none;
+    transition: width var(--motion-control);
+  }
+
+  .inqtrix-list-row[data-progress="running"]::before {
+    width: 30%;
+    animation: inqtrix-list-running var(--duration-round) ease-in-out infinite;
+  }
+
+  @keyframes inqtrix-list-running {
+    from {
+      inset-inline-start: 0;
+    }
+
+    50% {
+      inset-inline-start: 70%;
+    }
+
+    to {
+      inset-inline-start: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-list-row[data-progress="running"]::before {
+      width: 100%;
+      animation: none;
+      opacity: 0.45;
+    }
+  }
+
+  /* What a row offers besides opening its thing stands at its end and shows
+     under the pointer, with the keyboard in the row, and while its menu is
+     open; where no pointer can rest, always. */
+  .inqtrix-list-actions {
+    display: flex;
+    flex: none;
+    align-items: center;
+    opacity: 0;
+    transition: opacity var(--motion-control);
+  }
+
+  .inqtrix-list-row:hover .inqtrix-list-actions,
+  .inqtrix-list-row:focus-within .inqtrix-list-actions,
+  .inqtrix-list-actions:has([aria-expanded="true"]) {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .inqtrix-list-actions {
+      opacity: 1;
+    }
+  }
+
+  /* In a narrow place a row may leave the room of what it offers to its
+     name: the same stands in the sheet the row opens. */
+  .inqtrix-list-actions[data-narrow="away"] {
+    @variant narrow-place {
+      display: none;
+    }
+  }
+
+  .inqtrix-list-cell > .inqtrix-fbar {
+    flex: 1 1 auto;
+    min-width: 3rem;
+    margin: 0;
+  }
+}

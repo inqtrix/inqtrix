@@ -1,8 +1,8 @@
 """Keep ``.env`` files, the machine's AWS setup and leftover logging state out of the tests.
 
-Two ways would bring a ``.env`` in without a test asking for it: a dependency
-that calls ``load_dotenv`` when it is imported (magika, through markitdown),
-and the ``env_file`` of the Inqtrix settings, which pydantic-settings reads
+Two ways would bring a ``.env`` in without a test asking for it: a
+``load_dotenv`` call (the example scripts make one; magika before 1.0.2 made
+one when it was imported, through markitdown), and the ``env_file`` of the Inqtrix settings, which pydantic-settings reads
 relative to the working folder. boto3 would read the machine's profiles,
 shared files and instance metadata. The root ``conftest.py`` closes all of
 them before the tests are collected; an opt-in test that talks to a real
@@ -45,7 +45,17 @@ _SESSION_AWS_ENVIRONMENT = {
     "AWS_SECRET_ACCESS_KEY": "testing",
 }
 
-_PRINT_PROBE_AFTER_MAGIKA = "import os, magika; print(os.environ.get('ZZ_DOTENV_PROBE', ''))"
+# What the document conversion imports: magika, markitdown with its converter,
+# and the parser module of Inqtrix.
+_PRINT_PROBE_AFTER_PARSER = (
+    "import os, magika, inqtrix.knowledge.parsing; from markitdown import MarkItDown; "
+    "print(os.environ.get('ZZ_DOTENV_PROBE', ''))"
+)
+# What the example scripts do: load the nearest ``.env`` on purpose.
+_PRINT_PROBE_AFTER_LOAD = (
+    "import os, dotenv; dotenv.load_dotenv(dotenv.find_dotenv(usecwd=True)); "
+    "print(os.environ.get('ZZ_DOTENV_PROBE', ''))"
+)
 
 LoggerState = dict[str, tuple[list[logging.Handler], int, bool, bool]]
 
@@ -124,11 +134,22 @@ def restore_loggers(state: LoggerState) -> None:
         logger.disabled = disabled
 
 
-def dotenv_probe_after_magika(folder: Path, env: dict[str, str]) -> str:
-    """``ZZ_DOTENV_PROBE`` as a child process sees it after importing magika in *folder*."""
+def dotenv_probe_after_parser_imports(folder: Path, env: dict[str, str]) -> str:
+    """``ZZ_DOTENV_PROBE`` as a child process sees it after importing the document
+    conversion (magika, markitdown, the parser module) in *folder*."""
     # With ``python -c`` python-dotenv starts its search in the working folder.
+    return _dotenv_probe(folder, env, _PRINT_PROBE_AFTER_PARSER)
+
+
+def dotenv_probe_after_load(folder: Path, env: dict[str, str]) -> str:
+    """``ZZ_DOTENV_PROBE`` as a child process sees it after loading the ``.env`` of *folder*
+    itself, as the example scripts do: where a load happens, the probe sees it."""
+    return _dotenv_probe(folder, env, _PRINT_PROBE_AFTER_LOAD)
+
+
+def _dotenv_probe(folder: Path, env: dict[str, str], script: str) -> str:
     return subprocess.run(
-        [sys.executable, "-c", _PRINT_PROBE_AFTER_MAGIKA],
+        [sys.executable, "-c", script],
         cwd=folder,
         env=env,
         capture_output=True,

@@ -262,6 +262,9 @@ tests/integration/reports/
 # Local testing
 main.py
 
+# Browser automation output (screenshots, page snapshots) written into the working folder
+.playwright-mcp/
+
 tests/integration/
 
 # Local Codex/agent instruction overlay; permanently operator-specific and not

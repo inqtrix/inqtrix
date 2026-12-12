@@ -1,0 +1,40 @@
+@layer components {
+
+  .inqtrix-panel-header {
+    height: var(--header-h);
+    min-height: var(--header-h);
+    flex-shrink: 0;
+  }
+
+  /* Isolates a panel's layout/paint so churn inside it cannot force layout or
+     paint outside it during window/panel resize. NEVER apply to a subtree that
+     renders inline position:fixed elements (they would anchor to the panel
+     instead of the viewport) — Radix portals to body are unaffected. */
+  .inqtrix-contained-panel {
+    contain: layout paint style;
+  }
+
+  .inqtrix-resizable-panel-motion > [data-panel] {
+    transition:
+      flex-grow var(--motion-panel),
+      flex-basis var(--motion-panel),
+      max-width var(--motion-panel);
+  }
+
+  .inqtrix-resizable-panel-motion > [data-separator],
+  .inqtrix-resizable-panel-handle {
+    transition:
+      background-color var(--motion-hover),
+      height var(--motion-panel),
+      opacity var(--motion-control),
+      width var(--motion-panel);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-resizable-panel-motion > [data-panel],
+    .inqtrix-resizable-panel-motion > [data-separator],
+    .inqtrix-resizable-panel-handle {
+      transition: none;
+    }
+  }
+}

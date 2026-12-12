@@ -6,6 +6,7 @@ import {
   listAccessTokens,
   revokeAccessToken,
 } from '@/api/inqtrixClient'
+import { foldToAscii } from '@/lib/asciiFold'
 import { seedAccessTokens } from './demo'
 
 type PatStatus = 'idle' | 'loading' | 'ready' | 'error'
@@ -113,7 +114,7 @@ export function usePatTokens({
       expiresInDays?: number
     }): Promise<{ token: string; tokenId: string }> => {
       if (demo) {
-        const slug = input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')
+        const slug = foldToAscii(input.name).toLowerCase().replace(/[^a-z0-9]+/g, '-')
         const tokenId = `demo-pat-${slug || 'token'}`
         const token = `inq_demo_${slug || 'token'}_0a1b2c3d4e5f6071`
         setState((current) => ({

@@ -24,7 +24,7 @@ purposes and should not be confused.
 | Local collaboration load smoke | `npm run verify:load-smoke` | Product stack only | Auto-provisioned 20-socket/five-writer WebSocket smoke with Run-ID-bound cleanup. | Production-like stack plus the documented admin and temporary-user password environment variables. |
 | Web-edge conformance | `npm run verify:edge -- --container-engine podman` or `docker` | No | Real Python/nginx images against a synthetic private backend, including normalized guest routes, streaming, WebSockets, limits, recovery, and hardening. | Explicit reachable container engine; no secret files. |
 
-The automated suite reads no `.env` file and needs no credentials. Before the tests are collected, `tests/conftest.py` sets `PYTHON_DOTENV_DISABLED=1`, which switches off every `load_dotenv` call (a dependency of the document parser makes one when it is imported), and makes the settings classes ignore a `.env` in the working folder. It also hides the machine's AWS setup: no `AWS_*` variable of the shell, no shared config or credentials file, no instance metadata, and fixed test credentials. Neither a `.env` nor the machine's AWS setup changes the counted result. A test that reads a `.env` on purpose switches the lookup back on for itself, and the opt-in tests that talk to a real account (the managed S3 smoke and the live agent eval) get the machine's AWS setup back for their duration.
+The automated suite reads no `.env` file and needs no credentials. Before the tests are collected, `tests/conftest.py` sets `PYTHON_DOTENV_DISABLED=1`, which switches off every `load_dotenv` call (the example scripts make one; magika before 1.0.2 made one when it was imported), and makes the settings classes ignore a `.env` in the working folder. It also hides the machine's AWS setup: no `AWS_*` variable of the shell, no shared config or credentials file, no instance metadata, and fixed test credentials. Neither a `.env` nor the machine's AWS setup changes the counted result. A test that reads a `.env` on purpose switches the lookup back on for itself, and the opt-in tests that talk to a real account (the managed S3 smoke and the live agent eval) get the machine's AWS setup back for their duration.
 
 `pytest` is the automated regression gate. `tests/integration/` is local-only and git-ignored, so it does not exist in a fresh clone: `inqtrix-parity contract` fails with `FileNotFoundError` until you supply your own `questions.json` and import baselines as described in [Parity tooling](parity-tooling.md). It is not a fully automated live harness.
 
@@ -125,7 +125,6 @@ npm run verify:ui-fixture
 npm run verify:owner-setup -- --browser chromium
 npm run verify:system-smoke
 npm run verify:agent-desk
-npm run verify:chat-prompt
 npm run verify:fault-injection -- --container-engine podman
 npm run verify:load-smoke
 npm run verify:load-soak

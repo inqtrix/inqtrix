@@ -26,7 +26,7 @@ def async_sdk(create: Any) -> Any:
 def serve_sdk_calls(provider: Any, client: Any) -> Any:
     """Make *client* the SDK client of an adapter that calls ``AsyncOpenAI``.
 
-    Azure and LiteLLM build one async SDK client per loop. These tests script
+    The Azure adapter builds one async SDK client per loop. These tests script
     a sync ``client.chat.completions.create`` and read its call records from
     ``provider._client``; every SDK call of the adapter reaches whatever
     ``provider._client`` holds at that moment.

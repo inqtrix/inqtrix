@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import time
@@ -34,12 +33,11 @@ from inqtrix.agents.kernel.compaction import (
     CLEAR_KEEP,
     CLEARED_RESULT_FLAG,
     NEVER_CLEARED_TOOLS,
-    RereadScope,
     archive_reread,
     placeholder_for,
     rereadable_original,
+    reread_scope,
     tool_calls_by_id,
-    tool_names,
     unwritten_section,
     view_counter,
 )
@@ -54,7 +52,6 @@ from inqtrix.exceptions import (
 )
 from inqtrix.agents.narration import emit_narration
 from inqtrix.i18n import t
-from inqtrix.prompt_language import resolve_answer_language
 from inqtrix.providers.base import (
     ProviderAttemptBudget,
     current_provider_attempt_budget,
@@ -193,23 +190,23 @@ class _RecoveryCall:
             ).encode()
         ).hexdigest()[:16]
 
-    def check(self):
+    async def check(self):
         if self.deps is not None:
-            self.deps.check_abort()
+            await self.deps.acheck_abort()
         self.budget.check()
 
-    def recover(self, error):
+    async def recover(self, error):
         if (
             isinstance(error, AgentModelCapacityError)
             and error.reason is not ModelCapacityReason.CONTEXT_WINDOW
         ):
             return False
-        self.check()
+        await self.check()
         if isinstance(error, AgentRequiredToolCallMissing):
             correction = _missing_call_messages(error)
             self.rejected.extend(correction)
             self.messages = [*self.messages, *correction]
-            self.notify("required_tool", 0)
+            await self.notify("required_tool", 0)
             return True
         if isinstance(error, (AgentToolArgumentsError, StructuredOutputValidationError)):
             correction = _rejected_messages(
@@ -219,15 +216,15 @@ class _RecoveryCall:
             )
             self.rejected.extend(correction)
             self.messages = [*self.messages, *correction]
-            self.notify("tool_arguments", 0)
+            await self.notify("tool_arguments", 0)
             return True
-        archives = self.reduce_context()
+        archives = await self.reduce_context()
         if archives is None:
             return False
-        self.notify("context_window", archives)
+        await self.notify("context_window", archives)
         return True
 
-    def prepare(self):
+    async def prepare(self):
         """Plan the assembled input; preserve complete messages when it fits."""
         limit = self.deps.context_input_budget if self.deps is not None else 0
         if not limit:
@@ -237,8 +234,8 @@ class _RecoveryCall:
         count = view_counter(self.request.system_message, self.request.tools)
         cleared = archives = 0
         while count(self.messages) > limit:
-            self.check()
-            written = self.reduce_context()
+            await self.check()
+            written = await self.reduce_context()
             if written is None:
                 raise AgentModelCapacityError(
                     self.deps.model or "kernel", "context_preflight",
@@ -248,9 +245,9 @@ class _RecoveryCall:
             cleared += 1
             archives += written
         if cleared:
-            self.notify("context_budget", archives)
+            await self.notify("context_budget", archives)
 
-    def reduce_context(self):
+    async def reduce_context(self):
         """Clear one tool result of this call, in the order stage one protects them.
 
         First a result the model has answered outside the newest three, then
@@ -273,17 +270,17 @@ class _RecoveryCall:
         """
         if self.deps is None:
             return None
-        scope = RereadScope(self.deps.context_archive_prefix, tool_names(self.request.tools))
+        scope = reread_scope(self.request, self.deps)
         calls = tool_calls_by_id(self.messages)
         for message, seen in self._candidates():
             reread = rereadable_original(message, calls, scope)
-            if reread is not None and not self.readable(reread.tool):
+            if reread is not None and not await self.readable(reread.tool):
                 reread = None
             if reread is None:
                 # Recovery must never manufacture a pointer the current tool
                 # profile cannot read. Authorization failures retain their
                 # original semantics.
-                if "read_canvas" not in scope.tools or not self.readable("read_canvas"):
+                if "read_canvas" not in scope.tools or not await self.readable("read_canvas"):
                     continue
                 sized = archive_reread(unwritten_section(scope.archive_prefix))
             else:
@@ -293,7 +290,7 @@ class _RecoveryCall:
                 continue
             archives = 0
             if reread is None:
-                cleared = placeholder_for(message, archive_reread(self.archive(message)).hint, seen=seen)
+                cleared = placeholder_for(message, archive_reread(await self.archive(message)).hint, seen=seen)
                 archives = 1
             self.messages = [cleared if item is message else item for item in self.messages]
             return archives
@@ -323,24 +320,24 @@ class _RecoveryCall:
             if not message.additional_kwargs.get(REJECTED_TOOL_ARGUMENTS_FLAG):
                 yield message, index < answered
 
-    def readable(self, tool_name):
+    async def readable(self, tool_name):
         try:
-            self.deps.require_tool_allowed(tool_name)
+            await self.deps.require_tool_allowed(tool_name)
         except PermissionError:
             return False
         return True
 
-    def archive(self, message):
+    async def archive(self, message):
         from inqtrix.agents.kernel.transcript import public_message_dump
 
         original = json.dumps(public_message_dump(message), ensure_ascii=False)
         try:
             if self.deps.context_sources_available:
-                archive_ids = [self.deps.append_private_context_archive(
+                archive_ids = [await self.deps.append_private_context_archive(
                     "Model context recovery", original, [message], "message_json",
                 )]
             else:
-                archive_ids = self.deps.append_context_archive_chunked("Model context recovery", original)
+                archive_ids = await self.deps.append_context_archive_chunked("Model context recovery", original)
         except Exception as exc:
             raise AgentContextArchiveError(
                 "Context could not be archived; the original messages were preserved."
@@ -351,10 +348,10 @@ class _RecoveryCall:
             )
         return archive_ids[0]
 
-    def notify(self, reason, archives):
+    async def notify(self, reason, archives):
         if self.deps is None:
             return
-        self.deps.emit(
+        await self.deps.aemit(
             MODEL_RECOVERY_EVENT,
             {
                 "reason": reason,
@@ -363,23 +360,23 @@ class _RecoveryCall:
                 "archive_count": archives,
             },
         )
-        emit_narration(
-            self.deps.emit,
+        await emit_narration(
+            self.deps.aemit,
             narration_id=(
                 f"recovery_{self.identity}_{reason}_{self.budget.used}"
             ),
             kind="status",
             text=t(
-                {"language": resolve_answer_language(self.deps.question).code},
+                {"language": self.deps.answer_language.code},
                 f"kernel_recovery_{reason}",
             ),
             phase="execution",
             guard=self.deps.guard_reader_text,
         )
 
-    def finish(self, response):
+    async def finish(self, response):
         if self.deps is not None:
-            self.deps.check_source_authority()
+            await self.deps.acheck_source_authority()
         # The innermost model handler has the canonical ModelResponse shape.
         # Rejected generations and their feedback become ordinary checkpointed
         # messages; the final valid batch alone reaches normal dispatch.
@@ -407,50 +404,25 @@ class KernelModelRecoveryMiddleware(AgentMiddleware):
 
     state_schema = ModelRecoveryState
 
-    def wrap_model_call(
+    async def awrap_model_call(
         self, request, handler
     ) -> ModelResponse | ExtendedModelResponse:
         call = _RecoveryCall(request)
         with provider_attempt_scope(call.budget):
-            call.prepare()
+            await call.prepare()
             while True:
-                call.check()
+                await call.check()
                 used = call.budget.used
                 try:
                     try:
-                        response = handler(request.override(messages=call.messages))
+                        response = await handler(request.override(messages=call.messages))
                     finally:
                         # Custom providers may not use the bundled SDK retry
                         # helper. They still spend one attempt per chat call.
                         if call.budget.used == used:
                             call.budget.used += 1
                 except RecoverableModelError as exc:
-                    if not call.budget.remaining or not call.recover(exc):
+                    if not call.budget.remaining or not await call.recover(exc):
                         raise
                 else:
-                    return call.finish(response)
-
-    async def awrap_model_call(
-        self, request, handler
-    ) -> ModelResponse | ExtendedModelResponse:
-        call = _RecoveryCall(request)
-        with provider_attempt_scope(call.budget):
-            await asyncio.to_thread(call.prepare)
-            while True:
-                call.check()
-                used = call.budget.used
-                try:
-                    try:
-                        response = await handler(
-                            request.override(messages=call.messages)
-                        )
-                    finally:
-                        if call.budget.used == used:
-                            call.budget.used += 1
-                except RecoverableModelError as exc:
-                    if not call.budget.remaining:
-                        raise
-                    if not await asyncio.to_thread(call.recover, exc):
-                        raise
-                else:
-                    return call.finish(response)
+                    return await call.finish(response)

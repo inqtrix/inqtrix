@@ -117,12 +117,12 @@ describe('subjectStatus', () => {
     snapshot.subjects.find((s) => s.display_name === name)!
 
   it('flags an override as a custom limit', () => {
-    expect(subjectStatus(byName('Rita Recipient'), snapshot).custom).toBe(true)
+    expect(subjectStatus(byName('Ines Adesina'), snapshot).custom).toBe(true)
     expect(subjectStatus(byName('Olga Owner'), snapshot).custom).toBe(false)
   })
 
   it('flags a reached limit as exhausted', () => {
-    expect(subjectStatus(byName('Stefan Schulz'), snapshot).exhausted).toBe(true)
+    expect(subjectStatus(byName('Tomas Berg'), snapshot).exhausted).toBe(true)
     expect(subjectStatus(byName('Olga Owner'), snapshot).exhausted).toBe(false)
   })
 })
@@ -172,8 +172,8 @@ describe('storage GB codec', () => {
 describe('filterAdminSubjects', () => {
   const snapshot = seedQuotaAdminSnapshot(JUNE)
   it('matches name, email and user id, blank returns all', () => {
-    expect(filterAdminSubjects(snapshot.subjects, 'rita').map((s) => s.user_id)).toEqual([
-      '00000000-0000-4000-8000-000000000002',
+    expect(filterAdminSubjects(snapshot.subjects, 'ines').map((s) => s.user_id)).toEqual([
+      '00000000-0000-4000-8000-000000000011',
     ])
     expect(filterAdminSubjects(snapshot.subjects, 'example.com')).toHaveLength(3)
     expect(filterAdminSubjects(snapshot.subjects, '   ')).toHaveLength(3)
@@ -188,28 +188,28 @@ describe('sortAdminSubjects', () => {
 
   it('sorts by name in both directions', () => {
     expect(names({ dir: 'asc', key: 'name' })).toEqual([
+      'Ines Adesina',
       'Olga Owner',
-      'Rita Recipient',
-      'Stefan Schulz',
+      'Tomas Berg',
     ])
     expect(names({ dir: 'desc', key: 'name' })).toEqual([
-      'Stefan Schulz',
-      'Rita Recipient',
+      'Tomas Berg',
       'Olga Owner',
+      'Ines Adesina',
     ])
   })
 
   it('sorts a metric column high to low by raw usage', () => {
-    // runs used: Olga 142, Stefan 200, Rita 320
+    // runs used: Olga 142, Tomas 200, Ines 320
     expect(names({ dir: 'desc', key: 'runs' })).toEqual([
-      'Rita Recipient',
-      'Stefan Schulz',
+      'Ines Adesina',
+      'Tomas Berg',
       'Olga Owner',
     ])
     expect(names({ dir: 'asc', key: 'runs' })).toEqual([
       'Olga Owner',
-      'Stefan Schulz',
-      'Rita Recipient',
+      'Tomas Berg',
+      'Ines Adesina',
     ])
   })
 

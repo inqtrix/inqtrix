@@ -39,6 +39,7 @@ def _payload(p: AccountPreferences) -> dict[str, Any]:
         "agent_model_tier": p.agent_model_tier,
         "last_research_profile": p.last_research_profile,
         "last_agent_tier": p.last_agent_tier,
+        "model_provider": p.model_provider,
         "updated_at": p.updated_at,
     }
 
@@ -68,9 +69,8 @@ def build_router(container: "AppContainer") -> APIRouter:
         if principal.user_id is None:
             return error_response(404, "Not found", "not_found")
         prefs = await service.get_preferences(user_id=principal.user_id)
-        if prefs is None:
-            return error_response(404, "No preferences saved", "not_found")
-        return _payload(prefs)
+        # An account that saved nothing yet reads ``null``: no failed request on its first load.
+        return None if prefs is None else _payload(prefs)
 
     @router.put("/v1/account/preferences")
     async def save_preferences(req: Request, principal: Principal = Depends(principal_dep)):
@@ -98,6 +98,7 @@ def build_router(container: "AppContainer") -> APIRouter:
                 agent_model_tier=_tier(body, "agent_model_tier"),
                 last_research_profile=_tier(body, "last_research_profile"),
                 last_agent_tier=_tier(body, "last_agent_tier"),
+                model_provider=_tier(body, "model_provider"),
                 updated_at=float(body["updated_at"]),
             )
         except AccountPreferencesValidationError as exc:

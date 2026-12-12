@@ -10,6 +10,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
+from fastapi.telemetry import TelemetryConfig
 
 from . import settings
 from .http_proxy import build_backend_client, register_http_routes
@@ -20,6 +21,15 @@ from .static import SpaStaticFiles
 from .websocket_proxy import register_websocket_route
 
 log = logging.getLogger("inqtrix.web_gateway")
+
+
+FASTAPI_TELEMETRY: TelemetryConfig = {"tracing": False, "metrics": False, "logs": False}
+"""FastAPI's own telemetry stays off at the edge, as in the API server
+(``inqtrix.server.app.FASTAPI_TELEMETRY``): from 0.165 on an app records
+spans, metrics and logs of every request by itself once a tracer provider
+is set, for example by auto-instrumentation. The image of the edge carries
+no Inqtrix server, so the setting is spelled here as well; a test keeps
+both equal."""
 
 
 def build_app(
@@ -109,6 +119,7 @@ def build_app(
         redoc_url=None,
         openapi_url=None,
         lifespan=lifespan,
+        telemetry=FASTAPI_TELEMETRY,
     )
     app.add_middleware(AccessLogMiddleware)
     app.add_middleware(

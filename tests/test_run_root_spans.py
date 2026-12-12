@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests._workflows import workflow_of
+
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -25,6 +27,9 @@ from inqtrix.observability.replay import (
     _traces_url,
     replay_path,
 )
+from inqtrix import aio
+from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.segments import CancelSignal
 
 
 @pytest.fixture()
@@ -189,6 +194,18 @@ def test_a_span_that_classifies_its_own_exceptions_records_none(
     assert span.status.is_unset
 
 
+def test_a_step_the_runs_stop_cut_off_ends_cancelled_without_an_error(exporter_and_provider):
+    """A publication the stop blocked is no error: its span says so, as a cut-off provider call's does."""
+    exporter, provider = exporter_and_provider
+    with pytest.raises(AgentCancelled):
+        with operation_span("inqtrix.answer.publish", tracer_provider=provider):
+            raise AgentCancelled("Run cancelled.")
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes.get("inqtrix.outcome") == "cancelled"
+    assert [event for event in span.events if event.name == "exception"] == []
+    assert span.status.is_unset
+
+
 # ------------------------------------------------------------------ #
 # Replay CLI
 # ------------------------------------------------------------------ #
@@ -229,20 +246,51 @@ def test_terminate_native_run_marks_the_open_run_span(exporter_and_provider):
         def __init__(self):
             self.failed_with: tuple | None = None
 
-        def cancel(self, reason):  # pragma: no cover — not this path
+        async def cancel(self, reason):  # pragma: no cover — not this path
             raise AssertionError("failure must not cancel")
 
-        def fail(self, message, *, error_type):
+        async def fail(self, message, *, error_type):
             self.failed_with = (message, error_type)
 
     handle = _Handle()
     with operation_span("inqtrix.run", None, tracer_provider=provider):
-        error_type = terminate_native_run(handle, RuntimeError("boom"))
+        error_type = aio.call_from_thread(terminate_native_run(handle, RuntimeError("boom")))
     assert handle.failed_with is not None
     assert error_type != "client_requested_cancel"
     (span,) = exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
     assert dict(span.attributes)["inqtrix.outcome"] == "failed"
+
+
+def test_terminate_native_run_marks_a_stopped_run_span_cancelled(exporter_and_provider):
+    """A stop can reach the terminal write after the body returned, while the answer was
+    published: the run span already reads as completed then. The cancel must replace that
+    outcome, and a stop is no error."""
+    from opentelemetry.trace import StatusCode
+
+    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.execution_failures import terminate_native_run
+
+    exporter, provider = exporter_and_provider
+
+    class _Handle:
+        def __init__(self):
+            self.cancelled_with: str | None = None
+
+        async def cancel(self, reason):
+            self.cancelled_with = reason
+
+        async def fail(self, message, *, error_type):  # pragma: no cover — not this path
+            raise AssertionError("a stop must not fail the run")
+
+    handle = _Handle()
+    with operation_span("inqtrix.run", None, tracer_provider=provider):
+        enrich_current_span({"inqtrix.outcome": "completed"})
+        aio.call_from_thread(terminate_native_run(handle, AgentCancelled("stop")))
+    assert handle.cancelled_with == "client_requested_cancel"
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code != StatusCode.ERROR
+    assert dict(span.attributes)["inqtrix.outcome"] == "cancelled"
 
 
 def test_replay_path_posts_valid_lines_and_reports_failures(tmp_path):
@@ -355,9 +403,8 @@ def test_run_root_span_carries_filterable_metadata_not_usage(
     sum missed 44 % of a Tief run). The total and the run shape now go
     to langfuse.trace.metadata.*, the one namespace Langfuse promotes to
     filterable trace metadata."""
-    import threading
 
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
     from inqtrix.services.run_service import execute_run_request
 
     exporter, provider = exporter_and_provider
@@ -367,34 +414,37 @@ def test_run_root_span_carries_filterable_metadata_not_usage(
         parked = False
 
         def __init__(self) -> None:
-            self.cancel_event = threading.Event()
+            self.cancel_event = CancelSignal()
             self.events: list = []
 
         def emit(self, event_type, payload) -> None:
             self.events.append((event_type, payload))
 
+        async def aemit(self, event_type, payload=None):
+            self.emit(event_type, payload)
+
         def wait(self, _status) -> None:
             return
 
-        def cancel(self, reason: str) -> None:  # pragma: no cover
+        async def cancel(self, reason: str) -> None:  # pragma: no cover
             raise AssertionError(reason)
 
-        def fail(self, message, *, error_type) -> None:  # pragma: no cover
+        async def fail(self, message, *, error_type) -> None:  # pragma: no cover
             raise AssertionError(message)
 
-        def total_elapsed_seconds(self) -> float:
+        async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str) -> None:
             return
 
-        def complete(self, result, snapshot=None) -> None:
+        async def complete(self, result, snapshot=None) -> None:
             self.result = result
 
     class _Algorithm:
-        def run(self, _request, *, runtime, context) -> AgentResult:
+        def run(self, _request, *, runtime, context) -> RunResult:
             del runtime, context
-            return AgentResult(
+            return RunResult(
                 answer="Done",
                 raw={
                     "answer": "Done",
@@ -403,14 +453,12 @@ def test_run_root_span_carries_filterable_metadata_not_usage(
                 },
             )
 
-        def capabilities(self) -> dict[str, str]:
-            return {"terminal_node": "answer"}
 
     handle = _Handle()
     with operation_span("inqtrix.run", None, tracer_provider=provider):
-        execute_run_request(
+        aio.call_from_thread(execute_run_request(
             handle,
-            algorithm=_Algorithm(),
+            workflow=workflow_of(_Algorithm()),
             run_request=SimpleNamespace(mode="research", session_id="ses_1"),
             resolved=SimpleNamespace(
                 providers=SimpleNamespace(),
@@ -426,7 +474,7 @@ def test_run_root_span_carries_filterable_metadata_not_usage(
                 )
             ),
             principal=None,
-        )
+        ))
     (span,) = exporter.get_finished_spans()
     attrs = dict(span.attributes)
     assert attrs["langfuse.trace.name"] == "run:research"
@@ -446,6 +494,101 @@ def test_run_root_span_carries_filterable_metadata_not_usage(
     assert "gen_ai.usage.output_tokens" not in attrs
 
 
+QUESTION = "Wie ist die Lage?"
+ANSWER = "Die Lage ist ruhig."
+CONTENT_KEYS = (
+    "langfuse.observation.input", "langfuse.observation.output",
+    "langfuse.trace.input", "langfuse.trace.output",
+)
+
+
+@pytest.mark.parametrize(
+    ("capture", "incognito", "trace_root", "expected"),
+    [
+        pytest.param(True, False, True, {
+            "langfuse.observation.input": json.dumps(QUESTION, ensure_ascii=False),
+            "langfuse.trace.input": json.dumps(QUESTION, ensure_ascii=False),
+            "langfuse.observation.output": json.dumps(ANSWER, ensure_ascii=False),
+            "langfuse.trace.output": json.dumps(ANSWER, ensure_ascii=False),
+        }, id="the-users-run"),
+        pytest.param(True, False, False, {
+            "langfuse.observation.input": json.dumps(QUESTION, ensure_ascii=False),
+            "langfuse.observation.output": json.dumps(ANSWER, ensure_ascii=False),
+        }, id="a-child-names-its-assignment"),
+        pytest.param(False, False, True, {}, id="policy-off"),
+        pytest.param(True, True, True, {}, id="incognito"),
+    ],
+)
+def test_a_run_span_carries_its_question_and_answer_under_the_content_policy(
+    exporter_and_provider, monkeypatch, capture, incognito, trace_root, expected
+):
+    """The trace showed neither what a run was asked nor what it answered, and a
+    child's span did not name its assignment. Both are content: only the policy
+    lets them in, and never for an incognito run."""
+    from contextlib import nullcontext
+
+    from inqtrix.harness.contracts.results import RunResult
+    from inqtrix.observability import content as content_module
+    from inqtrix.observability.content import ContentCapturePolicy, withheld_content
+    from inqtrix.services.run_service import execute_run_request
+
+    exporter, provider = exporter_and_provider
+    monkeypatch.setattr(
+        content_module, "_active_policy",
+        ContentCapturePolicy(configured_capture=capture, max_attr_bytes=32_768),
+    )
+
+    class _Handle:
+        run_id = "run-content"
+        parked = False
+
+        def __init__(self) -> None:
+            self.cancel_event = CancelSignal()
+
+        def emit(self, event_type, payload) -> None:
+            return
+
+        async def aemit(self, event_type, payload=None):
+            return
+
+        def wait(self, _status) -> None:
+            return
+
+        async def total_elapsed_seconds(self) -> float:
+            return 1.0
+
+        async def emit_answer(self, answer: str) -> None:
+            return
+
+        async def complete(self, result, snapshot=None) -> None:
+            return
+
+    class _Algorithm:
+        def run(self, _request, *, runtime, context) -> RunResult:
+            del runtime, context
+            return RunResult(answer=ANSWER, raw={"answer": ANSWER, "usage": {}, "result_state": {}})
+
+    with withheld_content() if incognito else nullcontext():
+        with operation_span("inqtrix.run", None, tracer_provider=provider):
+            aio.call_from_thread(execute_run_request(
+                _Handle(),
+                workflow=workflow_of(_Algorithm()),
+                run_request=SimpleNamespace(mode="research", session_id="ses_1", question=QUESTION),
+                resolved=SimpleNamespace(
+                    providers=SimpleNamespace(),
+                    strategies=SimpleNamespace(),
+                    agent_settings=SimpleNamespace(),
+                ),
+                runtime=SimpleNamespace(
+                    settings=SimpleNamespace(quota=SimpleNamespace(max_tokens_per_run=0))
+                ),
+                principal=None,
+                trace_root=trace_root,
+            ))
+    span = next(span for span in exporter.get_finished_spans() if span.name == "inqtrix.run")
+    assert {key: value for key, value in span.attributes.items() if key in CONTENT_KEYS} == expected
+
+
 def test_publication_and_completion_are_child_spans_of_the_run(recording):
     """The end of a run had no span of its own.
 
@@ -453,9 +596,8 @@ def test_publication_and_completion_are_child_spans_of_the_run(recording):
     span (4 to 22 seconds in the acceptance traces), so nothing in the
     trace said where that time went.
     """
-    import threading
 
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
     from inqtrix.services.run_service import execute_run_request
 
     class _Handle:
@@ -463,38 +605,39 @@ def test_publication_and_completion_are_child_spans_of_the_run(recording):
         parked = False
 
         def __init__(self) -> None:
-            self.cancel_event = threading.Event()
+            self.cancel_event = CancelSignal()
 
         def emit(self, event_type, payload) -> None:
             return
 
+        async def aemit(self, event_type, payload=None):
+            self.emit(event_type, payload)
+
         def wait(self, _status) -> None:
             return
 
-        def total_elapsed_seconds(self) -> float:
+        async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str) -> None:
             return
 
-        def complete(self, result, snapshot=None) -> None:
+        async def complete(self, result, snapshot=None) -> None:
             return
 
     class _Algorithm:
-        def run(self, _request, *, runtime, context) -> AgentResult:
+        def run(self, _request, *, runtime, context) -> RunResult:
             del runtime, context
-            return AgentResult(
+            return RunResult(
                 answer="Größe",
                 raw={"answer": "Größe", "usage": {}, "result_state": {}},
             )
 
-        def capabilities(self) -> dict[str, str]:
-            return {"terminal_node": "answer"}
 
     with operation_span("inqtrix.run", None):
-        execute_run_request(
+        aio.call_from_thread(execute_run_request(
             _Handle(),
-            algorithm=_Algorithm(),
+            workflow=workflow_of(_Algorithm()),
             run_request=SimpleNamespace(mode="research", session_id=""),
             resolved=SimpleNamespace(
                 providers=SimpleNamespace(),
@@ -508,7 +651,7 @@ def test_publication_and_completion_are_child_spans_of_the_run(recording):
                 )
             ),
             principal=None,
-        )
+        ))
     spans = {span.name: span for span in recording.get_finished_spans()}
     run = spans["inqtrix.run"]
     publish = spans["inqtrix.answer.publish"]
@@ -530,9 +673,8 @@ def test_a_parked_runs_token_line_counts_what_its_name_says(
     it. The quota was never wrong and Langfuse's own cost was never
     wrong; the one line a reader reads was.
     """
-    import threading
 
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
     from inqtrix.services.run_service import execute_run_request
 
     exporter, provider = exporter_and_provider
@@ -542,28 +684,31 @@ def test_a_parked_runs_token_line_counts_what_its_name_says(
         parked = False
 
         def __init__(self) -> None:
-            self.cancel_event = threading.Event()
+            self.cancel_event = CancelSignal()
             self.events: list = []
 
         def emit(self, event_type, payload) -> None:
             self.events.append((event_type, payload))
 
+        async def aemit(self, event_type, payload=None):
+            self.emit(event_type, payload)
+
         def wait(self, _status) -> None:
             return
 
-        def total_elapsed_seconds(self) -> float:
+        async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str) -> None:
             return
 
-        def complete(self, result, snapshot=None) -> None:
+        async def complete(self, result, snapshot=None) -> None:
             self.result = result
 
     class _Algorithm:
-        def run(self, _request, *, runtime, context) -> AgentResult:
+        def run(self, _request, *, runtime, context) -> RunResult:
             del runtime, context
-            return AgentResult(
+            return RunResult(
                 answer="Done",
                 raw={
                     "answer": "Done",
@@ -579,14 +724,12 @@ def test_a_parked_runs_token_line_counts_what_its_name_says(
                 },
             )
 
-        def capabilities(self) -> dict[str, str]:
-            return {"terminal_node": "answer"}
 
     handle = _Handle()
     with operation_span("inqtrix.run", None, tracer_provider=provider):
-        execute_run_request(
+        aio.call_from_thread(execute_run_request(
             handle,
-            algorithm=_Algorithm(),
+            workflow=workflow_of(_Algorithm()),
             run_request=SimpleNamespace(mode="research", session_id="ses_1"),
             resolved=SimpleNamespace(
                 providers=SimpleNamespace(),
@@ -602,7 +745,7 @@ def test_a_parked_runs_token_line_counts_what_its_name_says(
                 )
             ),
             principal=None,
-        )
+        ))
     (span,) = exporter.get_finished_spans()
     attrs = dict(span.attributes)
     assert attrs["langfuse.trace.metadata.usage_prompt_tokens"] == 9000
@@ -642,9 +785,8 @@ def test_a_role_child_span_names_its_profile_and_publishes_nothing(
     """A role child shares its parent's trace: its span names the role, it
     leaves the trace shape alone, and its typed result never reaches the
     answer publisher."""
-    import threading
 
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
     from inqtrix.services.run_service import execute_run_request
 
     exporter, provider = exporter_and_provider
@@ -654,28 +796,31 @@ def test_a_role_child_span_names_its_profile_and_publishes_nothing(
         parked = False
 
         def __init__(self) -> None:
-            self.cancel_event = threading.Event()
+            self.cancel_event = CancelSignal()
             self.answers: list[str] = []
 
         def emit(self, event_type, payload) -> None:
             return
 
+        async def aemit(self, event_type, payload=None):
+            self.emit(event_type, payload)
+
         def wait(self, _status) -> None:
             return
 
-        def total_elapsed_seconds(self) -> float:
+        async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str) -> None:
             self.answers.append(answer)
 
-        def complete(self, result, snapshot=None) -> None:
+        async def complete(self, result, snapshot=None) -> None:
             self.result = result
 
     class _Algorithm:
-        def run(self, _request, *, runtime, context) -> AgentResult:
+        def run(self, _request, *, runtime, context) -> RunResult:
             del runtime, context
-            return AgentResult(
+            return RunResult(
                 answer="",
                 raw={
                     "answer": "",
@@ -686,8 +831,6 @@ def test_a_role_child_span_names_its_profile_and_publishes_nothing(
                 },
             )
 
-        def capabilities(self) -> dict[str, str]:
-            return {"terminal_node": "agent_kernel"}
 
     class _Publisher:
         def publish(self, *args, **kwargs):  # pragma: no cover - the failure mode
@@ -695,9 +838,9 @@ def test_a_role_child_span_names_its_profile_and_publishes_nothing(
 
     handle = _Handle()
     with operation_span("inqtrix.run", None, tracer_provider=provider):
-        execute_run_request(
+        aio.call_from_thread(execute_run_request(
             handle,
-            algorithm=_Algorithm(),
+            workflow=workflow_of(_Algorithm(), "agent_kernel", terminal_node="agent_kernel"),
             run_request=SimpleNamespace(
                 mode="agent_kernel", session_id="ses_1", work_profile="review", question="Review.",
             ),
@@ -713,11 +856,13 @@ def test_a_role_child_span_names_its_profile_and_publishes_nothing(
             principal=None,
             trace_root=False,
             answer_publisher=_Publisher(),
-        )
+        ))
     (span,) = exporter.get_finished_spans()
     attrs = dict(span.attributes)
     assert attrs["inqtrix.work_profile"] == "review"
     assert "langfuse.trace.metadata.mode" not in attrs
+    # The trace is the parent's: a child that named it would rename the trace the user started.
+    assert "langfuse.trace.name" not in attrs
     assert handle.answers == []
     assert handle.result["work_result"]["status"] == "completed"
 
@@ -748,9 +893,8 @@ def test_child_run_does_not_rewrite_the_trace_metadata(exporter_and_provider):
     """A child research run shares the parent's trace: it must not stamp
     its own mode/usage over the trace-level metadata of the kernel run
     (Langfuse keeps one metadata set per trace)."""
-    import threading
 
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
     from inqtrix.services.run_service import execute_run_request
 
     exporter, provider = exporter_and_provider
@@ -760,27 +904,30 @@ def test_child_run_does_not_rewrite_the_trace_metadata(exporter_and_provider):
         parked = False
 
         def __init__(self) -> None:
-            self.cancel_event = threading.Event()
+            self.cancel_event = CancelSignal()
 
         def emit(self, event_type, payload) -> None:
             return
 
+        async def aemit(self, event_type, payload=None):
+            self.emit(event_type, payload)
+
         def wait(self, _status) -> None:
             return
 
-        def total_elapsed_seconds(self) -> float:
+        async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str) -> None:
             return
 
-        def complete(self, result, snapshot=None) -> None:
+        async def complete(self, result, snapshot=None) -> None:
             return
 
     class _Algorithm:
-        def run(self, _request, *, runtime, context) -> AgentResult:
+        def run(self, _request, *, runtime, context) -> RunResult:
             del runtime, context
-            return AgentResult(
+            return RunResult(
                 answer="Done",
                 raw={
                     "answer": "Done",
@@ -789,13 +936,11 @@ def test_child_run_does_not_rewrite_the_trace_metadata(exporter_and_provider):
                 },
             )
 
-        def capabilities(self) -> dict[str, str]:
-            return {"terminal_node": "answer"}
 
     with operation_span("inqtrix.run", None, tracer_provider=provider):
-        execute_run_request(
+        aio.call_from_thread(execute_run_request(
             _Handle(),
-            algorithm=_Algorithm(),
+            workflow=workflow_of(_Algorithm()),
             run_request=SimpleNamespace(mode="research", session_id=""),
             resolved=SimpleNamespace(
                 providers=SimpleNamespace(),
@@ -810,7 +955,7 @@ def test_child_run_does_not_rewrite_the_trace_metadata(exporter_and_provider):
             ),
             principal=None,
             trace_root=False,
-        )
+        ))
     (span,) = exporter.get_finished_spans()
     attrs = dict(span.attributes)
     assert attrs["inqtrix.mode"] == "research"
@@ -841,9 +986,8 @@ def test_the_exported_number_says_what_it_counts_like_the_trace_does(
     cannot answer differently; the scope named beside the number, so the
     number is not nameless.
     """
-    import threading
 
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
     from inqtrix.services.run_service import execute_run_request
 
     exporter, provider = exporter_and_provider
@@ -854,28 +998,31 @@ def test_the_exported_number_says_what_it_counts_like_the_trace_does(
         result: dict | None = None
 
         def __init__(self) -> None:
-            self.cancel_event = threading.Event()
+            self.cancel_event = CancelSignal()
             self.events: list = []
 
         def emit(self, event_type, payload) -> None:
             self.events.append((event_type, payload))
 
+        async def aemit(self, event_type, payload=None):
+            self.emit(event_type, payload)
+
         def wait(self, _status) -> None:
             return
 
-        def total_elapsed_seconds(self) -> float:
+        async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str) -> None:
             return
 
-        def complete(self, result, snapshot=None) -> None:
+        async def complete(self, result, snapshot=None) -> None:
             self.result = result
 
     class _Algorithm:
-        def run(self, _request, *, runtime, context) -> AgentResult:
+        def run(self, _request, *, runtime, context) -> RunResult:
             del runtime, context
-            return AgentResult(
+            return RunResult(
                 answer="Done",
                 raw={
                     "answer": "Done",
@@ -884,14 +1031,12 @@ def test_the_exported_number_says_what_it_counts_like_the_trace_does(
                 },
             )
 
-        def capabilities(self) -> dict[str, str]:
-            return {"terminal_node": "answer"}
 
     handle = _Handle()
     with operation_span("inqtrix.run", None, tracer_provider=provider):
-        execute_run_request(
+        aio.call_from_thread(execute_run_request(
             handle,
-            algorithm=_Algorithm(),
+            workflow=workflow_of(_Algorithm()),
             run_request=SimpleNamespace(mode="research", session_id="ses_1"),
             resolved=SimpleNamespace(
                 providers=SimpleNamespace(),
@@ -907,7 +1052,7 @@ def test_the_exported_number_says_what_it_counts_like_the_trace_does(
                 )
             ),
             principal=None,
-        )
+        ))
 
     (span,) = exporter.get_finished_spans()
     wire = (handle.result or {}).get("usage", {})
@@ -949,7 +1094,6 @@ def test_a_run_span_names_the_rules_of_its_requirement_and_never_their_text(
     under any content policy. A rule's label and text are user content:
     they reach a trace only as captured prompt content, never as a span
     attribute."""
-    import threading
 
     from inqtrix.services.run_service import execute_run_request
 
@@ -963,23 +1107,27 @@ def test_a_run_span_names_the_rules_of_its_requirement_and_never_their_text(
         parked = False
 
         def __init__(self) -> None:
-            self.cancel_event = threading.Event()
+            self.cancel_event = CancelSignal()
 
         def emit(self, event_type, payload) -> None:
             return
 
+        async def aemit(self, event_type, payload=None):
+            self.emit(event_type, payload)
+
         def wait(self, _status) -> None:
             return
 
-        def total_elapsed_seconds(self) -> float:
+        async def total_elapsed_seconds(self) -> float:
             return 1.0
+
+        async def fail(self, _message, *, error_type="server_error") -> None:
+            return
 
     class _Algorithm:
         def run(self, _request, *, runtime, context):
             raise _Stop
 
-        def capabilities(self) -> dict[str, str]:
-            return {"terminal_node": "agent_kernel"}
 
     requirement = (
         "[Rule: Vorstand]\nGeheime Gliederung.\n[End rule: Vorstand]\n\n"
@@ -988,31 +1136,31 @@ def test_a_run_span_names_the_rules_of_its_requirement_and_never_their_text(
 
     def run(**request_fields) -> dict:
         with operation_span("inqtrix.run", None, tracer_provider=provider):
-            with pytest.raises(_Stop):
-                execute_run_request(
-                    _Handle(),
-                    algorithm=_Algorithm(),
-                    run_request=SimpleNamespace(
-                        mode="agent_kernel", session_id="ses_1", question="Q.",
-                        **request_fields,
+            # The body stops at once; the frame writes the run's end itself.
+            aio.call_from_thread(execute_run_request(
+                _Handle(),
+                workflow=workflow_of(_Algorithm(), "agent_kernel", terminal_node="agent_kernel"),
+                run_request=SimpleNamespace(
+                    mode="agent_kernel", session_id="ses_1", question="Q.",
+                    **request_fields,
+                ),
+                resolved=SimpleNamespace(
+                    providers=SimpleNamespace(),
+                    strategies=SimpleNamespace(),
+                    agent_settings=SimpleNamespace(
+                        depth="normal", agent_tier="", report_profile=""
                     ),
-                    resolved=SimpleNamespace(
-                        providers=SimpleNamespace(),
-                        strategies=SimpleNamespace(),
-                        agent_settings=SimpleNamespace(
-                            depth="normal", agent_tier="", report_profile=""
-                        ),
-                        stack_name="azure",
-                    ),
-                    runtime=SimpleNamespace(
-                        settings=SimpleNamespace(
-                            quota=SimpleNamespace(max_tokens_per_run=0)
-                        )
-                    ),
-                    principal=None,
-                    trace_root=False,
-                    answer_publisher=None,
-                )
+                    stack_name="azure",
+                ),
+                runtime=SimpleNamespace(
+                    settings=SimpleNamespace(
+                        quota=SimpleNamespace(max_tokens_per_run=0)
+                    )
+                ),
+                principal=None,
+                trace_root=False,
+                answer_publisher=None,
+            ))
         span = exporter.get_finished_spans()[-1]
         return dict(span.attributes)
 

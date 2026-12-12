@@ -1,5 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEMO_OPERATION_DESCRIPTORS } from '../demoOperationDescriptors'
+import { registerOperationDescriptors } from '../presentation/operationDescriptors'
 
 import type { ResearchRunStatus } from '@/features/researchRuns/types'
 import { translations } from '@/i18n/translations'
@@ -51,6 +53,10 @@ function addAnswer(record: ReturnType<typeof run>, withSources = true, writing =
   }
 }
 
+
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
+
 describe('who asked the question of a turn', () => {
   const turn = (access: { mode: 'owner' } | { mode: 'shared'; permission: 'edit' | 'view' }) => {
     const record = run()
@@ -62,7 +68,7 @@ describe('who asked the question of a turn', () => {
   })
 
   it('calls the reader the author of their own run', () => {
-    expect(turn({ mode: 'owner' })).toContain('<span>Sie</span>')
+    expect(turn({ mode: 'owner' })).toContain('<span>Du</span>')
     expect(turn({ mode: 'owner' })).not.toContain('<span>Inhaber</span>')
   })
 
@@ -72,7 +78,7 @@ describe('who asked the question of a turn', () => {
     for (const permission of ['view', 'edit'] as const) {
       const html = turn({ mode: 'shared', permission })
       expect(html).toContain('<span>Inhaber</span>')
-      expect(html).not.toContain('<span>Sie</span>')
+      expect(html).not.toContain('<span>Du</span>')
     }
   })
 
@@ -352,10 +358,10 @@ describe('agent activity transcript', () => {
   })
   it('keeps parallel evidence reads active until every invocation settles', () => {
     const record = run()
-    record.activity = { kind: 'searching', detail: '', at: 1, operation: 'evidence_read', status: 'completed' }
+    record.activity = { kind: 'searching', detail: '', at: 1, operationCode: 'read_evidence', status: 'completed' }
     record.stepLog = [
-      { seq: 1, at: 1, kind: 'activity', label: 'read_evidence', status: 'running' },
-      { seq: 2, at: 1, kind: 'activity', label: 'read_evidence', status: 'completed' },
+      { seq: 1, at: 1, kind: 'activity', activityOperationCode: 'read_evidence', status: 'running' },
+      { seq: 2, at: 1, kind: 'activity', activityOperationCode: 'read_evidence', status: 'completed' },
     ]
     expect(activityText(record, translations.de, 'de')).toBe('Belege nachlesen · 2 Abrufe · 1/2 abgeschlossen')
     record.stepLog[0].status = 'completed'
@@ -366,7 +372,7 @@ describe('agent activity transcript', () => {
 
   it('exposes long activity text as a keyboard-operable disclosure', () => {
     const record = run()
-    record.stepLog = [{ seq: 1, at: 1, kind: 'activity', label: 'run_deep_mission', detail: 'Ein ausführlicher Auftrag', status: 'running' }]
+    record.stepLog = [{ seq: 1, at: 1, kind: 'activity', activityOperationCode: 'run_deep_mission', detail: 'Ein ausführlicher Auftrag', status: 'running' }]
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
     expect(html).toMatch(/<button[^>]*aria-expanded="false"[^>]*data-testid="agent-activity-text"/)
   })
@@ -375,7 +381,7 @@ describe('agent activity transcript', () => {
     const record = run()
     record.stepLog = Array.from({ length: 5 }, (_, index) => ({
       seq: index + 1, at: 1_700_000_010 + index, kind: 'activity' as const,
-      label: 'read_evidence', activityKey: `tool:${index}`,
+      activityOperationCode: 'read_evidence', activityKey: `tool:${index}`,
       detail: JSON.stringify({ reference_id: `ref_private_${index}` }), status: 'completed',
     }))
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
@@ -444,13 +450,63 @@ describe('agent activity transcript', () => {
     expect(html).toContain(`id="agent-run-restart-hint-${record.runId}"`)
   })
 
-  it('offers no new start for a run a person cancelled', () => {
+  it.each([
+    ['failed', 'server_restarted'],
+    ['failed', 'provider_error'],
+    ['cancelled', 'client_requested_cancel'],
+  ] as const)('offers a new start after every end but completion (%s, %s)', (status, reason) => {
+    // A restart of the server ends every open run of the process before,
+    // parked ones too: the way on must not hang on why a run ended.
+    const record = run()
+    record.status = status
+    if (status === 'failed') record.errorCode = reason
+    else record.cancelReason = reason
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
+    expect(html).toContain('data-testid="agent-run-restart"')
+  })
+
+  it.each([
+    ['client_requested_cancel', 'data-icon="X"', 'text-muted-foreground'],
+    ['cancelled_while_waiting', 'data-icon="X"', 'text-muted-foreground'],
+    ['cancelled_by_admin', 'data-icon="AlertTriangle"', 'text-destructive'],
+  ] as const)('marks a stop apart from an end the system made (%s)', (reason, icon, tone) => {
+    // A stop the reader asked for once read as a failure: red, with a
+    // warning sign.
     const record = run()
     record.status = 'cancelled'
-    record.cancelReason = 'client_requested_cancel'
+    record.cancelReason = reason
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
-    expect(html).toContain('Abgebrochen')
+    const start = html.indexOf('data-testid="agent-run-end"')
+    expect(start).toBeGreaterThan(-1)
+    const notice = html.slice(start, html.indexOf('</p>', start))
+    expect(notice).toContain(icon)
+    expect(notice).toContain(tone)
+  })
+
+  it('offers no new start for a completed run', () => {
+    const record = run()
+    record.status = 'completed'
+    addAnswer(record)
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
     expect(html).not.toContain('data-testid="agent-run-restart"')
+  })
+
+  it('ends a run that took its partial state without the green "work done"', () => {
+    // The person took what was gathered at the step limit: the run is
+    // completed, but the work is not.
+    const record = run()
+    record.status = 'completed'
+    record.partialResult = true
+    addAnswer(record)
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
+    expect(html).toContain(translations.de.agent.timeline.recapPartialTitle)
+    expect(html).not.toContain(translations.de.agent.timeline.recapTitle)
+    expect(html).toContain('data-run-recap="partial"')
+
+    record.partialResult = false
+    const done = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
+    expect(done).toContain(translations.de.agent.timeline.recapTitle)
+    expect(done).toContain('data-run-recap="complete"')
   })
 
   it('labels completed model todos as reported when the run was cancelled', () => {
@@ -464,8 +520,8 @@ describe('agent activity transcript', () => {
   })
 
   it.each([
-    [{ evidenceLimit: true }, 'lucide-info', 'text-muted-foreground'],
-    [{ fallback: true }, 'lucide-alert-triangle', 'text-warning'],
+    [{ evidenceLimit: true }, 'data-icon="Info"', 'text-muted-foreground'],
+    [{ fallback: true }, 'data-icon="AlertTriangle"', 'text-warning'],
   ] as const)('marks an evidence note apart from a fallback row (%o)', (flag, icon, tone) => {
     const record = run()
     record.stepLog = [{
@@ -480,13 +536,13 @@ describe('agent activity transcript', () => {
     expect(row).toContain('Teilaufgabe „Marktlage“: 3 Quellen nicht ausgewertet')
     expect(row).toContain(icon)
     expect(row).toContain(tone)
-    expect(row).not.toContain('lucide-check')
+    expect(row).not.toContain('data-icon="Check"')
   })
 
   it('keeps failed evidence reads visible in the collapsed summary', () => {
     const record = run()
     record.stepLog = [{
-      seq: 1, at: 1_700_000_010, kind: 'activity', label: 'read_evidence',
+      seq: 1, at: 1_700_000_010, kind: 'activity', activityOperationCode: 'read_evidence',
       status: 'failed', error: 'Herkunft nicht erreichbar',
     }]
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
@@ -498,7 +554,7 @@ describe('agent activity transcript', () => {
     ['cancelled', 'Belegabruf beendet · 0/1 abgeschlossen'],
   ] as const)('does not present unfinished reads as ongoing work in %s', (runStatus, expected) => {
     const html = renderToStaticMarkup(<EvidenceReadGroup
-      entries={[{ seq: 1, at: 1, kind: 'activity', label: 'read_evidence', status: 'running' }]}
+      entries={[{ seq: 1, at: 1, kind: 'activity', activityOperationCode: 'read_evidence', status: 'running' }]}
       historical
       runStatus={runStatus}
       t={translations.de}

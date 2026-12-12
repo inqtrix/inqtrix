@@ -1,7 +1,7 @@
 """Regression tests for auth, serialization and layering guards.
 
 Each test pins one behaviour: the async-gate auth bypass, the AUTH_MODE
-serialization round-trip, the UnknownAlgorithm 500 escape, the streaming
+serialization round-trip, the UnknownWorkflow 500 escape, the streaming
 capability guard, and principal threading into the chat path.
 """
 
@@ -15,7 +15,8 @@ from fastapi.testclient import TestClient
 
 import inqtrix.research.web_research as web_research_module
 from inqtrix.auth.principal import STATIC_PRINCIPAL, resolve_live_principal
-from inqtrix.core.algorithms import AlgorithmRegistry
+from inqtrix.harness.contracts.workflows import WorkflowDefinition
+from inqtrix.harness.contracts.workflows import WorkflowRegistry
 from inqtrix.providers.base import ProviderContext
 from inqtrix.search_result import GroundedSearchResult
 from inqtrix.server.container import build_container
@@ -180,7 +181,7 @@ def test_raw_mode_field_reports_infer_not_a_fake_mode():
 # ------------------------------------------------------------------ #
 
 
-def _client_with_registry(registry: AlgorithmRegistry) -> TestClient:
+def _client_with_registry(registry: WorkflowRegistry) -> TestClient:
     app = FastAPI()
     router = create_router()
     container = build_container(
@@ -199,19 +200,17 @@ def _client_with_registry(registry: AlgorithmRegistry) -> TestClient:
 
 
 def test_modeless_request_on_custom_registry_returns_400_envelope():
-    class _CustomAlgorithm:
-        id = "custom_only"
-        display_name = "Custom"
-        contract_version = 1
-
-        def capabilities(self) -> dict:
-            return {}
-
-        def run(self, request, *, runtime, context):
+    class _CustomRunner:
+        async def run(self, request, *, runtime, context):
             raise NotImplementedError
 
-    registry = AlgorithmRegistry()
-    registry.register(_CustomAlgorithm())
+    registry = WorkflowRegistry()
+    registry.register(
+        WorkflowDefinition(
+            workflow_id="custom_only", contract_version=1, display_name="Custom",
+            supports_chat_completions=True, terminal_node="answer", runner=_CustomRunner(),
+        )
+    )
     client = _client_with_registry(registry)
 
     response = client.post(
@@ -238,19 +237,17 @@ def test_streaming_rejects_algorithm_without_chat_completions_capability():
     ``supports_chat_completions``. An algorithm that is not a chat peer (e.g.
     agent_kernel, which needs run_id + park) is rejected with a loud 400
     rather than dispatched into a context it will fail in."""
-    class _NonChatAlgorithm:
-        id = "research"
-        display_name = "Custom non-chat algorithm"
-        contract_version = 1
-
-        def capabilities(self) -> dict:
-            return {"supports_chat_completions": False}
-
-        def run(self, request, *, runtime, context):
+    class _NonChatRunner:
+        async def run(self, request, *, runtime, context):
             raise NotImplementedError
 
-    registry = AlgorithmRegistry()
-    registry.register(_NonChatAlgorithm())
+    registry = WorkflowRegistry()
+    registry.register(
+        WorkflowDefinition(
+            workflow_id="research", contract_version=1, display_name="Custom non-chat workflow",
+            supports_chat_completions=False, terminal_node="answer", runner=_NonChatRunner(),
+        )
+    )
     client = _client_with_registry(registry)
 
     response = client.post(

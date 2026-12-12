@@ -77,6 +77,7 @@ class KnowledgeSessionsService:
             workspace_id=workspace_id,
         )
         self._require_owner(claimed, visible_to=visible_to)
+        self._require_namespace(claimed, workspace_id)
         return claimed
 
     async def _require_owner_of_runs(
@@ -352,6 +353,18 @@ class KnowledgeSessionsService:
         await self._store.delete_group(
             group_id, scope=ResourceScope.from_record(existing)
         )
+
+    @staticmethod
+    def _require_namespace(session: KnowledgeSession, workspace_id: str | None) -> None:
+        """A run joins a session only in the session's own namespace.
+
+        A run in another namespace would be stored outside the session: missing
+        from its history and deleted by the retention. Such a claim reads like an
+        unknown session. A session stored before namespaces existed carries none
+        and admits every request.
+        """
+        if session.workspace_id is not None and session.workspace_id != workspace_id:
+            raise KnowledgeSessionNotFound(session.id)
 
     @staticmethod
     def _require_owner(

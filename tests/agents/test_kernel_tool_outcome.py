@@ -12,7 +12,11 @@ import pytest
 
 from inqtrix.agents.context_sources import SourceCoverageLedger
 from inqtrix.agents.kernel.algorithm import _observe_update
-from inqtrix.agents.kernel.tools import SOURCE_TOOL_FAILURE_PREFIXES
+from inqtrix.harness import tool_presentations
+from inqtrix.harness.contracts.errors import SOURCE_TOOL_FAILURE_PREFIXES
+from tests._catalog import declared_catalog
+from tests._process_loop import run_on_configured_loop
+from tests.agents._agent_helpers import event_recorder
 
 
 def _deps(events: list) -> SimpleNamespace:
@@ -24,7 +28,7 @@ def _deps(events: list) -> SimpleNamespace:
         tool_calls_used=0,
         todo_in_progress_index=None,
         work_profile=None,
-        emit=lambda kind, payload: events.append((kind, payload)),
+        aemit=event_recorder(events),
     )
 
 
@@ -38,8 +42,8 @@ def _finished(content: object, *, status: str = "success") -> dict:
         type="tool", tool_call_id="call_a", name="search_knowledge",
         status=status, content=content,
     )
-    _observe_update(deps, {"model": {"messages": [call]}}, lambda: {})
-    _observe_update(deps, {"tools": {"messages": [reply]}}, lambda: {})
+    run_on_configured_loop(_observe_update(deps, {"model": {"messages": [call]}}, lambda: {}, tool_presentations(declared_catalog())))
+    run_on_configured_loop(_observe_update(deps, {"tools": {"messages": [reply]}}, lambda: {}, tool_presentations(declared_catalog())))
     finished = [data for kind, data in events if kind == "inqtrix.agent.tool.finished"]
     assert len(finished) == 1
     return finished[0]
@@ -68,48 +72,14 @@ def test_an_error_status_tool_message_stays_failed() -> None:
     assert _finished("Rejected by middleware", status="error")["status"] == "error"
 
 
-def test_every_capability_failure_text_starts_with_a_contract_prefix() -> None:
-    """Each failure the capability layer can return is a contract failure.
+def test_the_knowledge_outage_texts_start_with_a_contract_prefix() -> None:
+    """The outage text began with "Knowledge store unavailable" and matched no prefix: the tool
+    span recorded "completed" and the checkpoint recount counted the failed search as a use.
+    Every outage the search names, of the store and of the embedding service, keeps the prefix."""
+    from inqtrix.agents.kernel.projections.knowledge import KNOWLEDGE_OUTAGE_TEXTS
 
-    The knowledge-store outage text began with "Knowledge store unavailable"
-    and matched no prefix: the tool span recorded "completed" and the
-    checkpoint recount counted the failed search as a successful use.
-    """
-    from inqtrix.agents.kernel import tools as kernel_tools
-    from inqtrix.agents.kernel.deps import set_kernel_deps
-    from inqtrix.capabilities import CapabilityError, UnknownCapability
-
-    class _Registry:
-        def __init__(self, error: Exception) -> None:
-            self._error = error
-
-        async def invoke(self, capability_id, payload, context):
-            raise self._error
-
-    def _texts() -> list[str]:
-        texts = []
-        for registry in (
-            None,
-            _Registry(UnknownCapability("knowledge.search")),
-            _Registry(CapabilityError("knowledge.store_unavailable", "down")),
-            _Registry(CapabilityError("knowledge.denied", "no access")),
-        ):
-            set_kernel_deps(SimpleNamespace(
-                capability_registry=registry,
-                capability_context=None,
-            ))
-            try:
-                texts.append(str(kernel_tools._invoke_capability_inner(
-                    "knowledge.search", {"query": "Frist"},
-                )))
-            finally:
-                set_kernel_deps(None)
-        return texts
-
-    texts = _texts()
-    assert len(texts) == 4
-    for text in texts:
-        assert text.startswith(SOURCE_TOOL_FAILURE_PREFIXES), text
+    assert set(KNOWLEDGE_OUTAGE_TEXTS) == {"knowledge.store_unavailable", "knowledge.embedding_unavailable"}
+    assert all(text.startswith(SOURCE_TOOL_FAILURE_PREFIXES) for text in KNOWLEDGE_OUTAGE_TEXTS.values())
 
 
 def test_the_usage_recount_skips_a_failure_delivered_as_a_block_list() -> None:

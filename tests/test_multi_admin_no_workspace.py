@@ -166,7 +166,7 @@ def test_three_admins_without_workspaces_sync_with_quota_disabled() -> None:
         )
         assert knowledge_session.status_code == 200, knowledge_session.text
 
-        assert client.get("/v1/stacks").status_code == 404
+        assert client.get("/v1/stacks").status_code == 200
         missing_delete = client.delete(
             f"/v1/assets/sections/file-section-missing-{index}",
             headers=headers,

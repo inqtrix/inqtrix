@@ -116,11 +116,11 @@ The table above is the full field list; [Export helper](#export-helper) covers `
 Typical library consumption:
 
 ```python
-from inqtrix import AgentConfig, LiteLLM, PerplexitySearch, ResearchAgent
+from inqtrix import AgentConfig, AnthropicLLM, PerplexitySearch, ResearchAgent
 
 agent = ResearchAgent(AgentConfig(
-    llm=LiteLLM(api_key="...", default_model="gpt-4o"),
-    search=PerplexitySearch(api_key="...", model="sonar-pro"),
+    llm=AnthropicLLM(api_key="...", default_model="claude-sonnet-4-6"),
+    search=PerplexitySearch(api_key="..."),
     max_rounds=3,
 ))
 

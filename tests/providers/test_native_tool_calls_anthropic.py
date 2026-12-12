@@ -22,6 +22,7 @@ from inqtrix.exceptions import (
 from inqtrix.providers.anthropic import AnthropicLLM
 from inqtrix.providers.base import PROVIDER_STATE_FIELD
 from tests._sdk_doubles import async_double
+from tests._process_loop import run_on_configured_loop
 
 TOOLS = [
     {"type": "function", "function": {
@@ -334,14 +335,15 @@ def test_the_kernel_shows_the_missed_obligation_again_and_takes_the_call() -> No
         _response(_tool_use(name="submit_result", arguments={"answer": "a"})),
     ])
     booked: list[tuple[int, int]] = []
-    model = build_tool_chat_model(llm, usage_hook=lambda i, o: booked.append((i, o))).bind_tools(
+    model = build_tool_chat_model(llm.achat, usage_hook=lambda i, o: booked.append((i, o))).bind_tools(
         [TOOLS[1]["function"]], tool_choice="any"
     )
     request = ModelRequest(model=model, messages=[HumanMessage(content="Gib das Ergebnis zurück.")], state={})
 
-    response = KernelModelRecoveryMiddleware().wrap_model_call(
-        request, lambda current: ModelResponse(result=[model.invoke(current.messages)])
-    )
+    async def answer(current: Any) -> Any:
+        return ModelResponse(result=[await model.ainvoke(current.messages)])
+
+    response = run_on_configured_loop(KernelModelRecoveryMiddleware().awrap_model_call(request, answer))
 
     second = wire.requests[1]["messages"]
     assert second[1] == {"role": "assistant", "content": [{"type": "text", "text": "Die Antwort lautet a."}]}

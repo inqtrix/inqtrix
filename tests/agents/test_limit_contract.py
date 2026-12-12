@@ -20,6 +20,7 @@ from inqtrix.agents.limit_contract import (
     parse_limit_gate,
     recorded_limit_choice,
 )
+from tests._process_loop import run_on_configured_loop
 
 
 def test_extension_is_monotonic_and_operator_bounded() -> None:
@@ -37,20 +38,18 @@ def test_gate_creation_is_idempotent_and_persists_exact_reason() -> None:
         proposed=33,
         ceiling=60,
     )
-    first, first_created = create_or_get_limit_gate(
+    first, first_created = run_on_configured_loop(create_or_get_limit_gate(
         store,
         run_id="run_1234567890ab",
         gate=gate,
-        run_async=run_coro,
         language="de",
-    )
-    second, second_created = create_or_get_limit_gate(
+    ))
+    second, second_created = run_on_configured_loop(create_or_get_limit_gate(
         store,
         run_id="run_1234567890ab",
         gate=gate,
-        run_async=run_coro,
         language="de",
-    )
+    ))
 
     assert first_created is True
     assert second_created is False
@@ -67,30 +66,30 @@ def test_the_limit_card_is_written_in_the_runs_answer_language() -> None:
     gate = AgentLimitGate(kind="steps", used=4, current=3, proposed=6, ceiling=241)
     store = MemoryAgentControlStore()
 
-    german, _ = create_or_get_limit_gate(
-        store, run_id="run_de0000000000", gate=gate, run_async=run_coro,
+    german, _ = run_on_configured_loop(create_or_get_limit_gate(
+        store, run_id="run_de0000000000", gate=gate, 
         language="de",
-    )
+    ))
     assert "Grenze von 3 Arbeitsschritten" in german.question
     assert "Wie soll der Lauf fortgesetzt werden?" in german.question
     assert [option["label"] for option in german.options] == [
         "Auf 6 erweitern", "Teilstand übernehmen", "Lauf abbrechen",
     ]
 
-    english, _ = create_or_get_limit_gate(
-        store, run_id="run_en0000000000", gate=gate, run_async=run_coro,
+    english, _ = run_on_configured_loop(create_or_get_limit_gate(
+        store, run_id="run_en0000000000", gate=gate, 
         language="en",
-    )
+    ))
     assert "limit of 3 work steps" in english.question
     assert "Arbeitsschritten" not in english.question
     assert [option["label"] for option in english.options] == [
         "Extend to 6", "Take the partial result", "Cancel the run",
     ]
 
-    neutral, _ = create_or_get_limit_gate(
-        store, run_id="run_xx0000000000", gate=gate, run_async=run_coro,
+    neutral, _ = run_on_configured_loop(create_or_get_limit_gate(
+        store, run_id="run_xx0000000000", gate=gate, 
         language="",
-    )
+    ))
     assert "work steps" in neutral.question
 
 
@@ -98,12 +97,12 @@ def test_a_fixed_ceiling_asks_without_counters_a_reader_cannot_place() -> None:
     gate = AgentLimitGate(kind="steps", used=98, current=97, proposed=97, ceiling=97)
     store = MemoryAgentControlStore()
 
-    german, _ = create_or_get_limit_gate(
-        store, run_id="run_de1111111111", gate=gate, run_async=run_coro, language="de",
-    )
-    english, _ = create_or_get_limit_gate(
-        store, run_id="run_en1111111111", gate=gate, run_async=run_coro, language="en",
-    )
+    german, _ = run_on_configured_loop(create_or_get_limit_gate(
+        store, run_id="run_de1111111111", gate=gate, language="de",
+    ))
+    english, _ = run_on_configured_loop(create_or_get_limit_gate(
+        store, run_id="run_en1111111111", gate=gate, language="en",
+    ))
 
     assert german.question == (
         "Der Agent hat seine Grenze von 97 Arbeitsschritten erreicht."
@@ -121,10 +120,10 @@ def test_a_free_text_answer_is_matched_in_both_languages() -> None:
     convenience for free-text answers and must not stay German-only once the
     card itself can be English."""
     gate = AgentLimitGate(kind="steps", used=4, current=3, proposed=6, ceiling=241)
-    record, _ = create_or_get_limit_gate(
+    record, _ = run_on_configured_loop(create_or_get_limit_gate(
         MemoryAgentControlStore(), run_id="run_1234567890ab", gate=gate,
-        run_async=run_coro, language="de",
-    )
+        language="de",
+    ))
     for answer, expected in [
         ("Teilstand übernehmen", LIMIT_CHOICE_PARTIAL),
         ("Take the partial result", LIMIT_CHOICE_PARTIAL),
@@ -140,13 +139,12 @@ def test_operator_ceiling_never_offers_a_fake_extension() -> None:
     gate = AgentLimitGate(
         kind="steps", used=145, current=145, proposed=145, ceiling=145
     )
-    record, _ = create_or_get_limit_gate(
+    record, _ = run_on_configured_loop(create_or_get_limit_gate(
         store,
         run_id="run_1234567890ab",
         gate=gate,
-        run_async=run_coro,
         language="de",
-    )
+    ))
     assert [option["id"] for option in record.options] == ["partial", "cancel"]
     assert "Eine Erweiterung ist hier nicht möglich." in record.question
 
@@ -156,35 +154,32 @@ def test_answered_extension_folds_idempotently_without_resetting_usage() -> None
     gate = AgentLimitGate(
         kind="tool_calls", used=30, current=30, proposed=60, ceiling=60
     )
-    record, _ = create_or_get_limit_gate(
+    record, _ = run_on_configured_loop(create_or_get_limit_gate(
         store,
         run_id="run_1234567890ab",
         gate=gate,
-        run_async=run_coro,
         language="de",
-    )
+    ))
     run_coro(
         store.create_clarification(
             replace(record, status="answered", option_id="extend")
         )
     )
 
-    first = effective_extended_limit(
+    first = run_on_configured_loop(effective_extended_limit(
         store,
         run_id=record.run_id,
         kind="tool_calls",
         base=30,
         ceiling=60,
-        run_async=run_coro,
-    )
-    second = effective_extended_limit(
+    ))
+    second = run_on_configured_loop(effective_extended_limit(
         store,
         run_id=record.run_id,
         kind="tool_calls",
         base=30,
         ceiling=60,
-        run_async=run_coro,
-    )
+    ))
     assert first == second == 60
     assert parse_limit_gate(record).used == 30  # type: ignore[union-attr]
 
@@ -194,16 +189,15 @@ def test_partial_choice_is_terminal_only_after_answer_is_persisted() -> None:
     gate = AgentLimitGate(
         kind="steps", used=73, current=73, proposed=145, ceiling=145
     )
-    pending, _ = create_or_get_limit_gate(
+    pending, _ = run_on_configured_loop(create_or_get_limit_gate(
         store,
         run_id="run_1234567890ab",
         gate=gate,
-        run_async=run_coro,
         language="de",
-    )
-    assert latest_terminal_limit_choice(
-        store, run_id=pending.run_id, run_async=run_coro
-    ) is None
+    ))
+    assert run_on_configured_loop(latest_terminal_limit_choice(
+        store, run_id=pending.run_id
+    )) is None
 
     run_coro(
         store.create_clarification(
@@ -214,9 +208,9 @@ def test_partial_choice_is_terminal_only_after_answer_is_persisted() -> None:
             )
         )
     )
-    terminal = latest_terminal_limit_choice(
-        store, run_id=pending.run_id, run_async=run_coro
-    )
+    terminal = run_on_configured_loop(latest_terminal_limit_choice(
+        store, run_id=pending.run_id
+    ))
     assert terminal is not None
     parsed, choice, record = terminal
     assert parsed == gate
@@ -227,7 +221,7 @@ def test_partial_choice_is_terminal_only_after_answer_is_persisted() -> None:
 def test_effective_tool_grants_folds_only_run_scoped_tool_approves() -> None:
     """The grant fold: only approve + kind=tool + approval_scope=run grants;
     always-gated tools stay excluded even if such a row slipped in."""
-    from inqtrix.agents.control_ports import ApprovalRecord
+    from inqtrix.harness.contracts.ports import ApprovalRecord
     from inqtrix.agents.limit_contract import effective_tool_grants
 
     store = MemoryAgentControlStore()
@@ -272,10 +266,11 @@ def test_effective_tool_grants_folds_only_run_scoped_tool_approves() -> None:
             with store._lock:
                 store._approvals[row.approval_id] = row
 
-    grants = effective_tool_grants(store, run_id=run_id, run_async=run_coro)
+    always_gated = frozenset({"propose_editor_patch"})
+    grants = run_on_configured_loop(effective_tool_grants(store, run_id=run_id, decided_by=None, always_gated=always_gated))
     assert grants == frozenset({"web_instant", "load_skill"})
     assert (
-        effective_tool_grants(store, run_id="run_other", run_async=run_coro)
+        run_on_configured_loop(effective_tool_grants(store, run_id="run_other", decided_by=None, always_gated=always_gated))
         == frozenset()
     )
 
@@ -289,7 +284,7 @@ def _batch_row(
     decision: str = "approve",
     named: bool = True,
 ):
-    from inqtrix.agents.control_ports import ApprovalRecord
+    from inqtrix.harness.contracts.ports import ApprovalRecord
 
     payload: dict = {"actions": [{
         "tool": "delegate_batch",
@@ -330,8 +325,8 @@ def test_a_run_grant_at_a_card_that_named_the_collections_covers_knowledge_batch
     run_id = "run_batch_grant_1"
     run_coro(store.create_approval(_batch_row("apr_batch", run_id, **row)))
 
-    assert knowledge_batch_granted(store, run_id=run_id, run_async=run_coro) is granted
-    assert knowledge_batch_granted(store, run_id="run_other", run_async=run_coro) is False
+    assert run_on_configured_loop(knowledge_batch_granted(store, run_id=run_id, decided_by=None)) is granted
+    assert run_on_configured_loop(knowledge_batch_granted(store, run_id="run_other", decided_by=None)) is False
 
 
 # -- a budget that bound for the wrong reason ------------------------------- #

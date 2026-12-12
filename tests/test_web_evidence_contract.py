@@ -13,10 +13,10 @@ from inqtrix.agents.kernel.deps import KernelDeps, run_coro
 from inqtrix.agents.kernel.evidence_read import (
     build_review_evidence,
     evidence_read_document,
-    read_registered_evidence,
 )
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.capabilities import CapabilityContext, build_capability_registry
+from tests._catalog import call, catalog
+from tests.agents._agent_helpers import read_selection
 from inqtrix.auth.principal import Principal
 from inqtrix.nodes import search
 from inqtrix.providers.base import ProviderContext
@@ -27,6 +27,9 @@ from inqtrix.settings import AgentSettings
 from inqtrix.state import initial_state
 from inqtrix.strategies import create_default_strategies
 from tests.test_claim_assessment_scope import _LLM
+from tests._segments import SegmentsHost
+
+HOST = SegmentsHost()
 
 
 ANSWER = "The permission applies only after registration."
@@ -60,10 +63,10 @@ def no_page_access(monkeypatch):
 
 def test_instant_search_returns_api_material_without_page_access(no_page_access):
     provider = SearchAPI()
-    registry = build_capability_registry(search_provider=provider)
-    result = asyncio.run(registry.invoke(
+    registry = catalog(host=HOST, search=provider)
+    result = asyncio.run(call(registry,
         "web.search.instant", {"query": "Conditions"},
-        CapabilityContext(principal=Principal(user_id=None, kind="anonymous")),
+        HOST.open(principal=Principal(user_id=None, kind="anonymous")),
     ))
     assert provider.calls == 1
     assert result.answer == ANSWER
@@ -118,11 +121,11 @@ def test_retained_read_and_review_use_only_provider_ledger():
         refs=[{"url": URL, "label": "W1", "source_run_id": deps.run_id, "query_id": "query"}],
         updated_by="agent",
     ))
-    deps.hydrate_evidence()
+    run_coro(deps.hydrate_evidence())
     assert "source_documents" not in deps.web_search_ledger
     ref, = deps.evidence_refs.values()
-    read = read_registered_evidence(deps, reference_id=ref["reference_id"])
-    query_read = read_registered_evidence(deps, query_id="query")
+    read = read_selection(deps, reference_id=ref["reference_id"])
+    query_read = read_selection(deps, query_id="query")
     review = build_review_evidence(deps, [ref], language="de")
     for context in (read, query_read, review):
         assert context["searches"]["query"]["provider_answer"] == ANSWER

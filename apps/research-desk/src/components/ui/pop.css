@@ -1,0 +1,53 @@
+@layer components {
+  /* What opens at a control (a menu, a list of options, a hint) comes from the
+     control's side: it fades in while it grows its last twentieth and moves
+     its last 8 px, and it leaves fading and shrinking. Only its opacity and
+     its transform move. The keyframes hold no filter, not even one that
+     changes nothing: WebKit on Linux at times lost the page while a menu
+     moved with one. */
+  .inqtrix-pop {
+    animation: inqtrix-pop-enter var(--motion-pop);
+  }
+
+  .inqtrix-pop[data-state="closed"] {
+    animation-name: inqtrix-pop-leave;
+  }
+
+  .inqtrix-pop[data-side="top"] {
+    --pop-from-y: 0.5rem;
+  }
+
+  .inqtrix-pop[data-side="bottom"] {
+    --pop-from-y: -0.5rem;
+  }
+
+  .inqtrix-pop[data-side="left"] {
+    --pop-from-x: 0.5rem;
+  }
+
+  .inqtrix-pop[data-side="right"] {
+    --pop-from-x: -0.5rem;
+  }
+
+  @keyframes inqtrix-pop-enter {
+    from {
+      opacity: 0;
+      transform:
+        translate3d(var(--pop-from-x, 0), var(--pop-from-y, 0), 0)
+        scale3d(var(--pop-from-scale, 0.95), var(--pop-from-scale, 0.95), 1);
+    }
+  }
+
+  @keyframes inqtrix-pop-leave {
+    to {
+      opacity: 0;
+      transform: scale3d(var(--pop-from-scale, 0.95), var(--pop-from-scale, 0.95), 1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-pop {
+      animation: none;
+    }
+  }
+}

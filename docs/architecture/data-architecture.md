@@ -303,7 +303,7 @@ engine:
 | Connections | Pool | Used by |
 |---|---|---|
 | The engine of the process (`build_process_engine`) | `INQTRIX_DATABASE_POOL_SIZE`, opened on demand and kept | every store, the request path and job bodies alike |
-| Agent checkpointer (`PostgresSaver`) | its own psycopg pool, `min_size=0` | worker threads, never the event loop |
+| Agent checkpointer (`AsyncPostgresSaver`) | its own psycopg `AsyncConnectionPool`, `min_size=0`, opened on the process loop | the durable run store's deletions on the loop; the kernel's threads through the saver's sync methods, which hand each call to the loop |
 | Worker claim-contract probe | one short-lived connection per probe | the worker's start and its periodic check |
 
 The composition root builds the engine once and hands it on: `create_app` and the
@@ -603,7 +603,12 @@ shared runs are removed and their streams closed; prompt, skill, and server
 collection slices are cleared by a successful empty list; share inbox/mine and
 the resource list refresh together. A permission downgrade to `view` preserves
 readable content but disables save. A remote revision that meets a dirty local
-prompt/skill buffer becomes an explicit conflict, never a silent overwrite.
+prompt/skill buffer becomes an explicit conflict, never a silent overwrite. A
+newer revision of the owner's own skill that someone else saved (`last_editor`
+other than `owner`) is not loaded silently either, even without a local change:
+the conflict shows with its own text, and the owner loads the new version
+before adopting it, because every save by the owner adopts the version it was
+opened with.
 Login/logout performs a document reload. After bootstrap, every protected SPA
 request carries the rendered user's opaque id as an expected-principal
 generation. The server compares it with the freshly authenticated principal in

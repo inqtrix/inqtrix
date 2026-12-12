@@ -412,12 +412,16 @@ def test_suggest_permission_is_rejected_for_existing_resource(
 
 
 def test_removed_aggregate_share_routes_stay_absent(world: ShareWorld):
-    for path in (
-        "/v1/shares/shared-with-me",
-        "/v1/shares/outgoing",
-    ):
-        assert not any(
-            route.path == path
-            and "GET" in (getattr(route, "methods", None) or set())
-            for route in world.owner.app.routes
-        )
+    from fastapi.routing import iter_route_contexts
+
+    # The routes are a tree with the included routers as nodes; FastAPI's own
+    # walk yields every route with its full path.
+    gets = {
+        context.path
+        for context in iter_route_contexts(world.owner.app.routes)
+        if "GET" in (context.methods or set())
+    }
+
+    # The walk sees the share routes that exist, so their absence means something.
+    assert "/v1/shares" in gets
+    assert {"/v1/shares/shared-with-me", "/v1/shares/outgoing"} & gets == set()

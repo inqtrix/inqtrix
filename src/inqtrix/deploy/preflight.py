@@ -60,7 +60,12 @@ name a profile is gated on must have a line to uncomment.
 _SECRET_KEY_RE = re.compile(
     r"(?:^|_)(?:PASSWORD|PASSWD|SECRET|PEPPER|TOKEN|API_KEY|ACCESS_KEY|"
     # The extra provider headers may carry a gateway key.
-    r"PRIVATE_KEY|CLIENT_SECRET|KEY_SEED|CREDENTIAL|EXTRA_?HEADERS)(?:_|$)",
+    r"PRIVATE_KEY|CLIENT_SECRET|KEY_SEED|CREDENTIAL|EXTRA_?HEADERS)(?:_|$)"
+    # Observability secrets whose names end in no generic suffix, matched at the end only: the
+    # OTLP header values (generic and per signal; they embed Basic-auth keys), the crypto salt,
+    # the encryption key, the replay CLI's key pair and an authorization header.
+    r"|(?:^|_)(?:OTLP_(?:(?:TRACES|METRICS|LOGS)_)?HEADERS|SALT|ENCRYPTION_KEY|REPLAY_AUTH|"
+    r"AUTHORIZATION)$",
     re.IGNORECASE,
 )
 _SENSITIVE_NAME_RE = re.compile(

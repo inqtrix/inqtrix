@@ -22,6 +22,7 @@ import type {
   AgentClarificationWire,
 } from './types'
 import type { AgentOverviewSource } from './agentStatusOverview'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
 import type { AttachedReportsCapability } from './contextCategories'
 import type { ReportRequirementCapability } from './reportRequirement'
 import type {
@@ -92,29 +93,7 @@ export const DEMO_AGENT_OVERVIEW_SOURCE: AgentOverviewSource = {
       deep: { tool_calls: 60, tool_calls_ceiling: 120, steps: 120, steps_ceiling: 240 },
     },
   },
-  tools: [
-    {
-      id: 'web.search.instant',
-      summary: 'Run one grounded web search (no research graph).',
-      effect: 'read',
-      read_only: true,
-      idempotent: true,
-    },
-    {
-      id: 'knowledge.search',
-      summary: 'Hybrid retrieval over the knowledge base.',
-      effect: 'read',
-      read_only: true,
-      idempotent: true,
-    },
-    {
-      id: 'editor.patch.propose',
-      summary: 'Propose anchored edits to an editor document.',
-      effect: 'write',
-      read_only: false,
-      idempotent: false,
-    },
-  ],
+  tools: DEMO_OPERATION_DESCRIPTORS,
   knowledge_scope_all: true,
   source_controls: [
     { id: 'web', default: 'available', available: true, reason_code: null },
@@ -143,7 +122,17 @@ type DemoStep = { delayMs: number; actions: ResearchDeskAction[] }
 
 type DemoRuntime = {
   dispatch: Dispatch<ResearchDeskAction>
+  /** Runs stopped by the user: what they had still to play stays unplayed,
+   * as a stopped run on the server sends nothing more. */
+  stopped: Set<string>
   timeouts: Set<number>
+}
+
+/** The run an action of the demo belongs to, where it names one. */
+function actionRunId(action: ResearchDeskAction): string | null {
+  const named = action as { event?: { run_id?: unknown }; runId?: unknown; summary?: { run_id?: unknown } }
+  const runId = named.runId ?? named.event?.run_id ?? named.summary?.run_id
+  return typeof runId === 'string' ? runId : null
 }
 
 let demoRunCounter = 0
@@ -154,7 +143,10 @@ function playSteps(runtime: DemoRuntime, steps: DemoStep[]) {
     at += step.delayMs
     const id = window.setTimeout(() => {
       runtime.timeouts.delete(id)
-      for (const action of step.actions) runtime.dispatch(action)
+      for (const action of step.actions) {
+        const runId = actionRunId(action)
+        if (runId === null || !runtime.stopped.has(runId)) runtime.dispatch(action)
+      }
     }, at)
     runtime.timeouts.add(id)
   }
@@ -558,7 +550,7 @@ const DEMO_UNREVIEWED_SUMMARY = {
 
 /** The outcome record of a demo run that completed without a review: the
  * record exists and every surface stays quiet about it. */
-function demoUnreviewedOutcome(
+export function demoUnreviewedOutcome(
   runId: string,
   review: keyof typeof DEMO_UNREVIEWED_SUMMARY,
 ): Record<string, unknown> {
@@ -606,6 +598,8 @@ const DEMO_DEEP_REVIEW_DETAILS =
  * search provider's summary: it stays as written, marked. */
 const DEMO_DEEP_REVIEW_MARKED = '| Markt | Konsolidierung, Compliance-Partnerschaften | [W1] |'
 const DEMO_DEEP_REVIEW_MARKED_FINDING = 'W1 berichtet die Konsolidierung, nennt aber keine Compliance-Partnerschaften.'
+/** The same passage in the report a Deep Research writes into the canvas. */
+const DEMO_REPORT_MARKED = 'kleinere Anbieter suchen Partnerschaften mit etablierten Compliance-Plattformen [W1]'
 
 function answerMeta(
   runId: string,
@@ -759,6 +753,9 @@ export function demoDeepLane(
   next: () => number,
   initialSummary: ResearchRunSummary,
   canvas = true,
+  /** A Deep Research: the review marks its passage in the report, the
+   * text the research delivers, not in the answer. */
+  markReport = false,
 ): DemoStep[] {
   const reviewRole = (data: Record<string, unknown>, runStatus = 'running') =>
     makeEvent(runId, next(), 'inqtrix.agent.child.progress', {
@@ -884,8 +881,8 @@ export function demoDeepLane(
           }],
           claims: { chat: { total: 5, verified: 0, source_text: 3, attributed: 1, insufficient: 1 } },
           marks: [{
-            output_id: 'chat',
-            quote: DEMO_DEEP_REVIEW_MARKED,
+            output_id: markReport ? `deliverable-${runId}` : 'chat',
+            quote: markReport ? DEMO_REPORT_MARKED : DEMO_DEEP_REVIEW_MARKED,
             state: 'insufficient',
             reason: 'finding',
             note: `Nicht ausreichend belegt: ${DEMO_DEEP_REVIEW_MARKED_FINDING}`,
@@ -918,6 +915,9 @@ export type AgentDemoActions = {
   submit: (input: {
     autonomy: string
     question: string
+    /** A Deep Research: its research reports rounds, figures and progress
+     * before the report is written into the canvas. */
+    research?: boolean
     sessionId: string
     /** Output form: 'chat' plays the inline-answer variant. */
     responseForm?: string
@@ -974,10 +974,13 @@ export function createAgentDemo(
   dispatch: Dispatch<ResearchDeskAction>,
   resolveRule: DemoRuleResolver = () => null,
 ): AgentDemoActions {
-  const runtime: DemoRuntime = { dispatch, timeouts: new Set() }
+  const runtime: DemoRuntime = { dispatch, stopped: new Set(), timeouts: new Set() }
   const responseForms = new Map<string, string>()
   const sourcePolicies = new Map<string, AgentSourcePolicy>()
   const acceptedSummaries = new Map<string, ResearchRunSummary>()
+  /** The runs that are a Deep Research: an answer to their question starts
+   * the research. */
+  const researchRuns = new Set<string>()
   // Runs whose Stufe skips the review — same closure rule as `depths`.
   const waivedReviews = new Set<string>()
   // Model-picker selection per run — same closure rule as `depths`.
@@ -1010,6 +1013,7 @@ export function createAgentDemo(
     sourcePolicy = { web: 'available', knowledge: 'available' },
     depth = 'normal',
     agentTier = '',
+    research = false,
     modelSelection,
   }) => {
     demoRunCounter += 1
@@ -1058,6 +1062,30 @@ export function createAgentDemo(
         review: demoTierWaivesReview(agentTier) ? 'none' : 'per_rule',
         rules,
       }))
+    }
+    if (research) {
+      // A Deep Research goes at least "Gründlich": a run that asks at its
+      // gates puts that Stufe's question first; the answer starts the
+      // research (`answerClarification`).
+      researchRuns.add(runId)
+      if (autonomy !== 'autonomous') {
+        playSteps(runtime, [
+          {
+            delayMs: 400,
+            actions: [makeEvent(runId, next(), 'inqtrix.agent.phase.changed', { phase: 'intake' })],
+          },
+          {
+            delayMs: 900,
+            actions: [
+              { clarifications: [demoClarification(runId)], runId, type: 'setAgentRunClarifications' },
+              makeEvent(runId, next(), 'inqtrix.run.waiting', { status: 'waiting_for_input' }),
+            ],
+          },
+        ])
+        return
+      }
+      playSteps(runtime, demoResearchLane(runId, next, initialSummary))
+      return
     }
     if (agentTier === 'tief' || depth === 'deep') {
       // Stufe Tief: the kernel delegates a batch of subtasks, analyses a
@@ -1193,6 +1221,17 @@ export function createAgentDemo(
     })
     let seq = 200
     const next = () => (seq += 1)
+    const summary = acceptedSummaries.get(runId)
+    if (researchRuns.has(runId) && summary) {
+      playSteps(runtime, [
+        {
+          delayMs: 100,
+          actions: [makeEvent(runId, next(), 'inqtrix.agent.clarification.answered', { clarification_id: clarificationId })],
+        },
+        ...demoResearchLane(runId, next, summary),
+      ])
+      return Promise.resolve()
+    }
     const answered: DemoStep = {
       delayMs: 100,
       actions: [
@@ -1219,6 +1258,8 @@ export function createAgentDemo(
         actions: [makeEvent(runId, 900, 'inqtrix.run.cancelled', {})],
       },
     ])
+    // The cancel event plays; nothing the run had still to play follows it.
+    window.setTimeout(() => runtime.stopped.add(runId), 200)
   }
 
   return {
@@ -1450,6 +1491,102 @@ export function demoDocumentAnalysis(runId: string, next: () => number): DemoSte
         }),
       ],
     },
+  ]
+}
+
+/** The research a demo Deep Research delegates: one child run that reports
+ * where it stands as the server does (round, searches, sources by level,
+ * statements by state, confidence, its own estimate of the progress, the
+ * section it writes), so the page of a running research has every figure to
+ * show. It then hands over to the deep lane: the report in the canvas and the
+ * review. Pure: returns the steps. */
+export function demoResearchSteps(runId: string, next: () => number): DemoStep[] {
+  const progress = (data: Record<string, unknown>, runStatus = 'running') =>
+    makeEvent(runId, next(), 'inqtrix.agent.child.progress', {
+      task_id: 'demo-research',
+      child_run_id: `${runId}-recherche`,
+      run_status: runStatus,
+      ...data,
+    })
+  const tiers = (primary: number, mainstream: number, stakeholder: number, unknown: number, low = 0) => (
+    { low, mainstream, primary, stakeholder, unknown }
+  )
+  return [
+    {
+      delayMs: 300,
+      actions: [
+        makeEvent(runId, next(), 'inqtrix.run.started', {}),
+        makeEvent(runId, next(), 'inqtrix.agent.phase.changed', { phase: 'execution' }),
+        makeEvent(runId, next(), 'inqtrix.agent.tool.started', {
+          tool: 'run_web_research', tool_call_id: `demo-research-${runId}`, args_preview: REPORT_TITLE,
+        }),
+        progress({ event_type: 'inqtrix.run.started', current_node: 'analyze', message: 'Frage wird eingeordnet',
+          snapshot: { current_node: 'analyze', last_message: 'Frage wird eingeordnet', max_rounds: 3, progress_estimate: 0.05 } }),
+      ],
+    },
+    {
+      delayMs: 1400,
+      actions: [progress({ current_node: 'search', message: 'Suche 2 von 4', snapshot: {
+        active_round: 1, completed_rounds: 0, current_node: 'search', executed_queries: 2, last_message: 'Suche 2 von 4',
+        max_rounds: 3, progress_estimate: 0.2, source_tier_counts: tiers(2, 2, 0, 1), total_queries: 4, total_sources: 5,
+      } })],
+    },
+    {
+      delayMs: 1400,
+      actions: [progress({ current_node: 'evaluate', message: 'Runde 1 bewertet', snapshot: {
+        active_round: 1, claim_status_counts: { attributed: 3, contested: 0, unverified: 1, verified: 2 }, completed_rounds: 1,
+        confidence: 5, current_node: 'evaluate', executed_queries: 4, last_message: 'Runde 1 bewertet', max_rounds: 3,
+        progress_estimate: 0.4, source_tier_counts: tiers(3, 3, 1, 2), total_queries: 4, total_sources: 9,
+      } })],
+    },
+    {
+      delayMs: 1400,
+      actions: [progress({ current_node: 'search', message: 'Suche 6 von 7', snapshot: {
+        active_round: 2, claim_status_counts: { attributed: 3, contested: 0, unverified: 1, verified: 2 }, completed_rounds: 1,
+        confidence: 5, current_node: 'search', executed_queries: 6, last_message: 'Suche 6 von 7', max_rounds: 3,
+        progress_estimate: 0.55, source_tier_counts: tiers(4, 4, 1, 3), total_queries: 7, total_sources: 12,
+      } })],
+    },
+    {
+      delayMs: 1400,
+      actions: [progress({ current_node: 'evaluate', message: 'Runde 2 bewertet', snapshot: {
+        active_round: 2, claim_status_counts: { attributed: 4, contested: 0, unverified: 1, verified: 4 }, completed_rounds: 2,
+        confidence: 8, current_node: 'evaluate', executed_queries: 7, last_message: 'Runde 2 bewertet', max_rounds: 3,
+        progress_estimate: 0.7, source_tier_counts: tiers(5, 5, 2, 2, 1), total_queries: 7, total_sources: 15,
+      } })],
+    },
+    {
+      delayMs: 1000,
+      actions: [progress({ current_node: 'answer', message: 'Abschnitt 2 von 4', snapshot: {
+        active_round: 2, claim_status_counts: { attributed: 4, contested: 0, unverified: 1, verified: 4 }, completed_rounds: 2,
+        confidence: 8, current_node: 'answer', executed_queries: 7, last_message: 'Abschnitt 2 von 4', max_rounds: 3,
+        progress_estimate: 0.85, sections_total: 4, source_tier_counts: tiers(5, 5, 2, 2, 1), total_queries: 7, total_sources: 15,
+        writing_section: 2,
+      } })],
+    },
+    {
+      delayMs: 1000,
+      actions: [
+        progress({ event_type: 'inqtrix.run.completed', current_node: 'answer', message: 'completed', snapshot: {
+          active_round: 2, claim_status_counts: { attributed: 4, contested: 0, unverified: 1, verified: 4 }, completed_rounds: 2,
+          confidence: 8, current_node: 'answer', done: true, executed_queries: 7, max_rounds: 3, progress_estimate: 1,
+          source_tier_counts: tiers(5, 5, 2, 2, 1), total_citations: 11, total_queries: 7, total_sources: 15,
+        } }, 'completed'),
+        makeEvent(runId, next(), 'inqtrix.agent.tool.finished', {
+          tool: 'run_web_research', tool_call_id: `demo-research-${runId}`, status: 'success',
+        }),
+      ],
+    },
+  ]
+}
+
+/** A Deep Research once it runs: its research reports its rounds, then the
+ * kernel writes the report into the canvas and lets its review re-read it.
+ * Pure: returns the steps. */
+export function demoResearchLane(runId: string, next: () => number, initialSummary: ResearchRunSummary): DemoStep[] {
+  return [
+    ...demoResearchSteps(runId, next),
+    ...withoutResumeEvents(demoDeepLane(runId, next, initialSummary, true, true)),
   ]
 }
 

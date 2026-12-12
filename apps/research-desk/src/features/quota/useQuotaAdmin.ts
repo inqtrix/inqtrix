@@ -8,6 +8,9 @@ import {
 import {
   quotaAdminAvailable,
   seedQuotaAdminSnapshot,
+  withQuotaLimit,
+  withQuotaUsageReset,
+  type QuotaAdminPerson,
   type QuotaAdminSnapshot,
 } from './admin'
 import { useQuotaMeterGate } from './QuotaMeterContext'
@@ -112,9 +115,20 @@ export function useQuotaAdmin({ instanceAdmin }: { instanceAdmin: boolean }) {
   // before rejecting, so we reload on FAILURE too — then re-assert the error,
   // because a successful reload clears mutationError. Otherwise the table
   // would keep showing pre-write values while some writes already landed.
+  //
+  // The demo has no server: it works the change into the snapshot it shows.
   const runMutation = useCallback(
-    async (action: () => Promise<void>) => {
-      if (!available || demo) return
+    async (
+      action: () => Promise<void>,
+      inDemo: (snapshot: QuotaAdminSnapshot) => QuotaAdminSnapshot,
+    ) => {
+      if (!available) return
+      if (demo) {
+        setState((current) => (
+          current.snapshot ? { ...current, snapshot: inDemo(current.snapshot) } : current
+        ))
+        return
+      }
       setState((current) => ({ ...current, mutationError: null }))
       try {
         await action()
@@ -128,17 +142,23 @@ export function useQuotaAdmin({ instanceAdmin }: { instanceAdmin: boolean }) {
     [available, demo, reload],
   )
 
+  /** Sets a limit: a person's own, or the one for all. `person` says who
+   * the limit is for where the list does not hold them yet. */
   const setLimit = useCallback(
-    (userId: string, dimension: string, value: number) =>
-      runMutation(() =>
-        setQuotaLimit({ dimension, user_id: userId, value }),
+    (userId: string, dimension: string, value: number, person?: QuotaAdminPerson) =>
+      runMutation(
+        () => setQuotaLimit({ dimension, user_id: userId, value }),
+        (snapshot) => withQuotaLimit(snapshot, userId, dimension, value, person),
       ),
     [runMutation],
   )
 
   const clearLimit = useCallback(
     (userId: string, dimension: string) =>
-      runMutation(() => clearQuotaLimit(userId, dimension)),
+      runMutation(
+        () => clearQuotaLimit(userId, dimension),
+        (snapshot) => withQuotaLimit(snapshot, userId, dimension, null),
+      ),
     [runMutation],
   )
 
@@ -162,7 +182,10 @@ export function useQuotaAdmin({ instanceAdmin }: { instanceAdmin: boolean }) {
             })
           }
         }
-      }),
+      }, (snapshot) => changes.reduce(
+        (next, change) => withQuotaLimit(next, userId, change.dimension, change.value),
+        snapshot,
+      )),
     [runMutation],
   )
 
@@ -173,7 +196,7 @@ export function useQuotaAdmin({ instanceAdmin }: { instanceAdmin: boolean }) {
         for (const dimension of dimensions) {
           await resetQuota({ dimension, user_id: userId })
         }
-      }),
+      }, (snapshot) => withQuotaUsageReset(snapshot, userId, dimensions)),
     [runMutation],
   )
 

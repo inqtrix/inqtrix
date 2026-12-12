@@ -11,9 +11,9 @@ and the canonical npm `package-lock.json`.
 
 | Surface | Packages |
 |---|---:|
-| python | 86 |
-| python-dev | 29 |
-| react-prod | 477 |
+| python | 122 |
+| python-dev | 11 |
+| react-prod | 476 |
 | react-dev | 192 |
 | node-prod | 5 |
 | node-dev | 32 |
@@ -37,55 +37,88 @@ and the canonical npm `package-lock.json`.
 | python | `cffi` | 2.0.0 | MIT | python package metadata: License-Expression |
 | python | `charset-normalizer` | 3.4.6 | MIT | python package metadata: License |
 | python | `click` | 8.3.1 | BSD-3-Clause | python package metadata: License-Expression |
+| python | `cobble` | 0.1.4 | BSD License | python package metadata: classifiers |
 | python | `cryptography` | 50.0.2 | Apache-2.0 OR BSD-3-Clause | python package metadata: License-Expression |
 | python | `defusedxml` | 0.7.1 | Python Software Foundation License | python package metadata: classifiers |
 | python | `distro` | 1.9.0 | Apache Software License | python package metadata: classifiers |
-| python | `fastapi` | 0.135.2 | MIT | python package metadata: License-Expression |
+| python | `et-xmlfile` | 2.0.0 | MIT License | python package metadata: classifiers |
+| python | `fastapi` | 0.165.0 | MIT | python package metadata: License-Expression |
 | python | `filelock` | 4.2.4 | MIT | python package metadata: License-Expression |
 | python | `flatbuffers` | 25.12.19 | Apache Software License | python package metadata: classifiers |
+| python | `googleapis-common-protos` | 1.75.0 | Apache Software License | python package metadata: classifiers |
 | python | `greenlet` | 3.5.1 | MIT AND PSF-2.0 | python package metadata: License-Expression |
+| python | `grpcio` | 1.81.1 | Apache-2.0 | python package metadata: License-Expression |
 | python | `h11` | 0.16.0 | MIT License | python package metadata: classifiers |
+| python | `h2` | 4.4.1 | MIT | python package metadata: License-Expression |
+| python | `hpack` | 4.2.0 | MIT | python package metadata: License-Expression |
 | python | `httpcore` | 1.0.9 | BSD-3-Clause | python package metadata: License-Expression |
 | python | `httpcore2` | 2.16.0 | BSD-3-Clause | python package metadata: License-Expression |
+| python | `httptools` | 0.7.1 | MIT | python package metadata: License-Expression |
 | python | `httpx` | 0.28.1 | BSD License | python package metadata: classifiers |
 | python | `httpx2` | 2.16.0 | BSD-3-Clause | python package metadata: License-Expression |
+| python | `hyperframe` | 6.1.0 | MIT License | python package metadata: classifiers |
 | python | `idna` | 3.20 | BSD-3-Clause | python package metadata: License-Expression |
-| python | `jiter` | 0.13.0 | MIT License | python package metadata: classifiers |
+| python | `jiter` | 0.19.0 | MIT | python package metadata: License-Expression |
 | python | `jmespath` | 1.1.0 | MIT License | python package metadata: classifiers |
 | python | `joserfc` | 1.7.7 | BSD License | python package metadata: classifiers |
 | python | `jsonpatch` | 1.33 | BSD License | python package metadata: classifiers |
 | python | `jsonpointer` | 3.1.1 | BSD License | python package metadata: classifiers |
-| python | `langchain-core` | 1.6.3 | MIT License | python package metadata: classifiers |
-| python | `langchain-protocol` | 0.0.18 | MIT License | python package metadata: classifiers |
-| python | `langgraph` | 1.2.20 | MIT | python package metadata: License-Expression |
-| python | `langgraph-checkpoint` | 4.3.1 | MIT | python package metadata: License-Expression |
-| python | `langgraph-prebuilt` | 1.1.1 | MIT | python package metadata: License-Expression |
-| python | `langgraph-sdk` | 0.4.10 | MIT | python package metadata: License-Expression |
-| python | `langsmith` | 0.12.4 | MIT | python package metadata: License |
-| python | `magika` | 0.6.2 | Apache Software License | python package metadata: classifiers |
+| python | `langchain` | 1.5.2 | MIT License | python package metadata: classifiers |
+| python | `langchain-core` | 1.8.5 | MIT License | python package metadata: classifiers |
+| python | `langchain-protocol` | 0.0.22 | MIT License | python package metadata: classifiers |
+| python | `langgraph` | 1.2.24 | MIT | python package metadata: License-Expression |
+| python | `langgraph-checkpoint` | 4.3.2 | MIT | python package metadata: License-Expression |
+| python | `langgraph-checkpoint-postgres` | 3.2.1 | MIT | python package metadata: License-Expression |
+| python | `langgraph-prebuilt` | 1.1.3 | MIT | python package metadata: License-Expression |
+| python | `langgraph-sdk` | 0.4.14 | MIT | python package metadata: License-Expression |
+| python | `langsmith` | 0.16.8 | MIT | python package metadata: License-Expression |
+| python | `lxml` | 6.1.1 | BSD-3-Clause | python package metadata: License |
+| python | `magika` | 1.0.3 | Apache Software License | python package metadata: classifiers |
 | python | `mako` | 1.4.3 | MIT | python package metadata: License-Expression |
+| python | `mammoth` | 1.13.0 | BSD License | python package metadata: classifiers |
 | python | `markdown-it-py` | 4.0.0 | MIT License | python package metadata: classifiers |
 | python | `markdownify` | 1.2.2 | MIT License | python package metadata: classifiers |
-| python | `markitdown` | 0.1.6 | MIT | python package metadata: License-Expression |
+| python | `markitdown` | 0.1.9 | MIT | python package metadata: License-Expression |
 | python | `markupsafe` | 3.0.3 | BSD-3-Clause | python package metadata: License-Expression |
 | python | `mdurl` | 0.1.2 | MIT License | python package metadata: classifiers |
 | python | `numpy` | 2.4.4 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | python package metadata: License-Expression |
 | python | `onnxruntime` | 1.26.0 | MIT License | python package metadata: classifiers |
-| python | `openai` | 2.32.0 | Apache Software License | python package metadata: classifiers |
+| python | `openai` | 3.60.0 | Apache-2.0 | python package metadata: License-Expression |
+| python | `openpyxl` | 3.1.5 | MIT License | python package metadata: classifiers |
+| python | `opentelemetry-api` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
+| python | `opentelemetry-exporter-http-transport` | 0.66b2 | Apache-2.0 | python package metadata: License-Expression |
+| python | `opentelemetry-exporter-otlp-common` | 0.66b2 | Apache-2.0 | python package metadata: License-Expression |
+| python | `opentelemetry-exporter-otlp-proto-common` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
+| python | `opentelemetry-exporter-otlp-proto-http` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
+| python | `opentelemetry-proto` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
+| python | `opentelemetry-sdk` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
+| python | `opentelemetry-semantic-conventions` | 0.66b2 | Apache-2.0 | python package metadata: License-Expression |
 | python | `orjson` | 3.11.7 | MPL-2.0 AND (Apache-2.0 OR MIT) | python package metadata: License-Expression |
 | python | `ormsgpack` | 1.12.2 | Apache-2.0 OR MIT | python package metadata: License-Expression |
 | python | `packaging` | 26.0 | Apache-2.0 OR BSD-2-Clause | python package metadata: License-Expression |
+| python | `pandas` | 3.0.2 | BSD License | python package metadata: classifiers |
+| python | `pdfminer-six` | 20251230 | MIT | python package metadata: License-Expression |
+| python | `pdfplumber` | 0.11.9 | MIT License | python package metadata: classifiers |
 | python | `perplexityai` | 0.34.0 | Apache Software License | python package metadata: classifiers |
+| python | `pillow` | 13.0.0 | MIT-CMU | python package metadata: License-Expression |
+| python | `portalocker` | 3.2.0 | BSD-3-Clause | python package metadata: License-Expression |
+| python | `prometheus-client` | 0.25.0 | Apache-2.0 AND BSD-2-Clause | python package metadata: License-Expression |
 | python | `protobuf` | 7.34.1 | 3-Clause BSD License | python package metadata: License |
+| python | `psycopg` | 3.3.9 | LGPL-3.0-only | python package metadata: License-Expression |
+| python | `psycopg-binary` | 3.3.9 | LGPL-3.0-only | python package metadata: License-Expression |
+| python | `psycopg-pool` | 3.3.3 | LGPL-3.0-only | python package metadata: License-Expression |
 | python | `pycparser` | 3.0 | BSD-3-Clause | python package metadata: License-Expression |
 | python | `pydantic` | 2.12.5 | MIT | python package metadata: License-Expression |
 | python | `pydantic-core` | 2.41.5 | MIT | python package metadata: License-Expression |
 | python | `pydantic-settings` | 2.16.2 | MIT | python package metadata: License-Expression |
 | python | `pygments` | 2.21.0 | BSD-2-Clause | python package metadata: License-Expression |
+| python | `pypdfium2` | 5.9.0 | BSD-3-Clause, Apache-2.0, dependency licenses | python package metadata: License |
 | python | `python-dateutil` | 2.9.0.post0 | Apache Software License / BSD License | python package metadata: classifiers |
 | python | `python-dotenv` | 1.2.2 | BSD-3-Clause | python package metadata: License |
 | python | `python-multipart` | 0.0.32 | Apache-2.0 | python package metadata: License-Expression |
+| python | `python-pptx` | 1.0.2 | MIT License | python package metadata: classifiers |
 | python | `pyyaml` | 6.0.3 | MIT License | python package metadata: classifiers |
+| python | `qdrant-client` | 1.20.0 | Apache Software License | python package metadata: classifiers |
 | python | `requests` | 2.33.0 | Apache Software License | python package metadata: classifiers |
 | python | `requests-file` | 3.0.1 | Apache Software License | python package metadata: classifiers |
 | python | `requests-toolbelt` | 1.0.0 | Apache Software License | python package metadata: classifiers |
@@ -94,47 +127,32 @@ and the canonical npm `package-lock.json`.
 | python | `six` | 1.17.0 | MIT License | python package metadata: classifiers |
 | python | `sniffio` | 1.3.1 | Apache Software License / MIT License | python package metadata: classifiers |
 | python | `soupsieve` | 3.0.4 | MIT | python package metadata: License-Expression |
-| python | `sqlalchemy` | 2.0.57 | MIT | python package metadata: License |
+| python | `sqlalchemy` | 2.0.58 | MIT | python package metadata: License |
 | python | `starlette` | 1.10.0 | BSD-3-Clause | python package metadata: License-Expression |
 | python | `tenacity` | 9.1.4 | Apache Software License | python package metadata: classifiers |
 | python | `tldextract` | 5.3.2 | BSD-3-Clause | python package metadata: License-Expression |
-| python | `tqdm` | 4.67.3 | MPL-2.0 AND MIT | python package metadata: License |
 | python | `truststore` | 0.10.4 | MIT | python package metadata: License-Expression |
 | python | `typing-extensions` | 4.16.0 | PSF-2.0 | python package metadata: License-Expression |
 | python | `typing-inspection` | 0.4.2 | MIT | python package metadata: License-Expression |
 | python | `urllib3` | 2.8.0 | MIT | python package metadata: License-Expression |
 | python | `uuid-utils` | 0.14.1 | BSD-3-Clause | python package metadata: License-Expression |
 | python | `uvicorn` | 0.42.0 | BSD-3-Clause | python package metadata: License-Expression |
+| python | `uvloop` | 0.22.1 | Apache Software License / MIT License | python package metadata: classifiers |
+| python | `valkey` | 6.1.1 | MIT License | python package metadata: classifiers |
+| python | `watchfiles` | 1.1.1 | MIT License | python package metadata: classifiers |
 | python | `websockets` | 15.0.1 | BSD License | python package metadata: classifiers |
+| python | `xlsxwriter` | 3.2.9 | BSD License | python package metadata: classifiers |
 | python | `xxhash` | 3.6.0 | BSD License | python package metadata: classifiers |
 | python | `zstandard` | 0.25.0 | BSD-3-Clause | python package metadata: License-Expression |
 | python-dev | `fakeredis` | 2.36.1 | BSD-3-Clause | python package metadata: License-Expression |
-| python-dev | `googleapis-common-protos` | 1.75.0 | Apache Software License | python package metadata: classifiers |
-| python-dev | `grpcio` | 1.81.1 | Apache-2.0 | python package metadata: License-Expression |
 | python-dev | `iniconfig` | 2.3.0 | MIT | python package metadata: License-Expression |
-| python-dev | `langchain` | 1.4.0 | MIT License | python package metadata: classifiers |
-| python-dev | `langgraph-checkpoint-postgres` | 3.2.0 | MIT | python package metadata: License-Expression |
-| python-dev | `opentelemetry-api` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
-| python-dev | `opentelemetry-exporter-http-transport` | 0.66b2 | Apache-2.0 | python package metadata: License-Expression |
-| python-dev | `opentelemetry-exporter-otlp-common` | 0.66b2 | Apache-2.0 | python package metadata: License-Expression |
-| python-dev | `opentelemetry-exporter-otlp-proto-common` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
-| python-dev | `opentelemetry-exporter-otlp-proto-http` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
-| python-dev | `opentelemetry-proto` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
-| python-dev | `opentelemetry-sdk` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
-| python-dev | `opentelemetry-semantic-conventions` | 0.66b2 | Apache-2.0 | python package metadata: License-Expression |
 | python-dev | `pluggy` | 1.6.0 | MIT License | python package metadata: classifiers |
-| python-dev | `portalocker` | 3.2.0 | BSD-3-Clause | python package metadata: License-Expression |
-| python-dev | `prometheus-client` | 0.25.0 | Apache-2.0 AND BSD-2-Clause | python package metadata: License-Expression |
-| python-dev | `psycopg` | 3.3.8 | LGPL-3.0-only | python package metadata: License-Expression |
-| python-dev | `psycopg-pool` | 3.3.3 | LGPL-3.0-only | python package metadata: License-Expression |
 | python-dev | `pytest` | 9.2.0 | MIT | python package metadata: License-Expression |
 | python-dev | `pytest-asyncio` | 1.3.0 | Apache-2.0 | python package metadata: License-Expression |
 | python-dev | `pytest-recording` | 0.14.0 | MIT | python package metadata: License-Expression |
-| python-dev | `qdrant-client` | 1.20.0 | Apache Software License | python package metadata: classifiers |
 | python-dev | `redis` | 8.0.0 | MIT | python package metadata: License-Expression |
 | python-dev | `ruff` | 0.16.0 | MIT | python package metadata: License-Expression |
 | python-dev | `sortedcontainers` | 2.4.0 | Apache Software License | python package metadata: classifiers |
-| python-dev | `valkey` | 6.1.1 | MIT License | python package metadata: classifiers |
 | python-dev | `vcrpy` | 9.2.0 | MIT License | python package metadata: classifiers |
 | python-dev | `wrapt` | 2.1.2 | BSD-2-Clause | python package metadata: License-Expression |
 
@@ -190,6 +208,7 @@ and the canonical npm `package-lock.json`.
 | react-prod | `@napi-rs/canvas-linux-x64-musl` | 0.1.100 | MIT | package-lock.json metadata |
 | react-prod | `@napi-rs/canvas-win32-arm64-msvc` | 0.1.100 | MIT | package-lock.json metadata |
 | react-prod | `@napi-rs/canvas-win32-x64-msvc` | 0.1.100 | MIT | package-lock.json metadata |
+| react-prod | `@phosphor-icons/react` | 2.1.10 | MIT | package-lock.json metadata |
 | react-prod | `@radix-ui/number` | 1.1.1 | MIT | package-lock.json metadata |
 | react-prod | `@radix-ui/primitive` | 1.1.3 | MIT | package-lock.json metadata |
 | react-prod | `@radix-ui/react-arrow` | 1.1.7 | MIT | package-lock.json metadata |
@@ -456,7 +475,6 @@ and the canonical npm `package-lock.json`.
 | react-prod | `longest-streak` | 3.1.0 | MIT | package-lock.json metadata |
 | react-prod | `loose-envify` | 1.4.0 | MIT | package-lock.json metadata |
 | react-prod | `lop` | 0.4.2 | BSD-2-Clause | package-lock.json metadata |
-| react-prod | `lucide-react` | 1.17.0 | ISC | package-lock.json metadata |
 | react-prod | `make-cancellable-promise` | 2.0.0 | MIT | package-lock.json metadata |
 | react-prod | `make-event-props` | 2.0.0 | MIT | package-lock.json metadata |
 | react-prod | `mammoth` | 1.12.3 | BSD-2-Clause | package-lock.json metadata |
@@ -589,7 +607,6 @@ and the canonical npm `package-lock.json`.
 | react-prod | `trough` | 2.2.0 | MIT | package-lock.json metadata |
 | react-prod | `ts-dedent` | 2.3.0 | MIT | package-lock.json metadata |
 | react-prod | `tslib` | 2.8.1 | 0BSD | package-lock.json metadata |
-| react-prod | `tw-animate-css` | 1.4.0 | MIT | package-lock.json metadata |
 | react-prod | `underscore` | 1.13.8 | MIT | package-lock.json metadata |
 | react-prod | `undici-types` | 7.16.0 | MIT | package-lock.json metadata |
 | react-prod | `undici-types` | 8.9.0 | MIT | package-lock.json metadata |
@@ -853,34 +870,15 @@ and the canonical npm `package-lock.json`.
 
 Code copied into this repository from other projects, as declared in `copied-code.json`. Its license text stands next to it.
 
-### Lucide icon data
-
-- Source: https://github.com/lucide-icons/lucide
-- License: ISC AND MIT, text in `apps/research-desk/src/components/icons/LICENSE-lucide.md`
-- Origin: SVG path data of the icons built with createIcon, and the shape of the icon component of lucide-react. 63 of the icons are those of lucide-react v0.554.0 that also lie in apps/research-desk/src/assets/icons/lucide; the version of the others is not recorded.
-- Paths:
-  - `apps/research-desk/src/components/icons/createIcon.tsx`
-  - `apps/research-desk/src/components/icons/index.tsx`
-
-### Lucide icon files
-
-- Source: https://github.com/lucide-icons/lucide
-- License: ISC AND MIT, text in `apps/research-desk/src/assets/icons/lucide/LICENSE.md`
-- Origin: SVG files of lucide-react v0.554.0.
-- Paths:
-  - `apps/research-desk/src/assets/icons/lucide`
-
 ### shadcn/ui
 
 - Source: https://github.com/shadcn-ui/ui
 - License: MIT, text in `apps/research-desk/src/components/ui/LICENSE-shadcn-ui.md`
 - Origin: Components of the new-york style of the Tailwind CSS 3 registry (apps/www/registry/new-york/ui), partly changed in this project. The commit of the original copy is not recorded; compared against 84bd724d97005f98b54d064aed5883b79aac1fd3, the last commit that holds this registry.
 - Paths:
-  - `apps/research-desk/src/components/ui/badge.tsx`
   - `apps/research-desk/src/components/ui/button.tsx`
   - `apps/research-desk/src/components/ui/dropdown-menu.tsx`
   - `apps/research-desk/src/components/ui/input.tsx`
-  - `apps/research-desk/src/components/ui/progress.tsx`
   - `apps/research-desk/src/components/ui/resizable.tsx`
   - `apps/research-desk/src/components/ui/scroll-area.tsx`
   - `apps/research-desk/src/components/ui/select.tsx`

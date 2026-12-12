@@ -172,6 +172,21 @@ def test_the_azure_service_principal_variables_only_warn(
     assert SECRET_VALUE not in caplog.text
 
 
+def test_the_local_registration_variable_only_warns(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # There never was a self-signup route: the value only set an advisory
+    # flag, so ignoring it undoes no choice and the start continues.
+    monkeypatch.setenv("INQTRIX_LOCAL_REGISTRATION", SECRET_VALUE)
+
+    with caplog.at_level(logging.WARNING, logger="inqtrix"):
+        found = settings_module.check_retired_settings()
+
+    assert [entry.name for entry in found] == ["INQTRIX_LOCAL_REGISTRATION"]
+    assert "Retired setting INQTRIX_LOCAL_REGISTRATION is set and has no effect; use " in caplog.text
+    assert SECRET_VALUE not in caplog.text
+
+
 def test_the_mode_in_the_env_file_decides_too(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("INQTRIX_AUTH_MODE", raising=False)
     env_file = tmp_path / ".env"

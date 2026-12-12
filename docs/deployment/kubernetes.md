@@ -366,13 +366,13 @@ That is the single-pod variant; its limits are listed under
 
 | Area | Values |
 |---|---|
-| Chat models | `INQTRIX_LLM_PROVIDER=azure`, `AZURE_OPENAI_ENDPOINT`, `REASONING_MODEL`, `TIER_*_MODEL`, `INQTRIX_SELECTABLE_CHAT_MODELS` |
+| Chat models | `INQTRIX_LLM_PROVIDERS=azure`, `AZURE_OPENAI_ENDPOINT`, `INQTRIX_AZURE_HIGH_MODEL`, `_MID_MODEL`, `_FAST_MODEL`, `INQTRIX_AZURE_HIGH_EFFORT`, `INQTRIX_AZURE_PICKER_MODELS` |
 | Web search | `INQTRIX_SEARCH_PROVIDER=azure_foundry`, `AZURE_AI_PROJECT_ENDPOINT`, `WEB_SEARCH_AGENT_NAME`, `WEB_SEARCH_AGENT_VERSION` |
 | Embeddings | `INQTRIX_EMBEDDING_PROVIDER=azure`, `INQTRIX_EMBEDDING_AZURE_ENDPOINT`, `INQTRIX_EMBEDDING_MODEL=text-embedding-3-large` |
 | Knowledge | `qdrant.enabled=true` auto-wires `INQTRIX_QDRANT_URL`, `INQTRIX_VECTOR_BACKEND=qdrant`, `INQTRIX_KNOWLEDGE_ENABLED=true` |
 | Durable work | `valkey.enabled=true` and `worker.enabled=true` auto-wire `INQTRIX_QUEUE_BACKEND=valkey` and `INQTRIX_VALKEY_URL` |
 | Object store | `s3.enabled=true` bundles MinIO and auto-wires `INQTRIX_OBJECT_STORE_BACKEND=s3`, `INQTRIX_S3_ENDPOINT_URL`, `INQTRIX_S3_BUCKET` and the S3 access/secret keys |
-| Auth & access | `INQTRIX_AUTH_MODE=local`, `INQTRIX_LOCAL_REGISTRATION=closed` (first user becomes the instance owner via first-run setup), `INQTRIX_QUOTA_ENABLED=true` (per-user quotas; every limit `0` = unlimited until an admin sets one) |
+| Auth & access | `INQTRIX_AUTH_MODE=local` (first user becomes the instance owner via first-run setup), `INQTRIX_QUOTA_ENABLED=true` (per-user quotas; every limit `0` = unlimited until an admin sets one) |
 
 ## Step 2, scenario C: production with an external database (vanilla Kubernetes)
 
@@ -456,12 +456,11 @@ Secret you own.
        --set config.INQTRIX_S3_BUCKET=<BUCKET> \
        --set config.INQTRIX_S3_BUCKET_PROVISIONING=existing \
        --set config.INQTRIX_AUTH_MODE=local \
-       --set config.INQTRIX_LLM_PROVIDER=azure \
+       --set config.INQTRIX_LLM_PROVIDERS=azure \
        --set config.AZURE_OPENAI_ENDPOINT=https://<AZURE-OPENAI-RESOURCE>.openai.azure.com/ \
-       --set-string config.REASONING_MODEL=gpt-5.4 \
-       --set-string config.TIER_HIGH_MODEL=gpt-5.4 \
-       --set-string config.TIER_MID_MODEL=gpt-5.4 \
-       --set-string config.TIER_FAST_MODEL=gpt-5.4-mini \
+       --set-string config.INQTRIX_AZURE_HIGH_MODEL=gpt-5.4 \
+       --set-string config.INQTRIX_AZURE_MID_MODEL=gpt-5.4 \
+       --set-string config.INQTRIX_AZURE_FAST_MODEL=gpt-5.4-mini \
        --set config.INQTRIX_PUBLIC_BASE_URL=https://<YOUR-DOMAIN> \
        --set ingress.enabled=true \
        --set ingress.className=<YOUR-INGRESS-CLASS> \
@@ -488,8 +487,12 @@ Secret you own.
    S3 bucket, install the [single-pod variant](#the-single-pod-variant)
    (`--set worker.enabled=false`, and leave out the queue and S3 values)
    instead: the platform still self-heals to visible failed states
-   (`execution_lost`, `queued_timeout`) instead of hanging, but interrupted
-   work fails rather than resuming.
+   (`execution_lost`, `queued_timeout`, `server_restarted`) instead of
+   hanging, but interrupted work fails rather than resuming: at each start the
+   API pod ends every open run of the previous pod, parked agent runs
+   included. So that no two API pods ever run at once, the API Deployment of
+   this variant rolls out with `strategy: Recreate`: the old pod stops before
+   the new one starts, and an upgrade has a short gap.
 
 ## Configuration in detail
 
@@ -532,8 +535,8 @@ initialized role password, so use a real database-role rotation procedure.
 | `INQTRIX_S3_ACCESS_KEY`, `INQTRIX_S3_SECRET_KEY`, optional `INQTRIX_S3_SESSION_TOKEN` | object store `s3`, static auth | S3 credentials. Auto-wired from `s3.accessKey`/`s3.secretKey` only for bundled MinIO. Omit all three with `INQTRIX_S3_AUTH_MODE=default`. |
 | `INQTRIX_BUNDLED_VALKEY_PASSWORD` | bundled Valkey with `secret.existingSecret` | Raw password used by the Valkey container; it must match the password represented in `INQTRIX_VALKEY_URL`. |
 | `INQTRIX_QDRANT_API_KEY` | bundled Qdrant or external Qdrant with auth | Required for bundled Qdrant and shared by the Qdrant pod and application. |
-| Provider, search, embedding and reranker keys | the providers and features you selected | Named as in every other deployment mode (`LITELLM_API_KEY`, `ANTHROPIC_API_KEY`, `AZURE_OPENAI_API_KEY`, `PERPLEXITY_API_KEY`, `AZURE_AI_PROJECT_API_KEY`, `INQTRIX_EMBEDDING_API_KEY`, `INQTRIX_RERANKER_API_KEY`, for `bedrock` the Bedrock API key `AWS_BEARER_TOKEN_BEDROCK` or AWS credentials). Defaults and fallback chains: [Settings and env](../configuration/settings-and-env.md), [Provider recipes](../getting-started/provider-recipes.md). |
-| `INQTRIX_LLM_EXTRA_HEADERS`, `INQTRIX_SEARCH_EXTRA_HEADERS`, `INQTRIX_EMBEDDING_EXTRA_HEADERS`, `INQTRIX_RERANKER_EXTRA_HEADERS` | an API gateway in front of a provider that expects headers of its own | JSON object of header names to text values, without quotes around it; the values may be keys. See [Extra headers](../configuration/providers.md#extra-headers-for-an-api-gateway). |
+| Provider, search, embedding and reranker keys | the providers and features you selected | Named as in every other deployment mode (`ANTHROPIC_API_KEY`, `AZURE_OPENAI_API_KEY`, `PERPLEXITY_API_KEY`, `AZURE_AI_PROJECT_API_KEY`, `INQTRIX_EMBEDDING_API_KEY`, `INQTRIX_RERANKER_API_KEY`, for `bedrock` the Bedrock API key `AWS_BEARER_TOKEN_BEDROCK` or AWS credentials). Defaults and fallback chains: [Settings and env](../configuration/settings-and-env.md), [Provider recipes](../getting-started/provider-recipes.md). |
+| `INQTRIX_ANTHROPIC_EXTRA_HEADERS`, `INQTRIX_AZURE_EXTRA_HEADERS`, `INQTRIX_SEARCH_EXTRA_HEADERS`, `INQTRIX_EMBEDDING_EXTRA_HEADERS`, `INQTRIX_RERANKER_EXTRA_HEADERS` | an API gateway in front of a provider that expects headers of its own | JSON object of header names to text values, without quotes around it; the values may be keys. See [Extra headers](../configuration/providers.md#extra-headers-for-an-api-gateway). |
 | `INQTRIX_SERVER_API_KEY` | auth `apikey` | Static Bearer key gating the server. |
 
 Set only the keys your selected providers/features use. The exhaustive, always-current
@@ -1201,8 +1204,14 @@ storage outage mid-write) is failed as `execution_lost` within about a minute
 of the next read, a run that never finds an executor fails as `queued_timeout` after
 two hours in the queue, and a last-resort failsafe fails anything still non-terminal after 7
 days. No run stays "running" forever and no run silently disappears. The
-limits: a restart mid-run surfaces as a visible failure rather than resuming
-(crash resume needs the worker), the variant supports exactly one API replica,
+limits: a restart surfaces as a visible failure rather than resuming (crash
+resume needs the worker): the starting pod ends every open run of the
+previous one as `server_restarted`, a run parked for an approval, an answer or
+its children included, because its work lived in that pod. Such a pod never
+shares the database of a release with `worker.enabled=true`; before switching
+an existing release from `true` to `false`, count its open runs on the admin
+System page, since the first start ends them. The variant supports exactly one
+API replica,
 and the retention jobs (traces, audit, usage ledger) do not run because they
 live in the worker process; the admin System page flags this.
 

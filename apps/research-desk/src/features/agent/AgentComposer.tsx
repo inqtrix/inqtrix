@@ -62,6 +62,7 @@ import {
 } from '@/features/composer/collectionMention'
 import { QuotaMeter } from '@/features/quota/QuotaMeter'
 import { ModelTierPicker } from '@/features/researchRuns/ModelTierPicker'
+import { lastEditorNote, slashSkillHint, type SlashSkill } from '@/features/skills/skillLibrary'
 import type {
   AgentTierCapability,
   AgentTierId,
@@ -391,7 +392,7 @@ export function AgentComposer({
    * enforces the hard one). */
   maxAttachedSkills?: number
   /** Slash-menu skills (autocomplete-enabled, caller-filtered). */
-  slashSkills?: { id: string; label: string; description: string; argument_hint: string }[]
+  slashSkills?: SlashSkill[]
 }) {
   const { locale, t } = useLocale()
   const inputRef = useRef<AgentInlineInputHandle | null>(null)
@@ -697,8 +698,7 @@ export function AgentComposer({
         icon: Sparkles,
         isCategory: false,
         primary: `/${candidate.skill.label}`,
-        secondary:
-          candidate.skill.argument_hint || candidate.skill.description,
+        secondary: slashSkillHint(candidate.skill, t.skills),
         tone: 'success',
       }
       : {
@@ -717,10 +717,18 @@ export function AgentComposer({
   // input may send. The visible default question below keeps the
   // transcript honest (nothing travels silently).
   const unavailableKey = unavailablePills.join('|')
-  /** What a capsule cannot know itself: whether its document is gone. */
+  // A skill capsule notes a version its owner did not save.
+  const skillNotes = useMemo(() => Object.fromEntries(selectedSkillIds.flatMap((skillId) => {
+    const skill = slashSkills.find((entry) => entry.id === skillId)
+    const note = skill ? lastEditorNote(skill, t.skills) : null
+    return note ? [[commandPillKey('skill', skillId), note]] : []
+  })), [selectedSkillIds, slashSkills, t.skills])
+  /** What a capsule cannot know itself: whether its document is gone, and
+   * a note on what it names. */
   const pillState = useMemo<CommandPillState>(() => ({
+    notes: skillNotes,
     unavailable: unavailableKey ? unavailableKey.split('|') : [],
-  }), [unavailableKey])
+  }), [skillNotes, unavailableKey])
   const canSubmit =
     !disabled
     && !submitting
@@ -1153,7 +1161,7 @@ export function AgentComposer({
           </motion.div>
         ) : null}
       </AnimatePresence>
-        <div className="relative overflow-visible rounded-xl border border-border bg-card px-2.5 py-2 shadow-[0_8px_28px_-12px_var(--shadow-soft)] transition-[border-color,box-shadow] duration-150 focus-within:border-brand/60 focus-within:ring-2 focus-within:ring-brand/15">
+        <div className="relative overflow-visible rounded-xl border border-border bg-card px-2.5 py-2 shadow-float transition-[border-color,box-shadow] duration-150 focus-within:border-brand/60 focus-within:ring-2 focus-within:ring-brand/15">
         {mention && (
           <MentionMenu
             activeIndex={mentionIndex}
@@ -1388,7 +1396,7 @@ export function AgentComposer({
 
             <div
               aria-label={t.agent.composer.sources}
-              className="agent-source-dock flex h-7 shrink-0 items-center gap-1"
+              className="agent-source-dock flex h-control-sm shrink-0 items-center gap-1"
               role="group"
             >
               {(() => {
@@ -1483,8 +1491,9 @@ export function AgentComposer({
                 <DropdownMenuTrigger asChild>
                   <Button
                     aria-label={t.agent.composer.runSetup}
-                    className="agent-run-setup-trigger h-7 min-w-0 shrink gap-1.5 rounded-md px-2 text-xs font-semibold text-muted-foreground [&_svg]:size-3.5 hover:bg-accent/70 hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground"
+                    className="agent-run-setup-trigger min-w-0 shrink gap-1.5 text-xs font-semibold text-muted-foreground [&_svg]:size-3.5 hover:bg-accent/70 hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground"
                     disabled={disabled}
+                    size="sm"
                     type="button"
                     variant="ghost"
                   >
@@ -1718,7 +1727,7 @@ export function AgentComposer({
                 <TooltipTrigger asChild>
                   <Button
                     aria-label={t.agent.composer.submit}
-                    className="size-7 shrink-0 rounded-md bg-brand text-brand-foreground hover:bg-brand/90"
+                    className="shrink-0"
                     data-testid="agent-submit"
                     disabled={!canSubmit}
                     size="icon"

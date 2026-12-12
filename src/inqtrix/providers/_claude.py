@@ -306,3 +306,21 @@ def refuse_cut_tool_calls(turn: ChatTurn) -> ChatTurn:
             "the work into several calls.",
         ),
     )
+
+
+def sampling_temperature(temperature: float | None, *, thinking: bool, model: str, label: str) -> float | None:
+    """The temperature a Claude call may send: none beside extended thinking.
+
+    The API refuses a request that sets both, and a call may think because of
+    its tier's effort although no thinking was configured. The first call of a
+    model that drops the temperature logs a WARNING.
+    """
+    if temperature is None or not thinking:
+        return temperature
+    if _first_warning(label, model, "temperature_with_thinking"):
+        log.warning(
+            "CONFIG: %s sends no temperature with extended thinking for %s; the API refuses both together.",
+            label,
+            model,
+        )
+    return None

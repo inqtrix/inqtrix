@@ -13,6 +13,13 @@ spec:
   {{- else if not .Values.api.autoscaling.enabled }}
   replicas: {{ .Values.api.replicaCount }}
   {{- end }}
+  {{- if not .Values.worker.enabled }}
+  # Without a worker the API pod runs the runs itself, and its start ends
+  # every open run of the previous pod; two such pods must never run at
+  # once, so the old one stops before the new one starts.
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "inqtrix.selectorLabels" (dict "root" . "component" "api") | nindent 6 }}

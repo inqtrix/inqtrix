@@ -10,7 +10,10 @@ callable alias is deliberately the whole contract.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 EventSink = Callable[[str, dict[str, Any]], None]
 """Callable emitting one ``(event_type, payload)`` event for a run."""
+
+AsyncEventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
+"""The :data:`EventSink` of a body on the process loop: the emission is awaited."""

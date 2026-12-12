@@ -733,7 +733,7 @@ describe('server editor hydration', () => {
     expect(next.dirty).toBe(false)
   })
 
-  it('merges server folders + comments WITHOUT dirtying', () => {
+  it('merges server folders WITHOUT dirtying', () => {
     const folder: EditorFolderRecord = {
       createdAt: '2026-01-01T00:00:00.000Z',
       id: 'edf_1',
@@ -747,13 +747,6 @@ describe('server editor hydration', () => {
     expect(afterFolders.editorFolders.edf_1.title).toBe('F')
     expect(afterFolders.editorFolderOrder).toContain('edf_1')
     expect(afterFolders.dirty).toBe(false)
-
-    const afterComments = researchDeskReducer(afterFolders, {
-      comments: [comment('edc_1', 'ed_1')],
-      type: 'upsertServerEditorComments',
-    })
-    expect(afterComments.editorComments.edc_1.documentId).toBe('ed_1')
-    expect(afterComments.dirty).toBe(false)
   })
 })
 

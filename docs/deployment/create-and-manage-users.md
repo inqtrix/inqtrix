@@ -92,11 +92,10 @@ curl -s -X POST http://localhost:8080/v1/admin/users \
   -d '{"email":"mara@example.com","password":"correct-horse-battery-staple","instance_role":"user"}'
 ```
 
-Account-creation policy is `INQTRIX_LOCAL_REGISTRATION` — `closed` (the
-default) or `open`. Neither setting mounts a public signup route: `open` only
-makes `GET /api/auth/config` report `registration.self_service: true`, an
-advisory hint for a frontend. Accounts are always created through the
-first-run owner setup or by an admin.
+There is no self-signup: accounts are always created through the first-run
+owner setup, by an admin or through an invitation. The former
+`INQTRIX_LOCAL_REGISTRATION` is retired; a set value logs a warning at
+startup and has no effect.
 
 For `oidc` and `gateway`, users already live in the directory or IdP, and there
 is no local "create": they appear in the mirror on first login, or in mode
@@ -169,7 +168,12 @@ it in steps:
    colleague's comment; an edit or a resolved comment thread in somebody
    else's document is attributed to the tenant's "Deleted account"
    placeholder, which is disabled, has no credential and is not listed; any
-   other reference is cleared.
+   other reference is cleared. That includes who saved the current version
+   of somebody else's skill: the skill stays with its owner, its last editor
+   then reads as not recorded, and the owner's model no longer activates it
+   on its own until the owner saves it. The same holds for a library rule:
+   it stays with its owner, and its requirement frame says that its writer
+   is not recorded until the owner saves it.
 4. **End.** When nothing but the retained records names the account, the
    account row is removed.
 
@@ -380,18 +384,20 @@ account takes it out of both; its guest links then pause (see
 people it shared with keep reading.
 
 Personal access tokens of the old accounts answer 401 from the switch on: in
-mode `gateway` a token counts only when its owner is bound under the identity
-source. Each such request writes a WARNING log line and one audit entry
-`pat.rejected` with the detail `{"reason": "foreign_issuer"}`, attributed to the
+every mode a token counts only when the running mode signs its owner in, in
+mode `gateway` when its owner is bound under the identity source. Each such
+request writes a WARNING log line and one audit entry `pat.rejected` with
+the outcome `failure` and the detail `{"reason": "foreign_issuer"}`, attributed to the
 token's owner; a token that is already revoked, expired, older than
 `INQTRIX_GATEWAY_PAT_MAX_TTL_DAYS` or owned by a disabled account is refused
 with that reason instead. An automation runs again once its person has signed
 in through the API gateway and created a new token under
-**Settings → Account → Access tokens**. Modes `local` and `oidc` accept a token
-whatever source its owner belongs to, so the gap can be closed in advance only
-with a trial start: switch to `gateway` briefly, let the people behind
-automations sign in and create their new tokens, switch back, move the
-automations to the new tokens, and then switch for good.
+**Settings → Account → Access tokens**. A trial start prepares the new tokens
+in advance: switch to `gateway` briefly, let the people behind automations sign
+in and create their new tokens, and switch back. The new tokens count only once
+the deployment runs in `gateway` for good, the old ones until then; keep both
+at hand in each automation and swap them at the switch, which leaves each
+automation a short gap.
 
 If neither an admin group nor `INQTRIX_GATEWAY_FIRST_USER_OWNER` gives you the
 first admin of the source, the same round trip helps: sign in once through the

@@ -10,9 +10,10 @@ template's shares are revoked in the same breath.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from inqtrix.agents.report_requirement import (
     compose_requirement_blocks,
@@ -25,19 +26,78 @@ from inqtrix.auth.permissions import (
 )
 from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.content.prompt_templates import (
+    TEMPLATE_CATEGORIES,
     PromptTemplateConflict,
     PromptTemplateNotFound,
     PromptTemplateRecord,
+    last_editor,
 )
+from inqtrix.content.writers import LastEditor
+from inqtrix.server.body_models import BAD_REQUEST, ErrorEnvelope, JsonBody, ResourceAccessOut
 from inqtrix.services.prompt_template_service import (
     PromptTemplateValidationError,
 )
-from inqtrix.services.request_parsing import error_response, read_json_object
+from inqtrix.services.request_parsing import error_response
 
 if TYPE_CHECKING:
     from inqtrix.server.container import AppContainer
 
 _SCOPED_KINDS = frozenset({"oidc_session", "pat"})
+
+
+class PromptTemplateIn(BaseModel):
+    """The writable fields of a rule template, as a create sends them.
+
+    The service checks what the content must hold (a title, a label and a text that are not
+    blank); the model checks the shape.
+    """
+
+    model_config = ConfigDict(strict=True, frozen=True, extra="ignore")
+
+    title: str = Field(description="Display title; required, not blank.")
+    label: str = Field(description="The / shortcut; required, not blank.")
+    content_markdown: str = Field(description="The rule text; required, not blank.")
+    category: Literal[TEMPLATE_CATEGORIES] | None = None  # type: ignore[valid-type]
+    visibility: dict[str, Any] = Field(default_factory=dict)
+    include_in_autocomplete: bool = True
+
+
+class PromptTemplateUpdateIn(PromptTemplateIn):
+    """The writable fields and the revision the editor opened; a stale revision answers 409."""
+
+    expected_revision: int = Field(ge=1)
+
+
+class PromptTemplateOut(BaseModel):
+    """One rule template on the wire (list, create and update)."""
+
+    id: str
+    title: str
+    label: str
+    category: str | None
+    content_markdown: str
+    composed_chars: int = Field(description="The size this rule takes as an attached rule of a result requirement.")
+    visibility: dict[str, Any]
+    include_in_autocomplete: bool
+    revision: int
+    created_at: float
+    updated_at: float
+    last_editor: LastEditor | None = Field(
+        default=None, description="Who saved the current version, as a kind; only in the owner's responses."
+    )
+    access: ResourceAccessOut | None = None
+
+
+class PromptTemplateList(BaseModel):
+    """The caller's visible rule templates."""
+
+    object: Literal["list"]
+    data: list[PromptTemplateOut]
+
+
+CREATE_BODY = JsonBody(PromptTemplateIn)
+UPDATE_BODY = JsonBody(PromptTemplateUpdateIn)
+_NOT_FOUND_OR_STALE: dict[int | str, dict[str, Any]] = {404: {"model": ErrorEnvelope}, 409: {"model": ErrorEnvelope}}
 
 
 def _template_payload(
@@ -51,13 +111,20 @@ def _template_payload(
     rule in a result requirement — measured on the block
     :func:`rule_requirement_block` builds from it (label folded, body
     trimmed, frame markers defused) under the opener this caller attaches
-    it with (a template another user shared names its source there), never
-    by a second formula. A
+    it with (a template another user shared names its source there, an own
+    one its owner did not save last names its writer), never by a second
+    formula. A
     client sums these plus the separators to pre-check the published
     ``max_composed_chars`` ceiling without re-implementing the
     composition (and without counting UTF-16 units where the server
     counts code points).
+
+    ``last_editor`` (``owner``, ``other_user`` or ``unknown``) says who saved
+    the current version, as a kind relative to the owner, as for skills.
+    Only the owner's responses carry it: recipients see no field, and no
+    response names a person.
     """
+    owner_view = access is not None and access.get("mode") == AccessMode.OWNER.value
     return {
         "id": record.id,
         "title": record.title,
@@ -71,6 +138,7 @@ def _template_payload(
                         record.label,
                         record.content_markdown,
                         shared=(access or {}).get("mode") == AccessMode.SHARED.value,
+                        editor=last_editor(record),
                     )
                 ]
             )
@@ -80,6 +148,7 @@ def _template_payload(
         "revision": record.revision,
         "created_at": record.created_at,
         "updated_at": record.updated_at,
+        **({"last_editor": last_editor(record)} if owner_view else {}),
         **({"access": access} if access is not None else {}),
     }
 
@@ -102,7 +171,7 @@ def build_router(container: "AppContainer") -> APIRouter:
     principal_dep = container.principal_dependency
     user_context_dep = container.user_context_dependency
 
-    @router.get("/v1/prompt-templates")
+    @router.get("/v1/prompt-templates", response_model=PromptTemplateList, response_model_exclude_unset=True)
     async def list_templates(
         principal: Principal = Depends(principal_dep),
         visible_to: UserContext | None = Depends(user_context_dep),
@@ -129,18 +198,25 @@ def build_router(container: "AppContainer") -> APIRouter:
             ],
         }
 
-    @router.post("/v1/prompt-templates", status_code=201)
+    @router.post(
+        "/v1/prompt-templates",
+        status_code=201,
+        response_model=PromptTemplateOut,
+        response_model_exclude_unset=True,
+        responses=BAD_REQUEST,
+        openapi_extra=CREATE_BODY.openapi_extra,
+    )
     async def create_template(
         req: Request,
         principal: Principal = Depends(principal_dep),
     ):
         """Create one template; scoped principals own what they create."""
-        body, error = await read_json_object(req)
-        if error is not None:
-            return error
+        body, refusal = await CREATE_BODY.read(req)
+        if refusal is not None:
+            return refusal
         try:
             record = await service.create(
-                body,
+                body.model_dump(),
                 tenant_id=principal.tenant_id,
                 owner_user_id=(
                     principal.user_id
@@ -157,7 +233,13 @@ def build_router(container: "AppContainer") -> APIRouter:
         )
         return _template_payload(record, access=access.as_dict())
 
-    @router.put("/v1/prompt-templates/{template_id}")
+    @router.put(
+        "/v1/prompt-templates/{template_id}",
+        response_model=PromptTemplateOut,
+        response_model_exclude_unset=True,
+        responses={**BAD_REQUEST, **_NOT_FOUND_OR_STALE},
+        openapi_extra=UPDATE_BODY.openapi_extra,
+    )
     async def update_template(
         template_id: str,
         req: Request,
@@ -166,28 +248,25 @@ def build_router(container: "AppContainer") -> APIRouter:
     ):
         """Replace the writable fields (edit grant required).
 
-        ``expected_revision`` is mandatory; a stale value yields 409.
+        The edit grant decides before the body is read, so a broken body
+        changes nothing about the 404 of a template the caller may not
+        change. ``expected_revision`` is mandatory; a stale value yields 409.
         """
-        body, error = await read_json_object(req)
-        if error is not None:
-            return error
-        raw_expected = body.get("expected_revision")
-        if (
-            isinstance(raw_expected, bool)
-            or not isinstance(raw_expected, int)
-            or raw_expected < 1
-        ):
-            return error_response(
-                400,
-                "Field 'expected_revision' must be a positive integer",
-                "invalid_request_error",
+        try:
+            await service.require_editable(
+                template_id, tenant_id=principal.tenant_id, visible_to=visible_to
             )
+        except PromptTemplateNotFound:
+            return error_response(404, "Template not found", "not_found")
+        body, refusal = await UPDATE_BODY.read(req)
+        if refusal is not None:
+            return refusal
         try:
             record = await service.update(
                 template_id,
-                body,
+                body.model_dump(exclude={"expected_revision"}),
                 tenant_id=principal.tenant_id,
-                expected_revision=raw_expected,
+                expected_revision=body.expected_revision,
                 visible_to=visible_to,
             )
         except PromptTemplateValidationError as exc:

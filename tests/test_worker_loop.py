@@ -12,6 +12,7 @@ import asyncio
 import logging
 import threading
 import time
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -70,6 +71,11 @@ class StubStore(BothNames):
         self.worker_id = "worker-test"
         self.dispatch_status_value: str | None = "running"
         self.dispatch_status_error: BaseException | None = None
+        self.authority_checks: list[str] = []
+
+    def check_execution_authority(self, run_id: str) -> None:
+        """The run check every segment runs; this double admits every run."""
+        self.authority_checks.append(run_id)
 
     def claim_for_execution(
         self, run_id, tenant_id, *, allow_takeover, workflow_contracts
@@ -1329,13 +1335,120 @@ def test_worker_persists_stable_execution_failure_type(monkeypatch, exc, error_t
     assert queue.calls == [("ack", "1-0")]
 
 
+def test_a_stored_request_this_release_no_longer_reads_ends_cancelled_not_failed(monkeypatch):
+    """The run did not fail, its contract changed: it ends cancelled with that reason, never as a server error."""
+
+    def execute(*_args, **_kwargs):
+        pytest.fail("a request the worker cannot read never runs")
+
+    monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", execute)
+    store = StubStore(
+        claim_result=claimed(
+            payload={
+                "question": "Prüfe jede Ausgabe.",
+                "history": "",
+                "messages": [],
+                "body": {
+                    "mode": "research",
+                    "agent_overrides": {},
+                    "knowledge_filters": {},
+                    "handover": {"goal": "Prüfe.", "assignment": "Fasse zusammen.", "retired_field": "x"},
+                },
+            }
+        )
+    )
+    queue = StubQueue()
+
+    run_one(store, queue, monkeypatch)
+
+    ends = [(call[0], call[2]) for call in store.calls if call[0] in ("cancelled", "fail")]
+    assert ends == [("cancelled", "workflow_contract_changed")]
+    assert queue.calls == [("ack", "1-0")]
+
+
+def test_the_worker_hands_the_claimed_segment_and_its_probe_to_the_execution(monkeypatch):
+    """The claim's segment and attempt reach the run as its binding; its probe checks the run."""
+    captured = []
+
+    async def fake_execute(handle, *, run_request, **kwargs):
+        del run_request
+        captured.append(kwargs["segment"])
+        await kwargs["segment"].authority()
+        await handle.complete(minimal_agent_result())
+
+    monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", fake_execute)
+    store = StubStore(claim_result=replace(claimed(), attempt=3, segment_id="seg_w1_2"))
+
+    run_one(store, StubQueue(), monkeypatch)
+
+    assert len(captured) == 1
+    binding = captured[0]
+    assert (binding.segment_id, binding.attempt, binding.fence_attempt) == ("seg_w1_2", 3, 3)
+    # Admission checks the run, and so does the probe the binding carries.
+    assert store.authority_checks == ["run_w1", "run_w1"]
+
+
+def test_the_worker_hands_the_runs_owner_to_the_segment_probe(monkeypatch):
+    """The probe gets the owner the run row records, also when another editor is the actor."""
+    import uuid
+
+    from inqtrix.services import execution_context
+
+    owner = uuid.UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    editor = uuid.UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    seen = []
+
+    class Capturing(execution_context.SegmentAuthority):
+        def __init__(self, **kwargs):
+            seen.append((kwargs["owner_user_id"], kwargs["principal"].user_id))
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr("inqtrix.worker.loop.SegmentAuthority", Capturing)
+    monkeypatch.setattr(
+        "inqtrix.worker.loop.execute_run_request",
+        lambda handle, **kwargs: handle.complete(minimal_agent_result()),
+    )
+    store = StubStore(
+        claim_result=replace(
+            claimed(), created_by_user_id=owner, created_by_tenant_id="default",
+            execution_actor_user_id=editor,
+        )
+    )
+
+    run_one(store, StubQueue(), monkeypatch)
+
+    assert seen == [(owner, editor)]
+
+
+def test_a_segment_without_an_actor_of_an_owned_run_never_runs(monkeypatch):
+    """No actor never falls back to the owner: the segment ends before anything runs."""
+    import uuid
+
+    ran = []
+    monkeypatch.setattr(
+        "inqtrix.worker.loop.execute_run_request", lambda handle, **kwargs: ran.append(True)
+    )
+    store = StubStore(
+        claim_result=replace(
+            claimed(), created_by_user_id=uuid.UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+            created_by_tenant_id="default", execution_actor_user_id=None,
+        )
+    )
+
+    run_one(store, StubQueue(), monkeypatch)
+
+    assert ran == []
+    failure = next(call for call in store.calls if call[0] == "fail")
+    assert failure[3] == "authorization_revoked"
+
+
 def test_worker_rehydrates_source_policy(monkeypatch):
     """Durable replay reconstructs the exact admitted Agent Desk policy."""
     captured = []
 
-    def fake_execute(handle, *, run_request, **kwargs):
+    async def fake_execute(handle, *, run_request, **kwargs):
         captured.append((run_request, kwargs))
-        handle.complete(minimal_agent_result())
+        await handle.complete(minimal_agent_result())
 
     monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", fake_execute)
     store = StubStore(
@@ -1374,9 +1487,9 @@ def test_worker_rehydrates_source_policy(monkeypatch):
 def test_worker_rehydrates_the_interface_language(monkeypatch):
     captured = []
 
-    def fake_execute(handle, *, run_request, **kwargs):
+    async def fake_execute(handle, *, run_request, **kwargs):
         captured.append(run_request)
-        handle.complete(minimal_agent_result())
+        await handle.complete(minimal_agent_result())
 
     monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", fake_execute)
     store = StubStore(
@@ -1390,6 +1503,7 @@ def test_worker_rehydrates_the_interface_language(monkeypatch):
                     "agent_overrides": {},
                     "knowledge_filters": {},
                     "ui_language": "de",
+                    "time_zone": "Europe/Berlin",
                 },
             },
             workspace_id="ws-knowledge",
@@ -1398,7 +1512,9 @@ def test_worker_rehydrates_the_interface_language(monkeypatch):
 
     run_one(store, StubQueue(), monkeypatch)
 
-    assert [request.ui_language for request in captured] == ["de"]
+    assert [(request.ui_language, request.time_zone) for request in captured] == [
+        ("de", "Europe/Berlin")
+    ]
 
 
 def test_worker_passes_the_shared_answer_publisher_to_execution(monkeypatch):
@@ -1406,9 +1522,9 @@ def test_worker_passes_the_shared_answer_publisher_to_execution(monkeypatch):
     captured: list[Any] = []
     publisher = object()
 
-    def fake_execute(handle, **kwargs):
+    async def fake_execute(handle, **kwargs):
         captured.append(kwargs.get("answer_publisher"))
-        handle.complete(minimal_agent_result())
+        await handle.complete(minimal_agent_result())
 
     monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", fake_execute)
     store = StubStore(claim_result=claimed())
@@ -1431,9 +1547,9 @@ def test_worker_ignores_legacy_child_budget_and_emits_stable_notice(
     """Pre-migration child caps never narrow the operator run limit."""
     captured: list[dict[str, Any]] = []
 
-    def fake_execute(handle, **kwargs):
+    async def fake_execute(handle, **kwargs):
         captured.append(kwargs)
-        handle.complete(minimal_agent_result())
+        await handle.complete(minimal_agent_result())
 
     monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", fake_execute)
     store = StubStore(
@@ -1552,9 +1668,13 @@ def test_fenced_handle_threads_the_attempt_into_terminal_writes():
     import threading
 
     handle = FencedRunHandle(store, "run_w1", threading.Event(), attempt=7)
-    handle.complete({"answer": "x"})
-    handle.fail("kaputt")
-    handle.cancel("client_requested_cancel")
+
+    async def end_three_ways() -> None:
+        await handle.complete({"answer": "x"})
+        await handle.fail("kaputt")
+        await handle.cancel("client_requested_cancel")
+
+    drive(end_three_ways())
 
     assert ("complete", "run_w1", 7) in store.calls
     assert any(call[0] == "fail" and call[4] == 7 for call in store.calls)
@@ -1931,9 +2051,9 @@ def test_worker_rehydrates_canvas_context(monkeypatch):
     """
     captured = []
 
-    def fake_execute(handle, *, run_request, **kwargs):
+    async def fake_execute(handle, *, run_request, **kwargs):
         captured.append(run_request)
-        handle.complete(minimal_agent_result())
+        await handle.complete(minimal_agent_result())
 
     monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", fake_execute)
     context = {
@@ -1981,9 +2101,9 @@ def test_worker_rehydrates_the_rule_parts(monkeypatch):
     them a worker segment would bind its transcript to no rule at all."""
     captured = []
 
-    def fake_execute(handle, *, run_request, **kwargs):
+    async def fake_execute(handle, *, run_request, **kwargs):
         captured.append(run_request)
-        handle.complete(minimal_agent_result())
+        await handle.complete(minimal_agent_result())
 
     monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", fake_execute)
     parts = [{"template_id": "pt_brief", "label": "briefing", "revision": 3}]
@@ -2024,17 +2144,15 @@ def test_worker_rehydrates_the_role_fields(monkeypatch):
     """
     captured = []
 
-    def fake_execute(handle, *, run_request, **kwargs):
+    async def fake_execute(handle, *, run_request, **kwargs):
         captured.append(run_request)
-        handle.complete(minimal_agent_result())
+        await handle.complete(minimal_agent_result())
 
     monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", fake_execute)
     handover = {
         "goal": "Review the outputs.",
         "assignment": "Frage: Wie ist die Lage?",
         "clarifications": [],
-        # A judging role carries no work order of its own.
-        "brief": "",
         "outputs": [{"kind": "chat", "artifact_id": "", "revision": 0, "title": "", "text": "Antwort [W1]."}],
         "evidence_run_id": "run_parent",
         "evidence_references": 3,
@@ -2071,8 +2189,11 @@ def test_worker_rehydrates_the_role_fields(monkeypatch):
     assert len(captured) == 1
     assert captured[0].work_profile == "review"
     # A request stored before the handover said whether its run holds
-    # stored evidence reads as one that does.
-    assert captured[0].handover.model_dump(mode="json") == {**handover, "stored_evidence": True}
+    # stored evidence reads as one that does, and one stored before it named
+    # where its language came from reads as it did then (empty source).
+    assert captured[0].handover.model_dump(mode="json") == {
+        **handover, "stored_evidence": True, "language_source": "",
+    }
 
 
 def test_only_a_cause_that_is_sanitized_by_construction_stays_in_the_chain():
@@ -2109,29 +2230,30 @@ def test_only_a_cause_that_is_sanitized_by_construction_stays_in_the_chain():
 # --------------------------------------------------------------------- #
 
 
-def test_a_segment_runs_on_the_transition_lane_with_a_slot_held(monkeypatch):
+def test_a_run_segment_runs_on_the_process_loop_with_a_slot_held(monkeypatch):
     loop = make_loop(StubStore(claim_result=claimed()), StubQueue(), monkeypatch)
-    seen: list[str] = []
+    seen: list[tuple[bool, set[str]]] = []
 
-    def execute(*_args) -> bool:
-        seen.append(threading.current_thread().name)
+    async def execute(*_args) -> bool:
+        # The drain's loop runs on this test's thread; a lane would be another thread.
+        seen.append((threading.current_thread() is threading.main_thread(), set(loop._active)))
         return True
 
-    monkeypatch.setattr(loop, "_execute", execute)
+    monkeypatch.setattr(loop, "_execute_segment", execute)
 
     start_and_drain(loop, job(), takeover=False)
 
-    assert seen[0].startswith("inqtrix-legacy_segment")
+    assert seen == [(True, {"run_w1"})]
     assert loop._active == {}
 
 
 def test_a_segment_that_raises_frees_its_slot_and_says_so(monkeypatch, caplog):
     loop = make_loop(StubStore(claim_result=claimed()), StubQueue(), monkeypatch)
 
-    def execute(*_args) -> bool:
+    async def execute(*_args) -> bool:
         raise RuntimeError("the body broke")
 
-    monkeypatch.setattr(loop, "_execute", execute)
+    monkeypatch.setattr(loop, "_execute_segment", execute)
 
     with caplog.at_level(logging.ERROR, logger="inqtrix"):
         start_and_drain(loop, job(), takeover=False)
@@ -2342,3 +2464,29 @@ def test_stopping_needs_no_claim_to_return_early(monkeypatch):
 
     assert closed == [True]
 
+
+
+@pytest.mark.parametrize("worker_has_stacks", [False, True], ids=["worker-without-stacks", "stack-gone"])
+def test_a_run_whose_stack_the_worker_lacks_ends_without_another_provider(monkeypatch, worker_has_stacks):
+    """A run stays on the stack it was accepted on; where that stack is gone it ends visibly instead."""
+    from inqtrix.services.agent_context import AgentContextResolver, StackResolutionError
+
+    ran = []
+    monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", lambda handle, **kwargs: ran.append(True))
+    if worker_has_stacks:
+        def unknown(self, body):
+            raise StackResolutionError("Unknown stack 'gone'", available=["azure"])
+
+        monkeypatch.setattr(AgentContextResolver, "resolve_request_stack", unknown)
+    store = StubStore(claim_result=claimed({
+        "question": "Wie ist die Haftung geregelt?",
+        "history": "",
+        "messages": [],
+        "body": {"mode": "research", "agent_overrides": {}, "knowledge_filters": {}, "stack": "gone"},
+    }))
+
+    run_one(store, StubQueue(), monkeypatch)
+
+    assert ran == []
+    failure = next(call for call in store.calls if call[0] == "fail")
+    assert failure[3] == "provider_unavailable"

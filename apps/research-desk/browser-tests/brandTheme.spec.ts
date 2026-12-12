@@ -100,14 +100,14 @@ test('keyboard focus stays visible on brand-filled lock screen controls in every
       const language = page.getByRole('button', { exact: true, name: 'EN' })
       await expect(language).toHaveAttribute('aria-pressed', 'true')
       await expect(language).toBeFocused()
-      await expectRingDistinctFromFill(language, `${preset} ${theme} language`)
+      await expectFocusDistinctFromFill(language, `${preset} ${theme} language`)
       await page.keyboard.press(tab)
       await expect(identifier).toBeFocused()
       await page.keyboard.press(tab)
       await page.keyboard.press(tab)
       const action = page.locator('.inqtrix-auth-action')
       await expect(action).toBeFocused()
-      await expectRingDistinctFromFill(action, `${preset} ${theme} sign-in`)
+      await expectFocusDistinctFromFill(action, `${preset} ${theme} sign-in`)
     }
   }
 })
@@ -191,25 +191,18 @@ test('owner setup and guest access use a crisp 24px mark', async ({ page }, test
 // A focus ring is one layer of the computed box-shadow: no offset, no blur and
 // a positive spread. It must be drawn and must not share the control's fill,
 // or the focused control only looks one pixel larger.
-async function expectRingDistinctFromFill(control: Locator, label: string) {
-  const { fill, focusVisible, rings } = await control.evaluate(async (node) => {
-    // Read the settled ring, not a frame of the focus transition.
+async function expectFocusDistinctFromFill(control: Locator, label: string) {
+  const { fill, focusVisible, outline } = await control.evaluate(async (node) => {
+    // Read the settled outline, not a frame of the focus transition.
     await Promise.all(node.getAnimations().map((animation) => animation.finished))
     const style = getComputedStyle(node)
-    const layers = style.boxShadow === 'none' ? [] : style.boxShadow.split(/,(?![^(]*\))/)
     return {
       fill: style.backgroundColor,
       focusVisible: node.matches(':focus-visible'),
-      rings: layers.flatMap((layer) => {
-        const lengths = [...layer.matchAll(/(-?[\d.]+)px/g)].map((match) => Number(match[1]))
-        const color = layer.replace(/-?[\d.]+px/g, '').replace('inset', '').trim()
-        const [x, y, blur, spread] = lengths
-        const transparent = /^rgba\(.*,\s*0\)$/.test(color) || color === 'transparent'
-        return x === 0 && y === 0 && blur === 0 && spread > 0 && !transparent ? [color] : []
-      }),
+      outline: { color: style.outlineColor, style: style.outlineStyle, width: style.outlineWidth },
     }
   })
   expect(focusVisible, `${label}: focus-visible`).toBe(true)
-  expect(rings, `${label}: drawn focus ring`).toHaveLength(1)
-  expect.soft(rings[0], `${label}: ring colour against fill ${fill}`).not.toBe(fill)
+  expect(`${outline.style} ${outline.width}`, `${label}: drawn focus outline`).toBe('solid 2px')
+  expect.soft(outline.color, `${label}: outline colour against fill ${fill}`).not.toBe(fill)
 }

@@ -94,7 +94,7 @@ export function MentionMenu({
   }, [activeIndex])
 
   return (
-    <div className="absolute bottom-full left-0 z-30 mb-2 w-max min-w-[17rem] max-w-md overflow-hidden rounded-xl border border-border bg-popover shadow-lg animate-in fade-in slide-in-from-bottom-1 motion-reduce:animate-none">
+    <div className="absolute bottom-full left-0 z-(--layer-view) mb-2 w-max min-w-[17rem] max-w-md overflow-hidden inqtrix-menu-surface inqtrix-pop [--pop-from-scale:1] [--pop-from-y:0.25rem]">
       <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
         {isRoot ? (
           <span className="text-[11px] font-medium text-muted-foreground">{labels.rootTitle}</span>

@@ -1,0 +1,470 @@
+[
+ {
+  "id": "agent.delegate",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": false,
+  "approval": {
+   "strict": "gate",
+   "balanced": "gate_unless_granted",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": "inqtrix.harness.builtins._batch_consented",
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "delegate_batch",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "children",
+   "arguments": "05ec70e95e8f5a23"
+  }
+ },
+ {
+  "id": "evidence.read",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": false,
+  "approval": {
+   "strict": "free",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "read_evidence",
+   "skill_restrictable": false,
+   "skill_exempt": true,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "2d3c69191ed70d60"
+  }
+ },
+ {
+  "id": "interaction.ask_user",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": false,
+  "approval": {
+   "strict": "free",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "ask_user",
+   "skill_restrictable": false,
+   "skill_exempt": true,
+   "skill_check_as": null,
+   "interrupts": "input",
+   "arguments": "7d15ecb790b90b78"
+  }
+ },
+ {
+  "id": "research.report.read",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": false,
+  "approval": {
+   "strict": "gate",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "read_research_report",
+   "skill_restrictable": false,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "21fa9a9a69b79f9a"
+  }
+ },
+ {
+  "id": "web.research",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": "web",
+  "counts_source_use": true,
+  "approval": {
+   "strict": "gate",
+   "balanced": "gate_unless_granted",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "run_web_research",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "children",
+   "arguments": "389af69ce035f12c"
+  }
+ },
+ {
+  "id": "context.read",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": true,
+  "approval": {
+   "strict": "gate",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "read_context",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "0e3a57c2c4f54091"
+  }
+ },
+ {
+  "id": "context.search",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": true,
+  "approval": {
+   "strict": "gate",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "search_context",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "d4c435b23225780f"
+  }
+ },
+ {
+  "id": "knowledge.collections.list",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": true,
+  "approval": {
+   "strict": "free",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": null
+ },
+ {
+  "id": "knowledge.search",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": "knowledge",
+  "counts_source_use": true,
+  "approval": {
+   "strict": "gate",
+   "balanced": "gate_unless_granted",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": "inqtrix.plugins.knowledge.manifest._search_consented",
+   "user_conditional": true
+  },
+  "tool": {
+   "name": "search_project_knowledge",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "1d936e234ab685e8"
+  }
+ },
+ {
+  "id": "knowledge.document.read",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": "knowledge",
+  "counts_source_use": true,
+  "approval": {
+   "strict": "gate",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "read_project_document",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "385d9d58531c9932"
+  }
+ },
+ {
+  "id": "knowledge.document.cite",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": "knowledge",
+  "counts_source_use": false,
+  "approval": {
+   "strict": "free",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "cite_document_passages",
+   "skill_restrictable": false,
+   "skill_exempt": false,
+   "skill_check_as": "read_project_document",
+   "interrupts": "none",
+   "arguments": "572ac435a1e12503"
+  }
+ },
+ {
+  "id": "documents.analyze",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": "knowledge",
+  "counts_source_use": true,
+  "approval": {
+   "strict": "gate",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "analyze_document",
+   "skill_restrictable": false,
+   "skill_exempt": false,
+   "skill_check_as": "read_project_document",
+   "interrupts": "none",
+   "arguments": "eaa715061b7b62ef"
+  }
+ },
+ {
+  "id": "web.search.instant",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": "web",
+  "counts_source_use": true,
+  "approval": {
+   "strict": "gate",
+   "balanced": "gate_unless_granted",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "web_instant",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "3ae68a8e3bb20aad"
+  }
+ },
+ {
+  "id": "editor.document.read",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": true,
+  "approval": {
+   "strict": "gate",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "read_editor_document",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "827b062ea3040969"
+  }
+ },
+ {
+  "id": "editor.document.search",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": true,
+  "approval": {
+   "strict": "gate",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "search_editor_document",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "f47dbfd51b260919"
+  }
+ },
+ {
+  "id": "editor.patch.propose",
+  "version": 1,
+  "effect": "write",
+  "idempotent": false,
+  "source_kind": null,
+  "counts_source_use": true,
+  "approval": {
+   "strict": "gate",
+   "balanced": "gate",
+   "autonomous": "gate",
+   "always": true,
+   "when": "inqtrix.plugins.editor.manifest._proposal_needs_review",
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "propose_editor_patch",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "562ef4c1b65b8db5"
+  }
+ },
+ {
+  "id": "canvas.write",
+  "version": 1,
+  "effect": "write",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": false,
+  "approval": {
+   "strict": "gate",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "write_canvas",
+   "skill_restrictable": true,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "ddf69f6bfc324010"
+  }
+ },
+ {
+  "id": "canvas.read",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": false,
+  "approval": {
+   "strict": "gate",
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "read_canvas",
+   "skill_restrictable": false,
+   "skill_exempt": true,
+   "skill_check_as": null,
+   "interrupts": "none",
+   "arguments": "332e04eaacc45658"
+  }
+ },
+ {
+  "id": "skills.load",
+  "version": 1,
+  "effect": "read",
+  "idempotent": true,
+  "source_kind": null,
+  "counts_source_use": false,
+  "approval": {
+   "strict": "gate",
+   "balanced": "gate_unless_granted",
+   "autonomous": "free",
+   "always": false,
+   "when": null,
+   "consented": null,
+   "user_conditional": false
+  },
+  "tool": {
+   "name": "load_skill",
+   "skill_restrictable": false,
+   "skill_exempt": false,
+   "skill_check_as": null,
+   "interrupts": "input",
+   "arguments": "9718f6e64793a4b5"
+  }
+ }
+]

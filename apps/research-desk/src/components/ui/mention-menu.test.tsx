@@ -78,7 +78,7 @@ describe('the scope header', () => {
     // The value takes what the label leaves; the label chip itself never
     // gives way, so nothing can be drawn over it.
     const html = menu({ ...ruleScope, value: longValue }, [option({})])
-    const chip = html.match(/<span class="([^"]*)"><svg[^>]*lucide-book-open[^>]*>[\s\S]*?<\/svg>Regeln<\/span>/)?.[1] ?? ''
+    const chip = html.match(/<span class="([^"]*)"><svg[^>]*data-icon="BookOpen"[^>]*>[\s\S]*?<\/svg>Regeln<\/span>/)?.[1] ?? ''
     expect(chip).not.toBe('')
     expect(chip).toMatch(/\bshrink-0\b/)
   })

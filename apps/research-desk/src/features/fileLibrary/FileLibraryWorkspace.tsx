@@ -1,13 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type Dispatch } from 'react'
-import { Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Inbox, ListChecks, LoaderCircle, Minus, Plus, RotateCcw, Upload, X } from '@/components/icons'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch } from 'react'
+import { Folder, FolderInput, Layers, LayoutGrid, List, Trash2, Upload } from '@/components/icons'
 import { Button } from '@/components/ui/button'
-import { ScrollArea } from '@/components/ui/scroll-area'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { Dialog } from '@/components/ui/dialog'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { PageHead, PageHeadActions, PageSearch, PageTitle } from '@/components/ui/page-head'
+import { Segmented } from '@/components/ui/segmented'
+import { SelectionBar, SelectionBarAction } from '@/components/ui/selection-bar'
+import { Sheet, SheetBeside, SheetLayout } from '@/components/ui/sheet'
+import { downloadMarkdownBlockBlob } from '@/components/markdown/markdownBlockExport'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { countLabel } from '@/i18n/plural'
 import { cn } from '@/lib/utils'
+import { Dropzone } from '@/features/files/Dropzone'
 import {
-  fileAssetReferenceCounts,
+  fileGroupMentionLabels,
   projectFileAssets,
   projectFileGroups,
   projectFileLibrarySections,
@@ -16,7 +22,7 @@ import {
   vectorIndexById,
   vectorIndexMembersResolved,
 } from '@/features/project/selectors'
-import type { EmbedModelDescriptor, EmbedModelId, FileAssetRecord, IndexingJobLive, ProjectState } from '@/features/project/types'
+import type { EmbedModelDescriptor, FileAssetRecord, IndexingJobLive, ProjectState } from '@/features/project/types'
 import type { KnowledgeCollectionInfo } from '@/features/researchRuns/types'
 import { createDefaultFileParser } from '@/features/files/parsing'
 import {
@@ -29,7 +35,6 @@ import {
   type UploadBinding,
   uploadBindingForRecord,
 } from '@/features/files/ingest'
-import { Dropzone } from '@/features/files/Dropzone'
 import { temporaryFileSectionId } from '@/features/files/sections'
 import type { ResearchDeskAction } from '../researchDesk/state'
 import {
@@ -51,17 +56,17 @@ import { useIndexingJobApi } from './useIndexingJobApi'
 import { useAssetDeletionApi } from './useAssetDeletionApi'
 import { useCollectionContextOmissions } from './useCollectionContextOmissions'
 import { resolveVectorIndexDeletionRoute } from './vectorIndexDeletion'
-import { Rail } from './Rail'
+import { KnowledgePane, type KnowledgeIndexEntry } from './KnowledgePane'
 import {
   prefetchServerCollectionDocuments,
-  ServerCollectionPanel,
   type ServerCollectionJobState,
-} from './ServerCollectionPanel'
+} from './useServerCollection'
+import { ServerCollectionSheet } from './CollectionSheet'
 import { useEmbeddingQuota } from '@/features/quota/useEmbeddingQuota'
-import { IndexBar, knowledgeUnavailableLabel } from './IndexBar'
-import { AddDocsPanel } from './AddDocsPanel'
-import { FileCard, FileRow } from './FileItem'
-import { FilePreviewPanel } from './FilePreviewPanel'
+import { knowledgeUnavailableLabel, knowledgeUnavailableSays } from './indexParts'
+import { IndexCreate, type NewIndex } from './IndexCreate'
+import { IndexSheet, type IndexMemberEntry } from './IndexSheet'
+import { FileSheet, FileWindow } from './FileSheet'
 import {
   documentJobsView,
   indexesWithListablePendingMembers,
@@ -73,16 +78,35 @@ import {
   resolveKnowledgeDocumentBySource,
   type ClientOptions,
 } from '@/api/inqtrixClient'
-import { BulkMoveMenu, ConfirmDelete, InlineText, SortSelect, ViewToggle, type MoveTarget } from './controls'
+import { FilesPane, type FilesPaneAsks, type LevelEntry } from './FilesPane'
 import {
-  groupSlug,
   indexBackedCollectionIds,
+  indexVectorCount,
   isMemberInRun,
   railVisibleServerCollections,
   rangeBetween,
 } from './helpers'
-import { isInternalFileDrag, type ActiveTarget, type SortMode, type ViewMode } from './constants'
+import { KnowledgeTargetItems } from './KnowledgeTargets'
+import {
+  fileWay,
+  indexCondition,
+  indexSources,
+  knowledgeByFile,
+  knowledgeTargets,
+  memberCondition,
+  moveTargetsFor,
+  takesInAtOnce,
+  uploadOffer,
+  type FileKnowledge,
+  type MoveTarget,
+} from './resourcesModel'
+import { UploadHint } from './UploadHint'
+import { keepUploadsAwaitingOffer, uploadsAwaitingOffer } from './uploadsAwaiting'
+import { takePlaceRequest, usePlaceRequest } from '@/features/researchDesk/placeRequest'
+import { useFileOriginal } from './useFileOriginal'
+import type { ActiveTarget, SortMode, ViewMode } from './constants'
 import { carriedErrorText, readerError, readerTexts } from '@/api/requestErrorText'
+import { fill } from '@/i18n/fill'
 
 const parser = createDefaultFileParser()
 
@@ -92,6 +116,12 @@ const parser = createDefaultFileParser()
  * only handle that can stop it — otherwise "Abbrechen" would silently do
  * nothing while documents keep embedding. */
 const indexRunControllers = new Map<string, AbortController>()
+
+/** The width of a file's sheet in rem until a person pulls its edge: wider
+ * than a sheet of fields, for the page it shows. */
+const FILE_SHEET_REM = 34
+const NOT_IN_KNOWLEDGE: FileKnowledge = { kind: 'none' }
+const NO_FILES: readonly string[] = []
 
 type UploadTarget = { groupId: string | null; indexId?: string; sectionId: string }
 
@@ -106,195 +136,6 @@ function indexMemberRemovalKey(indexId: string, fileId: string): string {
 
 function assetSourceId(fileId: string): string {
   return fileId.startsWith('asset:') ? fileId : `asset:${fileId}`
-}
-
-type Band = {
-  count: number
-  deletionError?: string | null
-  deletionOperationId?: string | null
-  groupId: string | null
-  isGroup: boolean
-  lifecycleStatus?: 'active' | 'deleting' | 'delete_failed'
-  sectionId: string
-  title: string
-}
-
-type Block = {
-  band: Band | null
-  breadcrumb: boolean
-  items: FileAssetRecord[]
-  key: string
-}
-
-function BandHeader({
-  band,
-  dropOver,
-  onDeleteGroup,
-  onDrop,
-  onDragLeave,
-  onDragOver,
-  onNavigate,
-  onRenameGroup,
-  onRetryGroup,
-  onToggleSelectAll,
-  onUpload,
-  selectionState,
-}: {
-  band: Band
-  dropOver: boolean
-  onDeleteGroup: (groupId: string) => void
-  onDrop: (event: DragEvent) => void
-  onDragLeave: () => void
-  onDragOver: (event: DragEvent) => void
-  onNavigate?: () => void
-  onRenameGroup: (groupId: string, title: string) => void
-  onRetryGroup: (operationId: string) => void
-  /** Selection mode: select/deselect every file in this band (indeterminate
-   * semantics — 'some' selects the rest, 'all' clears). Absent = mode off,
-   * the slot shows the folder glyph. */
-  onToggleSelectAll?: () => void
-  onUpload: () => void
-  selectionState?: 'all' | 'some' | 'none'
-}) {
-  const { t } = useLocale()
-  const groupDeleting = band.isGroup && band.lifecycleStatus === 'deleting'
-  const groupDeleteFailed = band.isGroup && band.lifecycleStatus === 'delete_failed'
-  return (
-    <div
-      aria-busy={groupDeleting || undefined}
-      className={cn(
-        'group/band mt-3 flex min-h-8 items-center gap-2 rounded-md border-b border-border/60 px-2 py-1 transition-colors',
-        dropOver && 'bg-brand-subtle/60 ring-1 ring-brand/30',
-      )}
-      onDragLeave={groupDeleting || groupDeleteFailed ? undefined : onDragLeave}
-      onDragOver={groupDeleting || groupDeleteFailed ? undefined : onDragOver}
-      onDrop={groupDeleting || groupDeleteFailed ? undefined : onDrop}
-    >
-      {/* 28px (w-7) slot so the folder glyph centers exactly over the rows' type tiles. */}
-      <span className="grid w-7 shrink-0 place-items-center">
-        {onToggleSelectAll ? (
-          <button
-            aria-label={t.fileLibrary.selectBand.replace('{title}', () => band.title)}
-            aria-pressed={selectionState === 'all' ? true : selectionState === 'some' ? 'mixed' : false}
-            className={cn(
-              'grid size-5 place-items-center rounded-full border transition-all',
-              selectionState === 'none'
-                ? 'border-border bg-surface text-transparent hover:border-brand/60'
-                : 'border-brand bg-brand text-brand-foreground',
-            )}
-            onClick={onToggleSelectAll}
-            type="button"
-          >
-            {selectionState === 'some' ? <Minus className="size-3" /> : <Check className="size-3" />}
-          </button>
-        ) : band.isGroup ? (
-          <FolderOpen className="size-3.5 text-file" />
-        ) : (
-          <Folder className="size-3.5 text-muted-foreground" />
-        )}
-      </span>
-      {band.isGroup && !groupDeleting && !groupDeleteFailed ? (
-        <InlineText
-          ariaLabel={t.fileLibrary.renameGroup}
-          className="t-list text-foreground"
-          onCommit={(title) => onRenameGroup(band.groupId as string, title)}
-          value={band.title}
-        />
-      ) : band.isGroup ? (
-        <span className="truncate px-1 t-list text-foreground">{band.title}</span>
-      ) : onNavigate ? (
-        <button className="inline-flex items-center gap-1 rounded-sm px-1 t-list text-foreground hover:bg-accent/60" onClick={onNavigate} type="button">
-          {band.title}
-          <ChevronRight className="size-3 text-muted-foreground" />
-        </button>
-      ) : (
-        <span className="t-list text-foreground">{band.title}</span>
-      )}
-      <span className="shrink-0 rounded-full border border-border bg-surface/45 px-1.5 t-hint font-semibold leading-4 tabular-nums text-muted-foreground">{band.count}</span>
-      {band.isGroup ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="hidden shrink-0 cursor-help items-center gap-1 rounded border border-border bg-surface px-1.5 py-0.5 font-mono t-hint text-muted-foreground sm:inline-flex">
-              @filegroups:{groupSlug(band.title)}
-            </span>
-          </TooltipTrigger>
-          <TooltipContent className="max-w-[240px]" side="top">{t.fileLibrary.groupBundleTooltip}</TooltipContent>
-        </Tooltip>
-      ) : null}
-      {groupDeleting ? (
-        <span className="ml-auto inline-flex items-center gap-1.5 t-meta-sm font-medium text-muted-foreground">
-          <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
-          {t.fileLibrary.groupDeletionRunning}
-        </span>
-      ) : groupDeleteFailed ? (
-        <span className="ml-auto inline-flex min-w-0 items-center gap-1.5 t-meta-sm font-medium text-destructive">
-          <span className="max-w-52 truncate">{band.deletionError ?? t.fileLibrary.groupDeletionFailed}</span>
-          {band.deletionOperationId ? (
-            <Button
-              aria-label={t.fileLibrary.groupDeletionRetry}
-              className="size-7"
-              onClick={() => onRetryGroup(band.deletionOperationId as string)}
-              size="icon"
-              type="button"
-              variant="ghost"
-            >
-              <RotateCcw className="size-3.5" />
-            </Button>
-          ) : null}
-        </span>
-      ) : (
-      <div className="ml-auto flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/band:opacity-100">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button aria-label={t.fileLibrary.upload} className="size-7 text-muted-foreground hover:text-foreground" onClick={onUpload} size="icon" type="button" variant="ghost">
-              <Upload className="size-3.5" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="top">{t.fileLibrary.upload}</TooltipContent>
-        </Tooltip>
-        {band.isGroup ? (
-          <ConfirmDelete ariaLabel={t.fileLibrary.removeGroup} hint={t.fileLibrary.removeGroupHint} onConfirm={() => onDeleteGroup(band.groupId as string)} />
-        ) : null}
-      </div>
-      )}
-    </div>
-  )
-}
-
-function EmptyState({ onUpload, searching }: { onUpload: () => void; searching: boolean }) {
-  const { t } = useLocale()
-  return (
-    <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border px-8 py-16 text-center">
-      <span className="grid size-14 place-items-center rounded-2xl border border-border bg-surface text-muted-foreground">
-        <Inbox className="size-6" />
-      </span>
-      <h3 className="mt-4 text-sm font-semibold text-foreground">{searching ? t.fileLibrary.emptySearchTitle : t.fileLibrary.emptyLibraryTitle}</h3>
-      <p className="mt-1 max-w-xs text-xs leading-5 text-muted-foreground">{searching ? t.fileLibrary.emptySearchHint : t.fileLibrary.emptyLibraryHint}</p>
-      {searching ? null : (
-        <Button className="mt-4 gap-1.5" onClick={onUpload} size="sm" type="button" variant="outline">
-          <Upload className="size-4" />
-          {t.fileLibrary.uploadDocuments}
-        </Button>
-      )}
-    </div>
-  )
-}
-
-function IndexEmpty({ disabled, onAdd }: { disabled: boolean; onAdd: () => void }) {
-  const { t } = useLocale()
-  return (
-    <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border px-8 py-14 text-center">
-      <span className="grid size-14 place-items-center rounded-2xl border border-file/25 bg-file-subtle text-file">
-        <Inbox className="size-6" />
-      </span>
-      <h3 className="mt-4 text-sm font-semibold text-foreground">{t.vectorIndex.indexEmptyTitle}</h3>
-      <p className="mt-1 max-w-sm text-xs leading-5 text-muted-foreground">{t.vectorIndex.indexEmptyHint}</p>
-      <Button className="mt-4 gap-1.5 bg-brand text-brand-foreground hover:bg-brand/90" disabled={disabled} onClick={onAdd} size="sm" type="button">
-        <Plus className="size-4" />
-        {t.vectorIndex.addDocuments}
-      </Button>
-    </div>
-  )
 }
 
 export function FileLibraryWorkspace({
@@ -312,6 +153,7 @@ export function FileLibraryWorkspace({
   onRefreshServerCollections,
   onShareServerCollection,
   onVectorIndexServerDeleted,
+  openOn = 'files',
   serverCollections = [],
   serverCollectionsLoaded = false,
   serverCollectionsRefreshToken = 0,
@@ -369,6 +211,8 @@ export function FileLibraryWorkspace({
   /** Confirms that the durable aggregate already removed this server record,
    * so project autosave does not send a duplicate DELETE after local cleanup. */
   onVectorIndexServerDeleted?: (indexId: string) => void
+  /** The part of the page that shows first: the files, or the knowledge. */
+  openOn?: 'files' | 'knowledge'
   serverCollections?: KnowledgeCollectionInfo[]
   serverCollectionsLoaded?: boolean
   serverCollectionsRefreshToken?: number
@@ -401,10 +245,40 @@ export function FileLibraryWorkspace({
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<SortMode>('recent')
   const [view, setView] = useState<ViewMode>('list')
-  const [dropKey, setDropKey] = useState<string | null>(null)
   const [pickerIndexId, setPickerIndexId] = useState<string | null>(null)
+  // The sheet in which an index is created is open, and the files a person
+  // brought to it from the list of files.
+  const [creating, setCreating] = useState(false)
+  const [createPreset, setCreatePreset] = useState<readonly string[]>([])
+  // The files a person uploaded into the library and has not been asked
+  // about yet: once they are ready, the page offers them to the knowledge.
+  // They are kept beyond the life of this page (uploadsAwaiting.ts); what
+  // stands here follows what is kept, for the scope the page shows.
+  const [uploadedIn, setUploadedIn] = useState(() => ({
+    fileIds: uploadsAwaitingOffer(deletionScopeKey),
+    scope: deletionScopeKey,
+  }))
+  const uploaded = uploadedIn.scope === deletionScopeKey ? uploadedIn.fileIds : uploadsAwaitingOffer(deletionScopeKey)
+  const setUploaded = useCallback((next: (current: readonly string[]) => readonly string[]) => {
+    const scope = deletionScopeRef.current
+    const fileIds = next(uploadsAwaitingOffer(scope))
+    keepUploadsAwaitingOffer(scope, fileIds)
+    setUploadedIn({ fileIds, scope })
+  }, [])
   const [previewAssetId, setPreviewAssetId] = useState<string | null>(null)
-  const [isMobileDetailOpen, setIsMobileDetailOpen] = useState(false)
+  // The open file as large as the screen allows, and whether saving its
+  // original has failed.
+  const [largeOpen, setLargeOpen] = useState(false)
+  const [downloadFailed, setDownloadFailed] = useState(false)
+  const paneAsks = useRef<FilesPaneAsks>(null)
+  const fileTitleId = useId()
+  const indexTitleId = useId()
+  // Files a person chose or dropped where all files show: they wait for the
+  // answer where they should go. The count outlives the question, for the
+  // title of the dialog while it fades.
+  const [placing, setPlacing] = useState<File[] | null>(null)
+  const placingCount = useRef(0)
+  if (placing) placingCount.current = placing.length
   const [serverJobs, setServerJobs] = useState<Record<string, ServerCollectionJobState>>({})
   const [reindexRecoveryPending, setReindexRecoveryPending] = useState<
     Record<string, 'raw' | 'resume'>
@@ -425,8 +299,10 @@ export function FileLibraryWorkspace({
   const targetRef = useRef<UploadTarget | null>(null)
   const resumeUploadAssetIdRef = useRef<string | null>(null)
   const uploadNeedsBytesRef = useRef(new Set<string>())
-  const reindexTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
   const selectNewestIndex = useRef(false)
+  const buildNewestIndex = useRef(false)
+  // The index that takes in the files just put into it.
+  const takeInIndex = useRef<string | null>(null)
   // Live state for the async ingest pipeline (its closures outlive renders).
   const stateRef = useRef(state)
   stateRef.current = state
@@ -454,7 +330,10 @@ export function FileLibraryWorkspace({
   // explicit arm via the "Auswählen" button (touch/discoverability entry).
   // The anchor drives shift-click ranges over the visual order.
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set())
-  const [selectionArmed, setSelectionArmed] = useState(false)
+  // The part "Knowledge" was chosen, and the selection's bar asks whether
+  // to delete what is checked.
+  const [wantsKnowledge, setWantsKnowledge] = useState(openOn === 'knowledge')
+  const [askDeleteSelection, setAskDeleteSelection] = useState(false)
   const [deletingIndexIds, setDeletingIndexIds] = useState<ReadonlySet<string>>(() => new Set())
   const completedIndexDeletionIdsRef = useRef(new Set<string>())
   const completedKnowledgeDeletionIdsRef = useRef(new Set<string>())
@@ -546,8 +425,8 @@ export function FileLibraryWorkspace({
       } else if (operation.status === 'delete_failed') {
         setIndexActionError({
           indexId: operation.target_id,
-          message: carriedErrorText(operation.error, t.vectorIndex.statusDeleteFailed)
-            ?? t.vectorIndex.statusDeleteFailed,
+          message: carriedErrorText(operation.error, t.common.deleteFailed)
+            ?? t.common.deleteFailed,
           operationId: operation.operation_id,
         })
       }
@@ -559,7 +438,7 @@ export function FileLibraryWorkspace({
     onRefreshServerCollections,
     onVectorIndexServerDeleted,
     state.vectorIndexes,
-    t.vectorIndex.statusDeleteFailed,
+    t.common.deleteFailed,
   ])
 
   useEffect(() => {
@@ -607,8 +486,8 @@ export function FileLibraryWorkspace({
           if (index.serverCollectionId !== operation.target_id) continue
           setIndexActionError({
             indexId: index.id,
-            message: carriedErrorText(operation.error, t.vectorIndex.statusDeleteFailed)
-            ?? t.vectorIndex.statusDeleteFailed,
+            message: carriedErrorText(operation.error, t.common.deleteFailed)
+            ?? t.common.deleteFailed,
             operationId: operation.operation_id,
           })
         }
@@ -620,7 +499,7 @@ export function FileLibraryWorkspace({
     dispatch,
     onRefreshServerCollections,
     onVectorIndexServerDeleted,
-    t.vectorIndex.statusDeleteFailed,
+    t.common.deleteFailed,
   ])
 
   const knowledgeDocumentDeletionById = useMemo(() => {
@@ -646,7 +525,7 @@ export function FileLibraryWorkspace({
       : undefined
     if (operation && operation.status !== 'deleted') {
       return {
-        error: carriedErrorText(operation.error, readerTexts().vectorIndex.statusDeleteFailed) ?? undefined,
+        error: carriedErrorText(operation.error, readerTexts().common.deleteFailed) ?? undefined,
         status: operation.status === 'delete_failed'
           ? 'delete_failed' as const
           : 'deleting' as const,
@@ -655,20 +534,13 @@ export function FileLibraryWorkspace({
     return indexMemberRemovalFeedback[indexMemberRemovalKey(indexId, fileId)]
   }
 
-  useEffect(() => {
-    const timers = reindexTimers.current
-    return () => {
-      timers.forEach((timer) => clearInterval(timer))
-      timers.clear()
-    }
-  }, [])
-
   // Base projections are memoised on the raw state slices they read (not on
   // `state`, whose identity changes on every reducer dispatch): the selectors
   // rebuild fresh arrays each call, so without this every unrelated tick (e.g.
-  // the demo run simulator) would re-run the whole derivation chain below.
+  // an event of a run) would re-run the whole derivation chain below.
   const sections = useMemo(() => projectFileLibrarySections(state), [state.fileLibrarySections, state.fileLibrarySectionOrder])
   const groups = useMemo(() => projectFileGroups(state), [state.fileGroups, state.fileGroupOrder])
+  const groupMentions = useMemo(() => fileGroupMentionLabels(state), [state.fileGroups, state.fileGroupOrder])
   const assets = useMemo(() => projectFileAssets(state), [state.fileAssets, state.fileAssetOrder])
   const temporarySectionId = useMemo(() => temporaryFileSectionId(sections), [sections])
   const indexes = useMemo(() => projectVectorIndexes(state), [state.vectorIndexes, state.vectorIndexOrder])
@@ -676,10 +548,6 @@ export function FileLibraryWorkspace({
 
   const assetsInSection = (sectionId: string) => assets.filter((asset) => asset.sectionId === sectionId)
   const customCollections = useMemo(() => sections.filter((section) => section.kind === 'custom'), [sections])
-  const defaultUploadSectionId = customCollections[0]?.id ?? temporarySectionId
-  const activeUploadTarget: UploadTarget = active.kind === 'collection'
-    ? { groupId: null, sectionId: active.sectionId }
-    : { groupId: null, sectionId: defaultUploadSectionId }
   const railCollections = useMemo(
     () => sections.filter((section) => section.kind === 'custom' || assets.some((asset) => asset.sectionId === section.id)),
     [sections, assets],
@@ -688,6 +556,9 @@ export function FileLibraryWorkspace({
   // Reset selection if the active collection/index was deleted.
   useEffect(() => {
     if (active.kind === 'collection' && !sections.some((section) => section.id === active.sectionId)) setActive({ kind: 'all' })
+    else if (active.kind === 'collection' && active.groupId && !groups.some((group) => group.id === active.groupId)) {
+      setActive({ kind: 'collection', sectionId: active.sectionId })
+    }
     if (active.kind === 'index' && !indexes.some((index) => index.id === active.indexId)) {
       setActive({ kind: 'all' })
       setPickerIndexId(null)
@@ -708,29 +579,55 @@ export function FileLibraryWorkspace({
         setActive({ kind: 'all' })
       }
     }
-  }, [active, indexes, sections, serverCollections, serverCollectionsLoaded])
+  }, [active, groups, indexes, sections, serverCollections, serverCollectionsLoaded])
 
-  // After creating an index, select it and open its add-documents panel.
+  // A created index opens in its sheet and, where it was asked for, is built
+  // at once: this render knows the index, so the build can start from it.
   useEffect(() => {
     if (selectNewestIndex.current && indexes.length > 0) {
       selectNewestIndex.current = false
       setActive({ indexId: indexes[0].id, kind: 'index' })
-      setPickerIndexId(indexes[0].id)
+      if (buildNewestIndex.current) {
+        buildNewestIndex.current = false
+        triggerReindex(indexes[0].id)
+      }
     }
   }, [indexes.length])
+
+  // Files put into an index are taken in at once: this render knows them as
+  // files of the index, so the run can start from them.
+  useEffect(() => {
+    const indexId = takeInIndex.current
+    if (!indexId) return
+    takeInIndex.current = null
+    triggerReindex(indexId)
+  }, [state.vectorIndexes])
 
   const sectionTitle = (sectionId: string) => sections.find((section) => section.id === sectionId)?.title ?? ''
   const groupTitle = (groupId: string | null) => (groupId ? groups.find((group) => group.id === groupId)?.title ?? null : null)
 
   const moveTargets: MoveTarget[] = useMemo(
-    () => customCollections.flatMap((collection) => [
-      { groupId: null, key: `${collection.id}:root`, label: `${collection.title} · ${t.fileLibrary.ungrouped}`, sectionId: collection.id },
-      ...groups
-        .filter((group) => group.sectionId === collection.id)
-        .map((group) => ({ groupId: group.id, key: `${collection.id}:${group.id}`, label: `${collection.title} · ${group.title}`, sectionId: collection.id })),
-    ]),
+    () => moveTargetsFor(customCollections, groups, t.fileLibrary.ungrouped),
     [customCollections, groups, t.fileLibrary.ungrouped],
   )
+
+  // Where files go that a person chooses or drops: into the collection or
+  // group that is open. All files together are no place of their own: with
+  // one place to put them they go there, with several the page asks, and
+  // without a collection of one's own they lie where files from sessions do.
+  const hereTarget: UploadTarget | null = active.kind === 'collection'
+    ? { groupId: active.groupId ?? null, sectionId: active.sectionId }
+    : moveTargets.length === 0
+      ? { groupId: null, sectionId: temporarySectionId }
+      : moveTargets.length === 1
+        ? { groupId: moveTargets[0].groupId, sectionId: moveTargets[0].sectionId }
+        : null
+  const hereTitle = active.kind === 'collection'
+    ? [sectionTitle(active.sectionId), groupTitle(active.groupId ?? null)].filter(Boolean).join(' / ')
+    : hereTarget && moveTargets.length === 1 ? sectionTitle(hereTarget.sectionId) : ''
+  const dropLabel = hereTitle
+    ? fill(t.resources.dropInto, { place: hereTitle })
+    : hereTarget ? t.fileLibrary.dropFiles : t.resources.dropChoose
 
   const sortAssets = (list: FileAssetRecord[]): FileAssetRecord[] => {
     if (sort === 'recent') return list
@@ -746,55 +643,18 @@ export function FileLibraryWorkspace({
     !q || `${asset.label} ${asset.fileName} ${sectionTitle(asset.sectionId)} ${groupTitle(asset.groupId) ?? ''}`.toLowerCase().includes(q)
   const breadcrumbFor = (asset: FileAssetRecord) => [sectionTitle(asset.sectionId), groupTitle(asset.groupId)].filter(Boolean).join(' / ')
 
-  const blocks: Block[] = useMemo(() => {
+  // The files of the level a person is on, as one list: all files, those
+  // of a collection, or those of one of its groups. A search looks through
+  // every file, whatever the level.
+  const levelFiles: FileAssetRecord[] = useMemo(() => {
     if (active.kind === 'index' || active.kind === 'server-collection') return []
     const pool = assets.filter(matchesQuery)
-    if (q) return [{ band: null, breadcrumb: true, items: sortAssets(pool), key: 'search' }]
-    if (active.kind === 'all') {
-      return railCollections
-        .map((collection) => {
-          const items = sortAssets(pool.filter((asset) => asset.sectionId === collection.id))
-          return {
-            band: { count: items.length, groupId: null, isGroup: false, sectionId: collection.id, title: collection.title },
-            breadcrumb: false,
-            items,
-            key: collection.id,
-          }
-        })
-        .filter((block) => block.items.length > 0)
-    }
-    const sectionId = active.sectionId
-    const ungrouped = sortAssets(pool.filter((asset) => asset.sectionId === sectionId && asset.groupId === null))
-    const out: Block[] = ungrouped.length > 0
-      ? [{
-          band: { count: ungrouped.length, groupId: null, isGroup: false, sectionId, title: t.fileLibrary.ungrouped },
-          breadcrumb: false,
-          items: ungrouped,
-          key: `${sectionId}:ungrouped`,
-        }]
-      : []
-    groups
-      .filter((group) => group.sectionId === sectionId)
-      .forEach((group) => {
-        const items = sortAssets(pool.filter((asset) => asset.groupId === group.id))
-        out.push({
-          band: {
-            count: items.length,
-            deletionError: group.deletionError,
-            deletionOperationId: group.deletionOperationId,
-            groupId: group.id,
-            isGroup: true,
-            lifecycleStatus: group.lifecycleStatus,
-            sectionId,
-            title: group.title,
-          },
-          breadcrumb: false,
-          items,
-          key: group.id,
-        })
-      })
-    return out
-  }, [active, assets, groups, railCollections, q, sort, locale, t.fileLibrary.ungrouped])
+    if (q || active.kind === 'all') return sortAssets(pool)
+    const groupId = active.groupId ?? null
+    return sortAssets(pool.filter((asset) => (
+      asset.sectionId === active.sectionId && (groupId === null || asset.groupId === groupId)
+    )))
+  }, [active, assets, groups, sections, q, sort, locale])
 
   const activeIndex = useMemo(
     () => (active.kind === 'index' ? vectorIndexById(state, active.indexId) : null),
@@ -809,10 +669,6 @@ export function FileLibraryWorkspace({
   const allIndexMembers = useMemo(
     () => (activeIndex ? vectorIndexMembersResolved(state, activeIndex.id) : []),
     [activeIndex, state.vectorIndexes, state.fileAssets],
-  )
-  const indexMembers = useMemo(
-    () => sortMembersForSort(q ? allIndexMembers.filter((entry) => matchesQuery(entry.asset)) : allIndexMembers),
-    [allIndexMembers, q, sort, locale, sections, groups],
   )
   const activeIndexJob = activeIndex ? state.indexingJobs[activeIndex.id] : null
   // The per-file "Index this file" action only makes sense when the click can
@@ -839,14 +695,6 @@ export function FileLibraryWorkspace({
   // only then does its row read "läuft" (see isMemberInRun: a still-queued job
   // pulses nothing, a file outside the run keeps its real state).
   const memberInRun = (fileId: string): boolean => isMemberInRun(activeIndexJob, fileId)
-  function sortMembersForSort(members: ReturnType<typeof vectorIndexMembersResolved>) {
-    if (sort === 'recent') return members
-    const ordered = [...members]
-    if (sort === 'name') ordered.sort((a, b) => a.asset.label.localeCompare(b.asset.label, locale))
-    else if (sort === 'size') ordered.sort((a, b) => b.asset.sizeBytes - a.asset.sizeBytes)
-    else if (sort === 'pages') ordered.sort((a, b) => (b.asset.pageCount ?? 0) - (a.asset.pageCount ?? 0))
-    return ordered
-  }
   // A built index keeps its rail entry; its backing knowledge collection is
   // internal storage and must not appear as a second, separate thing. The
   // UNFILTERED list stays in use for resolving the active target below.
@@ -869,18 +717,14 @@ export function FileLibraryWorkspace({
     knowledgeSync,
     scopeKey: deletionScopeKey,
   })
-  const memberIds = useMemo(() => new Set(activeIndex ? activeIndex.members.map((member) => member.fileId) : []), [activeIndex])
-  const isLibraryEmpty = active.kind !== 'index' && blocks.every((block) => block.items.length === 0)
-
   // ---- multi-select ----
   const isLibraryView = active.kind === 'all' || active.kind === 'collection'
-  const selectionActive = isLibraryView && (selectionArmed || selectedIds.size > 0)
-  // The flattened visual order of the current view — shift-click ranges and
+  const selectionActive = isLibraryView && selectedIds.size > 0
+  // The visual order of the current view — shift-click ranges and
   // "Alle auswählen" operate on exactly what the user sees (filter-scoped).
-  const visibleAssetIds = useMemo(() => blocks.flatMap((block) => block.items.map((item) => item.id)), [blocks])
+  const visibleAssetIds = useMemo(() => levelFiles.map((item) => item.id), [levelFiles])
   const clearSelection = useCallback(() => {
     setSelectedIds(new Set())
-    setSelectionArmed(false)
     selectionAnchorRef.current = null
   }, [])
   const toggleSelect = useCallback(
@@ -946,28 +790,6 @@ export function FileLibraryWorkspace({
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [selectionActive, clearSelection, selectAllVisible])
-  const bandSelectionState = useCallback(
-    (items: readonly FileAssetRecord[]): 'all' | 'some' | 'none' => {
-      let selected = 0
-      for (const item of items) if (selectedIds.has(item.id)) selected += 1
-      return selected === 0 ? 'none' : selected === items.length ? 'all' : 'some'
-    },
-    [selectedIds],
-  )
-  const toggleBandSelection = useCallback(
-    (items: readonly FileAssetRecord[]) => {
-      setSelectedIds((previous) => {
-        const next = new Set(previous)
-        const allSelected = items.length > 0 && items.every((item) => next.has(item.id))
-        for (const item of items) {
-          if (allSelected) next.delete(item.id)
-          else next.add(item.id)
-        }
-        return next
-      })
-    },
-    [],
-  )
 
   // ---- mutations ----
   // The just-uploaded record for the background server-parse kickoff: the
@@ -995,6 +817,9 @@ export function FileLibraryWorkspace({
     dispatch({ assets: records, type: 'ingestFileAssets' })
     if (target.indexId) {
       dispatch({ fileIds: records.map((record) => record.id), indexId: target.indexId, type: 'addDocsToVectorIndex' })
+    } else {
+      // What goes straight into an index needs no offer of the knowledge.
+      setUploaded((current) => [...current, ...records.map((record) => record.id)])
     }
     const bindings = new Map<string, UploadBinding>(records.map((record) => [
       record.id,
@@ -1154,9 +979,18 @@ export function FileLibraryWorkspace({
     retryUpload(assetId)
   }, [activeUploadRegistry, dispatch, retryUpload])
 
-  const openUpload = (target: UploadTarget) => {
+  /** Opens the chooser for files that go to `target`, or, without one, to
+   * the place a person names once they are chosen. */
+  const openUpload = (target: UploadTarget | null) => {
     targetRef.current = target
     fileInputRef.current?.click()
+  }
+  /** Takes files a person chose or dropped: into `target`, or onto the
+   * question where they should go. */
+  const takeFiles = (files: File[], target: UploadTarget | null = hereTarget) => {
+    if (files.length === 0) return
+    if (target) void ingestInto(files, target)
+    else setPlacing(files)
   }
 
   const moveFile = useCallback(
@@ -1640,7 +1474,7 @@ export function FileLibraryWorkspace({
     // the whole collection).
     if ((onlyFileId || resumeJobs) && pendingEntries.length === 0) return
     if (!knowledgeSync) {
-      // Demo: the local simulator (effect below) drives progress to done. Scope
+      // Demo: the app's simulator (`useDemoIndexRuns`) drives progress to done. Scope
       // mirrors the real paths — index only the new (pending) members for an
       // incremental add / per-row action, the whole index for a refresh/rebuild,
       // so the demo never makes already-embedded rows read "läuft".
@@ -2207,137 +2041,250 @@ export function FileLibraryWorkspace({
     })
   }
 
-  useEffect(() => {
-    // Demo-only reindex simulator: step each demo job's progress to done
-    // (mount picks up a seeded mid-reindex too — demo "resume"). Server
-    // jobs are driven by the hook's SSE stream instead.
-    if (knowledgeSync) return undefined
-    const timers = reindexTimers.current
-    for (const [indexId, job] of Object.entries(state.indexingJobs)) {
-      if (job.source !== 'demo' || timers.has(indexId)) continue
-      const total = Math.max(1, job.totalDocuments)
-      // The working set in processing order — confirm one file per tick so the
-      // demo shows the same per-file flip as the real server path.
-      const running = job.runningFileIds ?? []
-      let done = job.completedDocuments
-      const interval = setInterval(() => {
-        const fileId = running[done]
-        done += 1
-        dispatch({
-          completedDocuments: done,
-          embedded: true,
-          fileId,
-          indexId,
-          totalDocuments: total,
-          type: 'markVectorIndexProgress',
-        })
-        if (done >= total) {
-          dispatch({ indexId, type: 'completeVectorIndexReindex' })
-          const handle = timers.get(indexId)
-          if (handle) clearInterval(handle)
-          timers.delete(indexId)
-        }
-      }, 850)
-      timers.set(indexId, interval)
-    }
-    for (const indexId of Array.from(timers.keys())) {
-      if (!state.indexingJobs[indexId]) {
-        const handle = timers.get(indexId)
-        if (handle) clearInterval(handle)
-        timers.delete(indexId)
-      }
-    }
-    return undefined
-  }, [dispatch, knowledgeSync, state.indexingJobs])
-
-  const handleNewIndex = () => {
+  /** Opens the sheet in which an index is created; an open index gives way.
+   * Files brought along from the list of files are chosen from the start.
+   * The page leaves the list for it, and with the list its checked files:
+   * they live on as the choice of the sheet. */
+  const handleNewIndex = (presetFileIds: readonly string[] = []) => {
+    setActive({ kind: 'all' })
+    setWantsKnowledge(true)
+    closeFile()
+    setPickerIndexId(null)
+    setCreatePreset(presetFileIds)
+    setCreating(true)
+  }
+  // Whether anything can be taken into the knowledge here at all, and
+  // whether it can be taken in now: a server counts what it embeds.
+  const knowledgeTakes = !indexesReadOnly
+  const takeInBlocked = knowledgeSync !== null && (embeddingQuota?.exhausted ?? false)
+  /**
+   * Puts files into an index and, where the index can, takes them in at
+   * once. Where it cannot, they wait in the index, and the index says so.
+   */
+  const addToIndex = (indexId: string, fileIds: readonly string[]) => {
+    const index = vectorIndexById(state, indexId)
+    if (!index || !knowledgeTakes) return
+    const held = new Set(index.members.map((member) => member.fileId))
+    // A file on its way out goes into no index.
+    const fresh = fileIds.filter((fileId) => {
+      const asset = state.fileAssets[fileId]
+      return asset !== undefined && !held.has(fileId) && (asset.lifecycleStatus ?? 'active') === 'active'
+    })
+    if (fresh.length === 0) return
+    if (!takeInBlocked && takesInAtOnce(index, state.indexingJobs[indexId])) takeInIndex.current = indexId
+    dispatch({ fileIds: fresh, indexId, type: 'addDocsToVectorIndex' })
+  }
+  /** Creates the index a person described and, where it can, builds it. */
+  const createIndex = (index: NewIndex) => {
     selectNewestIndex.current = true
-    const defaultModel = embedModels[0]
+    buildNewestIndex.current = index.build
     dispatch({
-      dims: defaultModel?.dims,
-      fileIds: [],
-      model: defaultModel?.id,
-      title: t.vectorIndex.newIndexTitle,
+      dims: embedModels.find((entry) => entry.id === index.model)?.dims,
+      fileIds: index.fileIds,
+      model: index.model,
+      title: index.title,
       type: 'createVectorIndex',
     })
+    setCreating(false)
   }
   const handleNewCollection = () => dispatch({ sectionId: '', title: t.fileLibrary.newCollectionTitle, type: 'createFileLibrarySection' })
 
-  // ---- drop helpers ----
-  const dropProps = (key: string, sectionId: string, groupId: string | null) => ({
-    dropOver: dropKey === key,
-    onDragLeave: () => setDropKey((current) => (current === key ? null : current)),
-    onDragOver: (event: DragEvent) => {
-      if (!isInternalFileDrag(event)) return
-      event.preventDefault()
-      event.dataTransfer.dropEffect = 'move'
-      setDropKey(key)
-    },
-    onDrop: (event: DragEvent) => {
-      if (!isInternalFileDrag(event)) return
-      event.preventDefault()
-      event.stopPropagation()
-      const fileId = event.dataTransfer.getData('application/x-inqtrix-file-id')
-      if (fileId) moveFile(fileId, sectionId, groupId)
-      setDropKey(null)
-    },
-  })
-
-  // One-pass "used in" counts for all rows (the per-id scan is O(indexes +
-  // threads) and would otherwise run per row per render). Memoised on the
-  // slices it reads, like the base projections above.
-  const referenceCounts = useMemo(
-    () => fileAssetReferenceCounts(state),
-    [state.fileAssets, state.vectorIndexes, state.chatThreads],
-  )
-
-  const rowCallbacks = useMemo(() => ({
-    canRetryUpload,
-    moveTargets,
-    onDelete: deleteFile,
-    onMove: moveFile,
-    onPreview: setPreviewAssetId,
-    onRename: renameFile,
-    onRetryUpload: retryUpload,
-    onRetryDeletion: (operationId: string) => {
-      void deletionApi.retry(operationId).catch(() => undefined)
-    },
-    onToggleSelect: isLibraryView ? toggleSelect : undefined,
-    selectionActive,
-  }), [canRetryUpload, deleteFile, deletionApi, isLibraryView, moveFile, moveTargets, renameFile, retryUpload, selectionActive, toggleSelect])
-
-  // File preview overlay: the local record always carries the markdown for a
-  // local asset; the Original (PDF) tab needs a connected files server, so the
-  // options are null in demo/offline and the tab disables itself. Gated on the
-  // FILES/persistence tier (fileApiOptions) — NOT on knowledge, so an uploaded
-  // original stays viewable even when vector/knowledge is off.
+  // The open file: its sheet beside the list and, on demand, its large view.
+  // The local record carries the text read from the file; the original comes
+  // from the files server (fileApiOptions, NOT gated on knowledge, so an
+  // uploaded original stays viewable even when vector/knowledge is off). The
+  // demo has no server and shows a sample in the original's place.
   const previewAsset = previewAssetId ? state.fileAssets[previewAssetId] ?? null : null
-  const previewOptions = fileApiOptions
+  const loadOriginal = useFileOriginal(previewAsset, fileApiOptions, state.connection.kind === 'demo')
+  const openFile = useCallback((fileId: string) => {
+    setPreviewAssetId(fileId)
+    setDownloadFailed(false)
+  }, [])
+  const closeFile = useCallback(() => {
+    setPreviewAssetId(null)
+    setLargeOpen(false)
+  }, [])
+  // A file that is gone or on its way out takes its sheet with it.
+  const previewGone = previewAssetId !== null
+    && (previewAsset === null || previewAsset.lifecycleStatus === 'deleting')
+  useEffect(() => {
+    if (previewGone) closeFile()
+  }, [closeFile, previewGone])
+  const downloadOriginal = loadOriginal && previewAsset
+    ? () => {
+        const fileName = previewAsset.fileName
+        setDownloadFailed(false)
+        loadOriginal()
+          .then(({ blob }) => downloadMarkdownBlockBlob(blob, fileName))
+          .catch(() => setDownloadFailed(true))
+      }
+    : null
 
-  // ---- header bits ----
+  // ---- the two parts of the page ----
+  // "Knowledge" shows while a person chose it or has an index or a shared
+  // collection open; everything else is "Files".
+  const tab: 'files' | 'knowledge' = wantsKnowledge || active.kind === 'index' || active.kind === 'server-collection'
+    ? 'knowledge'
+    : 'files'
+  const chooseTab = (next: 'files' | 'knowledge') => {
+    setWantsKnowledge(next === 'knowledge')
+    if (next === 'knowledge') closeFile()
+    if (next === 'files') setCreating(false)
+    if (next === 'files' && (active.kind === 'index' || active.kind === 'server-collection')) setActive({ kind: 'all' })
+  }
+  const tabOptions = [
+    { label: t.resources.tabFiles, value: 'files' as const },
+    { label: t.resources.tabKnowledge, value: 'knowledge' as const },
+  ]
+  const knowledge = useMemo(() => knowledgeByFile(indexes), [indexes])
+  // The uploaded files that are ready for the knowledge. Where the knowledge
+  // takes nothing, none is offered.
+  const offered = useMemo(() => uploadOffer(uploaded, state.fileAssets, knowledge), [knowledge, state.fileAssets, uploaded])
+  const readyUploads = knowledgeTakes ? offered.fileIds : NO_FILES
+  // An upload of which nothing is left to offer is done with: its files went
+  // into an index by another way, or none of them can.
+  const uploadSettled = uploaded.length > 0 && !offered.waiting && offered.fileIds.length === 0
+  useEffect(() => {
+    if (uploadSettled) setUploaded(() => NO_FILES)
+  }, [setUploaded, uploadSettled])
+  const collectionEntries: LevelEntry[] = useMemo(
+    () => railCollections.map((collection) => ({
+      count: assets.filter((asset) => asset.sectionId === collection.id).length,
+      deletionError: collection.deletionError,
+      deletionOperationId: collection.deletionOperationId,
+      id: collection.id,
+      lifecycleStatus: collection.lifecycleStatus,
+      own: collection.kind === 'custom',
+      title: collection.title,
+    })),
+    [assets, railCollections],
+  )
+  const openSectionId = active.kind === 'collection' ? active.sectionId : null
+  const groupEntries: LevelEntry[] = useMemo(
+    () => groups
+      .filter((group) => group.sectionId === openSectionId)
+      .map((group) => ({
+        count: assets.filter((asset) => asset.groupId === group.id).length,
+        deletionError: group.deletionError,
+        deletionOperationId: group.deletionOperationId,
+        id: group.id,
+        lifecycleStatus: group.lifecycleStatus,
+        mention: groupMentions.get(group.id),
+        own: true,
+        title: group.title,
+      })),
+    [assets, groupMentions, groups, openSectionId],
+  )
   const activeCollection = active.kind === 'collection' ? sections.find((section) => section.id === active.sectionId) ?? null : null
-  const headerTitle = q
-    ? t.fileLibrary.searchPlaceholderDocs
-    : active.kind === 'all'
-      ? t.fileLibrary.allCollections
-      : active.kind === 'collection'
-        ? activeCollection?.title ?? ''
-        : active.kind === 'server-collection'
-          ? activeServerCollection?.name ?? ''
-          : activeIndex?.title ?? ''
-  const crumbRoot = active.kind === 'index'
-    ? t.vectorIndex.title
-    : active.kind === 'server-collection'
-      ? t.fileLibrary.sectionServerCollections
-      : t.fileLibrary.sectionCollections
+  const uploadBlocked = active.kind === 'collection' && activeCollection?.lifecycleStatus !== undefined
+    && activeCollection.lifecycleStatus !== 'active'
+  // An empty page of files offers its own button to upload in its middle;
+  // the head leaves its button out meanwhile, so there is one.
+  const filesEmpty = (active.kind === 'all' || active.kind === 'collection') && levelFiles.length === 0 && !q
+  const deletionNotice = deletionApi.error || deletionApi.observationStopped
+    ? `${t.fileLibrary.deletionStatusUnavailable}: ${
+        deletionApi.observationStopped ? t.common.observationStopped(deletionApi.error) : deletionApi.error
+      }`
+    : null
 
-  function selectActiveTarget(target: ActiveTarget) {
-    setActive(target)
-    setIsMobileDetailOpen(true)
+  // The collection of the server whose sheet lies beside the cards. Without
+  // knowledge on a server there is none to open.
+  const openCollection = active.kind === 'server-collection' && knowledgeSync ? activeServerCollection : null
+  // The cards of the knowledge: each index with where its files come from
+  // and how it stands.
+  const knowledgeIndexes: KnowledgeIndexEntry[] = indexes.map((index) => {
+    const members = vectorIndexMembersResolved(state, index.id)
+    return {
+      changedAt: index.updatedAt,
+      condition: indexCondition(index, state.indexingJobs[index.id]),
+      files: members.length,
+      id: index.id,
+      sources: indexSources(members.map((member) => member.asset), sectionTitle),
+      title: index.title,
+    }
+  })
+  // The files of the open index, each with how it stands in it.
+  const indexSheetMembers: IndexMemberEntry[] = activeIndex
+    ? allIndexMembers.map(({ asset, member }) => ({
+        asset,
+        condition: memberCondition({
+          asset,
+          contextOmitted: member.serverDocumentId ? indexContextOmissions.get(member.serverDocumentId) : undefined,
+          inRun: memberInRun(asset.id),
+          job: memberJobProgress(asset.id),
+          live: memberLiveProgress(asset.id),
+          removal: indexRemovalFor(activeIndex.id, asset.id, member.serverDocumentId),
+          state: member.state,
+        }),
+        place: sectionTitle(asset.sectionId),
+      }))
+    : []
+  /** Closes the sheet of the open index; the cards stay as they are. */
+  const closeIndex = () => {
+    setActive({ kind: 'all' })
+    setWantsKnowledge(true)
+    setPickerIndexId(null)
+  }
+  /** Closes the sheet of the open collection: back to the sheet of the index
+   * it was opened from, or else to the cards as they are. */
+  const closeCollection = () => {
+    if (active.kind === 'server-collection' && active.fromIndexId) {
+      setActive({ indexId: active.fromIndexId, kind: 'index' })
+      return
+    }
+    setActive({ kind: 'all' })
+    setWantsKnowledge(true)
   }
 
+  // A sheet lies beside the cards and leaves the search that narrows them
+  // alone; a long index or collection has a search of its own.
+  function selectActiveTarget(target: ActiveTarget) {
+    setActive(target)
+    if (target.kind === 'index' || target.kind === 'server-collection') setWantsKnowledge(true)
+  }
+
+  /** Opens an index in the sheet beside the cards, as its card does. */
+  const openIndex = (indexId: string) => {
+    if (pickerIndexId !== indexId) setPickerIndexId(null)
+    setCreating(false)
+    selectActiveTarget({ indexId, kind: 'index' })
+  }
+
+  /** Opens a collection of the server in the sheet beside the cards, as its
+   * card does. */
+  const openServerCollection = (collectionId: string) => {
+    setCreating(false)
+    selectActiveTarget({ collectionId, kind: 'server-collection' })
+  }
+
+  // What another part of the app asked this page to show, such as the
+  // search: a file in its sheet, an index or a collection of the server in
+  // its sheet as its card opens it, the sheet that creates an index, or files
+  // to take in as the page's own button would. While the open collection of
+  // files is being deleted, or its deletion failed, that button is closed,
+  // and the page asks where the files go.
+  const request = usePlaceRequest('database')
+  useEffect(() => {
+    if (!request || !takePlaceRequest('database', request)) return
+    if (request.kind === 'file') {
+      chooseTab('files')
+      openFile(request.id)
+    } else if (request.kind === 'index') {
+      closeFile()
+      openIndex(request.id)
+    } else if (request.kind === 'server-collection') {
+      closeFile()
+      openServerCollection(request.id)
+    } else if (request.kind === 'create-index') {
+      handleNewIndex()
+    } else if (request.kind === 'upload') {
+      chooseTab('files')
+      takeFiles([...request.files], uploadBlocked ? null : hereTarget)
+    }
+  }, [request])
+
   return (
-    <div className="grid h-[calc(100svh-var(--header-h))] grid-cols-1 bg-background lg:grid-cols-[17rem_minmax(0,1fr)]">
+    <SheetLayout className="h-[calc(100svh-var(--frame-top))] bg-background" data-resources data-resources-tab={tab}>
       <input
         className="hidden"
         multiple
@@ -2347,8 +2294,8 @@ export function FileLibraryWorkspace({
           const selected = Array.from(event.target.files ?? [])
           if (resumeAssetId && selected[0]) {
             resumeUploadWithFile(resumeAssetId, selected[0])
-          } else if (targetRef.current) {
-            void ingestInto(selected, targetRef.current)
+          } else {
+            takeFiles(selected, targetRef.current)
           }
           event.target.value = ''
         }}
@@ -2356,264 +2303,392 @@ export function FileLibraryWorkspace({
         type="file"
       />
 
-      <Rail
-        active={active}
-        className={cn('lg:flex', isMobileDetailOpen ? 'hidden' : 'flex')}
-        collections={railCollections.map((collection) => ({ count: assetsInSection(collection.id).length, id: collection.id, title: collection.title }))}
-        embeddingQuota={embeddingQuota}
-        indexes={indexes.map((index) => ({ count: index.members.length, id: index.id, status: index.status, title: index.title }))}
-        newIndexBlockedReason={
-          knowledgeUnavailableReason === null
-            ? null
-            : knowledgeUnavailableLabel(knowledgeUnavailableReason, t)
-        }
-        onDropToCollection={(sectionId, fileId) => moveFile(fileId, sectionId, null)}
-        onNewCollection={handleNewCollection}
-        onNewIndex={handleNewIndex}
-        onQueryChange={setQuery}
-        onSelectAll={() => selectActiveTarget({ kind: 'all' })}
-        onSelectCollection={(sectionId) => selectActiveTarget({ kind: 'collection', sectionId })}
-        onSelectIndex={(indexId) => selectActiveTarget({ indexId, kind: 'index' })}
-        onSelectServerCollection={(collectionId) => selectActiveTarget({ collectionId, kind: 'server-collection' })}
-        onPrefetchServerCollection={knowledgeSync
-          ? (collectionId) => {
-              void prefetchServerCollectionDocuments(
-                collectionId,
-                knowledgeSync,
-                deletionScopeKey,
-              ).catch(() => undefined)
-            }
-          : undefined}
-        query={query}
-        serverCollections={railServerCollections.map((collection) => ({
-          access: collection.access,
-          count: collection.document_count,
-          id: collection.id,
-          title: collection.name,
-        }))}
-        storage={{ collectionCount: railServerCollections.length, docCount: assets.length, indexCount: indexes.length, usedBytes: storageTotalBytes }}
-        totalDocCount={assets.length}
-      />
-
-      <div className={cn('min-h-0 min-w-0 flex-col lg:flex', isMobileDetailOpen ? 'flex' : 'hidden')}>
-        {/* No bottom divider on the workspace header (deliberate, unlike the default
-            panel header): the only line per section is the hairline under its section title. */}
-        <header className="flex shrink-0 flex-wrap items-center gap-3 px-4 py-3 md:px-6">
-          <Button
-            aria-label={t.common.back}
-            className="size-8 lg:hidden"
-            onClick={() => setIsMobileDetailOpen(false)}
-            size="icon"
-            type="button"
-            variant="ghost"
-          >
-            <ChevronLeft className="size-4" />
-          </Button>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 t-meta text-muted-foreground">
-              <span>{crumbRoot}</span>
-              <ChevronRight className="size-3" />
-              <span className="truncate text-foreground">{headerTitle}</span>
-            </div>
-            {active.kind === 'collection' && activeCollection ? (
-              <InlineText
-                ariaLabel={t.fileLibrary.renameCollection}
-                className="mt-0.5 t-section text-foreground"
-                onCommit={(title) => dispatch({ sectionId: activeCollection.id, title, type: 'renameFileLibrarySection' })}
-                value={activeCollection.title}
-              />
-            ) : active.kind === 'index' && activeIndex ? (
-              <InlineText
-                ariaLabel={t.vectorIndex.rename}
-                className="mt-0.5 t-section text-foreground"
-                onCommit={(title) => dispatch({ indexId: activeIndex.id, title, type: 'renameVectorIndex' })}
-                value={activeIndex.title}
-              />
-            ) : (
-              <h1 className="mt-0.5 truncate t-section text-foreground">{headerTitle}</h1>
-            )}
+      <SheetBeside className="inqtrix-selection-place flex flex-col">
+        {/* The whole page takes files dropped from outside and says where
+            they will go. */}
+        <Dropzone
+          className="flex min-h-0 flex-1 flex-col"
+          disabled={tab !== 'files' || uploadBlocked}
+          label={dropLabel}
+          onFiles={takeFiles}
+        >
+        <PageHead>
+          <PageTitle>{t.fileLibrary.title}</PageTitle>
+          {/* The switch stands beside the page's name where there is room,
+              and in a row of its own below the head where there is none. */}
+          <div className="narrow-place:hidden midsize-place:hidden">
+            <Segmented label={t.resources.tabs} onChange={chooseTab} options={tabOptions} value={tab} />
           </div>
-          <div className="flex w-full min-w-0 flex-wrap items-center justify-end gap-2 lg:ml-auto lg:w-auto lg:shrink-0">
-            {selectionActive ? (
+          <PageHeadActions>
+            <PageSearch
+              clearLabel={t.common.clearSearch}
+              label={tab === 'files' ? t.resources.search : t.resources.searchKnowledge}
+              onChange={setQuery}
+              placeholder={tab === 'files' ? t.resources.search : t.resources.searchKnowledge}
+              value={query}
+            />
+            {tab === 'files' ? (
               <>
-                {/* Contextual selection bar (replaces the view controls while
-                    the mode is active): clear + count,
-                    select-all scoped to the visible filter, move, delete. */}
-                <Button
-                  aria-label={t.fileLibrary.clearSelection}
-                  className="size-8"
-                  onClick={clearSelection}
-                  size="icon"
-                  type="button"
-                  variant="ghost"
-                >
-                  <X className="size-4" />
-                </Button>
-                <span className="t-list font-medium tabular-nums text-foreground">
-                  {t.fileLibrary.selectedCount.replace('{count}', String(selectedIds.size))}
-                </span>
-                {selectedIds.size < visibleAssetIds.length ? (
-                  <Button className="gap-1.5" onClick={selectAllVisible} size="sm" type="button" variant="outline">
-                    {t.fileLibrary.selectAllVisible.replace('{count}', String(visibleAssetIds.length))}
-                  </Button>
-                ) : null}
-                <BulkMoveMenu
-                  disabled={selectedIds.size === 0}
-                  label={t.fileLibrary.move}
-                  onMoveAll={moveSelected}
-                  targets={moveTargets}
-                />
-                {selectedIds.size > 0 ? (
-                  <ConfirmDelete
-                    ariaLabel={t.fileLibrary.removeSelected}
-                    hint={countLabel(
-                      selectedIds.size,
-                      t.fileLibrary.removeSelectedHintOne,
-                      t.fileLibrary.removeSelectedHint,
-                    )}
-                    label={`${t.fileLibrary.removeSelected} (${selectedIds.size})`}
-                    onConfirm={deleteSelected}
-                  />
-                ) : null}
-              </>
-            ) : active.kind !== 'server-collection' ? (
-              <>
-                {isLibraryView && !isLibraryEmpty ? (
+                <span aria-label={t.resources.view} className="flex items-center gap-0.5" data-files-view role="group">
                   <Button
-                    className="gap-1.5"
-                    onClick={() => setSelectionArmed(true)}
-                    size="sm"
+                    aria-label={t.resources.viewList}
+                    aria-pressed={view === 'list'}
+                    className={cn(view === 'list' && 'bg-accent text-foreground')}
+                    onClick={() => setView('list')}
+                    size="icon"
                     type="button"
-                    variant="outline"
+                    variant="ghost"
                   >
-                    <ListChecks className="size-4" />
-                    {t.fileLibrary.select}
+                    <List />
                   </Button>
-                ) : null}
-                <ViewToggle onChange={setView} value={view} />
-                <SortSelect onChange={setSort} value={sort} />
+                  <Button
+                    aria-label={t.resources.viewTiles}
+                    aria-pressed={view === 'grid'}
+                    className={cn(view === 'grid' && 'bg-accent text-foreground')}
+                    onClick={() => setView('grid')}
+                    size="icon"
+                    type="button"
+                    variant="ghost"
+                  >
+                    <LayoutGrid />
+                  </Button>
+                </span>
+                {filesEmpty ? null : (
+                  <Button data-files-upload disabled={uploadBlocked} onClick={() => openUpload(hereTarget)} type="button">
+                    <Upload />
+                    <span className="narrow-place:sr-only">{t.fileLibrary.upload}</span>
+                  </Button>
+                )}
               </>
             ) : null}
-            {selectionActive ? null : active.kind === 'index' && activeIndex ? (
-              <Button className="gap-1.5 bg-brand text-brand-foreground hover:bg-brand/90" disabled={indexesReadOnly} onClick={() => setPickerIndexId(activeIndex.id)} size="sm" type="button">
-                <Plus className="size-4" />
-                {t.vectorIndex.addDocuments}
-              </Button>
-            ) : active.kind === 'server-collection' ? null : (
-              <>
-                {active.kind === 'collection' && activeCollection ? (
-                  <>
-                    {(activeCollection.lifecycleStatus ?? 'active') === 'active' ? (
-                      <Button
-                        className="gap-1.5"
-                        onClick={() => dispatch({ sectionId: activeCollection.id, title: t.fileLibrary.newGroupTitle, type: 'createFileGroup' })}
-                        size="sm"
-                        type="button"
-                        variant="outline"
-                      >
-                        <FolderOpen className="size-4" />
-                        {t.fileLibrary.createGroup}
-                      </Button>
-                    ) : null}
-                    {activeCollection.kind === 'custom' ? (
-                      activeCollection.lifecycleStatus === 'deleting' ? (
-                        <span
-                          className="inline-flex items-center gap-2 rounded-md border border-brand/25 bg-brand-subtle px-3 py-1.5 t-meta text-brand"
-                          role="status"
-                        >
-                          <span className="inqtrix-running-dot size-1.5 rounded-full bg-brand motion-reduce:animate-none" />
-                          {t.fileLibrary.collectionDeletionRunning}
-                        </span>
-                      ) : activeCollection.lifecycleStatus === 'delete_failed'
-                        && activeCollection.deletionOperationId ? (
-                          <div
-                            className="inline-flex items-center gap-2 rounded-md border border-warning/35 bg-warning-subtle px-2 py-1 text-warning"
-                            title={activeCollection.deletionError ?? undefined}
-                          >
-                            <span className="t-meta" role="status">{t.fileLibrary.collectionDeletionFailed}</span>
-                            <Button
-                              aria-label={t.fileLibrary.collectionDeletionRetry}
-                              className="h-7 gap-1.5 text-warning hover:text-warning"
-                              onClick={() => {
-                                void deletionApi.retry(activeCollection.deletionOperationId as string).catch(() => undefined)
-                              }}
-                              size="sm"
-                              type="button"
-                              variant="outline"
-                            >
-                              <RotateCcw className="size-3.5" />
-                              {t.fileLibrary.collectionDeletionRetry}
-                            </Button>
-                          </div>
-                        ) : (
-                          <ConfirmDelete
-                            ariaLabel={t.fileLibrary.removeCollection}
-                            hint={t.fileLibrary.removeCollectionHint}
-                            label={t.fileLibrary.removeCollection}
-                            onConfirm={() => {
-                              const fileIds = assetsInSection(activeCollection.id).map((asset) => asset.id)
-                              fileIds.forEach((fileId) => activeUploadRegistry.delete(fileId))
-                              fileIds.forEach((fileId) => uploadNeedsBytesRef.current.delete(fileId))
-                              void deletionApi.startSection(activeCollection.id, fileIds).catch(() => undefined)
-                            }}
-                          />
-                        )
-                    ) : null}
-                  </>
-                ) : null}
-                <Button
-                  className="gap-1.5 bg-brand text-brand-foreground hover:bg-brand/90"
-                  disabled={active.kind === 'collection' && activeCollection?.lifecycleStatus !== undefined
-                    && activeCollection.lifecycleStatus !== 'active'}
-                  onClick={() => openUpload(activeUploadTarget)}
-                  size="sm"
-                  type="button"
-                >
-                  <Upload className="size-4" />
-                  {t.fileLibrary.upload}
-                </Button>
-              </>
-            )}
-          </div>
-        </header>
+          </PageHeadActions>
+        </PageHead>
+        <div className="inqtrix-page-column hidden pb-2 narrow-place:flex midsize-place:flex">
+          <Segmented label={t.resources.tabs} onChange={chooseTab} options={tabOptions} value={tab} />
+        </div>
 
-        {deletionApi.error || deletionApi.observationStopped ? (
-          <div
-            className="mx-4 mb-3 rounded-md border border-warning/35 bg-warning-subtle px-3 py-2 t-meta text-warning md:mx-6"
-            role="status"
-          >
-            {t.fileLibrary.deletionStatusUnavailable}:{' '}
-            {deletionApi.observationStopped
-              ? t.common.observationStopped(deletionApi.error)
-              : deletionApi.error}
+        {tab === 'files' ? (
+          <FilesPane
+            asks={paneAsks}
+            canRetryUpload={canRetryUpload}
+            collections={collectionEntries}
+            deletionNotice={deletionNotice}
+            files={levelFiles}
+            groups={groupEntries}
+            hint={readyUploads.length > 0 ? (
+              // Any answer puts the offer away: it is made once per upload.
+              <UploadHint
+                count={readyUploads.length}
+                onAdd={(indexId) => {
+                  addToIndex(indexId, readyUploads)
+                  setUploaded(() => NO_FILES)
+                }}
+                onLater={() => setUploaded(() => NO_FILES)}
+                onNew={() => {
+                  handleNewIndex(readyUploads)
+                  setUploaded(() => NO_FILES)
+                }}
+                targets={knowledgeTargets(indexes, readyUploads)}
+              />
+            ) : null}
+            knowledge={knowledge}
+            level={active.kind === 'collection' ? active : { kind: 'all' }}
+            moveTargets={moveTargets}
+            onClearSelection={clearSelection}
+            onDeleteCollection={(sectionId) => {
+              const fileIds = assetsInSection(sectionId).map((asset) => asset.id)
+              fileIds.forEach((fileId) => activeUploadRegistry.delete(fileId))
+              fileIds.forEach((fileId) => uploadNeedsBytesRef.current.delete(fileId))
+              void deletionApi.startSection(sectionId, fileIds).catch(() => undefined)
+            }}
+            onDeleteFile={deleteFile}
+            onDeleteGroup={(groupId) => {
+              void deletionApi.startGroup(groupId).catch(() => undefined)
+            }}
+            onDeleteSelected={deleteSelected}
+            onDropFile={moveFile}
+            onLevel={setActive}
+            onMoveFile={moveFile}
+            onNewCollection={handleNewCollection}
+            onNewGroup={(sectionId) => dispatch({ sectionId, title: t.fileLibrary.newGroupTitle, type: 'createFileGroup' })}
+            onOpenFile={openFile}
+            onRenameCollection={(sectionId, title) => dispatch({ sectionId, title, type: 'renameFileLibrarySection' })}
+            onRenameFile={renameFile}
+            onRenameGroup={(groupId, title) => dispatch({ groupId, title, type: 'renameFileGroup' })}
+            onRetryDeletion={(operationId) => {
+              void deletionApi.retry(operationId).catch(() => undefined)
+            }}
+            onRetryUpload={retryUpload}
+            onSelectAll={selectAllVisible}
+            onSort={setSort}
+            onToggleSelect={toggleSelect}
+            onUpload={() => openUpload(hereTarget)}
+            uploadBlocked={uploadBlocked}
+            openFileId={previewAssetId}
+            placeOf={breadcrumbFor}
+            searching={Boolean(q)}
+            selectedIds={selectedIds}
+            selectionAsk={{ deleteSelection: askDeleteSelection, onDone: () => setAskDeleteSelection(false) }}
+            sort={sort}
+            storageBytes={storageTotalBytes}
+            view={view}
+          />
+        ) : (
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-knowledge="cards">
+            <KnowledgePane
+              embeddingQuota={embeddingQuota}
+              indexes={knowledgeIndexes}
+              creating={creating}
+              onNewIndex={() => handleNewIndex()}
+              onOpenIndex={openIndex}
+              onOpenShared={openServerCollection}
+              // A collection opened from the sheet of an index is the
+              // storage of that index: its card stays marked.
+              openIndexId={activeIndex?.id ?? (active.kind === 'server-collection' ? active.fromIndexId ?? null : null)}
+              openSharedId={active.kind === 'server-collection' && !active.fromIndexId ? active.collectionId : null}
+              onPrefetchShared={knowledgeSync
+                ? (collectionId) => {
+                    void prefetchServerCollectionDocuments(
+                      collectionId,
+                      knowledgeSync,
+                      deletionScopeKey,
+                    ).catch(() => undefined)
+                  }
+                : undefined}
+              query={query}
+              shared={railServerCollections.map((collection) => ({
+                access: collection.access,
+                documents: collection.document_count,
+                id: collection.id,
+                title: collection.name,
+              }))}
+              unavailable={
+                knowledgeUnavailableReason === null
+                  ? null
+                  : {
+                      label: knowledgeUnavailableLabel(knowledgeUnavailableReason, t),
+                      says: knowledgeUnavailableSays(knowledgeUnavailableReason, t),
+                    }
+              }
+            />
           </div>
+        )}
+        </Dropzone>
+
+        <SelectionBar
+          clearLabel={t.fileLibrary.clearSelection}
+          label={fill(t.fileLibrary.selectedCount, { count: String(selectedIds.size) })}
+          onClear={clearSelection}
+          open={tab === 'files' && selectionActive}
+        >
+          {knowledgeTakes ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <SelectionBarAction data-selection-knowledge>
+                  <Layers aria-hidden />
+                  {t.resources.toKnowledge}
+                </SelectionBarAction>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="center" className="max-h-72 overflow-y-auto" side="top">
+                <KnowledgeTargetItems
+                  onAdd={(indexId) => {
+                    addToIndex(indexId, [...selectedIds])
+                    clearSelection()
+                  }}
+                  onNew={() => handleNewIndex([...selectedIds])}
+                  targets={knowledgeTargets(indexes, [...selectedIds])}
+                />
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
+          {moveTargets.length > 0 ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <SelectionBarAction data-selection-move>
+                  <FolderInput aria-hidden />
+                  {t.fileLibrary.move}
+                </SelectionBarAction>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="center" className="max-h-72 overflow-y-auto" side="top">
+                {moveTargets.map((target) => (
+                  <DropdownMenuItem key={target.key} onSelect={() => moveSelected(target.sectionId, target.groupId)}>
+                    {target.label}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
+          <SelectionBarAction data-selection-delete onClick={() => setAskDeleteSelection(true)}>
+            <Trash2 aria-hidden />
+            {t.common.delete}
+          </SelectionBarAction>
+        </SelectionBar>
+      </SheetBeside>
+      <Sheet
+        labelledBy={fileTitleId}
+        name="file"
+        onClose={closeFile}
+        open={tab === 'files' && previewAsset !== null && !previewGone}
+        resizeLabel={t.common.resizeSheet}
+        subject={previewAsset?.id}
+        width={FILE_SHEET_REM}
+      >
+        {previewAsset ? (
+          <FileSheet
+            // A sheet starts afresh with every file: the view it showed and
+            // what it had copied do not carry over.
+            key={previewAsset.id}
+            asset={previewAsset}
+            downloadFailed={downloadFailed}
+            knowledge={knowledge.get(previewAsset.id) ?? NOT_IN_KNOWLEDGE}
+            load={loadOriginal}
+            moveTargets={moveTargets}
+            onClose={closeFile}
+            onDelete={() => paneAsks.current?.deleteFile(previewAsset)}
+            onDownload={downloadOriginal}
+            onLarge={() => setLargeOpen(true)}
+            onMove={(sectionId, groupId) => moveFile(previewAsset.id, sectionId, groupId)}
+            onRename={() => paneAsks.current?.renameFile(previewAsset)}
+            options={fileApiOptions}
+            place={breadcrumbFor(previewAsset)}
+            titleId={fileTitleId}
+            toKnowledge={knowledgeTakes
+              ? {
+                  onAdd: (indexId) => addToIndex(indexId, [previewAsset.id]),
+                  onNew: () => handleNewIndex([previewAsset.id]),
+                  targets: knowledgeTargets(indexes, [previewAsset.id]),
+                }
+              : undefined}
+            way={fileWay(previewAsset)}
+          />
         ) : null}
-
-        {/* Local targets are reducer snapshots and switch directly. The only
-            genuinely asynchronous target, a server collection, owns a delayed
-            body fallback inside ServerCollectionPanel. */}
-        {active.kind === 'server-collection' && activeServerCollection && knowledgeSync ? (
-          <ServerCollectionPanel
+      </Sheet>
+      <Sheet
+        labelledBy={indexTitleId}
+        name="index"
+        onClose={creating ? () => setCreating(false) : openCollection ? closeCollection : closeIndex}
+        open={creating || activeIndex !== null || openCollection !== null}
+        resizeLabel={t.common.resizeSheet}
+        subject={creating ? 'create' : activeIndex?.id ?? openCollection?.id}
+        width={FILE_SHEET_REM}
+      >
+        {creating ? (
+          <IndexCreate
+            choice={{ files: assets, groups, sections: railCollections }}
+            embedModels={embedModels}
+            embeddingQuota={embeddingQuota}
+            onClose={() => setCreating(false)}
+            onCreate={createIndex}
+            onUpload={() => openUpload({ groupId: null, sectionId: temporarySectionId })}
+            presetFileIds={createPreset}
+            serverBacked={knowledgeSync !== null}
+            serverFeatureLabels={serverFeatureLabels}
+            titleId={indexTitleId}
+          />
+        ) : activeIndex ? (
+          <IndexSheet
+            // A sheet starts afresh with every index: the row it had open and
+            // what it searched for do not carry over.
+            key={activeIndex.id}
+            actionError={indexActionError?.indexId === activeIndex.id ? indexActionError.message : deletionNotice}
+            adding={pickerIndexId === activeIndex.id}
+            choice={{ files: assets, groups, sections: railCollections }}
+            condition={indexCondition(activeIndex, activeIndexJob)}
+            contextualRetrievalEnabled={contextualRetrievalEnabled}
+            deleting={deletingIndexIds.has(activeIndex.id)}
+            embedModels={embedModels}
+            embeddingQuota={embeddingQuota}
+            index={activeIndex}
+            live={activeIndexJob ?? null}
+            members={indexSheetMembers}
+            onAdd={(fileIds) => {
+              addToIndex(activeIndex.id, fileIds)
+              setPickerIndexId(null)
+            }}
+            onAddFiles={() => setPickerIndexId(activeIndex.id)}
+            onCancelAdd={() => setPickerIndexId(null)}
+            onCancel={() => handleCancelReindex(activeIndex.id)}
+            onClose={closeIndex}
+            onDelete={() => deleteIndex(activeIndex.id)}
+            onIndexMember={activeIndexCanIncrementalIndex ? (fileId) => triggerReindex(activeIndex.id, fileId) : undefined}
+            onModel={(model) => {
+              const descriptor = embedModels.find((entry) => entry.id === model)
+              dispatch({ dims: descriptor?.dims, indexId: activeIndex.id, model, type: 'setVectorIndexModel' })
+            }}
+            onOpenServerCollection={
+              activeIndexCollection
+                ? () => setActive({
+                    collectionId: activeIndexCollection.id,
+                    fromIndexId: activeIndex.id,
+                    kind: 'server-collection',
+                  })
+                : undefined
+            }
+            onReindex={() => triggerReindex(activeIndex.id)}
+            onRemoveMember={removeMember}
+            onRename={(title) => dispatch({ indexId: activeIndex.id, title, type: 'renameVectorIndex' })}
+            onResume={() => handleResumeReindex(activeIndex.id)}
+            onResumeRaw={() => handleResumeRawReindex(activeIndex.id)}
+            onRetryDelete={
+              indexActionError?.indexId === activeIndex.id && indexActionError.operationId
+                ? () => {
+                    const operationId = indexActionError.operationId!
+                    setDeletingIndexIds((current) => new Set(current).add(activeIndex.id))
+                    setIndexActionError(null)
+                    void deletionApi.retry(operationId).catch((error: unknown) => {
+                      setIndexActionError({
+                        indexId: activeIndex.id,
+                        message: error instanceof Error ? error.message : String(error),
+                        operationId,
+                      })
+                    })
+                  }
+                : undefined
+            }
+            onRetryMemberRemoval={(fileId) => retryMemberRemoval(
+              fileId,
+              activeIndex.members.find((member) => member.fileId === fileId)?.serverDocumentId,
+            )}
+            onShare={
+              activeIndexCollection && activeIndexCollection.access.mode === 'owner' && onShareServerCollection
+                ? () => onShareServerCollection(activeIndexCollection)
+                : undefined
+            }
+            onUpload={() => openUpload({ groupId: null, indexId: activeIndex.id, sectionId: temporarySectionId })}
+            recoveryPending={activeIndexJob ? reindexRecoveryPending[activeIndexJob.jobId] ?? null : null}
+            sections={indexVectorCount(allIndexMembers)}
+            serverBacked={knowledgeSync !== null}
+            serverFeatureLabels={serverFeatureLabels}
+            titleId={indexTitleId}
+            unavailableReason={knowledgeUnavailableReason}
+          />
+        ) : openCollection && knowledgeSync ? (
+          <ServerCollectionSheet
+            // A sheet starts afresh with every collection, as with every index.
+            key={openCollection.id}
+            actionError={deletionNotice}
             assets={assets}
             cacheScopeKey={deletionScopeKey}
-            collection={activeServerCollection}
+            choice={{ files: assets, groups, sections: railCollections }}
+            collection={openCollection}
             deletionOperations={deletionApi.operations}
             ensureAssetBodiesLoaded={ensureAssetBodiesLoaded}
-            groups={groups}
-            job={serverJobs[activeServerCollection.id] ?? null}
+            job={serverJobs[openCollection.id] ?? null}
             knowledgeSync={knowledgeSync}
+            modelLabel={embedModels.find((entry) => entry.id === openCollection.embedding_model)?.label}
             onCancelReindex={async (jobId) => {
               setServerJobs((current) => ({
                 ...current,
-                [activeServerCollection.id]: {
-                  ...current[activeServerCollection.id],
+                [openCollection.id]: {
+                  ...current[openCollection.id],
                   status: 'cancelling',
                 },
               }))
               await cancelReindex(jobId)
             }}
+            onClose={closeCollection}
             onCollectionDeleted={() => {
-              const localIndexId = localIndexIdForCollection(activeServerCollection.id)
+              const localIndexId = localIndexIdForCollection(openCollection.id)
               if (localIndexId && assetDeletionApiOptions) {
                 selectActiveTarget({ indexId: localIndexId, kind: 'index' })
                 deleteIndex(localIndexId)
@@ -2631,327 +2706,62 @@ export function FileLibraryWorkspace({
             onResumeRawReindex={async (jobId) => {
               await requestReindexRecovery(jobId, 'raw')
             }}
-            onShare={onShareServerCollection}
+            onShare={
+              openCollection.access.mode === 'owner' && onShareServerCollection
+                ? () => onShareServerCollection(openCollection)
+                : undefined
+            }
             onStartReindex={async (collectionId) => {
               await startReindex(collectionId)
             }}
-            query={query}
             recoveryPending={
-              serverJobs[activeServerCollection.id]
-                ? reindexRecoveryPending[serverJobs[activeServerCollection.id].jobId] ?? null
+              serverJobs[openCollection.id]
+                ? reindexRecoveryPending[serverJobs[openCollection.id].jobId] ?? null
                 : null
             }
             refreshToken={serverCollectionsRefreshToken}
-            sections={railCollections}
+            titleId={indexTitleId}
           />
-        ) : active.kind === 'index' && activeIndex ? (
-          <div className="flex min-h-0 flex-1 flex-col">
-            {/* Sticky sub-header: the IndexBar stays put; only the member list
-                below scrolls. Kept OUTSIDE the ScrollArea (shrink-0), matching the
-                header/scroll idiom in KnowledgeSourcePanel and ChatWorkspace. The
-                pt-0.5 aligns the card's top border with the sidebar "Im Index
-                suchen" field: the workspace header is measured 2px shorter than
-                the rail header, so this 2px (same fine-tune as the header's
-                mt-0.5) makes the two top borders meet. */}
-            <div className="shrink-0 px-4 pt-0.5 md:px-6">
-              <IndexBar
-                actionError={indexActionError?.indexId === activeIndex.id ? indexActionError.message : null}
-                deleting={deletingIndexIds.has(activeIndex.id)}
-                embedModels={embedModels}
-                embeddingQuota={embeddingQuota}
-                index={activeIndex}
-                live={state.indexingJobs[activeIndex.id] ?? null}
-                members={allIndexMembers}
-                onCancel={handleCancelReindex}
-                onDelete={deleteIndex}
-                onModel={(indexId, model: EmbedModelId) => {
-                  const descriptor = embedModels.find((entry) => entry.id === model)
-                  dispatch({ dims: descriptor?.dims, indexId, model, type: 'setVectorIndexModel' })
-                }}
-                onOpenServerCollection={
-                  activeIndexCollection
-                    ? () => setActive({
-                        collectionId: activeIndexCollection.id,
-                        fromIndexId: activeIndex.id,
-                        kind: 'server-collection',
-                      })
-                    : undefined
-                }
-                onReindex={triggerReindex}
-                onRetryDelete={
-                  indexActionError?.indexId === activeIndex.id
-                    && indexActionError.operationId
-                    ? () => {
-                        const operationId = indexActionError.operationId!
-                        setDeletingIndexIds((current) => new Set(current).add(activeIndex.id))
-                        setIndexActionError(null)
-                        void deletionApi.retry(operationId).catch((error: unknown) => {
-                          setIndexActionError({
-                            indexId: activeIndex.id,
-                            message: error instanceof Error ? error.message : String(error),
-                            operationId,
-                          })
-                        })
-                      }
-                    : undefined
-                }
-                onResume={handleResumeReindex}
-                onResumeRaw={handleResumeRawReindex}
-                recoveryPending={
-                  state.indexingJobs[activeIndex.id]
-                    ? reindexRecoveryPending[state.indexingJobs[activeIndex.id].jobId] ?? null
-                    : null
-                }
-                onShare={
-                  activeIndexCollection && activeIndexCollection.access.mode === 'owner' && onShareServerCollection
-                    ? () => onShareServerCollection(activeIndexCollection)
-                    : undefined
-                }
-                serverBacked={knowledgeSync !== null}
-                unavailableReason={knowledgeUnavailableReason}
-                contextualRetrievalEnabled={contextualRetrievalEnabled}
-                serverFeatureLabels={serverFeatureLabels}
-              />
-            </div>
-            <ScrollArea className="min-h-0 flex-1">
-              <div className="flex flex-col gap-4 px-4 pb-4 pt-4 md:px-6 md:pb-6">
-                {pickerIndexId === activeIndex.id ? (
-                  <AddDocsPanel
-                    docs={assets}
-                    groups={groups}
-                    memberIds={memberIds}
-                    onAdd={(fileIds) => {
-                      dispatch({ fileIds, indexId: activeIndex.id, type: 'addDocsToVectorIndex' })
-                      setPickerIndexId(null)
-                    }}
-                    onClose={() => setPickerIndexId(null)}
-                    onUpload={() => openUpload({ groupId: null, indexId: activeIndex.id, sectionId: temporarySectionId })}
-                    sections={railCollections}
-                  />
-                ) : null}
-                {allIndexMembers.length === 0 ? (
-                  <IndexEmpty disabled={indexesReadOnly} onAdd={() => setPickerIndexId(activeIndex.id)} />
-                ) : indexMembers.length === 0 ? (
-                  <EmptyState
-                    onUpload={() => openUpload({ groupId: null, indexId: activeIndex.id, sectionId: temporarySectionId })}
-                    searching
-                  />
-                ) : view === 'list' ? (
-                  <div className="min-w-0 overflow-x-auto">
-                    <div className="min-w-[54rem]">
-                      <div className="flex flex-col">
-                        {indexMembers.map(({ asset, member }) => (
-                          <FileRow
-                            asset={asset}
-                            contextOmittedChunks={member.serverDocumentId
-                              ? indexContextOmissions.get(member.serverDocumentId)
-                              : undefined}
-                            inRun={memberInRun(asset.id)}
-                            indexRemoval={indexRemovalFor(
-                              activeIndex.id,
-                              asset.id,
-                              member.serverDocumentId,
-                            )}
-                            indexing={activeIndex.status === 'indexing'}
-                            jobProgress={memberJobProgress(asset.id)}
-                            key={asset.id}
-                            liveProgress={memberLiveProgress(asset.id)}
-                            memberState={member.state}
-                            mode="index"
-                            onIndexMember={activeIndexCanIncrementalIndex ? (fileId) => triggerReindex(activeIndex.id, fileId) : undefined}
-                            onRemoveFromIndex={removeMember}
-                            onRetryIndexRemoval={() => retryMemberRemoval(
-                              asset.id,
-                              member.serverDocumentId,
-                            )}
-                            source={sectionTitle(asset.sectionId)}
-                          />
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-2.5">
-                    {indexMembers.map(({ asset, member }) => (
-                      <FileCard
-                        asset={asset}
-                        contextOmittedChunks={member.serverDocumentId
-                          ? indexContextOmissions.get(member.serverDocumentId)
-                          : undefined}
-                        inRun={memberInRun(asset.id)}
-                        indexRemoval={indexRemovalFor(
-                          activeIndex.id,
-                          asset.id,
-                          member.serverDocumentId,
-                        )}
-                        indexing={activeIndex.status === 'indexing'}
-                        jobProgress={memberJobProgress(asset.id)}
-                        key={asset.id}
-                        liveProgress={memberLiveProgress(asset.id)}
-                        memberState={member.state}
-                        mode="index"
-                        onIndexMember={activeIndexCanIncrementalIndex ? (fileId) => triggerReindex(activeIndex.id, fileId) : undefined}
-                        onRemoveFromIndex={removeMember}
-                        onRetryIndexRemoval={() => retryMemberRemoval(
-                          asset.id,
-                          member.serverDocumentId,
-                        )}
-                        source={sectionTitle(asset.sectionId)}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-            </ScrollArea>
-          </div>
-        ) : (
-          <ScrollArea className="min-h-0 flex-1">
-            <div className="flex flex-col gap-4 p-4 md:p-6">
-              <Dropzone
-                label={t.fileLibrary.dropFiles}
-                onFiles={(files) => void ingestInto(files, activeUploadTarget)}
-              >
-                {isLibraryEmpty ? (
-                  <EmptyState
-                    onUpload={() => openUpload(activeUploadTarget)}
-                    searching={Boolean(q)}
-                  />
-                ) : (
-                  <div className="flex flex-col">
-                    {view === 'list' ? (
-                      <div className="min-w-0 overflow-x-auto">
-                        <div className="min-w-[54rem]">
-                          <div className="flex flex-col gap-1.5">
-                            {blocks.map((block) => {
-                              const key = block.band ? block.key : `${block.key}:list`
-                              const drop = block.band
-                                ? dropProps(block.key, block.band.sectionId, block.band.groupId)
-                                : active.kind === 'collection' && !q
-                                  ? dropProps(block.key, active.sectionId, null)
-                                  : null
-                              return (
-                                <section key={key}>
-                                  {block.band ? (
-                                    <BandHeader
-                                      band={block.band}
-                                      dropOver={drop?.dropOver ?? false}
-                                      onDeleteGroup={(groupId) => {
-                                        void deletionApi.startGroup(groupId).catch(() => undefined)
-                                      }}
-                                      onDragLeave={drop?.onDragLeave ?? (() => undefined)}
-                                      onDragOver={drop?.onDragOver ?? (() => undefined)}
-                                      onDrop={drop?.onDrop ?? (() => undefined)}
-                                      onNavigate={active.kind === 'all' ? () => selectActiveTarget({ kind: 'collection', sectionId: block.band!.sectionId }) : undefined}
-                                      onRenameGroup={(groupId, title) => dispatch({ groupId, title, type: 'renameFileGroup' })}
-                                      onRetryGroup={(operationId) => {
-                                        void deletionApi.retry(operationId).catch(() => undefined)
-                                      }}
-                                      onToggleSelectAll={selectionActive ? () => toggleBandSelection(block.items) : undefined}
-                                      onUpload={() => openUpload({ groupId: block.band!.groupId, sectionId: block.band!.sectionId })}
-                                      selectionState={selectionActive ? bandSelectionState(block.items) : undefined}
-                                    />
-                                  ) : null}
-                                  {block.items.length === 0 ? (
-                                    <p className="px-2 py-3 t-meta-sm text-muted-foreground">{t.fileLibrary.emptyGroup}</p>
-                                  ) : (
-                                    <div
-                                      className={cn('flex flex-col transition-colors', !block.band && drop?.dropOver && 'rounded-md bg-brand-subtle/40 ring-1 ring-brand/25')}
-                                      onDragLeave={!block.band ? drop?.onDragLeave : undefined}
-                                      onDragOver={!block.band ? drop?.onDragOver : undefined}
-                                      onDrop={!block.band ? drop?.onDrop : undefined}
-                                    >
-                                      {block.items.map((asset) => (
-                                        <FileRow
-                                          asset={asset}
-                                          breadcrumb={block.breadcrumb ? breadcrumbFor(asset) : null}
-                                          key={asset.id}
-                                          mode="library"
-                                          referenceCount={referenceCounts.get(asset.id) ?? 0}
-                                          selected={selectedIds.has(asset.id)}
-                                          source={breadcrumbFor(asset)}
-                                          {...rowCallbacks}
-                                        />
-                                      ))}
-                                    </div>
-                                  )}
-                                </section>
-                              )
-                            })}
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="flex flex-col gap-5">
-                        {blocks.map((block) => {
-                          const key = block.band ? block.key : `${block.key}:list`
-                          const drop = block.band
-                            ? dropProps(block.key, block.band.sectionId, block.band.groupId)
-                            : active.kind === 'collection' && !q
-                              ? dropProps(block.key, active.sectionId, null)
-                              : null
-                          return (
-                            <section key={key}>
-                              {block.band ? (
-                                <BandHeader
-                                  band={block.band}
-                                  dropOver={drop?.dropOver ?? false}
-                                  onDeleteGroup={(groupId) => {
-                                    void deletionApi.startGroup(groupId).catch(() => undefined)
-                                  }}
-                                  onDragLeave={drop?.onDragLeave ?? (() => undefined)}
-                                  onDragOver={drop?.onDragOver ?? (() => undefined)}
-                                  onDrop={drop?.onDrop ?? (() => undefined)}
-                                  onNavigate={active.kind === 'all' ? () => selectActiveTarget({ kind: 'collection', sectionId: block.band!.sectionId }) : undefined}
-                                  onRenameGroup={(groupId, title) => dispatch({ groupId, title, type: 'renameFileGroup' })}
-                                  onRetryGroup={(operationId) => {
-                                    void deletionApi.retry(operationId).catch(() => undefined)
-                                  }}
-                                  onToggleSelectAll={selectionActive ? () => toggleBandSelection(block.items) : undefined}
-                                  onUpload={() => openUpload({ groupId: block.band!.groupId, sectionId: block.band!.sectionId })}
-                                  selectionState={selectionActive ? bandSelectionState(block.items) : undefined}
-                                />
-                              ) : null}
-                              {block.items.length === 0 ? (
-                                <p className="px-2 py-3 t-meta-sm text-muted-foreground">{t.fileLibrary.emptyGroup}</p>
-                              ) : (
-                                <div
-                                  className="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-2.5"
-                                  onDragLeave={!block.band ? drop?.onDragLeave : undefined}
-                                  onDragOver={!block.band ? drop?.onDragOver : undefined}
-                                  onDrop={!block.band ? drop?.onDrop : undefined}
-                                >
-                                  {block.items.map((asset) => (
-                                    <FileCard
-                                      asset={asset}
-                                      breadcrumb={block.breadcrumb ? breadcrumbFor(asset) : null}
-                                      key={asset.id}
-                                      mode="library"
-                                      referenceCount={referenceCounts.get(asset.id) ?? 0}
-                                      selected={selectedIds.has(asset.id)}
-                                      {...rowCallbacks}
-                                    />
-                                  ))}
-                                </div>
-                              )}
-                            </section>
-                          )
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </Dropzone>
-            </div>
-          </ScrollArea>
-        )}
-      </div>
+        ) : null}
+      </Sheet>
+      <Dialog
+        closeLabel={t.common.close}
+        footer={<Button onClick={() => setPlacing(null)} type="button" variant="ghost">{t.common.cancel}</Button>}
+        onClose={() => setPlacing(null)}
+        open={placing !== null}
+        title={countLabel(placingCount.current, t.resources.placeTitleOne, t.resources.placeTitle)}
+      >
+        <p className="t-body text-foreground">{t.resources.placeBody}</p>
+        <div className="mt-3 flex flex-col gap-0.5" data-place-targets>
+          {moveTargets.map((target) => (
+            <Button
+              className="justify-start"
+              data-place-target
+              key={target.key}
+              onClick={() => {
+                const files = placing
+                setPlacing(null)
+                if (files) void ingestInto(files, { groupId: target.groupId, sectionId: target.sectionId })
+              }}
+              type="button"
+              variant="ghost"
+            >
+              <Folder aria-hidden className="text-muted-foreground" />
+              {target.label}
+            </Button>
+          ))}
+        </div>
+      </Dialog>
       {previewAsset ? (
-        <FilePreviewPanel
+        <FileWindow
           asset={previewAsset}
-          onClose={() => setPreviewAssetId(null)}
-          options={previewOptions}
+          load={loadOriginal}
+          onClose={() => setLargeOpen(false)}
+          onDownload={downloadOriginal}
+          open={largeOpen}
+          options={fileApiOptions}
         />
       ) : null}
-    </div>
+    </SheetLayout>
   )
 }

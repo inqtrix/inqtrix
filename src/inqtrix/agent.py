@@ -15,16 +15,15 @@ Custom configuration (Baukasten)::
 
     from inqtrix import (
         AgentConfig,
-        LiteLLM,
+        AnthropicLLM,
         PerplexitySearch,
         ReportProfile,
         ResearchAgent,
     )
 
-    llm = LiteLLM(
-        api_key=os.getenv("LITELLM_API_KEY"),
-        base_url="http://localhost:4000/v1",
-        default_model="gpt-4o",
+    llm = AnthropicLLM(
+        api_key=os.getenv("ANTHROPIC_API_KEY"),
+        default_model="claude-sonnet-4-6",
     )
     search = PerplexitySearch(
         api_key=os.getenv("PERPLEXITY_API_KEY"),
@@ -99,7 +98,7 @@ class AgentConfig(BaseModel):
     enabling the *Baukasten* (building-block) pattern::
 
         AgentConfig(
-            llm=LiteLLM(api_key="...", default_model="gpt-4o"),
+            llm=AnthropicLLM(api_key="...", default_model="claude-sonnet-4-6"),
             search=PerplexitySearch(api_key="..."),
             report_profile=ReportProfile.DEEP,
             max_rounds=2,
@@ -124,15 +123,16 @@ class AgentConfig(BaseModel):
         description=(
             "Concrete LLM provider used for classify, plan, claim extraction, "
             "evaluate, and answer calls. When ``None`` (the default), "
-            "``ResearchAgent`` lazy-creates a ``LiteLLM`` provider from "
-            "``Settings`` (env vars / .env) on first ``research()`` call. "
-            "Pass an explicit instance (``LiteLLM``, ``AnthropicLLM``, "
+            "``ResearchAgent`` builds the provider of the first entry of "
+            "``INQTRIX_LLM_PROVIDERS`` from ``Settings`` (env vars / .env) "
+            "on the first ``research()`` call. "
+            "Pass an explicit instance (``AnthropicLLM``, "
             "``BedrockLLM``, ``AzureOpenAILLM``, or any ``LLMProvider`` "
             "subclass) when you want full Baukasten control over auth, "
             "deployment names, and request shaping."
         ),
     )
-    """Concrete LLM provider used for classify, plan, claim extraction, evaluate, and answer calls. When ``None`` (the default), ``ResearchAgent`` lazy-creates a ``LiteLLM`` provider from ``Settings`` (env vars / .env) on first ``research()`` call. Pass an explicit instance (``LiteLLM``, ``AnthropicLLM``, ``BedrockLLM``, ``AzureOpenAILLM``, or any ``LLMProvider`` subclass) when you want full Baukasten control over auth, deployment names, and request shaping."""
+    """Concrete LLM provider used for classify, plan, claim extraction, evaluate, and answer calls. When ``None`` (the default), ``ResearchAgent`` builds the provider of the first entry of ``INQTRIX_LLM_PROVIDERS`` from ``Settings`` (env vars / .env) on the first ``research()`` call. Pass an explicit instance (``AnthropicLLM``, ``BedrockLLM``, ``AzureOpenAILLM``, or any ``LLMProvider`` subclass) when you want full Baukasten control over auth, deployment names, and request shaping."""
     search: SearchProvider | None = Field(
         default=None,
         description=(
@@ -893,18 +893,22 @@ class ResearchAgent:
         llm = cfg.llm
         search = cfg.search
         if llm is None or search is None:
-            from inqtrix.providers import create_providers
+            from inqtrix.providers import create_providers, create_search_provider
             from inqtrix.settings import Settings
 
             env_settings = Settings()
             full_settings = Settings(
-                models=env_settings.models,
                 server=env_settings.server,
                 agent=settings,
             )
-            auto = create_providers(full_settings)
-            llm = llm or auto.llm
-            search = search or auto.search
+            # Only what is missing comes from the environment: an LLM of
+            # the caller needs no LLM profile to get its search provider.
+            if llm is None:
+                auto = create_providers(full_settings)
+                llm = auto.llm
+                search = search or auto.search
+            else:
+                search = create_search_provider(full_settings)
 
         # Attach model metadata for providers that don't expose it
         # (e.g. AnthropicLLM, custom LLMProvider implementations).

@@ -186,7 +186,7 @@ def generate_llm_analysis_report(
 
         settings = Settings()
         llm_provider = create_providers(settings).llm
-        default_model = settings.models.reasoning_model
+        default_model = llm_provider.models.reasoning_model
         configured_timeout = settings.agent.reasoning_timeout
     else:
         configured_timeout = DEFAULT_ANALYSIS_TIMEOUT

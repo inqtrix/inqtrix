@@ -19,6 +19,8 @@ from inqtrix.agents.report_quality import (
     mask_identifiers,
     reference_identifiers,
 )
+from inqtrix.prompt_language import resolve_answer_language
+from tests._process_loop import run_on_configured_loop
 
 DOCUMENT_ID = "kd_9f13a4c77e02"
 """One internal identifier, long enough that no prose contains it by chance."""
@@ -49,7 +51,7 @@ def _kernel_deps(question: str) -> KernelDeps:
         platform=None, llm=None, model=None, reasoning_effort=None, timeout=1,
     )
     deps.question = question
-    deps.register_references([dict(reference) for reference in REFERENCES])
+    run_on_configured_loop(deps.register_references([dict(reference) for reference in REFERENCES]))
     return deps
 
 
@@ -62,6 +64,7 @@ def test_the_kernel_transcript_passes_the_same_guard():
     deps = KernelDeps.__new__(KernelDeps)
     deps.__dict__.update(
         question="Fasse den Bericht zusammen.",
+        answer_language=resolve_answer_language("Fasse den Bericht zusammen."),
         request_user_text="",
         session_history="",
         clarified_answers=(),

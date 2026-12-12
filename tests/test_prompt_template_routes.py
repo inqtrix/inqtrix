@@ -337,6 +337,61 @@ def test_a_shared_template_publishes_the_size_of_its_shared_block(world):
     assert shared_row["composed_chars"] > own_row["composed_chars"]
 
 
+def test_a_rule_a_co_editor_saved_last_names_its_writer_until_the_owner_saves_it(world):
+    """The owner attaches the rule under the opener that names who saved its
+    current version, and the size a client pre-checks counts that opener;
+    the recipient sees it as shared either way. The owner's next save makes
+    the version the owner's own again."""
+    from inqtrix.agents.report_requirement import rule_requirement_block
+    from inqtrix.content.prompt_templates import last_editor
+
+    client, container = world
+    created = create_template(client)
+    assert grant(client, created["id"], permission="edit").status_code == 201
+    repository = container.prompt_template_service._repository
+
+    def stored():
+        return asyncio.run(repository.get(created["id"], tenant_id="default"))
+
+    def own_row():
+        rows = client.get("/v1/prompt-templates", headers=as_user(OWNER)).json()["data"]
+        return next(item for item in rows if item["id"] == created["id"])
+
+    def own_size():
+        return own_row()["composed_chars"]
+
+    assert (stored().updated_by_user_id, last_editor(stored())) == (OWNER, "owner")
+    edited = client.put(
+        f"/v1/prompt-templates/{created['id']}",
+        json={**PAYLOAD, "content_markdown": "Text der Mitbearbeiterin.", "expected_revision": created["revision"]},
+        headers=as_user(RECIPIENT),
+    )
+    assert edited.status_code == 200
+    assert (stored().updated_by_user_id, last_editor(stored())) == (RECIPIENT, "other_user")
+    assert own_size() == len(
+        rule_requirement_block(created["label"], "Text der Mitbearbeiterin.", editor="other_user")
+    )
+    assert own_row()["last_editor"] == "other_user"
+    theirs = client.get("/v1/prompt-templates", headers=as_user(RECIPIENT)).json()["data"]
+    their_row = next(item for item in theirs if item["id"] == created["id"])
+    assert their_row["composed_chars"] == len(
+        rule_requirement_block(created["label"], "Text der Mitbearbeiterin.", shared=True)
+    )
+    # Recipients see no writer kind; no response names a person.
+    assert "last_editor" not in their_row
+    assert "updated_by_user_id" not in their_row and "updated_by_user_id" not in own_row()
+
+    saved = client.put(
+        f"/v1/prompt-templates/{created['id']}",
+        json={**PAYLOAD, "content_markdown": "Text der Mitbearbeiterin.", "expected_revision": edited.json()["revision"]},
+        headers=as_user(OWNER),
+    )
+    assert saved.status_code == 200
+    assert last_editor(stored()) == "owner"
+    assert own_row()["last_editor"] == "owner"
+    assert own_size() == len(rule_requirement_block(created["label"], "Text der Mitbearbeiterin."))
+
+
 def test_edit_grant_admits_updates_not_deletion(world):
     client, _container = world
     created = create_template(client)
@@ -508,3 +563,47 @@ def test_invalid_revision_is_400(world):
             headers=as_user(OWNER),
         )
         assert bad.status_code == 400, bad_value
+
+
+# -- the typed body: read after the edit grant, field errors by path -------- #
+
+
+BROKEN_BODY = b"{not json"
+
+
+def test_the_edit_grant_decides_before_the_body_is_read(world):
+    """A broken body changes nothing about the 404 of a template the caller may not change."""
+    client, _container = world
+    created = create_template(client)
+    assert grant(client, created["id"]).status_code == 201
+    headers = {"Content-Type": "application/json"}
+
+    unknown = client.put("/v1/prompt-templates/tpl_unknown", content=BROKEN_BODY, headers={**headers, **as_user(OWNER)})
+    view_only = client.put(
+        f"/v1/prompt-templates/{created['id']}", content=BROKEN_BODY, headers={**headers, **as_user(RECIPIENT)}
+    )
+    own = client.put(f"/v1/prompt-templates/{created['id']}", content=BROKEN_BODY, headers={**headers, **as_user(OWNER)})
+
+    assert (unknown.status_code, view_only.status_code) == (404, 404)
+    assert own.status_code == 400
+    assert own.json() == {"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}}
+
+
+def test_a_field_of_the_wrong_type_is_refused_by_its_path(world):
+    client, _container = world
+
+    def refused(**overrides) -> str:
+        response = client.post("/v1/prompt-templates", json={**PAYLOAD, **overrides}, headers=as_user(OWNER))
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["type"] == "invalid_request_error"
+        return response.json()["error"]["message"]
+
+    assert refused(title=5) == "Field 'title': Input should be a valid string"
+    assert refused(include_in_autocomplete="true") == "Field 'include_in_autocomplete' must be true or false."
+    assert refused(category="poster").startswith("Field 'category': Input should be ")
+    created = create_template(client)
+    stale = client.put(
+        f"/v1/prompt-templates/{created['id']}", json={**PAYLOAD, "expected_revision": 0}, headers=as_user(OWNER)
+    )
+    assert stale.status_code == 400
+    assert stale.json()["error"]["message"] == "Field 'expected_revision': Input should be greater than or equal to 1"

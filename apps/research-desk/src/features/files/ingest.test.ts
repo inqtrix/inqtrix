@@ -52,6 +52,15 @@ describe('ingestFiles', () => {
     })
   })
 
+  it('writes umlauts out in the label of a German file name', async () => {
+    const assets = await ingestFiles(
+      [textFile('Übersicht Straße.txt')],
+      { kind: 'chat', sectionId: 'sec-1' },
+      stubParser,
+    )
+    expect(assets.map((asset) => asset.label)).toEqual(['uebersicht-strasse'])
+  })
+
   it('de-duplicates labels against existing and incoming files', async () => {
     const assets = await ingestFiles(
       [textFile('Doc.txt'), textFile('Doc.txt')],

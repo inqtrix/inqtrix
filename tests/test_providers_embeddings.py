@@ -45,6 +45,12 @@ class _FakeEmbeddingsAPI:
 class _FakeClient:
     def __init__(self, responder) -> None:
         self.embeddings = _FakeEmbeddingsAPI(responder)
+        self.options: list[dict] = []
+
+    def with_options(self, **options):
+        """The SDK's per-call options; the fake records them and answers as itself."""
+        self.options.append(options)
+        return self
 
 
 def _provider(responder) -> tuple[_OpenAISDKEmbeddings, _FakeClient]:
@@ -167,3 +173,37 @@ def test_real_sdk_rate_limit_error_keeps_retry_after_readable() -> None:
     classification = classify_provider_failure(excinfo.value)
     assert classification.kind is ProviderFailureKind.RATE_LIMITED
     assert sdk_retry_after(excinfo.value.__cause__) == "60"
+
+
+def test_a_query_embedding_has_its_own_short_deadline_and_one_retry() -> None:
+    """A search waits on its query embedding: the call gets a short deadline of
+    its own and one retry, not the long timeout of the client's reasoning calls.
+    Document batches keep the client's timeout and get no retry here."""
+    import httpx
+
+    from inqtrix.constants import QUERY_EMBEDDING_TIMEOUT
+    from inqtrix.providers.embeddings import OpenAICompatibleEmbeddings
+    from tests.providers._sdk_transport import sdk_client
+
+    deadlines: list[float] = []
+    answers = iter([503, 200, 503])
+
+    def gateway(request: httpx.Request) -> httpx.Response:
+        deadlines.append(request.extensions["timeout"]["read"])
+        status = next(answers)
+        if status != 200:
+            return httpx.Response(status, headers={"retry-after-ms": "1"}, json={"error": {"message": "busy"}})
+        return httpx.Response(200, json={
+            "object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+            "model": "m", "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        })
+
+    embeddings = OpenAICompatibleEmbeddings(api_key="k", base_url="http://gateway.test/v1", timeout=600)
+    embeddings._client = embeddings._client.with_options(http_client=sdk_client(gateway))
+
+    assert embeddings.embed_query("Frage") == [0.1, 0.2]
+    assert deadlines == [QUERY_EMBEDDING_TIMEOUT, QUERY_EMBEDDING_TIMEOUT]
+
+    with pytest.raises(EmbeddingProviderError):
+        embeddings.embed_documents(["Abschnitt"])
+    assert deadlines[2:] == [600]

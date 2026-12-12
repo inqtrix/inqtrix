@@ -58,6 +58,7 @@ class FakeIdp:
     def __init__(self) -> None:
         self.claims_override: dict[str, Any] = {}
         self.omit_claims: set[str] = set()
+        self.discovery_issuer = ISSUER
         self.signer = RSA_KEY
         self.algorithm = "RS256"
         self.token_status = 200
@@ -105,7 +106,7 @@ class FakeIdp:
                 return httpx.Response(
                     200,
                     json={
-                        "issuer": ISSUER,
+                        "issuer": self.discovery_issuer,
                         "authorization_endpoint": f"{ISSUER}/auth",
                         "token_endpoint": f"{ISSUER}/token",
                         "jwks_uri": f"{ISSUER}/keys",
@@ -442,6 +443,7 @@ def test_the_oidc_provider_maps_claims_from_the_shared_settings_builder() -> Non
             session_secret="s" * 32,
             pat_pepper="p" * 32,
             pseudonym_pepper="q" * 32,
+            oidc_issuer=ISSUER,
             oidc_discovery_url=f"{ISSUER}/.well-known/openid-configuration",
             oidc_client_id=CLIENT_ID,
             oidc_client_secret="secret",
@@ -777,3 +779,71 @@ def test_userinfo_fallback_merges_thin_tokens_but_rejects_foreign_sub():
     client2 = make_app(provider2)
     rejected = run_login(client2, idp2)
     assert rejected.status_code == 403
+
+
+def test_the_built_provider_checks_tokens_with_the_sign_in_rule_of_its_client() -> None:
+    from inqtrix.auth.api_key import build_oidc_provider
+
+    provider = build_oidc_provider(_oidc_settings())
+
+    assert provider.pats.sign_in_issuer is provider.client.sign_in_issuer
+    assert provider.pats.sign_in_issuer.matches(ISSUER + "/")
+    assert not provider.pats.sign_in_issuer.matches("local")
+
+
+def test_an_issuer_of_slashes_only_stops_the_start_with_the_variable_named() -> None:
+    from inqtrix.auth.api_key import build_oidc_provider
+
+    with pytest.raises(RuntimeError, match="INQTRIX_OIDC_ISSUER"):
+        build_oidc_provider(_oidc_settings(oidc_issuer="/"))
+
+
+def test_a_token_verifier_of_another_issuer_is_refused_at_construction() -> None:
+    from inqtrix.auth.directory import SignInIssuer
+    from inqtrix.auth.pat import MemoryPatStore, PatVerifier
+
+    idp = FakeIdp()
+    users = MemoryUserDirectory()
+    with pytest.raises(ValueError, match="token verifier"):
+        make_provider(
+            idp,
+            users=users,
+            pats=PatVerifier(
+                store=MemoryPatStore(),
+                pepper="p" * 32,
+                user_lookup=users,
+                sign_in_issuer=SignInIssuer("local"),
+            ),
+        )
+
+
+def test_a_login_whose_id_token_names_the_issuer_with_a_slash_is_admitted():
+    idp = FakeIdp()
+    idp.claims_override = {"iss": ISSUER + "/"}
+    provider, _users = make_provider(idp)
+    client = make_app(provider)
+
+    callback = run_login(client, idp)
+
+    assert callback.status_code == 303
+
+
+def test_a_discovery_document_that_names_the_issuer_with_a_slash_is_admitted():
+    idp = FakeIdp()
+    idp.discovery_issuer = ISSUER + "/"
+    provider, _users = make_provider(idp)
+    client = make_app(provider)
+
+    callback = run_login(client, idp)
+
+    assert callback.status_code == 303
+
+
+def test_a_discovery_document_of_another_issuer_is_refused():
+    idp = FakeIdp()
+    idp.discovery_issuer = "https://evil.example"
+    provider, _users = make_provider(idp)
+    client = make_app(provider)
+
+    with pytest.raises(OidcExchangeError, match="Discovery issuer"):
+        run_login(client, idp)

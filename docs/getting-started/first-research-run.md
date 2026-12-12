@@ -20,18 +20,19 @@ The shortest viable path from a freshly installed repo to a real research answer
 
 ## The minimal `.env`
 
-The env-only server auto-creates a `LiteLLM` provider (any OpenAI-compatible gateway) and a `PerplexitySearch` provider. Five variables are enough:
+The env-only server builds the LLM provider `INQTRIX_LLM_PROVIDERS` names, with the three tier models of its profile, and a `PerplexitySearch` provider. With Anthropic, six variables are enough:
 
 ```dotenv
 # .env
-LITELLM_BASE_URL=http://localhost:4000/v1
-LITELLM_API_KEY=sk-...
-REASONING_MODEL=gpt-4o
-SEARCH_MODEL=perplexity-sonar-pro-agent
+INQTRIX_LLM_PROVIDERS=anthropic
+ANTHROPIC_API_KEY=sk-ant-...
+INQTRIX_ANTHROPIC_HIGH_MODEL=claude-opus-4-8
+INQTRIX_ANTHROPIC_MID_MODEL=claude-sonnet-4-6
+INQTRIX_ANTHROPIC_FAST_MODEL=claude-haiku-4-5
 PERPLEXITY_API_KEY=pplx-...
 ```
 
-No infrastructure variables are needed: `INQTRIX_STORAGE_BACKEND` and `INQTRIX_QUEUE_BACKEND` default to `memory`, and the knowledge engine is off by default. To run a different stack (Anthropic, Azure, Bedrock, Azure Foundry search), set `INQTRIX_LLM_PROVIDER` / `INQTRIX_SEARCH_PROVIDER` — copy-paste `.env` recipes are in [Provider recipes](provider-recipes.md). The Python-wired variants still live in [`examples/webserver_stacks/`](../../examples/webserver_stacks) for library mode.
+No infrastructure variables are needed: `INQTRIX_STORAGE_BACKEND` and `INQTRIX_QUEUE_BACKEND` default to `memory`, and the knowledge engine is off by default. To run a different stack (Azure, Bedrock, several providers side by side, Azure Foundry search), set `INQTRIX_LLM_PROVIDERS` / `INQTRIX_SEARCH_PROVIDER` and the provider's own variables — copy-paste `.env` recipes are in [Provider recipes](provider-recipes.md). The Python-wired variants still live in [`examples/webserver_stacks/`](../../examples/webserver_stacks) for library mode.
 
 ## Path A: HTTP server
 

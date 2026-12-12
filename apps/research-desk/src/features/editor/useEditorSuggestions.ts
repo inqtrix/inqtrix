@@ -122,6 +122,7 @@ import {
   serverCommentPayload,
 } from './editorSync'
 import { messageFromError } from '@/api/requestErrorText'
+import { translations } from '@/i18n/translations'
 
 export type UseEditorSuggestionsArgs = {
   activeDocument: EditorDocumentRecord | null
@@ -254,9 +255,7 @@ export function editorAiReadOnlyReason(
   if (document?.contentMode !== 'collaboration') return null
   const access = collaborationAccess ?? document.access?.permission ?? null
   if (access !== 'view') return null
-  return locale === 'de'
-    ? 'KI-Bearbeitung ist mit schreibgeschütztem Zugriff nicht verfügbar.'
-    : 'AI editing is unavailable with view-only access.'
+  return translations[locale].editorSuggestions.aiEditingIsUnavailable
 }
 
 export async function invokeEditorAiProvider<T>(
@@ -460,12 +459,8 @@ export function useEditorSuggestions({
         metadataReadiness.error
         ?? (
           metadataReadiness.status === 'pending'
-            ? locale === 'de'
-              ? 'Die angehängte Datei wird noch hochgeladen oder verarbeitet.'
-              : 'The attached file is still uploading or being processed.'
-            : locale === 'de'
-              ? 'Die angehängte Datei ist nicht als verwendbare Serverquelle verfügbar.'
-              : 'The attached file is not available as a usable server source.'
+            ? translations[locale].editorSuggestions.theAttachedFileIs
+            : translations[locale].editorSuggestions.theAttachedFileIs2
         ),
       )
     }
@@ -481,9 +476,7 @@ export function useEditorSuggestions({
       throw new Error(
         contentReadiness.error
         ?? (
-          locale === 'de'
-            ? 'Die angehängte Datei enthält keinen verwendbaren extrahierten Inhalt.'
-            : 'The attached file contains no usable extracted content.'
+          translations[locale].editorSuggestions.theAttachedFileContains
         ),
       )
     }
@@ -1933,7 +1926,7 @@ export function useEditorSuggestions({
     runAbortRef.current = controller
     setIsGlobalRunning(true)
     showFeedback({
-      message: locale === 'de' ? 'Dokument-Anweisung wird verarbeitet …' : 'Processing document instruction …',
+      message: translations[locale].editorSuggestions.processingDocumentInstruction,
       state: 'thinking',
     })
     const clearRunTimeout = startEditorRunTimeout(editorAbortMsRef.current, () => {
@@ -2734,9 +2727,7 @@ function requiredRandomUuid(locale: 'de' | 'en'): string {
   try {
     return createSecureUuid()
   } catch {
-    throw new Error(locale === 'de'
-      ? 'Der Collaboration-Auftrag konnte nicht sicher identifiziert werden.'
-      : 'The collaboration command could not be identified safely.')
+    throw new Error(translations[locale].editorSuggestions.theCollaborationCommandCould)
   }
 }
 
@@ -2783,9 +2774,7 @@ function editorTimeoutMessage(locale: 'de' | 'en'): string {
 }
 
 function editorRecoveryAiDisabledMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Speichern Sie die lokale Recovery-Kopie zuerst als neues Dokument, bevor Sie KI-Funktionen verwenden.'
-    : 'Save the local recovery copy as a new document before using AI features.'
+  return translations[locale].editorSuggestions.saveTheLocalRecovery
 }
 
 function defaultInstructionResultMessage(locale: 'de' | 'en', editCount: number): string {
@@ -2800,9 +2789,7 @@ function defaultInstructionResultMessage(locale: 'de' | 'en', editCount: number)
 }
 
 function staleAnchorMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Textstelle hat sich geändert. Bitte markieren Sie den Text neu.'
-    : 'The referenced text changed. Please select the passage again.'
+  return translations[locale].editorSuggestions.theReferencedTextChanged
 }
 
 function unauthorizedEditsWarning(locale: 'de' | 'en', count: number): string {
@@ -2820,57 +2807,39 @@ function unauthorizedEditsWarning(locale: 'de' | 'en', count: number): string {
 }
 
 function missingPrivateDraftMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Dieser Vorschlag hat keine gespeicherte Autorisierung und kann nicht veröffentlicht werden. Bitte erzeugen Sie ihn neu.'
-    : 'This suggestion has no stored authorisation and cannot be published. Please generate it again.'
+  return translations[locale].editorSuggestions.thisSuggestionHasNo
 }
 
 function requiredRelativeAnchorMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Der Vorschlag wurde nicht erstellt, weil die Yjs-Verankerung nicht sicher gespeichert werden konnte.'
-    : 'The suggestion was not created because its Yjs anchor could not be stored safely.'
+  return translations[locale].editorSuggestions.theSuggestionWasNot
 }
 
 function degradedRelativeAnchorMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Die relative Yjs-Verankerung ist nicht mehr auflösbar. Bitte markieren Sie die Textstelle neu.'
-    : 'The relative Yjs anchor can no longer be resolved. Please select the passage again.'
+  return translations[locale].editorSuggestions.theRelativeYjsAnchor
 }
 
 function collaborationEditorUnavailableMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Das Collaboration-Dokument ist noch nicht vollständig verbunden.'
-    : 'The collaboration document is not fully connected yet.'
+  return translations[locale].editorSuggestions.theCollaborationDocumentIs
 }
 
 function collaborationProjectionPendingMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Die letzten Collaboration-Änderungen sind noch nicht dauerhaft gespeichert. Bitte warten Sie kurz und versuchen Sie es erneut.'
-    : 'The latest collaboration changes are not durable yet. Wait a moment and try again.'
+  return translations[locale].editorSuggestions.theLatestCollaborationChanges
 }
 
 function collaborationProjectionInvalidMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Der Server lieferte keine gültige Collaboration-Projektion.'
-    : 'The server did not return a valid collaboration projection.'
+  return translations[locale].editorSuggestions.theServerDidNot
 }
 
 function collaborationPublishForbiddenMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Für dieses Dokument dürfen keine gemeinsamen Vorschläge veröffentlicht werden.'
-    : 'You cannot publish shared suggestions for this document.'
+  return translations[locale].editorSuggestions.youCannotPublishShared
 }
 
 function collaborationPublishInvalidMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Der Collaboration-Vorschlag wurde nicht dauerhaft bestätigt.'
-    : 'The collaboration suggestion was not confirmed durably.'
+  return translations[locale].editorSuggestions.theCollaborationSuggestionWas
 }
 
 function collaborationTargetProjectionMessage(locale: 'de' | 'en'): string {
-  return locale === 'de'
-    ? 'Der private Vorschlag konnte nicht sicher auf die Collaboration-Projektion angewendet werden.'
-    : 'The private suggestion could not be applied safely to the collaboration projection.'
+  return translations[locale].editorSuggestions.thePrivateSuggestionCould
 }
 
 function collaborationIdentity(

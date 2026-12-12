@@ -39,30 +39,3 @@ export function excerptHighlightRanges(
   if (!excerpt) return []
   return findFirstMatchingTarget(excerpt, highlightTargets)
 }
-
-/**
- * Trim a long excerpt down to a compact window CENTERED on the first cited span
- * (with `…` ellipses) for the hover preview, and re-base the highlight ranges
- * onto the trimmed string. Without a match it returns the leading window. Keeps
- * the popover small while still showing the span in its immediate context.
- */
-export function previewWindow(
-  text: string,
-  ranges: HighlightRange[],
-  radius = 240,
-): { text: string; ranges: HighlightRange[] } {
-  if (ranges.length === 0) {
-    const head = text.slice(0, radius * 2)
-    return { text: head.length < text.length ? `${head}…` : head, ranges: [] }
-  }
-  const first = [...ranges].sort((a, b) => a.start - b.start)[0]
-  const start = Math.max(0, first.start - radius)
-  const end = Math.min(text.length, first.end + radius)
-  const prefix = start > 0 ? '…' : ''
-  const suffix = end < text.length ? '…' : ''
-  const padLeft = prefix.length
-  const shifted = ranges
-    .filter((range) => range.start >= start && range.end <= end)
-    .map((range) => ({ start: range.start - start + padLeft, end: range.end - start + padLeft }))
-  return { text: `${prefix}${text.slice(start, end)}${suffix}`, ranges: shifted }
-}

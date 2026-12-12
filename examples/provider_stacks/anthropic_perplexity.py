@@ -1,4 +1,4 @@
-"""Direct Anthropic + Perplexity example (no LiteLLM proxy).
+"""Direct Anthropic + Perplexity example (two direct APIs, no gateway).
 
 Architecture
 ------------
@@ -9,18 +9,14 @@ This example calls two independent APIs directly:
    ``https://api.anthropic.com/v1/messages`` without any proxy or SDK
    in between.
 
-2. **Perplexity Sonar API** — via ``PerplexitySearch``, using the
-   OpenAI Python SDK pointed at ``https://api.perplexity.ai``.
-   Perplexity's Sonar endpoint is fully OpenAI Chat Completions
-   compatible, so the SDK works out of the box.
+2. **Perplexity Agent API** — via ``PerplexitySearch``, which runs a search
+   preset (``fast-search`` by default) through the Perplexity SDK.
 
 Each provider has its own API key and base URL — there is no shared
-proxy.  Compare this with the sibling ``litellm_perplexity.py``
-where a single LiteLLM proxy routes both LLM and search traffic.
+proxy.
 
 Use this example when:
 - you have direct API keys for both Anthropic and Perplexity
-- you do NOT want to run a LiteLLM proxy
 - you want the simplest possible two-provider setup
 
 Required environment variables (in .env or process env):
@@ -198,22 +194,12 @@ def main() -> None:
         effort="medium",
     )
 
-    # ── Search Provider ─────────────────────────────────────────────
-    #
-    # PerplexitySearch pointed directly at the Perplexity Sonar API.
-    # This provider is designed specifically for the Sonar API — other
-    # Perplexity products (Deep Research, Agent API) use different
-    # parameters and endpoints.
-    #
-    # base_url is "https://api.perplexity.ai" (no /v1 suffix — the
-    # OpenAI SDK appends /chat/completions internally).
-    #
-    # The provider auto-detects direct mode from the URL and formats
-    # search parameters (recency, language, domain filters, etc.) as
-    # flat top-level extra_body keys — which is what the Perplexity
-    # API expects.  Through a LiteLLM proxy these would be nested
-    # inside web_search_options instead.
-    #
+    # PerplexitySearch talks to the Perplexity Agent API through the Perplexity
+    # SDK. Without `model` it runs a search preset: `fast-search` by default,
+    # which answers with inline [n] citations; `preset="pro-search"` searches
+    # more thoroughly. An explicit `model` names an Agent model (for example
+    # "perplexity/sonar") instead of the preset; the citation format then rests
+    # on `instructions`.
     search = PerplexitySearch(
         api_key=perplexity_key,
         base_url="https://api.perplexity.ai",

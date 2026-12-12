@@ -6,6 +6,7 @@
  */
 
 import { intlLocale } from '@/lib/time'
+import { fill } from '@/i18n/fill'
 
 export type EditorCopy = { [Key in keyof typeof editorCopy.de]: string }
 
@@ -15,11 +16,11 @@ export const editorCopy = {
     exportWordFailed: 'Word-Export fehlgeschlagen',
     exportWordTemplate: 'Mit Word-Vorlage exportieren …',
     exportWordTemplateFailed: 'Der Export in die Word-Vorlage ist fehlgeschlagen.',
-    exportTemplateHasMacros: 'Vorlagen mit Makros werden nicht unterstützt. Bitte speichern Sie die Vorlage als .docx oder .dotx.',
+    exportTemplateHasMacros: 'Vorlagen mit Makros werden nicht unterstützt. Bitte speichere die Vorlage als .docx oder .dotx.',
     exportTemplateHeadingsBorrowed: 'In der Vorlage fehlt die Formatvorlage für Überschrift {levels}. Dort wurde die nächstliegende Überschrift verwendet.',
-    exportTemplateHeadingsMissing: 'Die Vorlage hat keine Formatvorlagen für Überschriften, sie wurden deshalb fett und größer gesetzt. Word speichert eine Formatvorlage erst, wenn Sie sie ändern oder benutzen: Ändern Sie „Überschrift 1“ usw. in der Vorlage.',
-    exportTemplateIsStrict: 'Diese Vorlage ist im Format „Strict Open XML“ gespeichert. Bitte speichern Sie sie in Word als normales Word-Dokument (.docx).',
-    exportTemplateMarkerMissing: 'In der Vorlage steht kein {{content}}, der Text wurde deshalb ans Ende angehängt. Schreiben Sie {{content}} in einen eigenen Absatz, um die Stelle festzulegen.',
+    exportTemplateHeadingsMissing: 'Die Vorlage hat keine Formatvorlagen für Überschriften, sie wurden deshalb fett und größer gesetzt. Word speichert eine Formatvorlage erst, wenn du sie änderst oder benutzt: Ändere „Überschrift 1“ usw. in der Vorlage.',
+    exportTemplateIsStrict: 'Diese Vorlage ist im Format „Strict Open XML“ gespeichert. Bitte speichere sie in Word als normales Word-Dokument (.docx).',
+    exportTemplateMarkerMissing: 'In der Vorlage steht kein {{content}}, der Text wurde deshalb ans Ende angehängt. Schreib {{content}} in einen eigenen Absatz, um die Stelle festzulegen.',
     exportTemplateMarkerNotAlone: '{{content}} muss allein in einem eigenen Absatz stehen, sonst ginge der Rest des Absatzes verloren.',
     exportTemplateMarkerOutsideBody: '{{content}} darf nur im Haupttext stehen, nicht in Kopf- oder Fußzeile.',
     exportTemplateMarkerRepeated: '{{content}} darf in der Vorlage nur einmal vorkommen.',
@@ -28,14 +29,14 @@ export const editorCopy = {
     exportTemplateTooLarge: 'Die Vorlage ist größer als 32 MB.',
     exportTemplateUnreadable: 'Diese Datei lässt sich nicht als Word-Vorlage lesen. Erwartet wird eine .docx oder .dotx ohne Passwortschutz.',
     assistant: 'Editor-Assistent',
-    assistantPlaceholder: 'Beschreiben Sie, was am Dokument geändert werden soll...',
+    assistantPlaceholder: 'Beschreib, was am Dokument geändert werden soll...',
     attachComments: 'KI-Notizen anhängen',
     attachedComments: '{count} KI-Notizen angehängt',
     attachedCommentsOne: '1 KI-Notiz angehängt',
     handedOverDiscussionGone: 'nicht mehr verfügbar',
     handedOverDiscussionMessages: '{count} Beiträge',
     handedOverDiscussionMessagesOne: '1 Beitrag',
-    handedOverDiscussionMissing: 'Eine übergebene Team-Diskussion ist nicht mehr verfügbar. Entfernen Sie sie und senden Sie erneut.',
+    handedOverDiscussionMissing: 'Eine übergebene Team-Diskussion ist nicht mehr verfügbar. Entferne sie und sende erneut.',
     handedOverDiscussionPlaceholder: 'Was soll die Assistenz mit der Diskussion tun?',
     handedOverDiscussions: 'Team-Diskussionen für die Assistenz',
     removeHandedOverDiscussion: 'Diskussion entfernen',
@@ -61,7 +62,7 @@ export const editorCopy = {
     showDiff: 'Diff-Ansicht einschalten',
     hideDiff: 'Diff-Ansicht ausschalten',
     diffView: 'Diff-Ansicht',
-    noDiffAnchor: 'Setzen Sie zuerst einen Vergleichsanker.',
+    noDiffAnchor: 'Setze zuerst einen Vergleichsanker.',
     acceptAll: 'Alle übernehmen',
     rejectAll: 'Alle verwerfen',
     noDocumentChanges: 'Noch keine Dokument-Änderungen.',
@@ -77,10 +78,10 @@ export const editorCopy = {
     recoveryRemoteDeleted: 'Das ursprüngliche Dokument wurde remote gelöscht. Hier ist ausschließlich eine lokale Kopie nicht bestätigter Arbeit; sie wird nicht automatisch synchronisiert.',
     recoverySaveAsNew: 'Als neues Dokument speichern',
     conflictCopyTitle: '{title} (Konfliktkopie {moment})',
-    conflictCopyAtOriginal: 'Ihre Fassung ließ sich nicht mit einer inzwischen gespeicherten Änderung zusammenführen. Das Dokument hat die gespeicherte Fassung übernommen, Ihre liegt in der Kopie „{title}“.',
-    conflictCopyAtOriginalConverted: 'Das Dokument wurde inzwischen in den Modus Zusammenarbeit umgestellt. Ihre Fassung von vor der Umstellung liegt in der Kopie „{title}“.',
-    conflictCopyAtCopy: 'Diese Kopie enthält Ihre Fassung von „{title}“, die sich nicht mit einer dort inzwischen gespeicherten Änderung zusammenführen ließ.',
-    conflictCopyAtCopyConverted: 'Diese Kopie enthält Ihre Fassung von „{title}“ von vor der Umstellung in den Modus Zusammenarbeit.',
+    conflictCopyAtOriginal: 'Deine Fassung ließ sich nicht mit einer inzwischen gespeicherten Änderung zusammenführen. Das Dokument hat die gespeicherte Fassung übernommen, deine liegt in der Kopie „{title}“.',
+    conflictCopyAtOriginalConverted: 'Das Dokument wurde inzwischen in den Modus Zusammenarbeit umgestellt. Deine Fassung von vor der Umstellung liegt in der Kopie „{title}“.',
+    conflictCopyAtCopy: 'Diese Kopie enthält deine Fassung von „{title}“, die sich nicht mit einer dort inzwischen gespeicherten Änderung zusammenführen ließ.',
+    conflictCopyAtCopyConverted: 'Diese Kopie enthält deine Fassung von „{title}“ von vor der Umstellung in den Modus Zusammenarbeit.',
     conflictCopyOpen: 'Kopie öffnen',
     conflictCopyCompare: 'Mit Original vergleichen',
     conflictCopyCompareClose: 'Vergleich schließen',
@@ -161,7 +162,7 @@ export const editorCopy = {
     reviewInPanel: 'In der Karte übernehmen oder verwerfen',
     sources: 'Quellen',
     suggestionStale: 'Textstelle hat sich geändert. Bitte Vorschlag neu erzeugen.',
-    suggestionSaveBeforeAccept: 'Speichern Sie das Dokument, bevor Sie den Vorschlag übernehmen.',
+    suggestionSaveBeforeAccept: 'Speichere das Dokument, bevor du den Vorschlag übernimmst.',
     suggestionDocumentNotSaved: 'Das Dokument konnte nicht gespeichert werden. Bitte erneut versuchen.',
     suggestionDocumentConverted: 'Das Dokument ist inzwischen im Modus Zusammenarbeit. Der Vorschlag wurde nicht übernommen.',
     regenerate: 'Neu erzeugen',
@@ -179,24 +180,35 @@ export const editorCopy = {
     createDocument: 'Neue Datei',
     cancel: 'Abbrechen',
     createFolder: 'Neuer Ordner',
+    collapseAllFolders: 'Alle Ordner einklappen',
+    expandAllFolders: 'Alle Ordner ausklappen',
+    revealOpenDocument: 'Offenes Dokument zeigen',
+    treeMore: 'Weitere Aktionen',
     deleteComment: 'Kommentar löschen',
     deleteDocument: 'Dokument löschen',
+    deleteDocumentQuestion: 'Dokument löschen?',
+    deleteDocumentConsequence: '„{title}“ wird gelöscht. Das lässt sich nicht rückgängig machen.',
+    deleteFolderQuestion: 'Ordner löschen?',
+    deleteFolderConsequence: '„{title}“ wird gelöscht. Die Dokumente darin bleiben erhalten und stehen danach ohne Ordner.',
+    deleteConfirm: 'Löschen',
+    deleteKey: 'Entf',
+    moveOutOfFolders: 'Ohne Ordner',
+    openDocument: 'Öffnen',
     editComment: 'Kommentar bearbeiten',
     save: 'Speichern',
     deleteFolder: 'Ordner löschen',
     documents: 'Dokumente',
     dropIntoFolder: 'In Ordner verschieben',
-    emptyBody: 'Arbeitsfläche für Markdown, importierte Research Reports und KI-gestützte Überarbeitung.',
-    emptyGuidance: 'Starten Sie mit einer leeren Datei zum Schreiben oder importieren Sie einen abgeschlossenen Research Report, um daraus ein bearbeitbares Dokument zu machen.',
-    emptyExample: 'Der Editor-Assistent unterstützt beim Umformulieren, Prüfen von Aussagen und Arbeiten mit Kommentaren.',
-    emptyKicker: 'Editor',
+    emptyFolder: 'Leer',
+    outline: 'Gliederung',
+    noHeadings: 'Keine Überschriften',
+    emptyBody: 'Öffne ein Dokument aus der Dateiliste oder leg ein neues an.',
     emptyTitle: 'Kein Dokument geöffnet',
     focus: 'Fokus',
     hideAssistant: 'Editor-Assistent ausblenden',
     hideComments: 'Inspector ausblenden',
     hideTree: 'Dateibaum ausblenden',
     resizeComments: 'Inspectorbreite anpassen',
-    resizeTree: 'Dateibaumbreite anpassen',
     importReport: 'Research Report importieren',
     importedFrom: 'Importiert aus Research-Run',
     importedFromAgent: 'Übernommen aus Agent-Lauf',
@@ -228,9 +240,6 @@ export const editorCopy = {
     noDocuments: 'Noch keine Dokumente.',
     noReports: 'Keine abgeschlossenen Reports verfügbar.',
     options: 'Optionen',
-    searchDocuments: 'Dokumente suchen',
-    searchClear: 'Suche zurücksetzen',
-    searchNoResults: 'Keine passenden Dokumente.',
     moveDocument: 'Dokument verschieben',
     moveFolder: 'Ordner verschieben',
     pinned: 'Angeheftet',
@@ -418,24 +427,35 @@ export const editorCopy = {
     createDocument: 'New file',
     cancel: 'Cancel',
     createFolder: 'New folder',
+    collapseAllFolders: 'Collapse all folders',
+    expandAllFolders: 'Expand all folders',
+    revealOpenDocument: 'Show open document',
+    treeMore: 'More actions',
     deleteComment: 'Delete comment',
     deleteDocument: 'Delete document',
+    deleteDocumentQuestion: 'Delete document?',
+    deleteDocumentConsequence: '“{title}” will be deleted. This cannot be undone.',
+    deleteFolderQuestion: 'Delete folder?',
+    deleteFolderConsequence: '“{title}” will be deleted. The documents in it stay and stand without a folder afterwards.',
+    deleteConfirm: 'Delete',
+    deleteKey: 'Del',
+    moveOutOfFolders: 'No folder',
+    openDocument: 'Open',
     editComment: 'Edit comment',
     save: 'Save',
     deleteFolder: 'Delete folder',
     documents: 'Documents',
     dropIntoFolder: 'Move into folder',
-    emptyBody: 'Workspace for Markdown, imported research reports, and AI-assisted revision.',
-    emptyGuidance: 'Start with a blank file for writing, or import a completed research report to turn it into an editable document.',
-    emptyExample: 'The editor assistant helps rewrite passages, check claims, and work through comments.',
-    emptyKicker: 'Editor',
+    emptyFolder: 'Empty',
+    outline: 'Outline',
+    noHeadings: 'No headings',
+    emptyBody: 'Open a document from the file list, or create a new one.',
     emptyTitle: 'No document open',
     focus: 'Focus',
     hideAssistant: 'Hide editor assistant',
     hideComments: 'Hide inspector',
     hideTree: 'Hide file tree',
     resizeComments: 'Resize inspector',
-    resizeTree: 'Resize file tree',
     importReport: 'Import research report',
     importedFrom: 'Imported from research run',
     importedFromAgent: 'Brought in from agent run',
@@ -467,9 +487,6 @@ export const editorCopy = {
     noDocuments: 'No documents yet.',
     noReports: 'No completed reports available.',
     options: 'Options',
-    searchDocuments: 'Search documents',
-    searchClear: 'Clear search',
-    searchNoResults: 'No matching documents.',
     moveDocument: 'Move document',
     moveFolder: 'Move folder',
     pinned: 'Pinned',
@@ -499,11 +516,10 @@ export function editorConflictCopyTitle(
   at: Date,
   locale: 'de' | 'en',
 ): string {
-  const formatter = intlLocale(locale)
-  const date = new Intl.DateTimeFormat(formatter, locale === 'de'
+  const date = new Intl.DateTimeFormat(intlLocale(locale), locale === 'de'
     ? { day: '2-digit', month: '2-digit', year: 'numeric' }
     : { day: 'numeric', month: 'short', year: 'numeric' }).format(at)
-  const time = new Intl.DateTimeFormat(formatter, {
+  const time = new Intl.DateTimeFormat(intlLocale(locale), {
     hour: locale === 'de' ? '2-digit' : 'numeric',
     minute: '2-digit',
     second: '2-digit',
@@ -513,9 +529,7 @@ export function editorConflictCopyTitle(
   const bare = title.replace(/\.md$/i, '')
   // Replacer functions: a string replacement would expand `$&` and similar
   // patterns typed into the title.
-  const copyTitle = editorCopy[locale].conflictCopyTitle
-    .replace('{title}', () => bare)
-    .replace('{moment}', () => moment)
+  const copyTitle = fill(editorCopy[locale].conflictCopyTitle, { title: bare, moment })
   return `${copyTitle}.md`
 }
 
@@ -536,7 +550,7 @@ export function editorConflictCopyNotice(
     : reason === 'concurrent_change' ? copy.conflictCopyAtCopy : copy.conflictCopyAtCopyConverted
   // A replacer function: a string replacement would expand `$&` and
   // similar patterns typed into the title.
-  return text.replace('{title}', () => title)
+  return fill(text, { title })
 }
 
 /** The accessible name of a task item's checkbox, from the item's text. */
@@ -544,6 +558,6 @@ export function taskCheckboxLabelFor(copy: EditorCopy): (taskText: string) => st
   return (taskText) => (
     // A replacer function: a string replacement would expand `$&` and
     // similar patterns typed into the task.
-    taskText ? copy.taskCheckboxLabel.replace('{task}', () => taskText) : copy.taskCheckboxEmpty
+    taskText ? fill(copy.taskCheckboxLabel, { task: taskText }) : copy.taskCheckboxEmpty
   )
 }

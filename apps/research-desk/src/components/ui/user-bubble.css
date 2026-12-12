@@ -1,0 +1,8 @@
+@layer components {     /* 12 — status dots, micro affordances */
+
+  .inqtrix-user-bubble {
+    background: var(--user-bubble-bg);
+    border-color: var(--user-bubble-border);
+    color: var(--user-bubble-fg);
+  }
+}

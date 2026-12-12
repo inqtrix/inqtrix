@@ -9,7 +9,7 @@ from queue import Queue
 from typing import Any, Callable, NotRequired, TypedDict
 
 from inqtrix.constants import MAX_TOTAL_SECONDS
-from inqtrix.core.results import WebRecency
+from inqtrix.harness.contracts.evidence import WebRecency
 from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
 from inqtrix.i18n import detect_ui_language
 from inqtrix.scoring import claim_assessments
@@ -18,6 +18,7 @@ from inqtrix.runtime_logging import (
     new_run_id,
     sanitize_event_payload,
 )
+from inqtrix.urls import today
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ class AgentState(TypedDict):
 
     question: str
     history: str
+    today: str
     language: str
     language_source: NotRequired[str]
     search_language: str
@@ -147,6 +149,7 @@ def initial_state(
     run_event_sink: Callable[[str, dict[str, Any]], None] | None = None,
     token_budget: int = 0,
     web_recency: WebRecency | None = None,
+    time_zone: str = "",
 ) -> dict[str, Any]:
     """Create the initial AgentState for a run.
 
@@ -154,7 +157,9 @@ def initial_state(
     interrupt the loop at node boundaries when the HTTP server detects
     a client disconnect or native run cancellation. ``max_rounds`` and
     ``run_event_sink`` are optional native-UI metadata hooks; callers
-    that do not expose live run events leave them unset.
+    that do not expose live run events leave them unset. ``today`` is the
+    run's date in its ``time_zone`` (empty: the server's own clock), built
+    once here; every prompt of the run reads it.
     """
     deadline = time.monotonic() + max_total_seconds
     # A provisional language from the question so the first progress event
@@ -164,6 +169,7 @@ def initial_state(
     state: dict[str, Any] = {
         "question": question,
         "history": history,
+        "today": today(time_zone),
         "language": initial_language,
         "search_language": "",
         "recency": web_recency or "",
@@ -420,6 +426,11 @@ def build_run_snapshot(
     query_records = state.get("query_records")
     if query_records is not None:
         snapshot["executed_queries"] = len(query_records)
+    # The searches of the knowledge base a knowledge run executed: only that
+    # run names them, and its parent adds them like a research's searches.
+    knowledge_queries = state.get("knowledge_queries")
+    if knowledge_queries is not None:
+        snapshot["knowledge_queries"] = int(knowledge_queries)
     # The section the writer is on, counted in write order (k of n): typed,
     # so a reader never parses the progress message for it.
     writing = state.get("_writing_section")

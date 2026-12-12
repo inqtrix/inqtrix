@@ -5,15 +5,18 @@ import { cn } from "@/lib/utils"
 
 type SwitchDensity = 'default' | 'table'
 
+/** On is the brand colour, off the colour of a field's border, which stays
+ * visible against the page (3:1) in every theme. Flat: the thumb carries
+ * the only shadow. */
 const switchRootDensityClasses: Record<SwitchDensity, string> = {
   default:
-    'h-5 w-9 border-2 shadow-sm data-[state=checked]:bg-primary data-[state=unchecked]:bg-input',
+    'h-4.5 w-7.5 border-2 data-[state=checked]:bg-brand data-[state=unchecked]:bg-input',
   table:
-    'h-4 w-7 border shadow-none data-[state=checked]:bg-foreground/80 data-[state=unchecked]:bg-muted',
+    'h-4 w-7 border data-[state=checked]:bg-brand data-[state=unchecked]:bg-input',
 }
 
 const switchThumbDensityClasses: Record<SwitchDensity, string> = {
-  default: 'h-4 w-4 shadow-lg data-[state=checked]:translate-x-4',
+  default: 'h-3.5 w-3.5 shadow-sm data-[state=checked]:translate-x-3',
   table: 'h-3 w-3 shadow-sm data-[state=checked]:translate-x-3',
 }
 
@@ -29,7 +32,7 @@ const Switch = React.forwardRef<
 >(({ className, density = 'default', ...props }, ref) => (
   <SwitchPrimitives.Root
     className={cn(
-      "peer inline-flex shrink-0 cursor-pointer items-center rounded-full border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50",
+      "peer inline-flex shrink-0 cursor-pointer items-center rounded-full border-transparent transition-colors inqtrix-focus disabled:cursor-not-allowed disabled:opacity-50",
       switchRootDensityClasses[density],
       className
     )}

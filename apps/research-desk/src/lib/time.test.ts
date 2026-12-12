@@ -3,7 +3,29 @@ import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 
-import { formatClockTime, formatCount, formatMessageTimestamp, formatTimeOfDay, intlLocale } from './time'
+import { formatClockTime, formatCount, formatMessageTimestamp, formatTimeOfDay, formatWhen, intlLocale } from './time'
+
+describe('formatWhen', () => {
+  // Local dates, so the expectations hold in every time zone the suite runs in.
+  const now = new Date(2026, 10, 25, 21, 30).getTime()
+
+  it('names the clock time today, "gestern" the day before, day and month this year and the year before that', () => {
+    expect(formatWhen(new Date(2026, 10, 25, 9, 5).toISOString(), 'de', now)).toBe('09:05')
+    expect(formatWhen(new Date(2026, 10, 24, 23, 59).toISOString(), 'de', now)).toBe('gestern')
+    expect(formatWhen(new Date(2026, 10, 18, 12, 0).toISOString(), 'de', now)).toBe('18. Nov.')
+    expect(formatWhen(new Date(2025, 10, 18, 12, 0).toISOString(), 'de', now)).toBe('18. Nov. 2025')
+  })
+
+  it('says the same in English', () => {
+    expect(formatWhen(new Date(2026, 10, 25, 17, 49).toISOString(), 'en', now)).toBe('5:49 PM')
+    expect(formatWhen(new Date(2026, 10, 24, 8, 0).toISOString(), 'en', now)).toBe('yesterday')
+    expect(formatWhen(new Date(2026, 10, 18, 12, 0).toISOString(), 'en', now)).toBe('Nov 18')
+  })
+
+  it('says nothing for a time it cannot read', () => {
+    expect(formatWhen('not a time', 'de', now)).toBe('')
+  })
+})
 
 describe('formatClockTime', () => {
   it('names the local clock time of a server timestamp in the reader\'s language', () => {
@@ -100,6 +122,34 @@ describe('dates, times and numbers follow the interface language', () => {
     }
     walk(root)
     expect(scanned).toBeGreaterThan(200)
+    expect(offenders).toEqual([])
+  })
+
+  it('takes the locale of every formatter from intlLocale', () => {
+    // The one mapping point decides de-DE or en-US. A formatter handed the
+    // desk language itself, or a choice of its own like en-GB, drifted from
+    // the rest (British times on two surfaces). The Agent Desk keeps its
+    // formatters until it moves (its own cut).
+    const call = /(?:\.toLocale(?:Time|Date)?String|new Intl\.(?:DateTimeFormat|NumberFormat|RelativeTimeFormat))\((?!\s*intlLocale\()/g
+    const root = fileURLToPath(new URL('..', import.meta.url))
+    const mappingPoint = fileURLToPath(new URL('./time.ts', import.meta.url))
+    const agentDesk = /\/features\/(?:agent|canvas|composer)\//
+    const offenders: string[] = []
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name)
+        if (statSync(path).isDirectory()) {
+          if (name !== 'browser-tests') walk(path)
+          continue
+        }
+        if (!/\.(?:ts|tsx)$/.test(name) || /\.test\.tsx?$/.test(name) || path === mappingPoint || agentDesk.test(path)) continue
+        const text = readFileSync(path, 'utf8')
+        for (const match of text.matchAll(call)) {
+          offenders.push(`${path}:${text.slice(0, match.index).split('\n').length}`)
+        }
+      }
+    }
+    walk(root)
     expect(offenders).toEqual([])
   })
 })

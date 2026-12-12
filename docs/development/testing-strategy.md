@@ -61,9 +61,8 @@ purpose:
 
 | Provider | Module | Transport | Replay tool |
 |---|---|---|---|
-| `LiteLLM` | `inqtrix.providers.litellm` | OpenAI SDK → httpx | vcrpy |
 | `PerplexitySearch` | `inqtrix.providers.perplexity` | Perplexity SDK responses | unit stubs + debug dataflow script |
-| `AzureOpenAILLM` | `inqtrix.providers.azure` | OpenAI SDK → httpx | vcrpy |
+| `AzureOpenAILLM` | `inqtrix.providers.azure` | OpenAI SDK → httpx2 | vcrpy (patches `httpx2`) |
 | `AzureFoundryWebSearch` | `inqtrix.providers.azure_web_search` | Azure AI Foundry / OpenAI SDK responses | unit stubs (`_parse_response` contract) |
 | `AnthropicLLM` | `inqtrix.providers.anthropic` | `httpx.AsyncClient` | vcrpy (patches `httpx`) |
 | `BedrockLLM` | `inqtrix.providers.bedrock` | `boto3.client("bedrock-runtime")` | `botocore.stub.Stubber` (VCR's boto3 integration is fragile; Moto does not yet support `bedrock-runtime`) |
@@ -88,7 +87,6 @@ tests/fixtures/
   cassettes/
     anthropic/<test_name>.yaml
     azure_openai/<test_name>.yaml
-    litellm/<test_name>.yaml
 ```
 
 Conventions:
@@ -228,7 +226,7 @@ in a future automation environment.
    from `tests/fixtures/bedrock_responses.py::load_bedrock_response`.
 4. **Write the test.** Drop a new file
    `tests/replay/test_<provider>_replay.py` modelled on the existing
-   `tests/replay/test_litellm_replay.py` (vcrpy) or
+   `tests/replay/test_azure_openai_replay.py` (vcrpy) or
    `tests/replay/test_bedrock_replay.py` (Stubber). Set
    `pytestmark = pytest.mark.replay` and override `vcr_cassette_dir`
    per module.
@@ -387,7 +385,6 @@ current inventory):
 | `edge-conformance` | Black-box parity of the packaged Python and nginx web adapters | Explicit Podman or Docker engine; synthetic isolated backend | Authentication, persistence, browser UX, or production capacity |
 | `owner-setup` | One visible first-run local-owner session through setup, initial persistence, user administration, and pointer logout | Externally prepared fresh stack, exactly one explicit `--browser` target | Multiuser collaboration, capacity, or fault controls |
 | `agent-desk` | Kernel answer experience through the visible Agent Desk: run submission, tool activity, clickable citations, a stopped turn and work going on in the same session, a manual session title, research follow-ups and synthesis over the saved conversation, a Canvas report and its Markdown copy, knowledge, editor and attachment context, review by tier, Firefox and WebKit reading the saved conversation, console/network hygiene, cleanup integrity | Live stack with configured model providers | Collaboration transport, capacity, or fault controls |
-| `chat-prompt` | Chat and Prompt Library browser matrix: real completions, reload ordering, duplicated tabs, offline recovery, library CRUD in Chromium, Firefox, and WebKit | Live stack with configured model providers, all three browser engines | Collaboration transport, capacity, or fault controls |
 | `load-soak` | Thirty-minute, 25-identity mixed collaboration soak with phased network shaping and resource recovery budgets | Live collaboration stack, provisioning credentials, explicit Podman engine | Production capacity |
 | `load-ramp` | Resource-gated socket fan-out ladder (20/100/250/500/1000) from a capped identity pool; a controlled stop reports the highest rung reached | Live collaboration stack, provisioning credentials, explicit Podman engine | The production capacity gate, which it never discharges |
 | `run-load` | Many signed-in users driving Research, Knowledge, Agent, and direct chat runs in stages, with counters from outside the application, a comparable report, and a zero-residue check | Running stack whose models are the provider stand-in, provisioning credentials, explicit Podman engine | Answer quality, real provider behavior, or a capacity limit by itself |
@@ -483,18 +480,16 @@ invisible to text assertions by construction.
   `usage.totalTokens`); the Stubber's parameter validator will reject
   malformed fixtures at test-time.
 - **Azure Foundry auth** is not exercised by any replay test — `tests/replay/`
-  holds cassette suites for Anthropic, Azure OpenAI and LiteLLM, plus the
+  holds cassette suites for Anthropic and Azure OpenAI, plus the
   Stubber-based Bedrock suite.
   The adapter sends a static project key in the `api-key` header, which
   carries no token lifetime, so no client needs periodic re-instantiation.
 - **Retry sequences** are reflected as multi-interaction cassettes when
   needed (for example Anthropic 529-then-success). LLM providers backed by
   the OpenAI SDK disable hidden SDK retries and use Inqtrix-owned retry loops;
-  replay tests can still call
-  `provider._client.with_options(max_retries=0)` when a rate-limit or
-  API-error scenario must replay exactly one interaction from its cassette
-  (`tests/replay/test_litellm_replay.py`,
-  `tests/replay/test_azure_openai_replay.py`).
+  a rate-limit scenario that must replay exactly one interaction from its
+  cassette sets that loop's budget, `_SDK_RATE_LIMIT_MAX_RETRIES` in
+  `inqtrix.providers.base`, to 0 (`tests/replay/test_azure_openai_replay.py`).
 
 ## Related docs
 

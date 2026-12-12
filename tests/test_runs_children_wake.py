@@ -21,6 +21,7 @@ import pytest
 from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import RunStatus
+from tests._run_bodies import on_lane
 
 
 USER_A = uuid.UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
@@ -62,7 +63,7 @@ def _submit_child(
         workflow_contract=1,
         question="Kind-Recherche",
         stack_name="default",
-        work=work,
+        work=on_lane(work),
         kind="agent_child",
         parent_run_id=parent_id,
         root_run_id=parent_id,
@@ -141,7 +142,7 @@ def test_children_run_through_a_single_slot_without_deadlock() -> None:
         workflow_contract=1,
         question="Agent-Auftrag",
         stack_name="default",
-        work=parent,
+        work=on_lane(parent),
         kind="agent",
     )
     parent.run_id = summary["run_id"]
@@ -177,7 +178,7 @@ def test_parent_wakes_only_after_the_last_child() -> None:
         workflow_contract=1,
         question="Agent-Auftrag",
         stack_name="default",
-        work=parent,
+        work=on_lane(parent),
         kind="agent",
     )["run_id"]
     _wait_until(
@@ -211,7 +212,7 @@ def test_park_self_heals_when_children_finished_first() -> None:
         workflow_contract=1,
         question="Agent-Auftrag",
         stack_name="default",
-        work=parent,
+        work=on_lane(parent),
         kind="agent",
     )["run_id"]
     _wait_until(lambda: len(parent.child_ids) == 1)
@@ -246,7 +247,7 @@ def test_cancel_of_parked_parent_cascades_and_never_resumes() -> None:
         workflow_contract=1,
         question="Agent-Auftrag",
         stack_name="default",
-        work=parent,
+        work=on_lane(parent),
         kind="agent",
     )["run_id"]
     _wait_until(
@@ -281,7 +282,7 @@ def test_children_wait_ttl_cancels_with_children_timeout_reason() -> None:
         workflow_contract=1,
         question="Agent-Auftrag",
         stack_name="default",
-        work=parent,
+        work=on_lane(parent),
         kind="agent",
     )["run_id"]
     _wait_until(
@@ -323,7 +324,7 @@ def test_per_user_cap_bounds_only_the_noisy_subject() -> None:
             workflow_contract=1,
             question="F",
             stack_name="default",
-            work=slow_work,
+            work=on_lane(slow_work),
             created_by_user_id=user_id,
         )
 
@@ -338,7 +339,7 @@ def test_per_user_cap_bounds_only_the_noisy_subject() -> None:
         store.submit(
             mode="research",
             workflow_contract=1,
-            question="F", stack_name="default", work=slow_work
+            question="F", stack_name="default", work=on_lane(slow_work)
         )
     finally:
         hold.set()
@@ -374,7 +375,7 @@ def test_per_user_cap_ignores_parked_runs() -> None:
             workflow_contract=1,
             question="F",
             stack_name="default",
-            work=filler_work,
+            work=on_lane(filler_work),
             created_by_user_id=USER_A,
             created_by_tenant_id="default",
         )
@@ -386,7 +387,7 @@ def test_per_user_cap_ignores_parked_runs() -> None:
             workflow_contract=1,
             question="Agent",
             stack_name="default",
-            work=parent,
+            work=on_lane(parent),
             kind="agent",
             created_by_user_id=USER_A,
             created_by_tenant_id="default",
@@ -451,7 +452,7 @@ def test_per_user_cap_excludes_agent_parents() -> None:
             workflow_contract=1,
             question="Agent",
             stack_name="default",
-            work=blocking,
+            work=on_lane(blocking),
             kind="agent",
             created_by_user_id=USER_A,
         )
@@ -460,13 +461,13 @@ def test_per_user_cap_excludes_agent_parents() -> None:
         store.submit(
             mode="research",
             workflow_contract=1,
-            question="F", stack_name="default", work=blocking,
+            question="F", stack_name="default", work=on_lane(blocking),
             created_by_user_id=USER_A,
         )
         store.submit(
             mode="research",
             workflow_contract=1,
-            question="F", stack_name="default", work=blocking,
+            question="F", stack_name="default", work=on_lane(blocking),
             created_by_user_id=USER_A,
         )
         # Now 2 standard runs = cap: the third trips it (parent still free).
@@ -474,7 +475,7 @@ def test_per_user_cap_excludes_agent_parents() -> None:
             store.submit(
                 mode="research",
                 workflow_contract=1,
-                question="F", stack_name="default", work=blocking,
+                question="F", stack_name="default", work=on_lane(blocking),
                 created_by_user_id=USER_A,
             )
     finally:

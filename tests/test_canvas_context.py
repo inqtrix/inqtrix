@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from inqtrix.core.results import (
+from inqtrix.harness.contracts.results import (
     CANVAS_COMMENT_MAX_CHARS,
     CANVAS_CONTEXT_MAX_COMMENTS,
     CANVAS_QUOTE_MAX_CHARS,

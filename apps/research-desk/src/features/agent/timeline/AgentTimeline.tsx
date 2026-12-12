@@ -7,6 +7,7 @@ import {
   BookOpen,
   BookSearch,
   Check,
+  CirclePause,
   ChevronRight,
   Copy,
   ExternalLink,
@@ -15,6 +16,7 @@ import {
   Info,
   ListChecks,
   MessageSquareText,
+  PanelRightOpen,
   PenLine,
   RotateCcw,
   Search,
@@ -30,7 +32,7 @@ import { withAiDisclosure } from '@/lib/aiDisclosure'
 import { cn } from '@/lib/utils'
 import { fetchResearchRun } from '@/api/inqtrixClient'
 import { offersFullQuestion, revealedQuestion } from '../questionReveal'
-import { bindingEndText, type AgentRestartNotice } from '../bindingEnd'
+import { bindingEndText, offersRestart, type AgentRestartNotice } from '../bindingEnd'
 
 /**
  * The user's own words, in full.
@@ -131,11 +133,16 @@ import {
   type AgentArtifactReference,
 } from '../artifactCitations'
 import {
-  agentActivityIconKind,
   activityDisplayText,
   activityStepDisplayText,
   evidenceReadSummary,
+  isEvidenceRead,
 } from '../activityPresentation'
+import {
+  STORED_MISSION_RENDERER,
+  describeOperation,
+  operationIcon,
+} from '../presentation/operationDescriptors'
 import {
   agentRunCompletionRecap,
   answerStatesOutcome,
@@ -276,6 +283,10 @@ export function AgentRunTurn({
   const { locale, t } = useLocale()
   const reduceMotion = Boolean(useReducedMotion())
   const isActive = isActiveAgentRun(run.status)
+  // A cancel without a text of its own is a stop, not a fault: its notice
+  // reads muted, like a stopped step row. A failure, and a cancel with a
+  // text of its own (an end the system made), keep the warning.
+  const stopped = run.status === 'cancelled' && bindingEndText(run, t) === null
   // Settled turns collapse their step feed to one summary line
   // ("✓ n Schritte") so the session history stays scannable; the ACTIVE
   // run always streams in full.
@@ -449,7 +460,7 @@ export function AgentRunTurn({
               )}
             </div>
           )}
-          <div className="inqtrix-user-bubble min-w-0 max-w-[min(72%,44rem)] rounded-lg px-3 py-2.5 text-sm leading-6 shadow-[0_1px_2px_var(--shadow-hairline)]">
+          <div className="inqtrix-user-bubble min-w-0 max-w-[min(72%,44rem)] rounded-lg px-3 py-2.5 text-sm leading-6 shadow-card">
             <ClippedQuestion run={run} />
           </div>
           {/* The rules this turn ran under, each with the revision it is
@@ -507,6 +518,7 @@ export function AgentRunTurn({
       {run.status === 'completed' && (
         <RunCompletionRecap
           modelSource={run.modelResolution?.modelSource}
+          partial={run.partialResult === true}
           onToggleSteps={() =>
             setHistoryExpanded((current) => !current)}
           recap={completionRecap}
@@ -522,7 +534,7 @@ export function AgentRunTurn({
       {!isActive && run.status !== 'completed' && run.stepLog.length > 0 && (
         <button
           aria-expanded={historyExpanded}
-          className="flex items-center gap-1.5 px-1 t-meta text-muted-foreground transition-colors hover:text-foreground"
+          className="flex items-center gap-1.5 rounded-sm px-1 t-meta text-muted-foreground transition-colors hover:text-foreground inqtrix-focus"
           onClick={() => setHistoryExpanded((current) => !current)}
           type="button"
         >
@@ -604,10 +616,12 @@ export function AgentRunTurn({
       )}
 
       {(run.status === 'failed' || run.status === 'cancelled') && (
-        <div className="flex items-start gap-2 px-1">
-          <AlertTriangle className="mt-0.5 icon-sm shrink-0 text-destructive" />
+        <div className="flex items-start gap-2 px-1" data-testid="agent-run-end">
+          {stopped
+            ? <X className="mt-0.5 icon-sm shrink-0 text-muted-foreground" />
+            : <AlertTriangle className="mt-0.5 icon-sm shrink-0 text-destructive" />}
           <div className="min-w-0">
-            <p className="break-words t-meta text-destructive/90">
+            <p className={cn('break-words t-meta', stopped ? 'text-muted-foreground' : 'text-destructive/90')}>
               {run.status === 'cancelled'
                 ? bindingEndText(run, t) ?? t.agent.timeline.cancelled
                 : (run.error || run.errorCode)
@@ -617,7 +631,7 @@ export function AgentRunTurn({
                   )
                   : t.agent.timeline.failure}
             </p>
-            {bindingEndText(run, t) && (
+            {offersRestart(run) && (
               <>
                 <button
                   aria-describedby={`agent-run-restart-hint-${run.runId}`}
@@ -921,6 +935,7 @@ function RunSettingsLine({
 function RunCompletionRecap({
   modelSource,
   onToggleSteps,
+  partial = false,
   recap,
   settings,
   stepCount = 0,
@@ -930,6 +945,9 @@ function RunCompletionRecap({
   modelSource?: string
   /** Step-feed disclosure folded into the fact line. */
   onToggleSteps?: () => void
+  /** The run completed with the partial state its person took at the
+   * limit: no green "work done" over it. */
+  partial?: boolean
   recap: ReturnType<typeof agentRunCompletionRecap>
   /** `runSettingsSummary` parts; empty hides the line. */
   settings: readonly string[]
@@ -960,14 +978,19 @@ function RunCompletionRecap({
         : recap.outcome.summary,
   ].filter(Boolean)
   return (
-    <section className="mx-1 border-l-2 border-success/55 py-1 pl-3">
+    <section
+      className={cn('mx-1 border-l-2 py-1 pl-3', partial ? 'border-warning/55' : 'border-success/55')}
+      data-run-recap={partial ? 'partial' : 'complete'}
+    >
       {/* Title and facts share ONE flex-wrap row: a single compact
           line on normal widths that folds back to two when narrow. */}
       <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
         <span className="flex shrink-0 items-center gap-2">
-          <Check className="icon-sm shrink-0 text-success" />
+          {partial
+            ? <CirclePause className="icon-sm shrink-0 text-warning" />
+            : <Check className="icon-sm shrink-0 text-success" />}
           <p className="t-list text-foreground/90">
-            {t.agent.timeline.recapTitle}
+            {partial ? t.agent.timeline.recapPartialTitle : t.agent.timeline.recapTitle}
           </p>
         </span>
         {(facts.length > 0 || stepCount > 0) && (
@@ -978,7 +1001,7 @@ function RunCompletionRecap({
                 {facts.length > 0 && <span aria-hidden="true">·</span>}
                 <button
                   aria-expanded={stepsExpanded}
-                  className="flex items-center gap-1 transition-colors hover:text-foreground"
+                  className="flex items-center gap-1 rounded-sm transition-colors hover:text-foreground inqtrix-focus"
                   onClick={onToggleSteps}
                   type="button"
                 >
@@ -1061,7 +1084,7 @@ function ArtifactFileRows({
           return (
             <motion.span
               animate={{ opacity: 1, y: 0 }}
-              className="inline-flex h-6 min-w-0 max-w-80 items-stretch overflow-hidden rounded-full border border-border bg-surface t-hint font-semibold text-muted-foreground"
+              className="inline-flex h-control-sm min-w-0 max-w-80 items-stretch overflow-hidden rounded-full border border-border bg-surface t-hint font-semibold text-muted-foreground"
               // Same live-boundary rule as the step rows: only a chip
               // that arrived on the live side of its stream rises.
               initial={
@@ -1523,7 +1546,6 @@ function AgentAnswerBlock({
         <div className="mt-1 flex items-center gap-1">
           <Button
             aria-label={t.agent.timeline.answerCopy}
-            className="size-6 text-muted-foreground hover:text-foreground"
             onClick={copy}
             size="icon"
             type="button"
@@ -1537,7 +1559,6 @@ function AgentAnswerBlock({
           </Button>
           <Button
             aria-label={t.agent.timeline.answerOpenCanvas}
-            className="size-6 text-muted-foreground hover:text-foreground"
             onClick={() =>
               actions.onOpenCanvas({
                 artifactId: answer.artifactId,
@@ -1787,8 +1808,11 @@ function StreamEntry({
             <Info className="mt-0.5 icon-xs shrink-0" />
           ) : settled ? (
             <Check className="mt-0.5 icon-xs shrink-0 text-success/80" />
+          ) : entry.status === 'cancelled' ? (
+            // Stopped with its run: neither an alarm nor done.
+            <X className="mt-0.5 icon-xs shrink-0" />
           ) : (
-            <ActivityGlyph operation={entry.activityOperation} />
+            <ActivityGlyph code={entry.activityOperationCode} />
           )}
           <ClampedText text={displayText} />
         </p>
@@ -1826,7 +1850,7 @@ function StreamEntry({
       if (child && (settled || failed)) {
         // A stored kernel run's delegated MISSION keeps one line of how it
         // ended: its status and its review's summary.
-        const ended = entry.activityOperationCode === RETIRED_DELEGATION_TOOL
+        const ended = describeOperation(entry.activityOperationCode)?.rendererId === STORED_MISSION_RENDERER
           ? childDelegationLine(child, t)
           : null
         if (!ended) return row
@@ -2313,10 +2337,6 @@ function requestedApprovalKind(
   )?.detail ?? ''
 }
 
-/** The delegation tool of a kernel run that handed its task to the retired
- * mission engine; its stored rows keep one line of how the mission ended. */
-const RETIRED_DELEGATION_TOOL = 'run_deep_mission'
-
 /** The second line of a stored mission task: its outcome in words. The
  * status says what happened — skipped, cancelled and insufficient evidence
  * are not "done" — and a finished task shows its result head. */
@@ -2383,19 +2403,24 @@ function RetiredTaskGlyph({
   return <Check className={cn(className, 'text-success')} />
 }
 
+/** The glyph of a running row, as its descriptor names it. */
 function ActivityGlyph({
-  operation,
+  code,
 }: {
-  operation: AgentStepEntry['activityOperation']
+  code: AgentStepEntry['activityOperationCode']
 }) {
-  const kind = agentActivityIconKind(operation)
-  if (kind === 'web') {
-    return <Globe2 className="mt-0.5 icon-xs shrink-0" />
+  switch (operationIcon(code)) {
+    case 'web':
+      return <Globe2 className="mt-0.5 icon-xs shrink-0" />
+    case 'knowledge':
+      return <BookSearch className="mt-0.5 icon-xs shrink-0" />
+    case 'document':
+      return <FileText className="mt-0.5 icon-xs shrink-0" />
+    case 'canvas':
+      return <PanelRightOpen className="mt-0.5 icon-xs shrink-0" />
+    case 'generic':
+      return <Search className="mt-0.5 icon-xs shrink-0" />
   }
-  if (kind === 'knowledge') {
-    return <BookSearch className="mt-0.5 icon-xs shrink-0" />
-  }
-  return <Search className="mt-0.5 icon-xs shrink-0" />
 }
 
 /** The live line of the child a delegation row started, if it has one.
@@ -2476,7 +2501,7 @@ export function activityText(
       if (line) return line
     }
   }
-  if (run.activity?.operation === 'evidence_read' || run.activity?.label === 'read_evidence') {
+  if (isEvidenceRead(run.activity?.operationCode)) {
     const currentReads: AgentStepEntry[] = []
     for (let index = run.stepLog.length - 1; index >= 0; index -= 1) {
       const entry = run.stepLog[index]
@@ -2490,11 +2515,12 @@ export function activityText(
         : summary
     }
   }
-  if (run.activity?.operation) return activityDisplayText(run.activity, t)
+  if (run.activity && describeOperation(run.activity.operationCode)) {
+    return activityDisplayText(run.activity, t)
+  }
   if (run.activity?.kind === 'searching') {
-    // A kernel tool row carries the tool id as its label (no normalized
-    // operation): say the tool and its subject — "Tiefen-Recherche
-    // (Unterauftrag) · <Auftrag>" — instead of the generic "Durchsucht
+    // A tool row nobody describes carries the tool's name as its label:
+    // say the tool and its subject instead of the generic "Durchsucht
     // Quellen", which stood for eighteen minutes during a delegation.
     if (run.activity.label) return activityDisplayText(run.activity, t)
     return run.activity.detail

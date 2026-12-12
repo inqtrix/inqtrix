@@ -133,7 +133,7 @@ export function ModelTierPicker({
       />
       <DropdownMenuContent
         align="start"
-        className="w-72 max-w-[calc(100vw-2rem)] overflow-x-hidden rounded-xl p-0 shadow-lg"
+        className="w-72 max-w-[calc(100vw-2rem)] overflow-x-hidden p-0"
         side="top"
         sideOffset={8}
       >
@@ -260,7 +260,7 @@ function CatalogPicker({
       />
       <DropdownMenuContent
         align="start"
-        className="w-80 max-w-[calc(100vw-2rem)] overflow-x-hidden rounded-xl p-0 shadow-lg"
+        className="w-80 max-w-[calc(100vw-2rem)] overflow-x-hidden p-0"
         side="top"
         sideOffset={8}
       >
@@ -363,12 +363,13 @@ function ModelPickerTrigger({
     <Button
       aria-label={accessibleLabel}
       className={cn(
-        'h-7 min-w-0 max-w-[min(48vw,17rem)] shrink rounded-md px-1.5 text-xs font-semibold text-muted-foreground hover:bg-accent/70 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-offset-0',
+        'min-w-0 max-w-[min(48vw,17rem)] shrink px-1.5 text-xs font-semibold text-muted-foreground hover:bg-accent/70 hover:text-foreground',
         'data-[state=open]:bg-accent data-[state=open]:text-foreground',
         variant === 'agent-capsule'
           && 'agent-model-trigger max-w-none px-2 [&_svg]:size-3.5',
       )}
       disabled={disabled}
+      size="sm"
       type="button"
       variant="ghost"
     >
@@ -469,7 +470,7 @@ function ModelInfoTooltip({ card }: { card: ModelCard | null }) {
         </span>
       </TooltipTrigger>
       <TooltipContent
-        className="w-80 rounded-xl border border-border bg-card p-3 text-left shadow-lg"
+        className="w-80 rounded-xl border border-border bg-card p-3 text-left shadow-float"
         side="right"
         sideOffset={8}
       >

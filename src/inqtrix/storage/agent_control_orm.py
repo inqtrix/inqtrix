@@ -40,7 +40,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSON, UUID
 
-from inqtrix.agents.control_ports import (
+from inqtrix.harness.contracts.ports import (
     APPROVAL_KINDS,
     APPROVAL_STATUSES,
     ARTIFACT_KINDS,

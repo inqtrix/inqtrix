@@ -133,20 +133,40 @@ describe('the checklist stops claiming a step is running when the run ends', () 
     expect(stopped.todos?.[2]?.status).toBe('in_progress')
   })
 
-  it('never ticks a step the model had not started', () => {
-    const run = applyAgentRunEvent(
+  // The planner's texts tell the model that its answer finishes the last
+  // step; the step its last working call started is ticked by nobody.
+  function planned(statuses: string[], rows: { todoIndex: number; status: string }[] = []) {
+    let run = applyAgentRunEvent(
       agentRunFromSummary(summary({ status: 'running' })),
       event(80, 'inqtrix.agent.todo.updated', {
-        todos: [
-          { content: 'Evidenz auswerten', status: 'in_progress' },
-          { content: 'Einschaetzung geben', status: 'pending' },
-        ],
+        todos: statuses.map((status, index) => ({ content: `Punkt ${index + 1}`, status })),
       }),
     )
+    rows.forEach((row, index) => {
+      const call = { tool: 'search_project_knowledge', tool_call_id: `call_${index}` }
+      run = applyAgentRunEvent(run, event(81 + 2 * index, 'inqtrix.agent.tool.started', { ...call, todo_index: row.todoIndex }))
+      run = applyAgentRunEvent(run, event(82 + 2 * index, 'inqtrix.agent.tool.finished', { ...call, status: row.status }))
+    })
+    return applyAgentRunEvent(run, event(90, 'inqtrix.run.completed', {}))
+  }
 
-    const done = applyAgentRunEvent(run, event(90, 'inqtrix.run.completed', {}))
+  it('lets the answer finish the last step, never a step in between the model had not started', () => {
+    expect(planned(['in_progress', 'pending', 'pending']).todos?.map((todo) => todo.status))
+      .toEqual(['in_progress', 'pending', 'completed'])
+  })
 
-    expect(done.todos?.map((todo) => todo.status))
-      .toEqual(['completed', 'pending'])
+  it('ticks the step in progress once the tool rows that served it completed', () => {
+    const done = planned(['completed', 'in_progress', 'pending'], [{ todoIndex: 1, status: 'success' }])
+
+    expect(done.todos?.map((todo) => todo.status)).toEqual(['completed', 'completed', 'completed'])
+  })
+
+  it('keeps a step in progress open when one of its tool rows failed', () => {
+    const done = planned(
+      ['in_progress', 'pending'],
+      [{ todoIndex: 0, status: 'success' }, { todoIndex: 0, status: 'error' }],
+    )
+
+    expect(done.todos?.map((todo) => todo.status)).toEqual(['in_progress', 'completed'])
   })
 })

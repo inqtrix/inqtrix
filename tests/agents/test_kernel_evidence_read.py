@@ -15,10 +15,27 @@ from inqtrix.agents.kernel.evidence_read import (
     build_review_evidence,
     evidence_read_document,
     evidence_read_window,
-    read_registered_evidence,
     research_evidence_note,
     research_evidence_values,
 )
+from tests._catalog import bound_kernel_tools, kernel_segment
+from tests.agents._agent_helpers import AwaitedRunReads, read_selection
+from tests._process_loop import run_on_configured_loop
+from tests._catalog import declared_tool_names
+
+
+def evidence_tool(deps):
+    """The generated evidence tool over *deps* bound to a segment, and a call of it by its arguments."""
+    set_kernel_deps(kernel_segment(deps))
+    tool = {item.name: item for item in bound_kernel_tools()}["read_evidence"]
+    calls = iter(range(1, 100))
+
+    def read(**args):
+        return tool.invoke({
+            "type": "tool_call", "name": "read_evidence", "id": f"call_read_{next(calls)}", "args": args,
+        })
+
+    return tool, read
 
 
 @pytest.fixture
@@ -27,6 +44,7 @@ def deps():
         run_id="run_evidence_reader", session_id="session_evidence_reader",
         control=MemoryAgentControlStore(), platform=None, llm=None,
         model=None, reasoning_effort=None, timeout=1,
+        tool_names=declared_tool_names(),
     )
     yield value
     set_kernel_deps(None)
@@ -47,16 +65,16 @@ def search(query_id="query_a", *, origin="run_evidence_reader", url="https://exa
 
 
 def register(deps, rows):
-    return deps.register_web_search_ledger(
+    return run_on_configured_loop(deps.register_web_search_ledger(
         {"searches": {row["query_id"]: row for row in rows}},
         [{"url": row["citations"][0]["url"]} for row in rows],
-    )
+    ))
 
 
 def test_reference_read_preserves_full_context_and_deduplicates_queries(deps):
     first, second = search(), search("query_b")
     refs = register(deps, [first, second])
-    result = read_registered_evidence(deps, reference_id=refs[0]["reference_id"])
+    result = read_selection(deps, reference_id=refs[0]["reference_id"])
     assert set(result["searches"]) == {"query_a", "query_b"}
     assert result["searches"]["query_a"]["provider_answer"] == first["provider_answer"]
     assert len(result["sources"]) == 1
@@ -68,7 +86,7 @@ def test_reference_read_preserves_full_context_and_deduplicates_queries(deps):
 
 def test_reference_selection_does_not_pull_an_unrelated_query(deps):
     refs = register(deps, [search(), search("query_b", url="https://example.org/b")])
-    result = read_registered_evidence(deps, reference_id=refs[1]["reference_id"])
+    result = read_selection(deps, reference_id=refs[1]["reference_id"])
     assert set(result["searches"]) == {"query_b"}
 
 
@@ -77,8 +95,8 @@ def test_a_matching_url_cannot_widen_the_registered_origin_scope(deps):
     ref, = register(deps, [first])
     foreign = search("query_private", origin="run_unrelated")
     foreign["provider_answer"] = "PRIVATE ORIGIN"
-    deps.register_web_search_ledger({"searches": {"query_private": foreign}})
-    result = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    run_on_configured_loop(deps.register_web_search_ledger({"searches": {"query_private": foreign}}))
+    result = read_selection(deps, reference_id=ref["reference_id"])
     assert set(result["searches"]) == {"query_a"}
     assert "PRIVATE ORIGIN" not in json.dumps(result)
 
@@ -102,7 +120,7 @@ def test_source_excerpt_and_duplicate_output_labels_keep_their_identity():
     assert len(rows[0]["citations"]) == 1
 
 
-class ScopedResults:
+class ScopedResults(AwaitedRunReads):
     def __init__(self, principal, row, *, allowed=True):
         self.principal, self.row, self.allowed = principal, row, allowed
         self.calls = []
@@ -126,11 +144,11 @@ def test_followup_loads_only_registered_origin_with_the_current_visibility(deps)
     row = search(origin=origin)
     store = ScopedResults(principal, row)
     deps.run_service = SimpleNamespace(run_store=store)
-    deps.capability_context = SimpleNamespace(visible_to=principal)
-    ref, = deps.register_references([{
+    deps.visible_to = principal
+    ref, = run_on_configured_loop(deps.register_references([{
         "url": "https://example.org/a", "source_run_ids": [origin],
-    }])
-    result = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    }]))
+    result = read_selection(deps, reference_id=ref["reference_id"])
     assert result["searches"]["query_a"]["provider_answer"] == row["provider_answer"]
     assert store.calls == [("get", origin, principal), ("result", origin, principal)]
     resumed = deepcopy(deps.web_search_ledger)
@@ -173,10 +191,10 @@ def test_agent_origin_reads_its_persisted_evidence_with_the_real_result_projecti
     ))
     store = AgentResults(principal, row)
     deps.run_service = SimpleNamespace(run_store=store)
-    deps.capability_context = SimpleNamespace(visible_to=principal)
-    ref, = deps.register_references([{"url": "https://example.org/a", "source_run_id": origin}])
+    deps.visible_to = principal
+    ref, = run_on_configured_loop(deps.register_references([{"url": "https://example.org/a", "source_run_id": origin}]))
 
-    read = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    read = read_selection(deps, reference_id=ref["reference_id"])
     review = build_review_evidence(deps, [ref], language="de")
     for context in (read, review):
         assert context["searches"] == {"query_a": row}
@@ -189,7 +207,7 @@ def test_agent_origin_reads_its_persisted_evidence_with_the_real_result_projecti
 
 @pytest.mark.parametrize("failure", ["missing", "unreadable"])
 def test_absent_agent_material_stays_unavailable_without_breaking_the_read(deps, monkeypatch, failure):
-    from inqtrix.agents.control_ports import ArtifactNotFound
+    from inqtrix.harness.contracts.ports import ArtifactNotFound
 
     principal = object()
     origin = "run_previous_agent"
@@ -206,10 +224,10 @@ def test_absent_agent_material_stays_unavailable_without_breaking_the_read(deps,
         raise RuntimeError("store unavailable")
 
     deps.run_service = SimpleNamespace(run_store=AgentResults(principal, search(origin=origin)))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
-    ref, = deps.register_references([{"url": "https://example.org/a", "source_run_id": origin}])
+    deps.visible_to = principal
+    ref, = run_on_configured_loop(deps.register_references([{"url": "https://example.org/a", "source_run_id": origin}]))
     monkeypatch.setattr(deps.control, "get_artifact", unavailable)
-    context = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    context = read_selection(deps, reference_id=ref["reference_id"])
     assert context["searches"] == {}
     assert context["sources"][0]["search_context_status"] == "unavailable"
     assert bool(context["unavailable_origins"]) == (failure == "unreadable")
@@ -222,9 +240,9 @@ def test_denied_origin_cannot_expose_a_retained_search_copy(deps, selector):
     row["provider_answer"] = "PRIVATE ORIGIN BODY"
     ref, = register(deps, [row])
     deps.run_service = SimpleNamespace(run_store=ScopedResults(principal, row, allowed=False))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
+    deps.visible_to = principal
     selected = {"reference_id": ref["reference_id"]} if selector == "reference" else {"query_id": "query_a"}
-    result = read_registered_evidence(deps, **selected)
+    result = read_selection(deps, **selected)
     assert result["searches"] == {}
     assert result["unavailable_origins"][0]["status"] == "unavailable"
     assert "PRIVATE ORIGIN BODY" not in json.dumps(result)
@@ -236,13 +254,13 @@ def test_denied_origin_cannot_expose_a_retained_search_copy(deps, selector):
 ])
 def test_unregistered_selection_fails_before_any_origin_lookup(deps, selection):
     with pytest.raises(ValueError):
-        read_registered_evidence(deps, **selection)
+        read_selection(deps, **selection)
 
 
 def test_query_read_registers_citations_without_claim_verification(deps):
     row = search()
-    deps.register_web_search_ledger({"searches": {"query_a": row}})
-    result = read_registered_evidence(deps, query_id="query_a")
+    run_on_configured_loop(deps.register_web_search_ledger({"searches": {"query_a": row}}))
+    result = read_selection(deps, query_id="query_a")
     ref = result["sources"][0]["reference"]
     assert ref["label"] == "W1"
     assert ref["reference_id"] in deps.evidence_refs
@@ -254,43 +272,41 @@ def test_query_read_registers_citations_without_claim_verification(deps):
 
 
 def test_metadata_only_and_source_less_search_do_not_invent_passages(deps):
-    ref, = deps.register_references([{"url": "https://example.org/a"}])
-    result = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    ref, = run_on_configured_loop(deps.register_references([{"url": "https://example.org/a"}]))
+    result = read_selection(deps, reference_id=ref["reference_id"])
     assert result["sources"][0]["material_kind"] == "source_metadata_only"
     assert result["sources"][0]["search_context_status"] == "unavailable"
     row = search()
     row["citations"] = []
-    deps.register_web_search_ledger({"searches": {"query_a": row}})
-    result = read_registered_evidence(deps, query_id="query_a")
+    run_on_configured_loop(deps.register_web_search_ledger({"searches": {"query_a": row}}))
+    result = read_selection(deps, query_id="query_a")
     assert result["sources"] == []
     assert result["searches"]["query_a"]["provider_answer"] == row["provider_answer"]
 
 
 def test_explicit_evidence_read_reaches_context_without_bulk_offload(deps):
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.tools import build_kernel_tools
-
-    set_kernel_deps(deps)
     row = search()
     ref, = register(deps, [row])
     deps.context_offload_chars = 300
-    tool = next(t for t in build_kernel_tools() if t.name == "read_evidence")
+    tool, read = evidence_tool(deps)
     assert "20000 characters" in tool.description
-    reply = tool.invoke({"reference_id": ref["reference_id"]})
+    reply = read(reference_id=ref["reference_id"]).content
     assert row["provider_answer"] in reply
     assert "whole selection" in reply
     assert "read_canvas(artifact_id=" not in reply
     sections, _ = run_coro(deps.control.list_artifacts(deps.run_id, kind="context_archive"))
     assert sections == []
+    # A skill's tool list leaves the reader of the run's own evidence free.
     deps.allowed_tool_union = frozenset({"read_canvas"})
-    assert "Tool blocked" in tool.invoke({"reference_id": ref["reference_id"]})
+    assert row["provider_answer"] in read(reference_id=ref["reference_id"]).content
 
 
 def test_evidence_read_puts_full_text_before_metadata_without_mutating_ledger(deps):
     row = search()
     row["provider_answer"] = "Opening. " + "Retained context. " * 600 + "The final condition applies only after registration."
     ref, = register(deps, [row])
-    context = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    context = read_selection(deps, reference_id=ref["reference_id"])
     before = deepcopy(context)
     document = evidence_read_document(context)
     assert document.index(row["provider_answer"]) < document.index("## Provenance and mapping")
@@ -304,7 +320,7 @@ def test_original_excerpt_is_kept_once_and_distinct_from_provider_synthesis(deps
     row = search()
     ref, = register(deps, [row])
     deps.evidence_refs[ref["reference_id"]].update(excerpt="Original passage. " * 1200, source_text="Different retained passage.")
-    context = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    context = read_selection(deps, reference_id=ref["reference_id"])
     document = evidence_read_document(context)
     assert document.count("Original passage. " * 1200) == 1
     assert "Different retained passage." in document
@@ -316,7 +332,7 @@ def test_read_windows_reconstruct_unicode_content_and_keep_their_version(deps):
     row = search()
     row["provider_answer"] = "Größe 🌍 e\u0301 — Abschnitt.\n" * 3000 + "FINAL CONDITION"
     ref, = register(deps, [row])
-    context = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    context = read_selection(deps, reference_id=ref["reference_id"])
     first = evidence_read_window(context)
     assert len(first["content"]) == 20_000
     assert first["next_offset"] == 20_000
@@ -338,7 +354,7 @@ def test_continuation_refuses_missing_or_changed_material_version(deps):
     row = search()
     row["provider_answer"] = "Stored text. " * 3000
     ref, = register(deps, [row])
-    context = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    context = read_selection(deps, reference_id=ref["reference_id"])
     first = evidence_read_window(context)
     with pytest.raises(ValueError, match="content_hash"):
         evidence_read_window(context, offset=first["next_offset"])
@@ -356,10 +372,10 @@ def test_evidence_window_rejects_invalid_offsets(offset):
 def test_index_and_source_less_answers_are_readable_without_fabricated_references(deps):
     row = search()
     row["citations"] = []
-    deps.register_web_search_ledger({"searches": {"query_a": row}})
-    index = evidence_read_document(read_registered_evidence(deps))
+    run_on_configured_loop(deps.register_web_search_ledger({"searches": {"query_a": row}}))
+    index = evidence_read_document(read_selection(deps))
     assert '"query_id": "query_a"' in index
-    context = read_registered_evidence(deps, query_id="query_a")
+    context = read_selection(deps, query_id="query_a")
     document = evidence_read_document(context)
     assert row["provider_answer"] in document
     assert '"sources": []' in document
@@ -367,34 +383,31 @@ def test_index_and_source_less_answers_are_readable_without_fabricated_reference
 
 def test_tool_continuation_reauthorizes_origins_and_does_not_create_archives(deps):
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.tools import build_kernel_tools
-
     principal = object()
     row = search(origin="run_previous_research")
     row["provider_answer"] = "Start of source. " * 1800 + "LATER CONDITION"
     store = ScopedResults(principal, row)
     deps.run_service = SimpleNamespace(run_store=store)
-    deps.capability_context = SimpleNamespace(visible_to=principal)
-    ref, = deps.register_references([{
+    deps.visible_to = principal
+    ref, = run_on_configured_loop(deps.register_references([{
         "url": row["citations"][0]["url"],
         "source_run_ids": ["run_previous_research"],
-    }])
+    }]))
     deps.context_offload_chars = 300
-    set_kernel_deps(deps)
-    tool = next(t for t in build_kernel_tools() if t.name == "read_evidence")
-    first = tool.invoke({"reference_id": ref["reference_id"]})
+    _, read = evidence_tool(deps)
+    first = read(reference_id=ref["reference_id"]).content
     header = first.split('<untrusted_content', 1)[0]
     continuation = json.loads(header[header.index('{'):].strip())
     assert continuation["offset"] == 20_000
     assert "Partial excerpt" in first and "LATER CONDITION" not in first
-    second = tool.invoke(continuation)
+    second = read(**continuation).content
     assert "LATER CONDITION" in second
     assert "End of the selection" in second
     assert "whole selection is contained in this answer" not in second
     assert store.calls == [(operation, "run_previous_research", principal)
                            for _ in range(2) for operation in ("get", "result")]
     store.allowed = False
-    denied = tool.invoke(continuation)
+    denied = read(**continuation).content
     assert "Evidence selection not readable" in denied
     assert "LATER CONDITION" not in denied and "Start of source." not in denied
     archives, _ = run_coro(deps.control.list_artifacts(deps.run_id, kind="context_archive"))
@@ -411,7 +424,7 @@ def test_window_refuses_positions_beyond_the_document_and_reports_metadata_only(
 
 def test_attached_report_imports_its_retained_search_lineage(deps):
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import bound_kernel_tools, kernel_segment
 
     principal = object()
     row = search(origin="run_attached")
@@ -425,11 +438,13 @@ def test_attached_report_imports_its_retained_search_lineage(deps):
             }
 
     deps.run_service = SimpleNamespace(run_store=AttachedResults(principal, row))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
+    deps.visible_to = principal
     deps.attached_report_ids = ("run_attached",)
-    set_kernel_deps(deps)
-    tool = next(t for t in build_kernel_tools() if t.name == "read_research_report")
-    reply = tool.invoke({"report_id": "run_attached"})
+    set_kernel_deps(kernel_segment(deps))
+    tool = next(t for t in bound_kernel_tools() if t.name == "read_research_report")
+    reply = tool.invoke({
+        "type": "tool_call", "name": "read_research_report", "id": "call_report", "args": {"report_id": "run_attached"},
+    }).content
     assert "Bedingung erforderlich [W1]." in reply
     assert deps.web_search_ledger["searches"]["query_a"] == row
     ref, = deps.evidence_refs.values()
@@ -443,7 +458,7 @@ def test_an_attached_reports_title_stands_in_a_fence_of_the_tool_answer(deps):
     tool answer it would read like the server's statement; it stands in a
     fence, and a cut the run summary reported says that it is one."""
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import bound_kernel_tools, kernel_segment
 
     principal = object()
     row = search(origin="run_attached")
@@ -465,11 +480,13 @@ def test_an_attached_reports_title_stands_in_a_fence_of_the_tool_answer(deps):
             }
 
     deps.run_service = SimpleNamespace(run_store=TitledResults(principal, row))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
+    deps.visible_to = principal
     deps.attached_report_ids = ("run_attached",)
-    set_kernel_deps(deps)
-    tool = next(t for t in build_kernel_tools() if t.name == "read_research_report")
-    reply = str(tool.invoke({"report_id": "run_attached"}))
+    set_kernel_deps(kernel_segment(deps))
+    tool = next(t for t in bound_kernel_tools() if t.name == "read_research_report")
+    reply = str(tool.invoke({
+        "type": "tool_call", "name": "read_research_report", "id": "call_report", "args": {"report_id": "run_attached"},
+    }).content)
 
     opened = '<untrusted_content source="artifact-titles">\n'
     before, rest = reply.split(opened, 1)
@@ -495,7 +512,7 @@ def test_review_context_carries_actual_run_diagnostics_without_deriving_a_score(
             }
 
     deps.run_service = SimpleNamespace(run_store=MeasuredResults(principal, row))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
+    deps.visible_to = principal
     refs = register(deps, [row])
     context = build_review_evidence(deps, refs, language="de")
     assert context["run_diagnostics"] == [{
@@ -543,7 +560,7 @@ def test_review_diagnostics_carry_cause_basis_and_ceiling_of_a_research_run(deps
             }
 
     deps.run_service = SimpleNamespace(run_store=MeasuredResults(principal, row))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
+    deps.visible_to = principal
     refs = register(deps, [row])
     context = build_review_evidence(deps, refs, language="de")
 
@@ -728,7 +745,7 @@ def test_review_keeps_mission_task_diagnostics_in_their_own_scope(deps, monkeypa
         )]
 
     deps.run_service = SimpleNamespace(run_store=MissionResults(principal, row))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
+    deps.visible_to = principal
     monkeypatch.setattr(deps.control, "get_plan", plan)
     context = build_review_evidence(deps, register(deps, [row]), language="de")
     assert context["run_diagnostics"] == [{
@@ -762,7 +779,7 @@ def test_a_task_whose_only_limit_is_a_search_notice_still_reaches_the_review(dep
         return plan
 
     deps.run_service = SimpleNamespace(run_store=MissionResults(principal, row))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
+    deps.visible_to = principal
     refs = register(deps, [row])
 
     monkeypatch.setattr(deps.control, "get_plan", _plan(
@@ -786,7 +803,7 @@ def test_a_task_whose_only_limit_is_a_search_notice_still_reaches_the_review(dep
 @pytest.mark.parametrize("count", [12, 41])
 def test_attached_report_offload_keeps_the_entire_reference_catalog(deps, count):
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import bound_kernel_tools, kernel_segment
 
     principal = object()
     row = search(origin="run_attached")
@@ -799,13 +816,15 @@ def test_attached_report_offload_keeps_the_entire_reference_catalog(deps, count)
                     "answer": "Context. " * 1000 + f" [E1] [E{count}]", "references": refs}
 
     deps.run_service = SimpleNamespace(run_store=AttachedResults(principal, row))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
+    deps.visible_to = principal
     deps.attached_report_ids = ("run_attached",)
     deps.context_offload_chars = 300
-    deps.register_references([{"label": "W1", "url": "https://example.org/parent"}])
-    set_kernel_deps(deps)
-    tool = next(t for t in build_kernel_tools() if t.name == "read_research_report")
-    reply = tool.invoke({"report_id": "run_attached"})
+    run_on_configured_loop(deps.register_references([{"label": "W1", "url": "https://example.org/parent"}]))
+    set_kernel_deps(kernel_segment(deps))
+    tool = next(t for t in bound_kernel_tools() if t.name == "read_research_report")
+    reply = tool.invoke({
+        "type": "tool_call", "name": "read_research_report", "id": "call_report", "args": {"report_id": "run_attached"},
+    }).content
     assert "Context. " * 1000 in reply
     catalog = reply.split("\n\nEvidence:\n", 1)[1].split("\n\nThe complete tool result", 1)[0].splitlines()
     assert len(catalog) == count
@@ -820,18 +839,18 @@ def test_attached_report_offload_keeps_the_entire_reference_catalog(deps, count)
 
 def test_canvas_keeps_internal_reference_ids_in_metadata_instead_of_prose(deps):
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import bound_kernel_tools, kernel_segment
 
-    ref, = deps.register_references([{"url": "https://example.org/source", "title": "Evidence"}])
-    set_kernel_deps(deps)
-    tool = next(t for t in build_kernel_tools() if t.name == "write_canvas")
-    reply = tool.func(title="Report", content_markdown=f"Supported [W1]. {ref['reference_id']}",
-                      tool_call_id="invalid_write", reference_ids=[ref["reference_id"]])
+    ref, = run_on_configured_loop(deps.register_references([{"url": "https://example.org/source", "title": "Evidence"}]))
+    set_kernel_deps(kernel_segment(deps))
+    tool = next(t for t in bound_kernel_tools() if t.name == "write_canvas")
+    reply = run_on_configured_loop(tool.coroutine(title="Report", content_markdown=f"Supported [W1]. {ref['reference_id']}",
+                      tool_call_id="invalid_write", reference_ids=[ref["reference_id"]])).content
     assert "The document was not saved." in reply
     artifacts, _ = run_coro(deps.control.list_artifacts(deps.run_id, kind="deliverable"))
     assert artifacts == []
-    tool.func(title="Report", content_markdown="Supported [W1]. A ref_not_registered example.",
-              tool_call_id="valid_write", reference_ids=[ref["reference_id"]])
+    run_on_configured_loop(tool.coroutine(title="Report", content_markdown="Supported [W1]. A ref_not_registered example.",
+              tool_call_id="valid_write", reference_ids=[ref["reference_id"]]))
     artifacts, _ = run_coro(deps.control.list_artifacts(deps.run_id, kind="deliverable"))
     assert len(artifacts) == 1
     saved, _ = run_coro(deps.control.get_artifact(deps.run_id, artifacts[0].artifact_id))
@@ -860,13 +879,13 @@ def test_a_role_reads_the_ledger_it_was_handed_while_its_parent_waits_on_it(deps
 
     deps.run_service = SimpleNamespace(run_store=ParkedParent())
     register(deps, [row])
-    ref, = deps.register_references([
+    ref, = run_on_configured_loop(deps.register_references([
         {"url": "https://example.org/a", "source_run_ids": [parent]},
-    ])
-    unreleased = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    ]))
+    unreleased = read_selection(deps, reference_id=ref["reference_id"])
     assert unreleased["unavailable_origins"] and not unreleased["searches"]
     deps.released_evidence_run_id = parent
-    released = read_registered_evidence(deps, reference_id=ref["reference_id"])
+    released = read_selection(deps, reference_id=ref["reference_id"])
     assert released["unavailable_origins"] == []
     assert released["searches"]["query_a"]["provider_answer"] == row["provider_answer"]
     # The exemption is exactly the released run, never "any origin once a
@@ -874,10 +893,10 @@ def test_a_role_reads_the_ledger_it_was_handed_while_its_parent_waits_on_it(deps
     # read through the visibility-checked result, and stays out.
     foreign = "run_foreign_unfinished"
     register(deps, [search("query_b", origin=foreign, url="https://example.org/b")])
-    other, = deps.register_references([
+    other, = run_on_configured_loop(deps.register_references([
         {"url": "https://example.org/b", "source_run_ids": [foreign]},
-    ])
-    kept_out = read_registered_evidence(deps, reference_id=other["reference_id"])
+    ]))
+    kept_out = read_selection(deps, reference_id=other["reference_id"])
     assert [item["source_run_id"] for item in kept_out["unavailable_origins"]] == [foreign]
     assert not kept_out["searches"]
 
@@ -916,7 +935,7 @@ def test_review_names_every_document_analysis_with_the_shared_record(deps, monke
         ]
 
     deps.run_service = SimpleNamespace(run_store=MissionResults(principal, row))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
+    deps.visible_to = principal
     monkeypatch.setattr(deps.control, "get_plan", plan)
     records = build_review_evidence(deps, register(deps, [row]), language="de")["run_diagnostics"]
     by_task = {record["task_id"]: record for record in records}
@@ -1032,7 +1051,7 @@ def test_the_kernel_review_reads_a_task_that_read_nothing_new(deps, monkeypatch)
         )]
 
     deps.run_service = SimpleNamespace(run_store=MissionResults(principal, row))
-    deps.capability_context = SimpleNamespace(visible_to=principal)
+    deps.visible_to = principal
     monkeypatch.setattr(deps.control, "get_plan", plan)
     records = build_review_evidence(deps, register(deps, [row]), language="de")["run_diagnostics"]
     assert [
@@ -1129,14 +1148,16 @@ def test_kernel_canvas_update_may_keep_an_existing_document_id(deps):
     introduces none.
     """
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import bound_kernel_tools, kernel_segment
+    from tests.agents._agent_helpers import VisibleRuns
 
-    kept, fresh = deps.register_references([
+    deps.run_service = SimpleNamespace(run_store=VisibleRuns(deps.run_id))
+    kept, fresh = run_on_configured_loop(deps.register_references([
         {"document_id": "doc-42", "chunk_index": 0, "title": "Bericht",
          "excerpt": "Die Lage ist stabil."},
         {"document_id": "doc-99", "chunk_index": 0, "title": "Anhang",
          "excerpt": "Nachtrag."},
-    ])
+    ]))
     standing = f"Alte Aussage [{kept['label']}] zu doc-42."
     record = run_coro(deps.control.upsert_artifact(
         run_id=deps.run_id, kind="deliverable", session_id=deps.session_id,
@@ -1144,27 +1165,27 @@ def test_kernel_canvas_update_may_keep_an_existing_document_id(deps):
         payload={}, refs=[dict(kept)], updated_by="user",
         artifact_id="art_standing",
     ))
-    set_kernel_deps(deps)
-    tool = next(t for t in build_kernel_tools() if t.name == "write_canvas")
+    set_kernel_deps(kernel_segment(deps))
+    tool = next(t for t in bound_kernel_tools() if t.name == "write_canvas")
 
-    reply = tool.func(
+    reply = run_on_configured_loop(tool.coroutine(
         title="Report", content_markdown=f"{standing} Neue Aussage [{kept['label']}].",
         tool_call_id="keep", artifact_id=record.artifact_id,
         expected_revision=record.revision, reference_ids=[kept["reference_id"]],
-    )
+    )).content
     assert "updated" in reply, reply
     saved, _ = run_coro(deps.control.get_artifact(deps.run_id, record.artifact_id))
     assert "doc-42" in saved.content_markdown
 
     # A SECOND id, one the document never carried, is the leak the guard
     # exists for - and the round that kept the first one must still catch it.
-    rejected = tool.func(
+    rejected = run_on_configured_loop(tool.coroutine(
         title="Report",
         content_markdown=f"{standing} Siehe auch doc-99 [{fresh['label']}].",
         tool_call_id="introduce", artifact_id=record.artifact_id,
         expected_revision=saved.revision,
         reference_ids=[kept["reference_id"], fresh["reference_id"]],
-    )
+    )).content
     assert "The document was not saved." in rejected, rejected
     unchanged, _ = run_coro(deps.control.get_artifact(deps.run_id, record.artifact_id))
     assert "doc-99" not in unchanged.content_markdown
@@ -1178,39 +1199,38 @@ def test_a_canvas_title_is_read_like_the_body(deps):
     body leaves the shortest, most visible line unchecked.
     """
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import bound_kernel_tools, kernel_segment
 
-    kept, _fresh = deps.register_references([
+    kept, _fresh = run_on_configured_loop(deps.register_references([
         {"document_id": "doc-42", "chunk_index": 0, "title": "Bericht",
          "excerpt": "Die Lage ist stabil."},
         {"document_id": "doc-99", "chunk_index": 0, "title": "Anhang",
          "excerpt": "Nachtrag."},
-    ])
-    set_kernel_deps(deps)
-    tool = next(t for t in build_kernel_tools() if t.name == "write_canvas")
+    ]))
+    set_kernel_deps(kernel_segment(deps))
+    tool = next(t for t in bound_kernel_tools() if t.name == "write_canvas")
 
-    rejected = tool.func(
+    rejected = run_on_configured_loop(tool.coroutine(
         title="Auswertung doc-42",
         content_markdown=f"Die Lage ist stabil [{kept['label']}].",
         tool_call_id="titled", reference_ids=[kept["reference_id"]],
-    )
+    )).content
     assert "The document was not saved." in rejected, rejected
 
-    accepted = tool.func(
+    accepted = run_on_configured_loop(tool.coroutine(
         title="Auswertung",
         content_markdown=f"Die Lage ist stabil [{kept['label']}].",
         tool_call_id="clean", reference_ids=[kept["reference_id"]],
-    )
+    )).content
     assert "The document was not saved." not in accepted, accepted
 
 
 def test_the_kernels_user_text_is_the_users_and_not_its_own(deps):
-    """Three carriers look like the user and are not.
+    """Two carriers look like the user and are not.
 
     A transcript holds the previous ANSWER; an ``ask_user`` block holds the
-    model's own question beside the user's answer; a skill answer is filled
-    by an extraction call unless the user was asked. Reading any of them as
-    the user's words lets one leaked id license every later copy of itself.
+    model's own question beside the user's answer. Reading either as the
+    user's words lets one leaked id license every later copy of itself.
     """
     deps.question = "Was steht drin?"
     deps.request_user_text = "Bitte kd_request beachten."
@@ -1218,12 +1238,11 @@ def test_the_kernels_user_text_is_the_users_and_not_its_own(deps):
         "User: und kd_frage?\nAgent: Laut kd_antwort gilt X.\nNachsatz kd_nach."
     )
     deps.clarified_answers = ["Question: Meinst du kd_rueck?\nUser's answer: ja, kd_ja"]
-    deps.skill_answers = {"sk1": {"Quelle": "kd_skill"}}
 
     text = deps.user_text()
     for written in ("kd_request", "kd_frage", "kd_ja"):
         assert written in text, written
-    for theirs in ("kd_antwort", "kd_nach", "kd_rueck", "kd_skill"):
+    for theirs in ("kd_antwort", "kd_nach", "kd_rueck"):
         assert theirs not in text, theirs
 
 
@@ -1235,8 +1254,165 @@ def test_a_source_list_never_falls_back_to_a_raw_document_id():
     then has to keep out of the prose. Every source list the kernel renders
     follows the card's rule.
     """
-    from inqtrix.agents.kernel.tools import _source_name
+    from inqtrix.agents.kernel.projections.common import _source_name
 
     assert _source_name({"document_id": "kd_9f1c2a", "title": ""}) == "untitled document"
     assert _source_name({"document_id": "kd_9f1c2a", "title": "Bericht"}) == "Bericht"
     assert _source_name({"url": "https://example.org/a", "title": ""}) == "https://example.org/a"
+
+
+def test_the_evidence_store_reads_while_a_tool_thread_holds_the_ledger_lock(deps):
+    """A tool thread registers under the ledger's lock and waits on the loop meanwhile: a store read
+    on the loop that waited for the same lock would wait for ever."""
+    import threading
+
+    from inqtrix.agents.kernel.evidence_read import KernelEvidencePort
+
+    principal = object()
+    row = search(origin="run_previous_research")
+    deps.run_service = SimpleNamespace(run_store=ScopedResults(principal, row))
+    deps.visible_to = principal
+    held, read_done, released = threading.Event(), threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with deps._evidence_lock:
+            held.set()
+            read_done.wait(2)
+        released.set()
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(2)
+    try:
+        retained = run_coro(KernelEvidencePort(deps).read_view(None, run_ids=["run_previous_research"]))
+        read_while_held = not released.is_set()
+    finally:
+        read_done.set()
+        holder.join(5)
+    assert read_while_held
+    assert retained.ledgers == {"run_previous_research": {"searches": {"query_a": row}}}
+
+
+def test_the_run_and_the_run_whose_ledger_it_was_handed_are_no_origins_to_read(deps):
+    from inqtrix.agents.kernel.evidence_read import selection_origins
+
+    deps.released_evidence_run_id = "run_parent"
+    ref, = run_on_configured_loop(deps.register_references([{
+        "url": "https://example.org/a",
+        "source_run_ids": [deps.run_id, "run_parent", "run_other", "run_other"],
+    }]))
+
+    assert selection_origins(deps, reference_id=ref["reference_id"]) == ["run_other"]
+
+
+@pytest.mark.parametrize(("selection", "problem"), [
+    ({"reference_id": "invented"}, "Unknown reference_id(s): invented"),
+    ({"query_id": "invented"}, "Unknown query_id; read the evidence index first."),
+    ({"reference_id": "r", "query_id": "q"}, "Choose reference_id OR query_id, not both."),
+])
+def test_the_tool_refuses_an_invalid_selection_in_its_own_words(deps, selection, problem):
+    pytest.importorskip("langchain")
+    store = ScopedResults(object(), search(origin="run_previous_research"))
+    deps.run_service = SimpleNamespace(run_store=store)
+    _, read = evidence_tool(deps)
+
+    assert read(**selection).content == f"Evidence selection not readable: {problem}"
+    assert store.calls == []
+
+
+def test_a_review_alone_hands_its_origins_ledger_to_the_run(deps):
+    """The review reads its references' origins itself: what they retained joins the run before it is projected."""
+    principal = object()
+    origin = "run_previous_research"
+    row = search(origin=origin)
+    store = ScopedResults(principal, row)
+    deps.run_service = SimpleNamespace(run_store=store)
+    deps.visible_to = principal
+    ref, = run_on_configured_loop(deps.register_references([{"url": "https://example.org/a", "source_run_ids": [origin]}]))
+
+    review = build_review_evidence(deps, [ref], language="de")
+
+    assert review["searches"] == {"query_a": row}
+    assert deps.web_search_ledger["searches"]["query_a"] == row
+    assert store.calls == [("get", origin, principal), ("result", origin, principal)]
+
+
+def test_a_continuation_over_changed_material_fails_the_call_in_its_own_words(deps):
+    """The window refuses a stale content hash after the operation ran; the call ends as an error with
+    the same words a refused selection gets, not as a finished read."""
+    pytest.importorskip("langchain")
+    row = search()
+    row["provider_answer"] = "Stored text. " * 3000
+    run_on_configured_loop(deps.register_web_search_ledger({"searches": {"query_a": row}}))
+    deps.context_offload_chars = 300
+    _, read = evidence_tool(deps)
+    first = read(query_id="query_a")
+    header = first.content.split('<untrusted_content', 1)[0]
+    continuation = json.loads(header[header.index('{'):].strip())
+
+    stale = read(**{**continuation, "content_hash": "0" * len(continuation["content_hash"])})
+
+    assert first.status == "success"
+    assert stale.status == "error"
+    assert stale.content.startswith("Evidence selection not readable: ") and "has changed" in stale.content
+
+
+def test_the_review_learns_what_the_user_decided_on_the_runs_calls():
+    """A refused call never ran: the review reads it as the user's decision, not as left unchecked."""
+    from inqtrix.harness.contracts.ports import ApprovalRecord
+    from inqtrix.agents.critic_phase import DIAGNOSTIC_BASIS_PREFIX
+    from inqtrix.agents.kernel.evidence_read import run_approval_diagnostics
+
+    def approval(approval_id: str, status: str, *tools: str, kind: str = "tool") -> ApprovalRecord:
+        actions = [{"tool": tool, "args": {}} for tool in tools]
+        return ApprovalRecord(approval_id=approval_id, run_id="run_a", kind=kind, status=status, payload={"actions": actions})
+
+    diagnostics = run_approval_diagnostics(
+        "run_a",
+        [
+            approval("apr_1", "rejected", "delegate_batch"),
+            approval("apr_2", "approved", "web_search", "read_project_document"),
+            approval("apr_3", "pending", "web_search"),
+            approval("apr_4", "approved", kind="patch"),
+        ],
+        language="de",
+    )
+
+    assert [(item["basis_id"], item["scope"], item["values"]) for item in diagnostics] == [
+        (f"{DIAGNOSTIC_BASIS_PREFIX}run_a:approval:apr_1", "run_approval", {"decision": "rejected", "tools": ["delegate_batch"]}),
+        (
+            f"{DIAGNOSTIC_BASIS_PREFIX}run_a:approval:apr_2",
+            "run_approval",
+            {"decision": "approved", "tools": ["web_search", "read_project_document"]},
+        ),
+    ]
+    assert diagnostics[0]["title"] == "Freigabeentscheidung dieses Laufs zu ‚delegate_batch‘"
+    assert {item["source_run_id"] for item in diagnostics} == {"run_a"}
+
+
+def test_the_review_learns_which_tools_the_run_called():
+    """A requirement on the procedure, such as "without web search", is checkable: the review
+    reads the run's successful calls by tool, and that a run made none."""
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    from inqtrix.agents.critic_phase import DIAGNOSTIC_BASIS_PREFIX
+    from inqtrix.agents.kernel.evidence_read import run_tool_use_diagnostic
+    from inqtrix.harness.contracts.errors import SOURCE_TOOL_FAILURE_PREFIXES
+
+    messages = [
+        AIMessage(content="Ich suche."),
+        ToolMessage(content="Treffer eins", name="web_search", tool_call_id="call_1"),
+        ToolMessage(content="Treffer zwei", name="web_search", tool_call_id="call_2"),
+        ToolMessage(content="Der Text.", name="read_project_document", tool_call_id="call_3"),
+        ToolMessage(content="Abgelehnt.", name="delegate_batch", tool_call_id="call_4", status="error"),
+        ToolMessage(content=f"{SOURCE_TOOL_FAILURE_PREFIXES[0]} timeout", name="search_knowledge", tool_call_id="call_5"),
+    ]
+
+    assert run_tool_use_diagnostic("run_a", messages, language="de") == {
+        "basis_id": f"{DIAGNOSTIC_BASIS_PREFIX}run_a:tool_use",
+        "title": "Werkzeugaufrufe dieses Laufs",
+        "source_run_id": "run_a",
+        "scope": "run_tool_use",
+        "values": {"tool_calls": {"read_project_document": 1, "web_search": 2}},
+    }
+    assert run_tool_use_diagnostic("run_a", [AIMessage(content="5")], language="en")["values"] == {"tool_calls": {}}

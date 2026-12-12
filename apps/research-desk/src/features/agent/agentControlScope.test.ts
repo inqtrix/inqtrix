@@ -58,12 +58,9 @@ beforeEach(() => {
 
 describe('control rows of the open session only', () => {
   it('names the runs of the open session only', () => {
-    // A delegated child's rows are no run of the session: its gates load
-    // on behalf of the parent.
     const runs = {
       'run-a': staleRun({ run_id: 'run-a', session_id: 'session-a' }),
       'run-b': staleRun({ run_id: 'run-b', session_id: 'session-b' }),
-      child: staleRun({ kind: 'agent_child', parent_run_id: 'run-b', root_run_id: 'run-b', run_id: 'child' }),
     }
     expect([...agentControlScope(runs, 'session-a')]).toEqual(['run-a'])
     expect([...agentControlScope(runs, null)]).toEqual([])

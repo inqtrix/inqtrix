@@ -30,7 +30,7 @@ from inqtrix.model_routing import (
 
 if TYPE_CHECKING:
     from inqtrix.agents.kernel.deps import KernelDeps
-    from inqtrix.agents.patterns._structured import StructuredOutcome
+    from inqtrix.harness.contracts.model import StructuredOutcome
 
 
 def judge_kernel_sufficiency(deps: "KernelDeps") -> "StructuredOutcome":

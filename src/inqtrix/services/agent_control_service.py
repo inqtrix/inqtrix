@@ -33,17 +33,19 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
-from inqtrix.agents.control_ports import (
+from inqtrix.harness.contracts.ports import (
     APPROVAL_DECISIONS,
     APPROVAL_STATUS_BY_DECISION,
     DECIDABLE_APPROVAL_KINDS,
     ApprovalAlreadyDecided,
     ApprovalRecord,
-    ArtifactRecord,
     ArtifactRevisionRecord,
+)
+from inqtrix.harness.contracts.ports import (
     ClarificationAlreadyAnswered,
     ClarificationRecord,
 )
+from inqtrix.harness.contracts.ports import ArtifactRecord
 from inqtrix.auth.permissions import AuditEntry
 from inqtrix.exceptions import RunNotFound
 from inqtrix.runs.records import RunActive
@@ -93,6 +95,11 @@ class AgentControlUnavailable(RuntimeError):
     """A required collaborator is not wired (HTTP 502, loud)."""
 
 
+def _no_kernel_tools() -> list[Any]:
+    """No tool before the composition root binds the kernel's: every edit of a tool gate is refused."""
+    return []
+
+
 def _same_decision(
     stored: ApprovalRecord, decision: str, decision_payload: dict[str, Any]
 ) -> bool:
@@ -104,7 +111,7 @@ def _same_decision(
 
 
 def _validated_tool_edit(
-    approval: ApprovalRecord, actions_body: list[Any] | None
+    approval: ApprovalRecord, actions_body: list[Any] | None, kernel_tools: list[Any]
 ) -> list[dict[str, Any]]:
     """The normalized edited action list for a tool gate, or a loud 400.
 
@@ -154,11 +161,9 @@ def _validated_tool_edit(
                 ["The stored action ID cannot be changed."]
             )
 
-    from inqtrix.agents.kernel.tools import build_kernel_tools
-
     tools = {
         str(tool.name): tool
-        for tool in build_kernel_tools()
+        for tool in kernel_tools
     }
     selected = tools.get(proposed_tool)
     if selected is None:
@@ -284,6 +289,21 @@ class AgentControlService:
         self._audit = audit
         self._editor_persistence = editor_persistence
         self._durable = durable
+        self._kernel_tools: Callable[[], list[Any]] = _no_kernel_tools
+        # Unbound until the composition root names them: without the list no grant for a run is stored.
+        self._always_gated: Callable[[], frozenset[str]] | None = None
+
+    def bind_kernel_tools(self, kernel_tools: Callable[[], list[Any]]) -> None:
+        """Read the kernel's tools, generated ones included, from the composition root."""
+        self._kernel_tools = kernel_tools
+
+    def bind_always_gated_tools(self, always_gated: Callable[[], frozenset[str]]) -> None:
+        """Read the tools the catalog gates in every mode; a grant for the run is refused for them.
+
+        The composition root binds them on every server, with or without a kernel: the service
+        decides the cards of runs another process may execute.
+        """
+        self._always_gated = always_gated
 
     @property
     def store(self) -> "AgentControlStore":
@@ -394,7 +414,7 @@ class AgentControlService:
         the idempotent 200 path (no second resume, no second event).
 
         Only a ``kind="tool"`` approval is decided. A stored approval of
-        another kind of :data:`~inqtrix.agents.control_ports.APPROVAL_KINDS`
+        another kind of :data:`~inqtrix.harness.contracts.ports.APPROVAL_KINDS`
         belongs to the retired mission workflow: it stays readable, and a
         decision on it is refused with the reason ``workflow_retired`` before
         a replay of the decision it stored would answer.
@@ -412,7 +432,7 @@ class AgentControlService:
         ``decision_payload`` IS replay identity, an approve-once retry
         after an approve-run (or vice versa) conflicts with 409 — exactly
         like a retry carrying different edited actions.
-        ``ALWAYS_GATED_TOOLS`` are never grantable.
+        The tools the catalog gates in every mode are never grantable.
 
         Raises:
             AgentControlValidationError: Unknown decision verb, a stored
@@ -441,7 +461,7 @@ class AgentControlService:
         decision_payload: dict[str, Any] = {}
         if decision == "edit":
             decision_payload = {
-                "actions": _validated_tool_edit(approval, actions_body)
+                "actions": _validated_tool_edit(approval, actions_body, self._kernel_tools())
             }
         elif actions_body is not None:
             raise AgentControlValidationError(
@@ -459,14 +479,17 @@ class AgentControlService:
                     ["approval_scope is allowed only for decision=approve."]
                 )
             if approval_scope == "run":
-                from inqtrix.agents.kernel.policy import ALWAYS_GATED_TOOLS
-
+                if self._always_gated is None:
+                    # Fail closed: a grant stored without the list could cover a tool that always asks.
+                    raise AgentControlValidationError(
+                        ["approval_scope=run is not available: this server does not know the tools that take no grant."]
+                    )
                 always_gated = sorted(
                     {
                         str(action.get("tool") or "")
                         for action in approval.payload.get("actions") or []
                     }
-                    & set(ALWAYS_GATED_TOOLS)
+                    & self._always_gated()
                 )
                 if always_gated:
                     raise AgentControlValidationError(

@@ -1,0 +1,12 @@
+@layer components {
+  /* What the open row of the audit trail shows begins where the action's name
+     begins: under the second column where the moment has a column of its own,
+     at the row's start in a narrow place, where the name is the first. */
+  .inqtrix-audit-detail {
+    grid-column: 2 / -1;
+
+    @variant narrow-place {
+      grid-column: 1 / -1;
+    }
+  }
+}

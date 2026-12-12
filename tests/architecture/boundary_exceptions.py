@@ -30,64 +30,14 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "product code still reaches application code directly",
     ),
     BoundaryException(
-        "inqtrix.agents.clarification",
-        "inqtrix.core.results",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.document_analysis",
-        "inqtrix.capabilities.catalog.knowledge",
-        "product code still reaches the capability catalog directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.document_analysis",
-        "inqtrix.capabilities.contracts",
-        "product code still reaches the capability catalog directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.algorithm",
-        "inqtrix.capabilities",
-        "product code still reaches the capability catalog directly",
-    ),
-    BoundaryException(
         "inqtrix.agents.kernel.algorithm",
         "inqtrix.core.context",
         "product code still reaches application code directly",
     ),
     BoundaryException(
         "inqtrix.agents.kernel.algorithm",
-        "inqtrix.core.results",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.algorithm",
-        "inqtrix.execution_authority",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.algorithm",
         "inqtrix.runs.shared",
         "product code still reaches infrastructure directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.deps",
-        "inqtrix.capabilities",
-        "product code still reaches the capability catalog directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.deps",
-        "inqtrix.core.results",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.deps",
-        "inqtrix.execution_authority",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.review_pass",
-        "inqtrix.core.results",
-        "product code still reaches application code directly",
     ),
     BoundaryException(
         "inqtrix.agents.kernel.state",
@@ -110,48 +60,13 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "the framework stays behind the runtime adapter once it exists",
     ),
     BoundaryException(
-        "inqtrix.agents.kernel.tools",
-        "inqtrix.capabilities",
-        "product code still reaches the capability catalog directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.tools",
-        "inqtrix.capabilities.catalog.knowledge",
-        "product code still reaches the capability catalog directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.tools",
-        "inqtrix.execution_authority",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.tools",
+        "inqtrix.agents.kernel.projections.editor",
         "inqtrix.project.editor_ports",
         "product code still reaches application code directly",
     ),
     BoundaryException(
-        "inqtrix.agents.kernel.tools",
+        "inqtrix.agents.kernel.projections.editor",
         "inqtrix.project.editor_search",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.tools",
-        "inqtrix.runs.records",
-        "product code still reaches infrastructure directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.work_profiles",
-        "inqtrix.core.results",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.work_profiles",
-        "inqtrix.runs.shared",
-        "product code still reaches infrastructure directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.prompts",
-        "inqtrix.core.results",
         "product code still reaches application code directly",
     ),
     BoundaryException(
@@ -166,88 +81,8 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
     ),
     BoundaryException(
         "inqtrix.agents.source_policy",
-        "inqtrix.core.results",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.source_policy",
         "inqtrix.execution_authority",
         "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities",
-        "inqtrix.services.editor_patch_service",
-        "a capability still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities",
-        "inqtrix.services.editor_persistence_service",
-        "a capability still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities",
-        "inqtrix.services.knowledge_service",
-        "a capability still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.catalog.context",
-        "inqtrix.agents.context_archive",
-        "a capability still reaches product code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.catalog.context",
-        "inqtrix.agents.context_sources",
-        "a capability still reaches product code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.catalog.editor",
-        "inqtrix.agents.context_sources",
-        "a capability still reaches product code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.catalog.editor",
-        "inqtrix.project.editor_patch_ports",
-        "a capability still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.catalog.editor",
-        "inqtrix.project.editor_ports",
-        "a capability still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.catalog.editor",
-        "inqtrix.project.editor_search",
-        "a capability still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.catalog.editor",
-        "inqtrix.services.editor_patch_service",
-        "a capability still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.catalog.editor",
-        "inqtrix.services.editor_persistence_service",
-        "a capability still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.catalog.knowledge",
-        "inqtrix.agents.context_sources",
-        "a capability still reaches product code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.catalog.knowledge",
-        "inqtrix.services.knowledge_service",
-        "a capability still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.capabilities.contracts",
-        "inqtrix.auth.principal",
-        "a capability still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.citation_labels",
-        "inqtrix.agents.markdown",
-        "a base module still reaches product code",
     ),
     BoundaryException(
         "inqtrix.evidence",
@@ -260,33 +95,8 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "a base module still reaches an engine",
     ),
     BoundaryException(
-        "inqtrix.execution_failures",
-        "inqtrix.execution_authority",
-        "observability still reaches application code",
-    ),
-    BoundaryException(
-        "inqtrix.graph",
-        "inqtrix.agents.markdown",
-        "an engine still uses a helper that lives in product code",
-    ),
-    BoundaryException(
-        "inqtrix.graph",
-        "inqtrix.core.results",
-        "an engine still reaches application code",
-    ),
-    BoundaryException(
-        "inqtrix.knowledge.algorithm",
-        "inqtrix.agents.markdown",
-        "an engine still uses a helper that lives in product code",
-    ),
-    BoundaryException(
         "inqtrix.knowledge.algorithm",
         "inqtrix.core.context",
-        "an engine still reaches application code",
-    ),
-    BoundaryException(
-        "inqtrix.knowledge.algorithm",
-        "inqtrix.core.results",
         "an engine still reaches application code",
     ),
     BoundaryException(
@@ -315,14 +125,39 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "an engine still reaches infrastructure",
     ),
     BoundaryException(
-        "inqtrix.knowledge.stores.memory",
-        "inqtrix.execution_authority",
-        "an engine still reaches application code",
+        "inqtrix.observability.semconv",
+        "inqtrix.harness.contracts.telemetry",
+        "the base catalog of span names re-exports the names an operation call writes, which its contract owns",
     ),
     BoundaryException(
-        "inqtrix.nodes",
-        "inqtrix.agents.markdown",
-        "an engine still uses a helper that lives in product code",
+        "inqtrix.plugins.editor.operations",
+        "inqtrix.project.editor_patch_ports",
+        "a plugin's handler still reaches application code directly",
+    ),
+    BoundaryException(
+        "inqtrix.plugins.editor.operations",
+        "inqtrix.project.editor_ports",
+        "a plugin's handler still reaches application code directly",
+    ),
+    BoundaryException(
+        "inqtrix.plugins.editor.operations",
+        "inqtrix.project.editor_search",
+        "a plugin's handler still reaches application code directly",
+    ),
+    BoundaryException(
+        "inqtrix.plugins.editor.operations",
+        "inqtrix.services.editor_patch_service",
+        "a plugin's handler still reaches application code directly",
+    ),
+    BoundaryException(
+        "inqtrix.plugins.editor.operations",
+        "inqtrix.services.editor_persistence_service",
+        "a plugin's handler still reaches application code directly",
+    ),
+    BoundaryException(
+        "inqtrix.plugins.knowledge.operations",
+        "inqtrix.services.knowledge_service",
+        "a plugin's handler still reaches application code directly",
     ),
     BoundaryException(
         "inqtrix.providers.anthropic",
@@ -336,11 +171,6 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
     ),
     BoundaryException(
         "inqtrix.providers.bedrock",
-        "inqtrix.state",
-        "an engine still reaches into another engine",
-    ),
-    BoundaryException(
-        "inqtrix.providers.litellm",
         "inqtrix.state",
         "an engine still reaches into another engine",
     ),
@@ -361,28 +191,8 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
     ),
     BoundaryException(
         "inqtrix.research.web_research",
-        "inqtrix.core.algorithms",
-        "an engine still reaches application code",
-    ),
-    BoundaryException(
-        "inqtrix.research.web_research",
         "inqtrix.core.context",
         "an engine still reaches application code",
-    ),
-    BoundaryException(
-        "inqtrix.research.web_research",
-        "inqtrix.core.results",
-        "an engine still reaches application code",
-    ),
-    BoundaryException(
-        "inqtrix.result",
-        "inqtrix.core.results",
-        "an engine still reaches application code",
-    ),
-    BoundaryException(
-        "inqtrix.runs.indexing_memory",
-        "inqtrix.execution_authority",
-        "infrastructure still reaches application code",
     ),
     BoundaryException(
         "inqtrix.runs.indexing_memory",
@@ -395,29 +205,9 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "infrastructure still reaches an engine",
     ),
     BoundaryException(
-        "inqtrix.runs.indexing_postgres",
-        "inqtrix.execution_authority",
-        "infrastructure still reaches application code",
-    ),
-    BoundaryException(
-        "inqtrix.runs.memory_store",
-        "inqtrix.execution_authority",
-        "infrastructure still reaches application code",
-    ),
-    BoundaryException(
-        "inqtrix.runs.postgres_store",
-        "inqtrix.execution_authority",
-        "infrastructure still reaches application code",
-    ),
-    BoundaryException(
         "inqtrix.runtime_logging",
         "inqtrix.scoring",
         "observability still reaches an engine",
-    ),
-    BoundaryException(
-        "inqtrix.services.agent_source_service",
-        "inqtrix.capabilities",
-        "a service still calls the capability catalog directly",
     ),
     BoundaryException(
         "inqtrix.services.editor_assist_service",
@@ -440,11 +230,6 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "a base module still reaches an engine",
     ),
     BoundaryException(
-        "inqtrix.state",
-        "inqtrix.core.results",
-        "an engine still reaches application code",
-    ),
-    BoundaryException(
         "inqtrix.storage.agent_control_postgres",
         "inqtrix.agents.artifact_lines",
         "infrastructure still uses a helper that lives in product code",
@@ -455,18 +240,13 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "infrastructure still uses a helper that lives in product code",
     ),
     BoundaryException(
-        "inqtrix.storage.agent_control_postgres",
-        "inqtrix.execution_authority",
-        "infrastructure still reaches application code",
-    ),
-    BoundaryException(
         "inqtrix.agents.checkpointing",
         "langgraph.checkpoint.memory",
         "the framework stays behind the runtime adapter once it exists",
     ),
     BoundaryException(
         "inqtrix.agents.checkpointing",
-        "langgraph.checkpoint.postgres",
+        "langgraph.checkpoint.postgres.aio",
         "the framework stays behind the runtime adapter once it exists",
     ),
     BoundaryException(
@@ -610,13 +390,8 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "the framework stays behind the runtime adapter once it exists",
     ),
     BoundaryException(
-        "inqtrix.agents.kernel.tools",
+        "inqtrix.agents.kernel.projections.common",
         "langchain_core.tools",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.tools",
-        "langgraph.types",
         "the framework stays behind the runtime adapter once it exists",
     ),
 )

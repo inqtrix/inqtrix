@@ -132,7 +132,7 @@ describe('team comment marker presentation', () => {
     ])
   })
 
-  it('separates the lone dot from the count pill, which globals.css needs', () => {
+  it('separates the lone dot from the count pill, which the stylesheet needs', () => {
     // `data-editor-comment-count` is written from `count`, and the
     // stylesheet keys the two appearances off it: exactly "1" is the
     // quiet dot that leaves the text flow until hovered or focused,

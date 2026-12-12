@@ -1086,7 +1086,12 @@ def test_container_requires_llm_when_contextualize_is_on():
     from inqtrix.settings import KnowledgeSettings, Settings
 
     settings = Settings(
-        knowledge=KnowledgeSettings(enabled=True, contextualize="on")
+        knowledge=KnowledgeSettings(
+            enabled=True,
+            contextualize="on",
+            embedding_base_url="http://127.0.0.1:9/v1",
+            embedding_api_key="k",
+        )
     )
     with pytest.raises(RuntimeError, match="LLM provider"):
         build_knowledge_context(settings, llm=None)

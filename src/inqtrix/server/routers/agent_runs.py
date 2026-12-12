@@ -19,20 +19,24 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 
-from inqtrix.agents.control_ports import (
+from inqtrix.harness.contracts.ports import (
     ApprovalAlreadyDecided,
     ApprovalNotFound,
     ApprovalRecord,
     ArtifactLocked,
     ContextArchiveImmutable,
-    ArtifactNotFound,
-    ArtifactRecord,
-    ArtifactRevisionConflict,
     ArtifactRevisionRecord,
+    public_decision_payload,
+)
+from inqtrix.harness.contracts.ports import (
     ClarificationAlreadyAnswered,
     ClarificationNotFound,
     ClarificationRecord,
-    public_decision_payload,
+)
+from inqtrix.harness.contracts.ports import (
+    ArtifactNotFound,
+    ArtifactRecord,
+    ArtifactRevisionConflict,
 )
 from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.evidence import project_web_search_payload

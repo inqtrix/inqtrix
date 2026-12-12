@@ -21,7 +21,7 @@ import pytest
 
 from inqtrix.auth.principal import Principal
 from inqtrix.core.context import RunContext, RuntimeContext
-from inqtrix.core.results import RunRequest
+from inqtrix.harness.contracts.results import RunRequest
 from inqtrix.exceptions import AgentCancelled
 from inqtrix.execution_failures import RunExecutionFailure
 from inqtrix.knowledge.algorithm import KnowledgeAlgorithm
@@ -242,7 +242,6 @@ def make_algorithm(
     settings = Settings(agent=AgentSettings())
     runtime = RuntimeContext(
         settings=settings,
-        registry=None,
         providers=ProviderContext(llm=llm, search=StubSearch()),
         strategies=None,
     )
@@ -265,7 +264,7 @@ def run_with_profile(algorithm, runtime, context, profile=None, events=None):
             agent_settings=context.agent_settings,
             event_sink=lambda event, payload: events.append((event, payload)),
         )
-    return algorithm.run(
+    return algorithm.run_sync(
         RunRequest(
             mode="knowledge",
             question="Wie ist die Haftung geregelt?",
@@ -291,7 +290,7 @@ def run_followup(
             agent_settings=context.agent_settings,
             event_sink=lambda event, payload: events.append((event, payload)),
         )
-    return algorithm.run(
+    return algorithm.run_sync(
         RunRequest(
             mode="knowledge",
             question="Und die Haftung?",
@@ -521,7 +520,7 @@ class TestProfileEvent:
             event_sink=lambda event, payload: events.append((event, payload)),
         )
 
-        result = algorithm.run(
+        result = algorithm.run_sync(
             RunRequest(
                 mode="knowledge",
                 question="Und die Haftung?",
@@ -566,7 +565,7 @@ class TestProfileEvent:
         )
 
         with pytest.raises(RunExecutionFailure) as raised:
-            algorithm.run(
+            algorithm.run_sync(
                 RunRequest(
                     mode="knowledge",
                     question="Wie ist die Haftung geregelt?",
@@ -913,7 +912,7 @@ class TestFinalKOverride:
             agent_settings=context.agent_settings,
             event_sink=lambda event, payload: events.append((event, payload)),
         )
-        algorithm.run(
+        algorithm.run_sync(
             RunRequest(
                 mode="knowledge",
                 question="Wie ist die Haftung geregelt?",
@@ -1075,3 +1074,31 @@ class TestCancellation:
         assert len(llm.answer_prompts) == 2, (
             "the unverified quote must trigger exactly one regeneration"
         )
+
+
+class TestRetrieveSpan:
+    """A reader of the trace learns from the retrieve span how much came back."""
+
+    def test_the_retrieve_span_counts_the_candidates_it_returned(self, monkeypatch):
+        pytest.importorskip("opentelemetry.sdk")
+        from inqtrix.observability import otel
+        from tests._tracing_helpers import ProxyTrace, in_memory_provider
+
+        provider, exporter = in_memory_provider()
+        monkeypatch.setattr(otel, "_otel_trace", ProxyTrace(provider))
+        events: list[tuple[str, dict[str, Any]]] = []
+        llm = ScriptedLLM()
+        algorithm, _store, context, runtime = make_algorithm(llm)
+
+        run_with_profile(algorithm, runtime, context, "schnell", events=events)
+
+        (retrieve,) = [
+            span for span in exporter.get_finished_spans() if span.name == "knowledge.retrieve"
+        ]
+        (completed_payload,) = [
+            payload for event, payload in events
+            if event == "inqtrix.knowledge.retrieval.completed"
+        ]
+        # One query without decomposition: the span's batch is the run's candidates.
+        assert completed_payload["candidate_count"] > 0
+        assert retrieve.attributes["inqtrix.candidate_count"] == completed_payload["candidate_count"]

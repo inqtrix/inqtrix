@@ -23,40 +23,35 @@ ASYNC_EXCEPTIONS: tuple[AsyncException, ...] = (
         "the library facade drives the sync research graph until the graph runs async",
     ),
     AsyncException(
-        "inqtrix.agents.kernel.compaction",
-        "thread",
-        1,
-        "the async hook writes the archive on the short-work lane, whose threads may not wait for the loop",
+        "inqtrix.agents.kernel.algorithm",
+        "legacy_bridge",
+        10,
+        "the awaited body hands its synchronous model passes (review, citation check, memory staging) to the "
+        "transition lane; the deep review and the memory staging reach the stores over run_coro from there",
     ),
     AsyncException(
         "inqtrix.agents.kernel.deps",
         "legacy_bridge",
         2,
-        "synchronous code still crosses the thread bridge until its engine is async",
+        "run_coro is the kernel's crossing; check_abort is its face on the transition lane",
+    ),
+    AsyncException(
+        "inqtrix.agents.kernel.evidence_read",
+        "legacy_bridge",
+        2,
+        "the review pass builds its evidence on the transition lane and reads the stores over run_coro",
     ),
     AsyncException(
         "inqtrix.agents.kernel.middleware",
-        "hook_pair",
-        4,
-        "the middleware has only sync hooks until the kernel runs async",
-    ),
-    AsyncException(
-        "inqtrix.agents.kernel.model_recovery",
-        "thread",
-        2,
-        "the async hook writes the archive on the short-work lane, whose threads may not wait for the loop",
-    ),
-    AsyncException(
-        "inqtrix.agents.scheduler",
-        "thread",
-        1,
-        "blocking work still runs on a thread instead of the one thread bridge",
-    ),
-    AsyncException(
-        "inqtrix.capabilities.registry",
         "legacy_bridge",
-        2,
-        "synchronous code still crosses the thread bridge until its engine is async",
+        1,
+        "the sufficiency judge is a synchronous model call on the transition lane",
+    ),
+    AsyncException(
+        "inqtrix.agents.kernel.review_pass",
+        "legacy_bridge",
+        1,
+        "the review pass runs on the transition lane and submits its child over run_coro",
     ),
     AsyncException(
         "inqtrix.knowledge.algorithm",
@@ -83,6 +78,12 @@ ASYNC_EXCEPTIONS: tuple[AsyncException, ...] = (
         "blocking work still runs on a thread instead of the one thread bridge",
     ),
     AsyncException(
+        "inqtrix.legacy_lane",
+        "legacy_bridge",
+        1,
+        "the awaited runner of a synchronous engine runs its body on the transition lane until the engine runs async",
+    ),
+    AsyncException(
         "inqtrix.nodes",
         "thread",
         2,
@@ -95,6 +96,12 @@ ASYNC_EXCEPTIONS: tuple[AsyncException, ...] = (
         "the sync face of an async provider call waits for the loop until its callers are async",
     ),
     AsyncException(
+        "inqtrix.runs.deletion_postgres",
+        "legacy_bridge",
+        19,
+        "the store's synchronous face (bridge_to_loop) serves the callers that are not async yet",
+    ),
+    AsyncException(
         "inqtrix.runs.durable_store",
         "legacy_bridge",
         1,
@@ -107,10 +114,40 @@ ASYNC_EXCEPTIONS: tuple[AsyncException, ...] = (
         "blocking work still runs on a thread instead of the one thread bridge",
     ),
     AsyncException(
+        "inqtrix.runs.indexing_memory",
+        "legacy_bridge",
+        5,
+        "the store's synchronous face (bridge_to_loop) serves the callers that are not async yet",
+    ),
+    AsyncException(
+        "inqtrix.runs.indexing_postgres",
+        "legacy_bridge",
+        41,
+        "the store's synchronous face (bridge_to_loop) serves the callers that are not async yet",
+    ),
+    AsyncException(
+        "inqtrix.runs.postgres_store",
+        "legacy_bridge",
+        49,
+        "the store's synchronous face (bridge_to_loop) serves the callers that are not async yet",
+    ),
+    AsyncException(
         "inqtrix.runs.shared",
         "legacy_bridge",
         1,
         "synchronous code still crosses the thread bridge until its engine is async",
+    ),
+    AsyncException(
+        "inqtrix.runs.upload_postgres",
+        "legacy_bridge",
+        16,
+        "the store's synchronous face (bridge_to_loop) serves the callers that are not async yet",
+    ),
+    AsyncException(
+        "inqtrix.server.collaboration_gateway",
+        "cancel",
+        1,
+        "the relay awaits the tasks it cancelled under suppress, which also swallows a cancellation of its own task",
     ),
     AsyncException(
         "inqtrix.server.execution",
@@ -187,26 +224,14 @@ ASYNC_EXCEPTIONS: tuple[AsyncException, ...] = (
     AsyncException(
         "inqtrix.server.streaming",
         "cancel",
-        1,
-        "a handler catches cancellation without raising it again",
+        2,
+        "a handler catches cancellation without raising it again, and the stream awaits the watcher it cancelled under suppress",
     ),
     AsyncException(
         "inqtrix.server.streaming",
         "thread",
         2,
         "blocking work still runs on a thread instead of the one thread bridge",
-    ),
-    AsyncException(
-        "inqtrix.services.agent_answer_publisher",
-        "legacy_bridge",
-        3,
-        "synchronous code still crosses the thread bridge until its engine is async",
-    ),
-    AsyncException(
-        "inqtrix.services.agent_source_service",
-        "legacy_bridge",
-        1,
-        "synchronous code still crosses the thread bridge until its engine is async",
     ),
     AsyncException(
         "inqtrix.services.asset_deletion_service",
@@ -319,7 +344,7 @@ ASYNC_EXCEPTIONS: tuple[AsyncException, ...] = (
     AsyncException(
         "inqtrix.worker.loop",
         "legacy_bridge",
-        2,
+        1,
         "synchronous code still crosses the thread bridge until its engine is async",
     ),
     AsyncException(

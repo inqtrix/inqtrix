@@ -150,6 +150,30 @@ class TestDetectUILanguageConfident:
         one word a short question leads by. The interface language decides."""
         assert detect_ui_language_confident(question) is None
 
+    def test_the_transliterated_preposition_counts_german(self):
+        """'fuer' stands for 'für' in a text typed without umlauts."""
+        assert detect_ui_language_confident("Was gilt fuer Kapitel 3?", lead=1) == "de"
+
+    def test_am_counts_german_only(self):
+        """English 'am' comes with 'I', which counts English; German 'am'
+        stands alone ('am Montag')."""
+        assert detect_ui_language_confident("Wer spricht am Montag?") == "de"
+
+    @pytest.mark.parametrize("question", [
+        "Prüfe diesen Text: ‚This is a test of the system and it should work.‘",
+        "What does the Bundesamt für Sicherheit publish?",
+    ])
+    @pytest.mark.parametrize("lead", [1, 2])
+    def test_an_umlaut_against_an_english_lead_of_two_is_doubt(self, question, lead):
+        """The umlaut and the function words say opposite things; neither
+        decides, so the interface language does under the tie-break
+        directive. Falling back on the function words alone would decide
+        the opposite with the same confidence."""
+        assert detect_ui_language_confident(question, lead=lead) is None
+
+    def test_an_umlaut_against_an_english_lead_of_one_stays_german(self):
+        assert detect_ui_language_confident("Summarize the Müller report.") == "de"
+
 
 class TestTranslator:
 
@@ -297,6 +321,9 @@ _COUNTED_NOUN_DE = re.compile(
 # by hand: an entry is a claim about the value or the grammar, never a way
 # to silence a line that can read "1 Quellen".
 _NOUN_NEUTRAL = {
+    ("provider_retry_model_count", "count"): (
+        "never one: a summary of retries names a single model by its name and counts only two or more"
+    ),
     ("outcome_review_inconsistent", "flags"): (
         "no counted noun: {flags} is the list of flag names a verdict gave no reason for"
     ),
@@ -394,3 +421,15 @@ class TestPluralForms:
         assert t_count(state, "outcome_claims", 1) == "1 Aussage"
         assert t_count(state, "outcome_claims", 0) == "0 Aussagen"
         assert t_count(state, "outcome_claims", 2) == "2 Aussagen"
+
+
+def test_a_summary_of_retries_names_its_models_in_the_reader_language():
+    from inqtrix.nodes import _retry_model_label
+
+    german, english = {"language": "de"}, {"language": "en"}
+    two = [{"model": "gpt-a"}, {"model": "gpt-b"}, {"model": "gpt-a"}]
+    assert _retry_model_label(german, two) == "2 Modelle"
+    assert _retry_model_label(english, two) == "2 models"
+    assert _retry_model_label(german, [{"model": " "}, {}]) == "unbekanntes Modell"
+    assert _retry_model_label(german, [{"model": "gpt-a"}]) == "gpt-a"
+

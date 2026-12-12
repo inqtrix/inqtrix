@@ -1,0 +1,9 @@
+@layer components {
+  /* The swatch of each colour theme in the settings: its brand colour, the
+     same in light and dark so that a theme is recognised by it. */
+  .inqtrix-theme-swatch[data-theme-preset="petrol"] { background: var(--brand-petrol); }
+  .inqtrix-theme-swatch[data-theme-preset="standard"] { background: var(--brand-standard); }
+  .inqtrix-theme-swatch[data-theme-preset="slate"] { background: var(--brand-slate); }
+  .inqtrix-theme-swatch[data-theme-preset="graphite"] { background: var(--brand-graphite); }
+  .inqtrix-theme-swatch[data-theme-preset="sage"] { background: var(--brand-sage); }
+}

@@ -79,16 +79,10 @@ EXEMPT = {
     "_analysis.py": "parity evaluation tool",
     "_compare.py": "parity evaluation tool",
     "_types.py": "parity evaluation tool",
-    "chat_bridge.py": "ImportError for a missing extra, read by developers",
 }
 
 # Known residue, predating the gate. MAY ONLY SHRINK.
 BASELINE: set[tuple[str, str]] = {
-    # agents/control_ports.py
-    ('agents/control_ports.py', 'Der Lauf endete, bevor die Freigabe entschieden wurde.'),
-    # agents/kernel/algorithm.py
-    # agents/kernel/tools.py
-    ('agents/kernel/tools.py', "Der Agent-Kernel braucht das 'agent'-Extra (uv sync --extra agent)."),
     # agents/limit_contract.py
     ('agents/limit_contract.py', 'teilstand übernehmen'),
     # evidence.py

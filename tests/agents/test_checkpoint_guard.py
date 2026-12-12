@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +11,7 @@ from inqtrix.agents.checkpoint_guard import (
     CheckpointRestartUnsafe,
     ensure_checkpoint_restart_safe,
 )
+from tests._process_loop import run_on_configured_loop
 
 
 @dataclass
@@ -46,25 +46,20 @@ class _ProbeRuns:
     rows: list[Any] | None = None
     fail: bool = False
 
-    def children(self, run_id: str) -> list[Any]:
+    async def achildren(self, run_id: str) -> list[Any]:
         if self.fail:
             raise OSError("children unavailable")
         return list(self.rows or [])
 
 
-def _run(awaitable: Any) -> Any:
-    return asyncio.run(awaitable)
-
-
 def _guard(
     control: _ProbeControl, runs: _ProbeRuns | None = None
 ) -> None:
-    ensure_checkpoint_restart_safe(
+    run_on_configured_loop(ensure_checkpoint_restart_safe(
         "run_guard",
         control=control,  # type: ignore[arg-type]
         run_store=runs or _ProbeRuns(),  # type: ignore[arg-type]
-        run_async=_run,
-    )
+    ))
 
 
 def test_complete_empty_probe_allows_fresh_start() -> None:

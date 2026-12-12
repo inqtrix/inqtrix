@@ -27,7 +27,7 @@ from inqtrix.knowledge.stores.memory import MemoryKnowledgeStore
 from inqtrix.knowledge.stores.ports import KnowledgeProviderContext
 from inqtrix.providers.embeddings import (
     AzureOpenAIEmbeddings,
-    LiteLLMEmbeddings,
+    OpenAICompatibleEmbeddings,
 )
 from inqtrix.services.knowledge_service import KnowledgeService
 
@@ -111,7 +111,7 @@ def make_eval_embeddings():
             azure_endpoint=EVAL_AZURE_ENDPOINT,
             default_model=EVAL_MODEL,
         )
-    return LiteLLMEmbeddings(
+    return OpenAICompatibleEmbeddings(
         api_key=EVAL_API_KEY,
         base_url=EVAL_BASE_URL,
         default_model=EVAL_MODEL,

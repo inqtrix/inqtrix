@@ -193,7 +193,7 @@ describe('the verdict over the services', () => {
   test('the profile lists stay as they are', () => {
     assert.deepEqual(
       [...QUIET_PROFILES],
-      ['agent-desk', 'chat-prompt', 'load-smoke', 'system-smoke'],
+      ['agent-desk', 'load-smoke', 'system-smoke'],
     )
     assert.deepEqual(
       [...FAULT_PROFILES],
@@ -304,13 +304,13 @@ describe('the inspection of one run', () => {
 
   test('the run verdict follows the inspection', async () => {
     const repositoryRoot = await mkdtemp(join(tmpdir(), 'inqtrix-log-inspection-'))
-    const engine = 'chat-prompt-live'
-    const scenarios = scenariosForProfile('chat-prompt')
+    const engine = 'agent-desk-live'
+    const scenarios = scenariosForProfile('agent-desk')
       .filter((scenario) => scenario.engine === engine)
       .map((scenario) => ({ id: scenario.id, status: 'passed' as const }))
     const green: VerificationAdapter = {
       engine,
-      profiles: ['chat-prompt'],
+      profiles: ['agent-desk'],
       async preflight() {
         return []
       },
@@ -331,7 +331,7 @@ describe('the inspection of one run', () => {
     try {
       const options = {
         containerEngine: 'podman' as const,
-        profile: 'chat-prompt' as const,
+        profile: 'agent-desk' as const,
         repositoryRoot,
       }
       const now = new Date().toISOString()
@@ -367,11 +367,11 @@ describe('the inspection of one run', () => {
     // The regression: the listing refused two Compose projects on one stack
     // file only after every scenario had run and been paid for.
     const repositoryRoot = await mkdtemp(join(tmpdir(), 'inqtrix-log-inspection-'))
-    const engine = 'chat-prompt-live'
+    const engine = 'agent-desk-live'
     let executions = 0
     const counting: VerificationAdapter = {
       engine,
-      profiles: ['chat-prompt'],
+      profiles: ['agent-desk'],
       async preflight() {
         return []
       },
@@ -383,7 +383,7 @@ describe('the inspection of one run', () => {
           engine,
           exitCode: 0,
           finishedAt: now,
-          scenarios: scenariosForProfile('chat-prompt')
+          scenarios: scenariosForProfile('agent-desk')
             .filter((scenario) => scenario.engine === engine)
             .map((scenario) => ({ id: scenario.id, status: 'passed' as const })),
           signal: null,
@@ -401,7 +401,7 @@ describe('the inspection of one run', () => {
     try {
       const options = {
         containerEngine: 'podman' as const,
-        profile: 'chat-prompt' as const,
+        profile: 'agent-desk' as const,
         repositoryRoot,
       }
       const blocked = await runVerification(
@@ -449,7 +449,7 @@ describe('the inspection of one run', () => {
       },
       async read() {},
     })
-    const engines = ['chat-prompt-live', 'agent-desk-live'] as const
+    const engines = ['editor-system-live', 'agent-desk-live'] as const
 
     // No container engine selected: nothing is promised, nothing is asked.
     assert.deepEqual(
@@ -462,15 +462,15 @@ describe('the inspection of one run', () => {
     // verdict of the run depends on the inspection whatever engine ran.
     const found = await logInspectionPreflight(context(), engines, counted(['api-1', 'web-1', 'worker-1']))
     assert.deepEqual(found.map((check) => [check.engine, check.id, check.status]), [
-      ['chat-prompt-live', 'log-inspection', 'passed'],
+      ['editor-system-live', 'log-inspection', 'passed'],
       ['agent-desk-live', 'log-inspection', 'passed'],
     ])
 
     // An active service without a container ends the inspection without a
     // verdict later; the preflight says so first, and which one.
-    const missing = await logInspectionPreflight(context(), ['chat-prompt-live'], counted(['api-1', 'worker-1']))
+    const missing = await logInspectionPreflight(context(), ['editor-system-live'], counted(['api-1', 'worker-1']))
     assert.deepEqual(missing, [{
-      engine: 'chat-prompt-live',
+      engine: 'editor-system-live',
       id: 'log-inspection',
       message: 'No web container of the canonical stack was found.',
       status: 'failed',
@@ -483,7 +483,7 @@ describe('the inspection of one run', () => {
       },
       async read() {},
     }
-    const unreadable = await logInspectionPreflight(context(), ['chat-prompt-live'], broken)
+    const unreadable = await logInspectionPreflight(context(), ['editor-system-live'], broken)
     assert.equal(unreadable[0]?.status, 'failed')
     assert.equal(unreadable[0]?.message, 'Listing the service containers failed: TypeError.')
   })

@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import { translations } from '../../i18n/translations'
 import type { AgentRunRecord } from './model'
@@ -16,6 +18,10 @@ function waitingForChildren(child: Record<string, unknown>): AgentRunRecord {
     status: 'waiting_for_children',
   } as unknown as AgentRunRecord
 }
+
+// The desk shows every tool through the descriptors the server publishes.
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
 
 describe('activityText while children work', () => {
   it('says what the child is doing, not what the parent last did', () => {

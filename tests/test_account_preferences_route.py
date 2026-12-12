@@ -110,7 +110,18 @@ def test_a_last_choice_outside_its_domain_is_refused(field, value, message) -> N
     assert refused.status_code == 400, refused.text
     # The service's own wording: a 400 from another field would name that field.
     assert refused.json()["error"]["message"].startswith(message)
-    assert client.get("/v1/account/preferences").status_code == 404
+    unsaved = client.get("/v1/account/preferences")
+    assert (unsaved.status_code, unsaved.json()) == (200, None)
+
+
+def test_an_account_that_saved_nothing_reads_null_not_an_error() -> None:
+    """A new account has no preferences yet: the read answers 200 with ``null``,
+    so the browser logs no failed request on the first load."""
+    client, _headers = _signed_in_owner()
+
+    response = client.get("/v1/account/preferences")
+
+    assert (response.status_code, response.json()) == (200, None)
 
 
 def test_saved_last_choices_come_back_and_a_later_save_replaces_them() -> None:
@@ -139,3 +150,17 @@ def test_saved_last_choices_come_back_and_a_later_save_replaces_them() -> None:
         "schnell",
         "gruendlich",
     )
+
+
+def test_the_chosen_model_provider_follows_the_user_and_keeps_its_shape() -> None:
+    """The browser stores the stack the user chose; an older page that omits it stores no choice."""
+    client, headers = _signed_in_owner()
+
+    omitted = client.put("/v1/account/preferences", json=_ROW, headers=headers)
+    chosen = client.put("/v1/account/preferences", json={**_ROW, "model_provider": "anthropic"}, headers=headers)
+    refused = client.put("/v1/account/preferences", json={**_ROW, "model_provider": "Not A Stack"}, headers=headers)
+
+    assert omitted.json()["model_provider"] == ""
+    assert chosen.json()["model_provider"] == "anthropic"
+    assert client.get("/v1/account/preferences").json()["model_provider"] == "anthropic"
+    assert refused.status_code == 400 and "not a provider name" in refused.text

@@ -11,8 +11,10 @@ them, under the synthetic issuer ``"local"``.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
+from inqtrix.auth.credentials import LOCAL_ISSUER
+from inqtrix.auth.directory import SignInIssuer
 from inqtrix.auth.oidc import OidcAuthProvider
 
 if TYPE_CHECKING:
@@ -33,10 +35,9 @@ class LocalAuthProvider(OidcAuthProvider):
         authenticator: Verifies email/password against the credential
             store (uniform, fail-closed, dummy-hash timing).
         credentials: The credential store (owner setup, admin actions).
-        registration: ``"closed"`` (owner + admin-created/invited only)
-            or ``"open"`` (public self-signup route mounted).
 
-    The remaining arguments are the same session-machinery collaborators
+    There is no self-signup: accounts come from the first-run owner setup,
+    an admin or an invitation. The remaining arguments are the same session-machinery collaborators
     :class:`OidcAuthProvider` takes; ``client`` is omitted (local mode
     never talks to an IdP) and ``flows`` is supplied only to satisfy the
     base constructor (the local login path uses no OAuth flow store).
@@ -47,7 +48,6 @@ class LocalAuthProvider(OidcAuthProvider):
         *,
         authenticator: "LocalAuthenticator",
         credentials: "CredentialStore",
-        registration: Literal["closed", "open"] = "closed",
         sessions: "SessionStore",
         flows: "FlowStore",
         users: "UserDirectory | None" = None,
@@ -62,6 +62,11 @@ class LocalAuthProvider(OidcAuthProvider):
         trusted_proxy_hops: int = 1,
         lifecycle: "UserLifecycleService | None" = None,
     ) -> None:
+        if pats is not None and pats.sign_in_issuer != SignInIssuer(LOCAL_ISSUER):
+            raise ValueError(
+                "the token verifier must accept only local accounts "
+                "(its sign_in_issuer must be the local issuer)"
+            )
         super().__init__(
             client=None,
             sessions=sessions,
@@ -78,7 +83,6 @@ class LocalAuthProvider(OidcAuthProvider):
         )
         self.authenticator = authenticator
         self.credentials = credentials
-        self.registration = registration
         self.login_rate_limiter = login_rate_limiter
         self.trusted_proxy_hops = trusted_proxy_hops
 

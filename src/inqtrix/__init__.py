@@ -18,9 +18,9 @@ Quick start::
 
 Baukasten (building-block) pattern::
 
-    from inqtrix import ResearchAgent, AgentConfig, LiteLLM, PerplexitySearch
+    from inqtrix import ResearchAgent, AgentConfig, AnthropicLLM, PerplexitySearch
 
-    llm = LiteLLM(api_key="...", default_model="gpt-4o")
+    llm = AnthropicLLM(api_key="...", default_model="claude-sonnet-4-6")
     search = PerplexitySearch(api_key="...")
     agent = ResearchAgent(AgentConfig(llm=llm, search=search))
 """
@@ -48,7 +48,6 @@ from inqtrix.providers.base import (
     SearchProvider,
     StructuredLLMResponse,
 )
-from inqtrix.providers.litellm import LiteLLM
 from inqtrix.providers.perplexity import PerplexitySearch
 from inqtrix.providers.anthropic import AnthropicLLM
 from inqtrix.providers.azure import AzureOpenAILLM
@@ -90,7 +89,6 @@ __all__ = [
     "SearchProvider",
     "ProviderContext",
     "StructuredLLMResponse",
-    "LiteLLM",
     "PerplexitySearch",
     "AnthropicLLM",
     "AzureOpenAILLM",

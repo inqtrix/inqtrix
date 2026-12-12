@@ -258,7 +258,7 @@ def test_a_failed_review_names_no_role_that_never_ran():
     needs its own text: an unregistered key renders as its own name, so a
     missing one puts an identifier on the reader's screen.
     """
-    from inqtrix.agents.kernel.work_profiles import (
+    from inqtrix.agents.work_profiles import (
         WORK_RESULT_BUDGET_EXHAUSTED,
         WORK_RESULT_MISSING,
         WORK_RESULT_SCHEMA_INVALID,

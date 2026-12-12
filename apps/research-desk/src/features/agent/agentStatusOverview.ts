@@ -6,6 +6,7 @@ import type {
   InqtrixCapabilities,
 } from '@/features/researchRuns/types'
 
+
 /**
  * Pure derivation for the composer's run overview (AgentStatusMenu):
  * server-published facts in, typed row descriptors out. NOTHING here
@@ -52,22 +53,32 @@ export type AgentOverview = {
   limits: AgentLimitCapabilities | null
 }
 
-const KERNEL_ROW_BY_TOOL: Record<string, ApprovalRow['id']> = {
-  web_instant: 'web_search',
-  search_project_knowledge: 'knowledge_search',
-  run_web_research: 'research',
-  delegate_batch: 'research',
-  load_skill: 'skill_activation',
-  propose_editor_patch: 'editor_patch',
+/** The approval row each availability row stands for: a tool behind that
+ * row that this server built makes the row available. */
+const AVAILABILITY_APPROVAL_ROWS: Record<ToolAvailabilityRow['id'], string> = {
+  web_search: 'web_search',
+  knowledge_search: 'knowledge_search',
+  editor_access: 'editor_patch',
 }
 
-const TOOL_CAPABILITY_IDS: Record<ToolAvailabilityRow['id'], string> = {
-  web_search: 'web.search.instant',
-  knowledge_search: 'knowledge.search',
-  editor_access: 'editor.patch.propose',
+/** The approval row each gated tool belongs to, as the published entries
+ * name it; a tool without one stands under its own name. Read from the
+ * entries the overview is built from, so the overview follows them alone. */
+function approvalRowsOf(tools: readonly AgentToolManifestEntry[]): (tool: string) => string {
+  const rows = new Map(tools.flatMap((entry) => (entry.tool ? [[entry.tool, entry.approval_row] as const] : [])))
+  return (tool) => rows.get(tool) || tool
 }
 
-function kernelApprovalRows(entry: AgentPermissionModeEntry): ApprovalRow[] {
+/** Whether this server built a tool behind the approval row. */
+function rowAvailable(tools: readonly AgentToolManifestEntry[], approvalRow: string): boolean {
+  return tools.some((tool) => tool.approval_row === approvalRow && tool.available !== false)
+}
+
+function kernelApprovalRows(
+  entry: AgentPermissionModeEntry,
+  tools: readonly AgentToolManifestEntry[],
+): ApprovalRow[] {
+  const approvalRowOf = approvalRowsOf(tools)
   const states = new Map<string, ApprovalRow>()
   const upsert = (row: ApprovalRow) => {
     const existing = states.get(row.id)
@@ -78,13 +89,13 @@ function kernelApprovalRows(entry: AgentPermissionModeEntry): ApprovalRow[] {
     }
   }
   for (const tool of entry.kernel_always_gated) {
-    upsert({ id: KERNEL_ROW_BY_TOOL[tool] ?? tool, state: 'always' })
+    upsert({ id: approvalRowOf(tool), state: 'always' })
   }
   for (const tool of entry.kernel_gated_tools) {
-    upsert({ id: KERNEL_ROW_BY_TOOL[tool] ?? tool, state: 'asks' })
+    upsert({ id: approvalRowOf(tool), state: 'asks' })
   }
   for (const tool of entry.kernel_conditional_tools) {
-    upsert({ id: KERNEL_ROW_BY_TOOL[tool] ?? tool, state: 'asks', conditional: true })
+    upsert({ id: approvalRowOf(tool), state: 'asks', conditional: true })
   }
   // Free rows appear explicitly so "runs without asking" is visible,
   // not just implied by absence.
@@ -107,15 +118,15 @@ export type AgentOverviewSource = {
   tools: AgentToolManifestEntry[]
   permission_modes?: Record<string, AgentPermissionModeEntry>
   limits?: AgentLimitCapabilities
-  source_controls?: AgentSourceControl[]
+  source_controls: AgentSourceControl[]
   /** The server accepts `knowledge_filters.scope = "all"` (session
    * knowledge switch); absent on older servers. */
   knowledge_scope_all?: boolean
 }
 
 /** Composer source availability, derived ONCE from the published
- * `source_controls` (older servers: the tool manifest) for the dock, the
- * overview rows and the demo twin alike. */
+ * `source_controls` for the dock, the overview rows and the demo twin
+ * alike. */
 export type AgentSourceAvailability = {
   web: boolean
   knowledge: boolean
@@ -127,20 +138,12 @@ export type AgentSourceAvailability = {
 export function sourceAvailabilityFromOverviewSource(
   agent: AgentOverviewSource | null | undefined,
 ): AgentSourceAvailability {
-  const published = agent?.source_controls
-  if (published?.length) {
-    const knowledge = published.find((entry) => entry.id === 'knowledge')
-    return {
-      web: published.find((entry) => entry.id === 'web')?.available === true,
-      knowledge: knowledge?.available === true,
-      knowledgeReason: knowledge?.reason_code ?? null,
-    }
-  }
-  const manifest = new Set((agent?.tools ?? []).map((tool) => tool.id))
+  const published = agent?.source_controls ?? []
+  const knowledge = published.find((entry) => entry.id === 'knowledge')
   return {
-    web: manifest.has(TOOL_CAPABILITY_IDS.web_search),
-    knowledge: manifest.has(TOOL_CAPABILITY_IDS.knowledge_search),
-    knowledgeReason: null,
+    web: published.find((entry) => entry.id === 'web')?.available === true,
+    knowledge: knowledge?.available === true,
+    knowledgeReason: knowledge?.reason_code ?? null,
   }
 }
 
@@ -167,16 +170,6 @@ export function effectiveAgentAutonomy(
   const fallback = agent?.default_autonomy ?? 'balanced'
   if (!selected) return fallback
   return !agent?.autonomy_modes || agent.autonomy_modes.includes(selected) ? selected : fallback
-}
-
-/** The Agent Desk shows where the server set up agent runs
- * (`features.agent_desk`), or in demo mode. Without the kernel it stays
- * and names the reason; it never falls back to another engine. */
-export function agentDeskVisible(
-  features: InqtrixCapabilities['features'] | null | undefined,
-  demo: boolean,
-): boolean {
-  return demo || features?.agent_desk === true
 }
 
 /** Whether a run can start: on a server only with the registered kernel;
@@ -207,20 +200,17 @@ export function buildAgentOverview({
   // shows.
   const kernel: AgentOverview['kernel'] = kernelSelectable ? 'active' : 'unavailable'
   const entry = agent?.permission_modes?.[autonomy] ?? null
-  const approvals = entry ? kernelApprovalRows(entry) : null
-  const manifestIds = new Set(
-    (agent?.tools ?? []).map((tool: AgentToolManifestEntry) => tool.id),
-  )
+  const approvals = entry ? kernelApprovalRows(entry, agent?.tools ?? []) : null
   const sources = sourceAvailabilityFromOverviewSource(agent)
   const tools = (
-    Object.keys(TOOL_CAPABILITY_IDS) as ToolAvailabilityRow['id'][]
+    Object.keys(AVAILABILITY_APPROVAL_ROWS) as ToolAvailabilityRow['id'][]
   ).map((id) => ({
     id,
     available: id === 'web_search'
       ? sources.web
       : id === 'knowledge_search'
         ? sources.knowledge
-        : manifestIds.has(TOOL_CAPABILITY_IDS[id]),
+        : rowAvailable(agent?.tools ?? [], AVAILABILITY_APPROVAL_ROWS[id]),
   }))
   return {
     kernel,

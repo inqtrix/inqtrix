@@ -8,6 +8,8 @@ the same way in every run, or the user cannot rely on it.
 from __future__ import annotations
 
 from inqtrix.agents.prompts import build_kernel_user_message
+from inqtrix.prompt_language import resolve_answer_language
+from tests._catalog import declared_tool_names
 
 # Composed at decision time (report_requirement) — the section frames
 # it, it never labels text it did not compose.
@@ -42,7 +44,7 @@ PRECEDENCE_CLAUSES = (
 def test_the_precedence_closes_the_requirement_it_ranks():
     """Stated after the requirement, so the label clause stands between a
     rule's own citation style and the writing instructions."""
-    prompt = build_kernel_user_message("Auftrag.", report_requirement=GUIDANCE)
+    prompt = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), report_requirement=GUIDANCE, answer_language=resolve_answer_language("Auftrag."))
     assert prompt.index(GUIDANCE) < prompt.index(PRECEDENCE_CLAUSES[0])
 
 
@@ -50,7 +52,7 @@ def test_the_precedence_reads_from_the_highest_rank_down():
     """Platform contract, then the user's own words in this run, then the
     rules among themselves, then skills, then the scope: a model reading
     top-down meets each clause before the ones it outranks."""
-    prompt = build_kernel_user_message("Auftrag.", report_requirement=GUIDANCE)
+    prompt = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), report_requirement=GUIDANCE, answer_language=resolve_answer_language("Auftrag."))
     positions = [prompt.index(clause) for clause in PRECEDENCE_CLAUSES]
     assert positions == sorted(positions), positions
 
@@ -58,11 +60,11 @@ def test_the_precedence_reads_from_the_highest_rank_down():
 def test_the_kernel_states_the_precedence_once_with_a_requirement():
     """The requirement arrives as one section with one precedence text; a
     run without a requirement carries neither."""
-    kernel = build_kernel_user_message("Auftrag.", report_requirement=GUIDANCE)
+    kernel = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), report_requirement=GUIDANCE, answer_language=resolve_answer_language("Auftrag."))
     assert kernel.count("Output requirement (user content") == 1
     for clause in PRECEDENCE_CLAUSES:
         assert kernel.count(clause) == 1, clause
     assert kernel.index(PRECEDENCE_CLAUSES[0]) < kernel.index("Assignment:\n")
-    plain = build_kernel_user_message("Auftrag.")
+    plain = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), answer_language=resolve_answer_language("Auftrag."))
     assert "Output requirement (user content" not in plain
     assert not any(clause in plain for clause in PRECEDENCE_CLAUSES)

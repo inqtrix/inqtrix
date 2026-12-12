@@ -1,0 +1,283 @@
+/* The width of its place decides how a surface stands, not the width of the
+   screen: a page beside an open sheet and the content of a window are places
+   (`inqtrix-place`), narrow on a wide screen too. Below 640 px of its own
+   width a place is narrow, from there on it has room. The variants below
+   are the one place these widths are written down; classes take the forms
+   as `narrow-place:` and `roomy-place:`, rules of this file as
+   `@variant narrow-place`. Outside any place none of them applies. */
+@custom-variant narrow-place {
+  @container place (width < 40rem) {
+    @slot;
+  }
+}
+
+@custom-variant roomy-place {
+  @container place (width >= 40rem) {
+    @slot;
+  }
+}
+
+/* A place with room, but not wide: from 640 to 896 px of its own width. A
+   list with a head row shows fewer columns there (`.inqtrix-list`). */
+@custom-variant midsize-place {
+  @container place (40rem <= width < 56rem) {
+    @slot;
+  }
+}
+
+/* A place wide enough for a rail beside its text: from 1344 px of its own
+   width (the contents of a report stand there, `.inqtrix-report-rail`). */
+@custom-variant wide-place {
+  @container place (width >= 84rem) {
+    @slot;
+  }
+}
+
+@theme inline {
+  /* The three heights of a control as classes: `h-control-sm`,
+     `h-control`, `h-control-lg`, and `min-h-`, `size-` or `w-` with them.
+     They name `--size-control-*`, the one place of these heights. */
+  --spacing-control-sm: var(--size-control-sm);
+  --spacing-control: var(--size-control);
+  --spacing-control-lg: var(--size-control-lg);
+  /* The widths of the window behind `sm:`, `md:`, `lg:` and `xl:`, the same
+     as Tailwind's own; `styles/breakpoints.ts` is their list, a test holds
+     them equal. */
+  --breakpoint-sm: 40rem;
+  --breakpoint-md: 48rem;
+  --breakpoint-lg: 64rem;
+  --breakpoint-xl: 80rem;
+  --color-background: var(--background);
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-brand-subtle: var(--brand-subtle);
+  --color-canvas: var(--canvas);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-destructive-subtle: var(--destructive-subtle);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-success: var(--success);
+  --color-success-subtle: var(--success-subtle);
+  --color-surface: var(--surface);
+  --color-warning: var(--warning);
+  --color-warning-subtle: var(--warning-subtle);
+  --color-file: var(--file);
+  --color-file-subtle: var(--file-subtle);
+  /* The scale of radii: small marks, controls, surfaces. A card, a window
+     and a pill have their own names; every rule names one of these. */
+  --radius-xs: calc(var(--radius) - 6px);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-card: calc(var(--radius) + 2px);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-window: calc(var(--radius) + 6px);
+  --radius-pill: 9999px;
+  /* The shadow of a card, a list row or a panel that stands alone
+     (`shadow-card`). */
+  --shadow-card: 0 1px 2px var(--shadow-hairline);
+  /* The thumb of a segmented switch and the chosen tab: a hairline around
+     it and a breath of depth (`shadow-thumb`). */
+  --shadow-thumb: 0 0 0 1px var(--border), 0 1px 2px var(--shadow-hairline);
+  /* The shadow of a window that lies over the whole app (`shadow-window`):
+     deep and wide, and a close one that holds its edge. */
+  --shadow-window: 0 24px 64px var(--shadow-soft), 0 2px 8px var(--shadow-soft);
+  /* What floats beside the thing that opened it: a menu, a list of options,
+     a rich hint. The theme's shadow colour, so it lifts off a dark ground
+     too. */
+  --shadow-float: 0 10px 15px -3px var(--shadow-soft), 0 4px 6px -4px var(--shadow-soft);
+}
+
+/* Font families live in a non-inline @theme so they are emitted as :root
+   custom properties (the inline block above is not emitted). This lets both
+   Tailwind's font-sans/font-mono utilities and the runtime var(--font-sans)/
+   var(--font-mono) references further down resolve to the same self-hosted
+   stack. Inter is bundled via @fontsource-variable/inter (imported in main.tsx)
+   so the UI renders identically regardless of locally installed fonts. */
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system,
+    BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    "Liberation Mono", monospace;
+}
+
+:root {
+  --radius: 0.5rem;
+  /* Height of a top row in the compact density (40 px): the sidebar's corner,
+     the panel headers and, on phones, the frame's top row. */
+  --header-h: 2.5rem;
+  /* The widest a page of the library gets (1152 px): four cards of a gallery
+     side by side. On a larger screen the page stands in the middle. */
+  --page-max: 72rem;
+  /* What full-height workspaces subtract above them: nothing on desktop, the
+     frame's top row on phones (set below the lg breakpoint). */
+  --frame-top: 0px;
+  /* Width of the open sidebar in the compact density (244 px). */
+  --sidebar-w: 15.25rem;
+  /* The colours of the brand: ink and petrol on light grounds, paper and
+     light petrol on dark ones. The mark always wears them; the Petrol preset
+     takes them as its own. */
+  --brand-ink: #132536;
+  --brand-petrol: #08686d;
+  --brand-paper: #f4f1ea;
+  --brand-petrol-light: #71c8cd;
+  /* The brand colour of every other preset in the light look, named once:
+     the preset takes it, and its swatch in the settings shows it in every
+     look, so that a preset is recognised by it. */
+  --brand-standard: oklch(0.5 0.18 262);
+  --brand-slate: oklch(0.48 0.14 245);
+  --brand-graphite: oklch(0.42 0.025 260);
+  --brand-sage: oklch(0.48 0.11 155);
+  /* Layers over one another. A view lays what it shows over itself up to
+     `--layer-view`; the sidebar that floats over the view lies above any
+     view, its corner above it; what lies over the whole app shares
+     `--layer-overlay`, where the order in the document decides (a menu
+     opened in a window comes after the window). The sign-in lock and the
+     first setup cover all of it. A z-index of 1 inside a block only orders
+     the block's own parts. */
+  --layer-raised: 10;
+  --layer-corner: 20;
+  --layer-view: 40;
+  --layer-sidebar: 45;
+  --layer-sidebar-corner: 46;
+  --layer-overlay: 50;
+  --layer-gate: 100;
+  /* Keyboard focus: one outline in the colour of the ring, outside a thing,
+     or inside a row that fills its place. A field shows its focus on its
+     own edge instead (`field.css`, `ui/input.tsx`). */
+  --focus-width: 2px;
+  --focus-outline: var(--focus-width) solid var(--ring);
+  --focus-offset: 2px;
+  --focus-offset-inset: calc(var(--focus-width) * -1);
+  /* The height of a meter: how far a job has come, how much of a limit is
+     used. */
+  --size-meter: 0.25rem;
+  /* The three heights of a control in the compact density. Small (26 px):
+     icon buttons, rows of the sidebar and of menus, the controls of a
+     toolbar. Regular (30 px): a button, a field or a select in the content.
+     Large (34 px): the one prominent action of a dialog or an empty page. */
+  --size-control-sm: 1.625rem;
+  --size-control: 1.875rem;
+  --size-control-lg: 2.125rem;
+  /* The one curve of the app's own motion: quick to leave, soft to land.
+     `motion/transitions.ts` moves with the same curve (a test holds both). */
+  --ease-settle: cubic-bezier(0.22, 1, 0.36, 1);
+  /* How a panel opens and closes: the sidebar and the workspaces' own
+     resizable panels share one quick ease-out. */
+  --duration-panel: 260ms;
+  --motion-panel: var(--duration-panel) var(--ease-settle);
+  /* How a control answers: the thumb of a switch slides, the arrow of a
+     folder turns. */
+  --motion-control: 175ms var(--ease-settle);
+  /* How a window opens: the veil comes over what is behind it and the window
+     grows into place. */
+  --motion-window: 320ms var(--ease-settle);
+  /* How what opens at a control comes and goes: a menu, a list of options,
+     a hint. */
+  --motion-pop: 150ms ease;
+  /* How a thing answers the pointer resting on it: its colour or its ground
+     changes. */
+  --motion-hover: 120ms ease;
+  /* With less motion a window, a sheet or a row of a list only fades in. */
+  --duration-fade: 150ms;
+  /* Work that goes on: a small spinner turns, a ring or a line runs round. */
+  --duration-spin: 900ms;
+  --duration-round: 1.4s;
+  /* A place the view has just moved to lights up once. */
+  --duration-pulse: 900ms;
+  /* The veil between what lies over the app and the app behind it: the
+     ground of the sidebar, let through. */
+  --veil: color-mix(in oklab, var(--canvas) 58%, transparent);
+  /* How much the veil blurs: the app behind stays recognisable, its text
+     does not compete with what lies on top. */
+  --veil-blur: 4px;
+  --background: oklch(0.985 0 0);
+  --brand: var(--brand-standard);
+  --brand-foreground: oklch(0.99 0 0);
+  --brand-subtle: oklch(0.955 0.03 262);
+  --canvas: oklch(0.971 0.006 255);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  /* AA against both the panel and selected brand-subtle backgrounds. At
+     0.542 the selected explorer timestamp rendered at 4.38:1. */
+  --muted-foreground: oklch(0.535 0 0);
+  /* The surface of a hovered or chosen row and of a pressed quiet button: a
+     veil of the text colour. It shows on every ground (page, sidebar, card)
+     and follows every preset; a fixed grey vanished on a tinted ground. */
+  --accent: color-mix(in oklab, var(--foreground) 6%, transparent);
+  --accent-foreground: var(--foreground);
+  /* The error colour is a fill and a text colour. As text it stays AA on the
+     page and on its own pale surface, and the text on the fill is AA as
+     well; at 0.577 it reached 4.1:1 on the pale surface. A tint of the fill
+     is no surface for text: at 10 % the text on it stays at 4.3:1. */
+  --destructive: oklch(0.545 0.228 27.3);
+  --destructive-foreground: oklch(0.985 0 0);
+  --destructive-subtle: oklch(0.96 0.03 27);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.708 0 0);
+  --shadow-hairline: oklch(0.32 0.02 255 / 8%);
+  --shadow-soft: oklch(0.32 0.02 255 / 12%);
+  /* Semantic foregrounds must remain AA for normal text on both the base and
+     their matching subtle surfaces; they also serve icon-only consumers. */
+  --success: oklch(0.5 0.16 155);
+  --success-subtle: oklch(0.95 0.04 155);
+  --surface: oklch(0.982 0.004 255);
+  --warning: oklch(0.54 0.13 70);
+  --warning-subtle: oklch(0.96 0.04 80);
+  /* At 0.55 the file tone reached 4.2:1 on the page and 3.9:1 on its own
+     pale surface. */
+  --file: oklch(0.505 0.108 195);
+  --file-subtle: oklch(0.95 0.035 195);
+  /* Chart series for diagrams and data plots: ColorBrewer "Dark2"
+     (Cynthia A. Brewer, Pennsylvania State University, Apache-2.0) — a
+     print palette readable on light and dark ground, so a figure keeps its
+     colours in every theme and when copied out. Consumed by
+     components/markdown/mermaidTheme.ts. */
+  --chart-1: #1b9e77;
+  --chart-2: #d95f02;
+  --chart-3: #7570b3;
+  --chart-4: #e7298a;
+  --chart-5: #66a61e;
+  --chart-6: #e6ab02;
+  --chart-7: #a6761d;
+  --chart-8: #666666;
+}
+
+/* Below the desktop (`lg` in `styles/breakpoints.ts`) the frame keeps a top
+   row instead of the sidebar; full-height workspaces subtract it. */
+@media (width < 64rem) {
+  :root {
+    --frame-top: var(--header-h);
+  }
+}
+
+:root,
+.inqtrix-user-bubble-tone-preview[data-user-bubble-tone="gray"] {
+  --user-bubble-bg: oklch(0.955 0 0);
+  --user-bubble-fg: oklch(0.17 0 0);
+  --user-bubble-border: oklch(0.9 0 0);
+}

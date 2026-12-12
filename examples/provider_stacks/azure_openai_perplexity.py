@@ -1,4 +1,4 @@
-"""Azure OpenAI v1 + Perplexity Sonar example (no LiteLLM proxy).
+"""Azure OpenAI v1 + Perplexity Sonar example (two direct APIs, no gateway).
 
 Architecture
 ------------
@@ -35,8 +35,8 @@ This example calls two independent APIs directly:
      using the official ``openai`` SDK's generic ``OpenAI`` client
      against the Azure ``/openai/v1/`` endpoint.
 
-2. **Perplexity Sonar API** — via ``PerplexitySearch``, using the
-     OpenAI Python SDK pointed at ``https://api.perplexity.ai``.
+2. **Perplexity Agent API** — via ``PerplexitySearch``, which runs a search
+     preset (``fast-search`` by default) through the Perplexity SDK.
 
 Authentication for Azure OpenAI uses the resource's **API key**.  Get
 a key from the Azure Portal under your resource's "Keys and Endpoint".
@@ -44,7 +44,6 @@ a key from the Azure Portal under your resource's "Keys and Endpoint".
 Use this example when:
 - you have an Azure OpenAI resource with a model deployment
 - you have a direct Perplexity API key
-- you do NOT want to run a LiteLLM proxy
 - you want to use GPT models hosted on Azure (e.g. EU region)
 
 Required environment variables (in .env or process env):
@@ -204,51 +203,26 @@ def main() -> None:
     #
     #   proxy_url=os.environ.get("HTTPS_PROXY"),
     #
-    # The provider will create an httpx client with that proxy.
+    # The provider will create an httpx2 client with that proxy.
     # Alternatively, set the HTTPS_PROXY environment variable — the
-    # openai SDK's httpx transport picks it up automatically.
+    # openai SDK's httpx2 transport picks it up automatically.
 
-    # ── Search Provider ─────────────────────────────────────────────
-    #
-    # PerplexitySearch is the direct web-search component used by THIS file.
-    #
-    # Compared with the Azure search backends, Perplexity supports more of the
-    # standard SearchProvider parameters natively inside the API request:
-    #
-    # - recency_filter      → native API field
-    # - language_filter     → native API field
-    # - domain_filter       → native API field
-    # - search_mode         → native API field (e.g. academic)
-    # - return_related      → native API field
-    # - search_context_size → native API field
-    #
-    # This provider is designed specifically for the Sonar API — other
-    # Perplexity products (Deep Research, Agent API) use different
-    # parameters and endpoints.
-    #
-    # base_url is "https://api.perplexity.ai" (no /v1 suffix — the
-    # OpenAI SDK appends /chat/completions internally).
-    #
-    # The provider auto-detects direct mode from the URL and formats
-    # search parameters (recency, language, domain filters, etc.) as
-    # flat top-level extra_body keys — which is what the Perplexity
-    # API expects.  Through a LiteLLM proxy these would be nested
-    # inside web_search_options instead.
-    #
-    # Model names are Perplexity-native here (sonar-pro, sonar),
-    # not LiteLLM aliases (perplexity-sonar-pro-agent).
-    #
-    # Option A: higher-quality default model
+    # PerplexitySearch talks to the Perplexity Agent API through the Perplexity
+    # SDK. Without `model` it runs a search preset: `fast-search` by default,
+    # which answers with inline [n] citations; `preset="pro-search"` searches
+    # more thoroughly. An explicit `model` names an Agent model (for example
+    # "perplexity/sonar") instead of the preset; the citation format then rests
+    # on `instructions`.
     search = PerplexitySearch(
         api_key=perplexity_key,
         base_url="https://api.perplexity.ai",
     )
 
-    # Option B: cheaper / faster model
+    # Option B: a more thorough search preset
     # search = PerplexitySearch(
     #     api_key=perplexity_key,
     #     base_url="https://api.perplexity.ai",
-    #     model="sonar",
+    #     preset="pro-search",
     # )
 
     # ── AgentConfig — all available options ──────────────────────────

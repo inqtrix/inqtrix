@@ -2,6 +2,12 @@ import { expect, test, type Page } from '@playwright/test'
 
 const fixturePath = '/browser-tests/fixtures/index-pause.html'
 
+/** The sheet of the open index, the one thing to do next in its foot, and
+ * the rows of its files that say they are paused. */
+const sheet = (page: Page) => page.locator('[data-sheet="index"]')
+const main = (page: Page) => sheet(page).locator('[data-index-main]')
+const pausedRows = (page: Page) => sheet(page).locator('[data-member-state="paused"]')
+
 type Job = {
   checkpoint?: Record<string, unknown>
   document_id: string
@@ -177,14 +183,15 @@ test('every paused document shows at once and one click continues them all', asy
   await serveIndexing(page, server)
   await page.goto(fixturePath)
   await page.getByRole('button', { name: 'Verträge 3' }).click()
-  await page.getByRole('button', { exact: true, name: 'Index 3' }).click()
+  await expect(main(page)).toHaveText('Take in 3 files')
+  await main(page).click()
 
-  await expect(page.getByText('Review needed')).toHaveCount(2)
+  await expect(pausedRows(page)).toHaveText(['Needs a check', 'Needs a check'])
   await page.getByRole('button', { name: 'Resume all (2)' }).click()
 
   await expect.poll(() => [...server.resumed].sort()).toEqual(['ix_a', 'ix_b'])
   expect([...server.started].sort()).toEqual(['a.pdf', 'b.pdf', 'c.pdf'])
-  await expect(page.getByText('Review needed')).toHaveCount(0)
+  await expect(pausedRows(page)).toHaveCount(0)
 })
 
 test('paused documents found after a reload continue with one click', async ({ page }) => {
@@ -201,7 +208,7 @@ test('paused documents found after a reload continue with one click', async ({ p
   await page.goto(fixturePath)
   await page.getByRole('button', { name: 'Verträge 3' }).click()
 
-  await expect(page.getByText('Review needed')).toHaveCount(2)
+  await expect(pausedRows(page)).toHaveText(['Needs a check', 'Needs a check'])
   await page.getByRole('button', { name: 'Resume all (2)' }).click()
 
   await expect.poll(() => [...server.resumed].sort()).toEqual(['ix_a', 'ix_b'])
@@ -225,13 +232,16 @@ test('cancelling a paused run cancels every paused job on the server', async ({ 
   await serveIndexing(page, server)
   await page.goto(fixturePath)
   await page.getByRole('button', { name: 'Verträge 3' }).click()
-  await page.getByRole('button', { exact: true, name: 'Index 3' }).click()
+  await expect(main(page)).toHaveText('Take in 3 files')
+  await main(page).click()
 
-  await expect(page.getByText('Paused · dependency')).toBeVisible()
-  await page.getByRole('button', { name: 'Cancel indexing' }).click()
+  await expect(sheet(page).locator('[data-index-status]')).toHaveText('Paused')
+  await expect(sheet(page).locator('[data-index-notice="paused"]')).toContainText('Build paused')
+  await sheet(page).getByRole('button', { name: 'Cancel the build' }).click()
 
   await expect.poll(() => [...server.cancelled!].sort()).toEqual(['ix_a', 'ix_b'])
-  await expect(page.getByText('Paused · dependency')).toHaveCount(0)
+  await expect(sheet(page).locator('[data-index-notice="paused"]')).toHaveCount(0)
+  await expect(sheet(page).locator('[data-index-status]')).not.toHaveText('Paused')
 })
 
 test('a dependency pause names what it waits for and the next automatic attempt', async ({ page }) => {
@@ -266,9 +276,9 @@ test('a dependency pause names what it waits for and the next automatic attempt'
     sooner,
   )
   await expect(
-    page.getByText('The vector store is temporarily unreachable. (2 documents paused)'),
+    page.getByText('The store of the knowledge cannot be reached right now. (2 files paused)'),
   ).toBeVisible()
-  await expect(page.getByText(`Next automatic attempt at ${time} (2/5)`)).toBeVisible()
+  await expect(page.getByText(`The server tries again at ${time} (attempt 2 of 5).`)).toBeVisible()
   await expect(page.getByRole('button', { name: 'Resume all (2)' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Rebuild without context' })).toHaveCount(0)
   await expect(page.getByText('vector store down')).toHaveCount(0)
@@ -312,10 +322,10 @@ test('a rebuild that pauses shows its rows paused and its next automatic attempt
     (seconds) => new Date(seconds * 1000).toLocaleTimeString('en', { hour: '2-digit', minute: '2-digit' }),
     nextAt,
   )
-  await expect(page.getByText('The vector store is temporarily unreachable.')).toBeVisible()
-  await expect(page.getByText(`Next automatic attempt at ${time} (1/5)`)).toBeVisible()
+  await expect(page.getByText('The store of the knowledge cannot be reached right now.')).toBeVisible()
+  await expect(page.getByText(`The server tries again at ${time} (attempt 1 of 5).`)).toBeVisible()
   // Every document of the paused rebuild waits with it; none reads running.
-  await expect(page.getByText('Paused', { exact: true })).toHaveCount(3)
+  await expect(pausedRows(page)).toHaveText(['Paused', 'Paused', 'Paused'])
   await expect(page.getByText('Embedding 1/1')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Rebuild without context' })).toHaveCount(0)
 })
@@ -351,10 +361,10 @@ test('a paused rebuild found on load keeps its embedding row paused', async ({ p
     (seconds) => new Date(seconds * 1000).toLocaleTimeString('en', { hour: '2-digit', minute: '2-digit' }),
     nextAt,
   )
-  await expect(page.getByText('The vector store is temporarily unreachable.')).toBeVisible()
-  await expect(page.getByText(`Next automatic attempt at ${time} (2/5)`)).toBeVisible()
+  await expect(page.getByText('The store of the knowledge cannot be reached right now.')).toBeVisible()
+  await expect(page.getByText(`The server tries again at ${time} (attempt 2 of 5).`)).toBeVisible()
   // The rebuild queues every document; the one it was embedding and the ones
   // still waiting all wait with it, and none reads running.
-  await expect(page.getByText('Paused', { exact: true })).toHaveCount(3)
+  await expect(pausedRows(page)).toHaveText(['Paused', 'Paused', 'Paused'])
   await expect(page.getByText('Embedding 1/1')).toHaveCount(0)
 })

@@ -18,7 +18,7 @@ import {
 } from '../browser-observer'
 import { CollaborationFixtureControlClient } from '../control'
 import type { CollaborationE2EStack } from '../config'
-import { expect, test, type CollaborationHarness } from '../fixtures'
+import { expect, noteDocumentSwitch, setCaseTimeout, test, type CollaborationHarness } from '../fixtures'
 import {
   controlBoundsViolations,
   type Bounds as LayoutBounds,
@@ -43,7 +43,7 @@ const labels = {
     accessRevoked: 'Zugriff entzogen',
     all: 'Alle',
     assistant: 'KI',
-    assistantPlaceholder: 'Beschreiben Sie, was am Dokument geändert werden soll...',
+    assistantPlaceholder: 'Beschreib, was am Dokument geändert werden soll...',
     author: 'Person',
     changes: 'Änderungen',
     sendInstruction: 'Senden',
@@ -54,7 +54,6 @@ const labels = {
     final: 'Final',
     importFile: 'Aus Datei importieren',
     live: 'Live',
-    menu: 'Menü',
     moreActions: 'Weitere Dokumentaktionen',
     open: 'Offen',
     original: 'Original',
@@ -68,11 +67,11 @@ const labels = {
     readOnly: 'Schreibgeschützt',
     saved: 'Gespeichert',
     saving: 'Wird gespeichert',
-    searchDocuments: 'Dokumente suchen',
     showInspector: 'Inspector einblenden',
     showMore: 'Mehr anzeigen',
-    showTree: 'Dateibaum einblenden',
     simple: 'Einfach',
+    sort: 'Sortierung',
+    sortManual: 'Manuell',
     source: 'Quelltext',
     sourceEditor: 'Markdown-Quelltext',
     sourceReadOnly: 'Quelltext ist in der Zusammenarbeit schreibgeschützt.',
@@ -97,7 +96,6 @@ const labels = {
     final: 'Final',
     importFile: 'Import from file',
     live: 'Live',
-    menu: 'Menu',
     moreActions: 'More document actions',
     open: 'Open',
     original: 'Original',
@@ -111,11 +109,11 @@ const labels = {
     readOnly: 'Read-only',
     saved: 'Saved',
     saving: 'Saving',
-    searchDocuments: 'Search documents',
     showInspector: 'Show inspector',
     showMore: 'Show more',
-    showTree: 'Show file tree',
     simple: 'Simple',
+    sort: 'Sorting',
+    sortManual: 'Manual',
     source: 'Source',
     sourceEditor: 'Markdown source',
     sourceReadOnly: 'Source is read-only during collaboration.',
@@ -223,7 +221,7 @@ test.describe('two-user editor collaboration', () => {
   })
 
   test('@large-state-latency @chromium-only a large collaboration state remains responsive under concurrent visible edits', async ({ collaboration }, testInfo) => {
-    testInfo.setTimeout(180_000)
+    setCaseTimeout(testInfo, 180_000)
     const {
       collaboratorContext,
       collaboratorPage,
@@ -1011,6 +1009,24 @@ test.describe('two-user editor collaboration', () => {
       .collaboration.schema_version
 
     const share = await activeEditorShare(ownerPage, documentId, stack.collaborator.userId)
+    // The page's own session requests wait until the document has left its
+    // list, in the order a person saw: the editor lets go of the document while
+    // its connection still reconnects, so the connection lingers, and only its
+    // next session request learns that the access is gone.
+    const sessionPath = `/v1/editor/documents/${documentId}/collaboration/session`
+    const sessionPattern = `**${sessionPath}`
+    const heldSessions: Route[] = []
+    const holdSession = async (route: Route): Promise<void> => {
+      heldSessions.push(route)
+    }
+    await collaboratorPage.route(sessionPattern, holdSession)
+    let holding = true
+    const releaseSessions = async (): Promise<void> => {
+      if (!holding) return
+      holding = false
+      if (!collaboratorPage.isClosed()) await collaboratorPage.unroute(sessionPattern, holdSession)
+      for (const route of heldSessions.splice(0)) await route.continue().catch(() => undefined)
+    }
     let restoreRequired = false
     try {
       requireApiSuccess(await browserApi(ownerPage, `/v1/shares/${share.id}`, 'DELETE'))
@@ -1020,6 +1036,16 @@ test.describe('two-user editor collaboration', () => {
         originalSocketId,
         baselineOrder,
       )
+      await expect(
+        collaboratorPage.locator(`[data-editor-document-id="${documentId}"]`),
+      ).toHaveCount(0, { timeout: 30_000 })
+      const refused = collaboratorPage.waitForResponse((response) => (
+        response.request().method() === 'POST'
+        && new URL(response.url()).pathname === sessionPath
+        && response.status() === 404
+      ), { timeout: 30_000 })
+      await releaseSessions()
+      await refused
       const deniedSession = await browserApi(
         collaboratorPage,
         `/v1/editor/documents/${documentId}/collaboration/session`,
@@ -1037,9 +1063,6 @@ test.describe('two-user editor collaboration', () => {
       )
       expect(hiddenDocument.status).toBe(404)
       await expect(
-        collaboratorPage.locator(`[data-editor-document-id="${documentId}"]`),
-      ).toHaveCount(0, { timeout: 30_000 })
-      await expect(
         collaboratorPage.getByText('Live-Widerruf', { exact: true }),
       ).toHaveCount(0)
 
@@ -1051,13 +1074,13 @@ test.describe('two-user editor collaboration', () => {
         share.permission,
       )
       restoreRequired = false
-      await reloadAcceptingLeaveQuestion(collaboratorPage, {
-        expectQuestion: false,
-        waitUntil: 'domcontentloaded',
-      })
+      // Without a reload, as a person keeps the page open: the document
+      // returns to the list, and opening it starts a new session instead of
+      // bringing back the one that learned of the revocation.
       await openDocument(collaboratorPage, documentId, stack.locale, false)
       await waitForConnected(collaboratorPage, stack.locale)
     } finally {
+      await releaseSessions()
       if (restoreRequired) {
         await restoreEditorShare(
           ownerPage,
@@ -1460,7 +1483,7 @@ test.describe('two-user editor collaboration', () => {
   })
 
   test('@gateway-outage @mobile FastAPI gateway outage is independently observable and recovers durable state', async ({ collaboration }, testInfo) => {
-    testInfo.setTimeout(90_000)
+    setCaseTimeout(testInfo, 90_000)
     const { collaboratorPage, ownerPage, stack } = requireCollaboration(collaboration)
     const documentId = requireCapabilityDocument(
       stack.documents.gatewayOutage,
@@ -1560,7 +1583,7 @@ test.describe('two-user editor collaboration', () => {
   })
 
   test('@private-anchors @mobile private AI and comment anchors remain creator-private until they publish exactly once', async ({ collaboration }, testInfo) => {
-    testInfo.setTimeout(120_000)
+    setCaseTimeout(testInfo, 120_000)
     const { collaboratorPage, ownerPage, stack } = requireCollaboration(collaboration)
     const missingPrivacyFixture = 'External fixture prerequisite missing: fixture.privateAnchors must define one isolated document per browser target plus one private AI marker and one private comment marker per user.'
     const fixture = stack.privateAnchors
@@ -1838,7 +1861,7 @@ test.describe('two-user editor collaboration', () => {
   })
 
   test('@detached-transfer @mobile a collaboration export imports as a detached document without reconnecting', async ({ collaboration }, testInfo) => {
-    testInfo.setTimeout(90_000)
+    setCaseTimeout(testInfo, 90_000)
     const { ownerPage, stack, transport } = requireCollaboration(collaboration)
     const documentId = requireCapabilityDocument(
       stack.documents.detachedTransfer,
@@ -1858,7 +1881,6 @@ test.describe('two-user editor collaboration', () => {
 
       const zipFiles = parseStoredZip(await downloadProjectArchive(
         ownerPage,
-        stack.locale,
         labels[stack.locale].exportBackup,
       ))
       const documentFile = zipFiles.find((file) => (
@@ -1914,9 +1936,7 @@ test.describe('two-user editor collaboration', () => {
       try {
         const detachedPage = await detachedContext.newPage()
         await detachedPage.goto('./', { waitUntil: 'domcontentloaded' })
-        await expect(
-          detachedPage.getByRole('button', { name: 'Editor', exact: true }),
-        ).toBeVisible({ timeout: 20_000 })
+        await expect(detachedPage.locator('[data-frame]')).toBeVisible({ timeout: 20_000 })
         await expectPageLocale(detachedPage, stack.locale)
         await forceDownloadProjectPicker(detachedPage)
         const preImportDocumentIds = await captureOwnedDocumentIds(detachedPage)
@@ -1939,7 +1959,6 @@ test.describe('two-user editor collaboration', () => {
         const projectInput = await interceptNextProjectFileInput(detachedPage)
         await triggerProjectAction(
           detachedPage,
-          stack.locale,
           labels[stack.locale].importFile,
         )
         await expect(projectInput).toHaveCount(1)
@@ -2000,7 +2019,6 @@ test.describe('two-user editor collaboration', () => {
 
         const reExportFiles = parseStoredZip(await downloadProjectArchive(
           detachedPage,
-          stack.locale,
           labels[stack.locale].exportBackup,
         ))
         const reExportedDocument = reExportFiles.find((file) => (
@@ -2273,18 +2291,21 @@ test.describe('two-user editor collaboration', () => {
     const { ownerPage, stack } = requireCollaboration(collaboration)
     await openDocument(ownerPage, stack.documents.mobileDrawers, stack.locale)
 
-    await ownerPage.getByRole('button', { exact: true, name: labels[stack.locale].showTree }).click()
-    const treeDrawer = ownerPage.locator('#editor-file-tree-panel[role="dialog"]')
-    await expect(treeDrawer).toBeVisible()
+    // On phones the document list lives in the frame's drawer "Bereiche".
+    await showSidebar(ownerPage)
+    const areasDrawer = ownerPage.locator('[data-frame-drawer][role="dialog"]')
+    await expect(areasDrawer).toBeVisible()
+    await expect(areasDrawer).toHaveAttribute('aria-modal', 'true')
     await expect(ownerPage.locator('#editor-comments-panel[role="dialog"]')).toHaveCount(0)
     await expect(ownerPage.locator('[role="dialog"]')).toHaveCount(1)
     await ownerPage.keyboard.press('Escape')
-    await expect(treeDrawer).toHaveCount(0)
+    // A closing drawer stays on the page until it has slid away.
+    await expect(areasDrawer).toHaveCount(0)
 
     await ownerPage.getByRole('button', { name: labels[stack.locale].showInspector }).click()
     const inspectorDrawer = ownerPage.locator('#editor-comments-panel[role="dialog"]')
     await expect(inspectorDrawer).toBeVisible()
-    await expect(ownerPage.locator('#editor-file-tree-panel[role="dialog"]')).toHaveCount(0)
+    await expect(areasDrawer).toHaveCount(0)
     await expect(ownerPage.locator('[role="dialog"]')).toHaveCount(1)
     await ownerPage.getByRole('button', { name: labels[stack.locale].closeInspector }).click()
     await expect(inspectorDrawer).toHaveCount(0)
@@ -2345,26 +2366,51 @@ async function openDocument(
       { expectQuestion: false },
     )
   }
-  const editorNavigation = page.getByRole('button', { name: 'Editor', exact: true })
-  await expect(editorNavigation).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator('[data-frame]')).toBeVisible({ timeout: 20_000 })
   await expectPageLocale(page, locale)
-  let navigationReanchored = false
-  await editorNavigation.click()
-  const initialNavigationActivated = await expect(editorNavigation)
-    .toHaveAttribute('aria-pressed', 'true', { timeout: 3_000 })
-    .then(() => true, () => false)
-  if (!initialNavigationActivated) {
-    // Initial app hydration can replace a navigation event that was sent while
-    // the shell was already visible. Re-anchor the requested view exactly once;
-    // a second loss remains a hard failure and is never hidden by a reload.
-    navigationReanchored = true
-    await editorNavigation.click()
-    await expect(editorNavigation).toHaveAttribute('aria-pressed', 'true')
-  }
+  await openEditorView(page)
+  // The document list stands in the sidebar; on narrower windows choosing the
+  // view closed it again, and on phones it is the drawer.
+  await showSidebar(page)
 
-  const documentRow = page.locator(`[data-editor-document-id="${documentId}"]`).first()
-  const showTree = page.getByRole('button', { exact: true, name: labels[locale].showTree })
-  let treeToggleClicked = false
+  const documentRow = page
+    .locator(`[data-editor-document-id="${documentId}"]`)
+    .filter({ visible: true })
+    .first()
+  await revealDocumentRow(page, documentRow, locale)
+  // One click on the row's button, never two: a double click starts renaming.
+  // On narrow windows the choice closes the sidebar and the row leaves with
+  // it, so the switch is proven by the surface, not by the row.
+  await armChoiceProbe(page, documentId)
+  const clicked = Date.now()
+  await documentRow.locator('[data-explorer-cells]').first().click()
+  // The surface names the document it shows. Until the click takes effect the
+  // document restored from the last visit can still be on screen, and every
+  // later step would act on it.
+  const switched = await openSurface(page, documentId)
+    .waitFor({ state: 'visible', timeout: 20_000 })
+    .then(() => true, () => false)
+  if (!switched) {
+    // A choice that did not take effect: the error carries what row, surface,
+    // status and focus show when the wait ends. Evidence only, no second click.
+    const state = await choiceState(page, documentId).catch((error: unknown) => ({
+      unavailable: String(error).slice(0, 200),
+    }))
+    throw new Error(
+      `The editor surface must show document ${documentId}. State after the choice: ${JSON.stringify(state)}`,
+    )
+  }
+  noteDocumentSwitch(test.info(), Date.now() - clicked)
+  await expect(editor(page)).toBeVisible({ timeout: 20_000 })
+}
+
+/** Brings a document's row into view in the sidebar's lists, revealing more
+ * rows until it stands there. */
+async function revealDocumentRow(
+  page: Page,
+  documentRow: Locator,
+  locale: 'de' | 'en',
+): Promise<void> {
   const documentLists = page.locator(
     '[data-editor-shared-documents], [data-editor-owned-documents]',
   )
@@ -2372,54 +2418,19 @@ async function openDocument(
     exact: true,
     name: labels[locale].showMore,
   })
-  const waitForDocumentTree = async (allowNavigationReanchor: boolean) => {
-    let navigationLost = false
-    const message = allowNavigationReanchor
-      ? 'The document tree must load or report that initial hydration replaced the requested view.'
-      : 'The document tree must load the target row or a reveal control while Editor remains active.'
-    try {
-      await expect.poll(
-        async () => {
-          if (await editorNavigation.getAttribute('aria-pressed') !== 'true') {
-            navigationLost = true
-            return allowNavigationReanchor
-          }
-          if (
-            await documentRow.isVisible().catch(() => false)
-            || await showMoreControls.count() > 0
-          ) return true
-          // On narrow screens the tree is closed and its toggle renders a
-          // moment after the Editor view opens: it is clicked once, when it
-          // is there, not decided by a single early look.
-          if (!treeToggleClicked && await showTree.isVisible().catch(() => false)) {
-            treeToggleClicked = true
-            await showTree.click()
-          }
-          return false
-        },
-        { message, timeout: 20_000 },
-      ).toBe(true)
-    } catch (error) {
-      throw new Error(`${message} Tree toggle clicked: ${treeToggleClicked}.`, { cause: error })
-    }
-    return navigationLost
-  }
-
-  if (await waitForDocumentTree(!navigationReanchored)) {
-    navigationReanchored = true
-    await editorNavigation.click()
-    await expect(editorNavigation).toHaveAttribute('aria-pressed', 'true')
-    treeToggleClicked = false
-    expect(await waitForDocumentTree(false)).toBe(false)
-  }
+  await expect.poll(
+    async () => (
+      await documentRow.isVisible().catch(() => false)
+      || await showMoreControls.filter({ visible: true }).count() > 0
+    ),
+    { message: 'The document list must show the target row or a reveal control.', timeout: 20_000 },
+  ).toBe(true)
 
   for (let attempt = 0; attempt < 10; attempt += 1) {
     if (await documentRow.isVisible().catch(() => false)) break
     const visibleRows = page.locator('[data-editor-document-id]:visible')
-    const showMoreButtons = await showMoreControls.all()
     let expandedDocumentList = false
-
-    for (const showMore of showMoreButtons) {
+    for (const showMore of await showMoreControls.all()) {
       if (!await showMore.isVisible().catch(() => false)) continue
       const previousVisibleRows = await visibleRows.count()
       await showMore.click()
@@ -2430,133 +2441,232 @@ async function openDocument(
       expandedDocumentList = true
       if (await documentRow.isVisible().catch(() => false)) break
     }
-
     if (!expandedDocumentList) break
   }
   await expect(documentRow).toBeVisible({ timeout: 20_000 })
-  const mobileTree = page.locator('#editor-file-tree-panel[role="dialog"]')
-  const chosenInDrawer = await mobileTree.isVisible().catch(() => false)
-  await documentRow.click()
-  // While the page starts up the click takes effect a moment later. Until then
-  // the document restored from the last visit is on screen with its own saved
-  // status, and typing would go to the row that holds the focus.
-  const chosenRow = documentRow.getByRole('button', { pressed: true }).first()
-  await expect.poll(async () => (
-    await chosenRow.isVisible().catch(() => false)
-    || (chosenInDrawer && !await mobileTree.isVisible().catch(() => false))
-  )).toBe(true)
-  if (await mobileTree.isVisible().catch(() => false)) {
-    await page.keyboard.press('Escape')
-    await expect(mobileTree).toHaveCount(0)
+}
+
+type ChoiceProbe = {
+  id: string
+  counts: Record<string, number>
+  prevented: string[]
+}
+
+/** Counts, in the browser, the pointer, mouse and click events that reach the
+ * chosen row: listeners in the capture phase on the document see each event
+ * before the app does, one on the window after the app, which tells whether
+ * the app cancelled it. Installed once per page; each choice resets it. Test
+ * code only, the app stays unchanged. */
+async function armChoiceProbe(page: Page, documentId: string): Promise<void> {
+  await page.evaluate((id) => {
+    const host = window as unknown as { __inqtrixChoiceProbe?: ChoiceProbe }
+    const types = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick']
+    if (host.__inqtrixChoiceProbe) {
+      host.__inqtrixChoiceProbe.id = id
+      host.__inqtrixChoiceProbe.counts = Object.fromEntries(types.map((type) => [type, 0]))
+      host.__inqtrixChoiceProbe.prevented = []
+      return
+    }
+    const probe: ChoiceProbe = { id, counts: Object.fromEntries(types.map((type) => [type, 0])), prevented: [] }
+    host.__inqtrixChoiceProbe = probe
+    const inChosenRow = (event: Event) => {
+      const target = event.target instanceof Element ? event.target : null
+      return target?.closest('[data-editor-document-id]')?.getAttribute('data-editor-document-id') === probe.id
+    }
+    for (const type of types) {
+      document.addEventListener(type, (event) => {
+        if (inChosenRow(event)) probe.counts[type] = (probe.counts[type] ?? 0) + 1
+      }, true)
+      window.addEventListener(type, (event) => {
+        if (inChosenRow(event) && event.defaultPrevented) probe.prevented.push(type)
+      })
+    }
+  }, documentId)
+}
+
+/** What the page shows after a document was chosen: the row and its pressed
+ * state, the documents named by surfaces and statuses, focus, dialogs, view,
+ * and the events the probe counted at the row. */
+async function choiceState(page: Page, documentId: string): Promise<Record<string, unknown>> {
+  return page.evaluate((id) => {
+    const probe = (window as unknown as { __inqtrixChoiceProbe?: ChoiceProbe }).__inqtrixChoiceProbe
+    const row = Array.from(document.querySelectorAll('[data-editor-document-id]'))
+      .find((element) => element.getAttribute('data-editor-document-id') === id)
+    const cells = row?.querySelector('[data-explorer-cells]')
+    const active = document.activeElement
+    return {
+      rowPresent: Boolean(row),
+      rowPressed: cells?.getAttribute('aria-pressed') ?? null,
+      rowRenaming: Boolean(row && !cells),
+      surfaces: Array.from(document.querySelectorAll('[data-editor-open-document-id]:not([role="status"])'))
+        .map((element) => element.getAttribute('data-editor-open-document-id')),
+      statuses: Array.from(document.querySelectorAll('[role="status"][data-editor-open-document-id]'))
+        .map((element) => `${element.getAttribute('data-editor-open-document-id')}:${element.getAttribute('data-editor-status-kind')}`),
+      focus: active
+        ? `${active.tagName.toLowerCase()}${active.hasAttribute('data-explorer-cells') ? '[data-explorer-cells]' : ''}`
+          + `${active.closest('[data-editor-document-id]') ? ` in row ${active.closest('[data-editor-document-id]')?.getAttribute('data-editor-document-id')}` : ''}`
+        : null,
+      dialogs: Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]'))
+        .map((element) => element.getAttribute('aria-label') || element.id || element.getAttribute('role')),
+      view: document.querySelector('[data-frame]')?.getAttribute('data-view') ?? null,
+      events: probe && probe.id === id ? { counts: probe.counts, prevented: probe.prevented } : null,
+    }
+  }, documentId)
+}
+
+/** Widths of the frame: from FRAME_BESIDE_MIN_WIDTH the sidebar stands beside
+ * the view, from FRAME_DESKTOP_MIN_WIDTH it opens over it, below that it is
+ * the drawer "Bereiche". */
+const FRAME_DESKTOP_MIN_WIDTH = 1_024
+const FRAME_BESIDE_MIN_WIDTH = 1_200
+
+/** Shows the sidebar in the form the window's width gives it. The width is
+ * read from the viewport, not from the page, which right after a resize still
+ * shows the layout of the old width. */
+async function showSidebar(page: Page): Promise<void> {
+  const sidebar = page.locator('[data-frame-sidebar]')
+  const width = page.viewportSize()?.width ?? FRAME_BESIDE_MIN_WIDTH
+  if (width >= FRAME_BESIDE_MIN_WIDTH) {
+    await expect(sidebar).toBeVisible()
+    return
   }
-  await expect(editor(page)).toBeVisible({ timeout: 20_000 })
+  if (width >= FRAME_DESKTOP_MIN_WIDTH) {
+    // The sidebar is hidden and its button opens it over the view, where a
+    // choice closes it again.
+    const frame = page.locator('[data-frame]')
+    await expect(frame).not.toHaveAttribute('data-sidebar', 'open')
+    if ((await frame.getAttribute('data-sidebar')) === 'closed') {
+      await page.locator('[data-frame-corner] [aria-controls="frame-sidebar"]').click()
+    }
+    await expect(frame).toHaveAttribute('data-sidebar', 'floating')
+    return
+  }
+  await expect(sidebar).toHaveCount(0)
+  // A closing drawer stays on the page until it has slid away; only an open
+  // one is the sidebar, and a new one opens once the old one has left.
+  const drawer = page.locator('[data-state="open"] > [data-frame-drawer]')
+  if ((await drawer.count()) === 0) {
+    await expect(page.locator('[data-frame-drawer]')).toHaveCount(0)
+    await page.locator('[data-frame-corner] button').first().click()
+  }
+  await expect(drawer).toBeVisible()
+  // It slides in; what the test clicks in it has to stand still first.
+  await drawer.evaluate((node) => Promise.all(
+    node.getAnimations().map((animation) => animation.finished.catch(() => undefined)),
+  ))
 }
 
-/** The document search of the tree. On narrow screens the tree is closed and
- * its toggle renders a moment after the Editor view opens, so the choice
- * waits until the search or the toggle is there. */
-async function openDocumentSearch(page: Page, locale: 'de' | 'en'): Promise<Locator> {
-  const showTree = page.getByRole('button', { exact: true, name: labels[locale].showTree })
-  const search = page.getByRole('searchbox', {
-    name: labels[locale].searchDocuments,
-  })
-  await expect.poll(
-    async () => (
-      await search.isVisible().catch(() => false)
-      || await showTree.isVisible().catch(() => false)
-    ),
-    {
-      message: 'The editor must show the document search or the tree toggle.',
-      timeout: 20_000,
-    },
-  ).toBe(true)
-  if (!await search.isVisible().catch(() => false)) await showTree.click()
-  await expect(search).toBeVisible({ timeout: 20_000 })
-  return search
+/** Chooses the Editor in the frame's switch (the group "Arbeitsfläche" in the
+ * sidebar, in every form of it) and waits until the frame shows the view. */
+async function openEditorView(page: Page): Promise<void> {
+  const frame = page.locator('[data-frame]')
+  const choose = async () => {
+    await showSidebar(page)
+    await page
+      .getByRole('group', { name: /^(Arbeitsfläche|Workspace)$/ })
+      .filter({ visible: true })
+      .getByRole('button', { exact: true, name: 'Editor' })
+      .click()
+  }
+  await choose()
+  const shown = await expect(frame)
+    .toHaveAttribute('data-view', 'editor', { timeout: 3_000 })
+    .then(() => true, () => false)
+  if (!shown) {
+    // Initial app hydration can replace a choice sent while the frame was
+    // already visible. Choose once more; a second loss remains a hard failure
+    // and is never hidden by a reload.
+    await choose()
+    await expect(frame).toHaveAttribute('data-view', 'editor')
+  }
 }
 
+/** The editor surface of the document on screen. It names that document:
+ * with collaboration the one of the session, which can lag behind a click. */
+function openSurface(page: Page, documentId?: string): Locator {
+  const named = documentId === undefined
+    ? '[data-editor-open-document-id]'
+    : `[data-editor-open-document-id="${documentId}"]`
+  return page.locator(`${named}:not([role="status"])`).filter({ visible: true }).first()
+}
+
+/** The document the import opened: the surface names it, it is new, its
+ * title heads the editor, and its row in the sidebar is the chosen one. */
 async function captureActiveImportedDocument(
   page: Page,
   preImportDocumentIds: readonly string[],
   importedDocumentTitle: string,
   locale: 'de' | 'en',
 ): Promise<string> {
-  const editorNavigation = page.getByRole('button', { name: 'Editor', exact: true })
-  await expect(editorNavigation).toBeVisible({ timeout: 20_000 })
-  await editorNavigation.click()
-
-  const search = await openDocumentSearch(page, locale)
-  await search.fill(importedDocumentTitle)
-  const importedRows = page.locator('[data-editor-document-id]', {
-    has: page.getByText(importedDocumentTitle, { exact: true }),
-  })
+  await openEditorView(page)
   const preImportIds = new Set(preImportDocumentIds)
-  await expect.poll(
-    async () => (await documentRowIds(importedRows))
-      .filter((documentId) => !preImportIds.has(documentId)).length,
-    {
-      message: 'Import must add exactly one matching document identity.',
-      timeout: 20_000,
-    },
-  ).toBe(1)
-  const newDocumentIds = (await documentRowIds(importedRows))
-    .filter((documentId) => !preImportIds.has(documentId))
-  expect(newDocumentIds).toHaveLength(1)
-  const importedDocumentId = newDocumentIds[0]!
-  const activeDocument = importedRows.filter({
-    has: page.locator('button[aria-pressed="true"]'),
-  })
-  await expect(activeDocument).toHaveCount(1)
-  await expect(activeDocument).toHaveAttribute(
-    'data-editor-document-id',
-    importedDocumentId,
-  )
-  await search.fill('')
-  const mobileTree = page.locator('#editor-file-tree-panel[role="dialog"]')
-  if (await mobileTree.isVisible().catch(() => false)) {
-    await page.keyboard.press('Escape')
-    await expect(mobileTree).toHaveCount(0)
-  }
+  let importedDocumentId = ''
+  await expect.poll(async () => {
+    const shown = await openSurface(page)
+      .getAttribute('data-editor-open-document-id', { timeout: 1_000 })
+      .catch(() => null)
+    importedDocumentId = shown !== null && !preImportIds.has(shown) ? shown : ''
+    return importedDocumentId
+  }, {
+    message: 'The import must open a document it brought in.',
+    timeout: 20_000,
+  }).not.toBe('')
+  await expect(page.locator('[data-editor-topbar-title]')).toContainText(importedDocumentTitle)
+  await showSidebar(page)
+  const importedRow = page
+    .locator(`[data-editor-document-id="${importedDocumentId}"]`)
+    .filter({ visible: true })
+    .first()
+  await revealDocumentRow(page, importedRow, locale)
+  await expect(importedRow.getByText(importedDocumentTitle, { exact: true })).toBeVisible()
+  await expect(importedRow.locator('[data-explorer-cells]').first()).toHaveAttribute('aria-pressed', 'true')
+  await closeDrawer(page)
   await expect(editor(page)).toBeVisible({ timeout: 20_000 })
-  await expect(
-    page.locator('[data-editor-topbar-title]').getByRole('button', {
-      exact: true,
-      name: importedDocumentTitle,
-    }),
-  ).toBeVisible()
   return importedDocumentId
 }
 
+/** The imported documents in the order the sidebar lists them once it sorts
+ * manually: the manual order is the project's, which the import keeps. */
 async function captureVisibleImportedDocumentOrder(
   page: Page,
   importedDocumentIds: readonly string[],
   locale: 'de' | 'en',
 ): Promise<string[]> {
-  const editorNavigation = page.getByRole('button', { name: 'Editor', exact: true })
-  await expect(editorNavigation).toBeVisible({ timeout: 20_000 })
-  await editorNavigation.click()
-
-  const search = await openDocumentSearch(page, locale)
-  await search.fill('.md')
+  await openEditorView(page)
+  await showSidebar(page)
+  const sorting = page
+    .getByRole('button', { name: new RegExp(`^${labels[locale].sort}: `) })
+    .filter({ visible: true })
+    .first()
+  await sorting.click()
+  await page.getByRole('menuitem', { name: new RegExp(`^${labels[locale].sortManual}`) }).click()
+  // A choice can close the sidebar over the view; it is shown again.
+  await showSidebar(page)
+  await expect(sorting).toHaveAccessibleName(`${labels[locale].sort}: ${labels[locale].sortManual}`)
   const importedIdSet = new Set(importedDocumentIds)
-  const rows = page.locator('[data-editor-document-id]')
+  const rows = page.locator('[data-editor-document-id]').filter({ visible: true })
+  const showMore = page
+    .locator('[data-editor-owned-documents]')
+    .getByRole('button', { exact: true, name: labels[locale].showMore })
+    .filter({ visible: true })
+    .first()
   let visibleImportedIds: string[] = []
   await expect.poll(async () => {
     visibleImportedIds = (await documentRowIds(rows))
       .filter((documentId) => importedIdSet.has(documentId))
+    if (
+      visibleImportedIds.length < importedDocumentIds.length
+      && await showMore.isVisible().catch(() => false)
+    ) {
+      await showMore.click()
+    }
     return visibleImportedIds.length
   }, {
-    message: 'Document search must expose every imported document in project order.',
+    message: 'The sidebar must list every imported document.',
     timeout: 20_000,
   }).toBe(importedDocumentIds.length)
   expect(new Set(visibleImportedIds).size).toBe(importedDocumentIds.length)
-
-  await search.fill('')
-  const mobileTree = page.locator('#editor-file-tree-panel[role="dialog"]')
-  if (await mobileTree.isVisible().catch(() => false)) {
-    await page.keyboard.press('Escape')
-    await expect(mobileTree).toHaveCount(0)
-  }
+  await closeDrawer(page)
   return visibleImportedIds
 }
 
@@ -2638,8 +2748,17 @@ async function openAssistant(page: Page, locale: 'de' | 'en'): Promise<void> {
 }
 
 async function waitForConnected(page: Page, _locale: 'de' | 'en'): Promise<void> {
+  // The status of the document on screen: right after a switch the status of
+  // the document before can still read "saved".
+  const surface = openSurface(page)
+  await expect(surface).toBeVisible({ timeout: 30_000 })
+  const documentId = await surface.getAttribute('data-editor-open-document-id')
   await expect(
-    page.locator('[data-editor-status-kind="saved"]').first(),
+    page
+      .locator(`[role="status"][data-editor-open-document-id="${documentId}"][data-editor-status-kind="saved"]`)
+      .filter({ visible: true })
+      .first(),
+    `The status of document ${documentId} must read saved.`,
   ).toBeVisible({ timeout: 30_000 })
 }
 
@@ -3840,7 +3959,16 @@ async function selectMarkerForCleanup(
   surface: Locator,
   marker: string,
 ): Promise<void> {
-  const selected = await surface.evaluate((element, needle) => {
+  // The marker arrives with the document's content, which can follow the
+  // switch by a moment: the search waits for it instead of looking once.
+  await expect.poll(
+    () => selectMarkerOnce(surface, marker),
+    { message: `Expected cleanup selection for marker ${marker}`, timeout: 20_000 },
+  ).toBe(marker)
+}
+
+async function selectMarkerOnce(surface: Locator, marker: string): Promise<string | null> {
+  return surface.evaluate((element, needle) => {
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       const offset = node.textContent?.indexOf(needle) ?? -1
@@ -3857,7 +3985,6 @@ async function selectMarkerForCleanup(
     }
     return null
   }, marker)
-  expect(selected, `Expected cleanup selection for marker ${marker}`).toBe(marker)
 }
 
 async function selectMarkerForComment(
@@ -4112,28 +4239,35 @@ async function forceDownloadProjectPicker(page: Page): Promise<void> {
   })
 }
 
-async function triggerProjectAction(
-  page: Page,
-  locale: 'de' | 'en',
-  actionLabel: string,
-): Promise<void> {
-  const directButton = page.getByRole('button', { name: actionLabel, exact: true })
-  if (await directButton.isVisible().catch(() => false)) {
-    await directButton.click()
-    return
-  }
-  await page.getByRole('button', { name: labels[locale].menu, exact: true }).click()
-  await page.getByRole('menuitem', { name: actionLabel, exact: true }).click()
+/** Chooses a project action, such as importing a file or downloading a
+ * backup, in the account menu at the foot of the sidebar; on phones the
+ * sidebar is the drawer "Bereiche", which is closed again afterwards. */
+async function triggerProjectAction(page: Page, actionLabel: string): Promise<void> {
+  await showSidebar(page)
+  await page.locator('[data-account-trigger]').filter({ visible: true }).first().click()
+  await page.getByRole('menuitem', { exact: true, name: actionLabel }).click()
+  await closeDrawer(page)
+}
+
+/** Closes the drawer "Bereiche" if it is open, so the view behind it takes
+ * input again. Escape closes it only when pressed in it, and a choice in a
+ * menu it opened can leave the focus elsewhere, so the drawer takes the
+ * focus first. A closing drawer stays on the page until it has slid away. */
+async function closeDrawer(page: Page): Promise<void> {
+  const drawer = page.locator('[data-state="open"] > [data-frame-drawer]')
+  if ((await drawer.count()) === 0) return
+  await drawer.focus()
+  await page.keyboard.press('Escape')
+  await expect(page.locator('[data-frame-drawer]')).toHaveCount(0)
 }
 
 async function downloadProjectArchive(
   page: Page,
-  locale: 'de' | 'en',
   actionLabel: string,
 ): Promise<Buffer> {
   const [download] = await Promise.all([
     page.waitForEvent('download'),
-    triggerProjectAction(page, locale, actionLabel),
+    triggerProjectAction(page, actionLabel),
   ])
   return await downloadBytes(download)
 }

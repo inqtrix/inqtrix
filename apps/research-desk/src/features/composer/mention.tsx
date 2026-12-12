@@ -7,6 +7,8 @@ import {
   type MentionTone,
 } from '@/components/ui/mention-menu'
 import { useLocale } from '@/i18n/LocaleProvider'
+import { chatRuleCategories } from '@/features/project/chatRules'
+import { templateKind } from '@/features/promptLibrary/templates'
 import type {
   ChatRuleOption,
   CompletedReportOption,
@@ -54,18 +56,6 @@ const CATEGORY_PREFIX: Record<MentionKind, MentionOption['prefix']> = {
   rules: '@rules:',
   files: '@files:',
   filegroups: '@filegroups:',
-}
-
-/**
- * Display order for grouped rule items. Sorting rule options into this order at
- * build time keeps the flat option list aligned with the grouped rendering, so
- * the menu's active index and arrow navigation stay in visual order without a
- * separate index-reconciliation step at render time.
- */
-const RULE_CATEGORY_ORDER: Record<ChatRuleCategory, number> = {
-  instruction: 0,
-  function: 1,
-  context: 2,
 }
 
 /**
@@ -137,7 +127,10 @@ function mentionItemsForKind(
   }
   return sources.ruleOptions
     .filter((rule) => matchesMentionQuery(query, rule.label, rule.title))
-    .sort((a, b) => RULE_CATEGORY_ORDER[a.category] - RULE_CATEGORY_ORDER[b.category])
+    // In the order of the kinds, as the menu groups them: the flat list then
+    // matches the grouped rows, so the active index and the arrow keys keep
+    // to what the menu shows.
+    .sort((a, b) => chatRuleCategories.indexOf(a.category) - chatRuleCategories.indexOf(b.category))
     .slice(0, 8)
     .map((rule) => ({
       category: rule.category,
@@ -213,11 +206,7 @@ export function MentionAutocomplete({
   options: MentionOption[]
 }) {
   const { t } = useLocale()
-  const ruleGroupLabels: Record<ChatRuleCategory, string> = {
-    context: t.promptLibrary.categoryContext,
-    function: t.promptLibrary.categoryFunction,
-    instruction: t.promptLibrary.categoryInstruction,
-  }
+  const ruleGroupLabel = (category: ChatRuleCategory) => templateKind(category).label(t)
   const labels: MentionMenuLabels = {
     backHint: t.chat.mentionBackHint,
     closeHint: t.chat.mentionCloseHint,
@@ -229,7 +218,7 @@ export function MentionAutocomplete({
   const menuOptions: MentionMenuOption[] = options.map((option) => {
     const isCategory = Boolean(option.prefix)
     return {
-      group: !isCategory && option.type === 'rules' && option.category ? ruleGroupLabels[option.category] : undefined,
+      group: !isCategory && option.type === 'rules' && option.category ? ruleGroupLabel(option.category) : undefined,
       icon: MENTION_ICON[option.type],
       isCategory,
       // Category rows lead with the `@kind:` token (the key info when picking a

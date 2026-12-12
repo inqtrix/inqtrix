@@ -39,7 +39,6 @@ from inqtrix.providers.base import (
     reported_capability,
     verbosity_kwargs,
 )
-from inqtrix.providers.litellm import LiteLLM
 from inqtrix.providers.tracing import TracingLLMProvider
 from inqtrix.settings import ModelSettings
 
@@ -61,19 +60,12 @@ def _completion() -> ChatCompletion:
     })
 
 
-def _adapter(name: str, client: _FakeClient) -> LLMProvider:
-    if name == "azure":
-        llm: LLMProvider = AzureOpenAILLM(
-            azure_endpoint="https://t.openai.azure.com/", api_key="k", default_model=_RULED
-        )
-    else:
-        llm = LiteLLM(api_key="k")
+def _azure(client: _FakeClient) -> LLMProvider:
+    llm: LLMProvider = AzureOpenAILLM(
+        azure_endpoint="https://t.openai.azure.com/", api_key="k", default_model=_RULED
+    )
     llm._async_client = lambda: client  # type: ignore[attr-defined]
     return llm
-
-
-def _model(adapter: str, model: str) -> str:
-    return model if adapter == "azure" else f"openai/{model}"
 
 
 def _invoke(llm: LLMProvider, call: str, **kwargs):
@@ -222,28 +214,26 @@ def test_the_card_takes_the_three_levels_only() -> None:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("adapter", ["azure", "litellm"])
 @pytest.mark.parametrize("call", _TEXT_CALLS)
-def test_a_responses_model_gets_it_as_text_verbosity(adapter: str, call: str) -> None:
+def test_a_responses_model_gets_it_as_text_verbosity(call: str) -> None:
     client = _FakeClient(responses=[_text_response("Hi"), _text_response("Hi")])
-    llm = _adapter(adapter, client)
+    llm = _azure(client)
 
-    _invoke(llm, call, model=_model(adapter, _RULED), verbosity="high")
-    _invoke(llm, call, model=_model(adapter, _RULED))
+    _invoke(llm, call, model=_RULED, verbosity="high")
+    _invoke(llm, call, model=_RULED)
 
     assert client.responses_calls[0]["text"] == {"verbosity": "high"}
     assert "text" not in client.responses_calls[1]
     assert client.chat_calls == []
 
 
-@pytest.mark.parametrize("adapter", ["azure", "litellm"])
 @pytest.mark.parametrize("call", _TEXT_CALLS)
-def test_a_chat_completions_model_gets_it_as_its_own_field(adapter: str, call: str) -> None:
+def test_a_chat_completions_model_gets_it_as_its_own_field(call: str) -> None:
     client = _FakeClient(completions=[_completion(), _completion()])
-    llm = _adapter(adapter, client)
+    llm = _azure(client)
 
-    _invoke(llm, call, model=_model(adapter, _CHAT), verbosity="high")
-    _invoke(llm, call, model=_model(adapter, _CHAT))
+    _invoke(llm, call, model=_CHAT, verbosity="high")
+    _invoke(llm, call, model=_CHAT)
 
     assert client.chat_calls[0]["verbosity"] == "high"
     assert "verbosity" not in client.chat_calls[1]
@@ -280,7 +270,7 @@ def test_the_value_of_the_call_wins_over_the_adapters_own_request_parameters(cal
         assert client.chat_calls == []
 
 
-@pytest.mark.parametrize("provider", [LLMProvider, AzureOpenAILLM, LiteLLM, TracingLLMProvider, ConfiguredLLMProvider])
+@pytest.mark.parametrize("provider", [LLMProvider, AzureOpenAILLM, TracingLLMProvider, ConfiguredLLMProvider])
 def test_the_text_calls_take_it_and_a_structured_call_does_not(provider) -> None:
     """A structured answer has the form of its schema; nothing about its wording is asked for."""
     for name in ("complete", "complete_with_metadata", "chat", "acomplete", "acomplete_with_metadata", "achat"):
@@ -295,15 +285,14 @@ def test_the_text_calls_take_it_and_a_structured_call_does_not(provider) -> None
 
 
 def test_the_openai_adapters_say_they_send_it_and_a_plain_provider_does_not() -> None:
-    assert _adapter("azure", _FakeClient()).supports_verbosity(model=_RULED) is True
-    assert _adapter("litellm", _FakeClient()).supports_verbosity(model=f"openai/{_RULED}") is True
+    assert _azure(_FakeClient()).supports_verbosity(model=_RULED) is True
     assert reported_capability(_Plain(), "supports_verbosity", model=_RULED) is False
 
 
 def test_every_wrapper_forwards_the_capability_and_the_parameter() -> None:
     """A wrapper that fell back to the base answer would silence the parameter for the whole stack."""
     client = _FakeClient(responses=[_text_response("Hi"), _text_response("Hi"), _text_response("Hi")])
-    stack = _stack(_adapter("azure", client))
+    stack = _stack(_azure(client))
 
     assert reported_capability(stack, "supports_verbosity", model=_RULED) is True
     assert verbosity_kwargs(stack, "high", model=_RULED) == {"verbosity": "high"}
@@ -316,19 +305,23 @@ def test_every_wrapper_forwards_the_capability_and_the_parameter() -> None:
 
 
 def test_the_async_calls_carry_it_through_the_wrappers_to_a_built_in_adapter() -> None:
-    """Three wrappers have async twins of their own; the authorization guard has none and goes through the interface."""
-    client = _FakeClient(responses=[_text_response("Hi") for _ in range(6)])
+    """Every wrapper has async twins of its own; a guard without an awaited check serves them through its sync methods."""
+    client = _FakeClient(responses=[_text_response("Hi") for _ in range(9)])
     inner = UntrustedContentRuleProvider(
         TracingLLMProvider(
-            ConfiguredLLMProvider(_adapter("azure", client), ModelSettings(reasoning_model=_RULED)),
+            ConfiguredLLMProvider(_azure(client), ModelSettings(reasoning_model=_RULED)),
             provider_name="azure",
             policy=_POLICY,
         )
     )
-    guarded = AuthorizationGuardedLLM(inner, lambda: None)
-    for wrapper in (UntrustedContentRuleProvider, TracingLLMProvider, ConfiguredLLMProvider):
+
+    async def probe() -> None:
+        return None
+
+    awaited = AuthorizationGuardedLLM(inner, lambda: None, probe)
+    sync_only = AuthorizationGuardedLLM(inner, lambda: None)
+    for wrapper in (UntrustedContentRuleProvider, TracingLLMProvider, ConfiguredLLMProvider, AuthorizationGuardedLLM):
         assert "achat" in vars(wrapper), wrapper
-    assert "achat" not in vars(AuthorizationGuardedLLM)
 
     async def calls(provider: LLMProvider) -> None:
         await provider.acomplete("q", model=_RULED, verbosity="high")
@@ -336,9 +329,10 @@ def test_the_async_calls_carry_it_through_the_wrappers_to_a_built_in_adapter() -
         await provider.achat([{"role": "user", "content": "q"}], model=_RULED, verbosity="high")
 
     asyncio.run(calls(inner))
-    asyncio.run(calls(guarded))
+    asyncio.run(calls(awaited))
+    asyncio.run(calls(sync_only))
 
-    assert [request["text"] for request in client.responses_calls] == [{"verbosity": "high"}] * 6
+    assert [request["text"] for request in client.responses_calls] == [{"verbosity": "high"}] * 9
 
 
 def test_a_custom_provider_that_sends_it_gets_it_through_every_wrapper() -> None:
@@ -414,13 +408,12 @@ def _model_calls(exporter) -> list:
     return [span for span in exporter.get_finished_spans() if "gen_ai.operation.name" in span.attributes]
 
 
-@pytest.mark.parametrize("adapter", ["azure", "litellm"])
-def test_the_trace_shows_the_verbosity_the_request_carried(adapter: str) -> None:
+def test_the_trace_shows_the_verbosity_the_request_carried() -> None:
     client = _FakeClient(responses=[_text_response("Hi"), _text_response("Hi")])
-    traced, exporter = _traced(_adapter(adapter, client), adapter)
+    traced, exporter = _traced(_azure(client), "azure")
 
-    traced.chat([{"role": "user", "content": "q"}], model=_model(adapter, _RULED), verbosity="high")
-    traced.complete_with_metadata("q", model=_model(adapter, _RULED))
+    traced.chat([{"role": "user", "content": "q"}], model=_RULED, verbosity="high")
+    traced.complete_with_metadata("q", model=_RULED)
 
     sent = [span.attributes.get("inqtrix.request.verbosity.sent") for span in _model_calls(exporter)]
     assert sent == ["high", None]
@@ -441,7 +434,7 @@ def test_the_trace_shows_a_level_fixed_at_the_adapter_on_a_call_that_asks_for_no
 def test_a_repeated_attempt_carries_the_level_again_and_the_trace_keeps_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provider_base, "_retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
     client = _FakeClient(responses=[_failed("server_error"), _text_response("Hi")])
-    traced, exporter = _traced(_adapter("azure", client), "azure")
+    traced, exporter = _traced(_azure(client), "azure")
 
     traced.chat([{"role": "user", "content": "q"}], model=_RULED, verbosity="high")
 

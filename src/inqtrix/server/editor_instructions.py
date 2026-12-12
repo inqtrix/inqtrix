@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from inqtrix.agents.markdown import markdown_pieces
+from inqtrix.markdown_text import markdown_pieces
 from inqtrix.i18n import t
 from inqtrix.server.reference_documents import (
     ReferenceDocument,
@@ -497,7 +497,7 @@ _POINTER_ITEM = re.compile(r"(\d+)(?:\s*[-–]\s*(\d+))?")
 """One number or one range of a marker bracket."""
 
 _NOT_PROSE = frozenset({"fence", "code_span", "math"})
-"""Pieces of :func:`inqtrix.agents.markdown.markdown_pieces` that are not prose."""
+"""Pieces of :func:`inqtrix.markdown_text.markdown_pieces` that are not prose."""
 
 _COMPOSER_TOKEN = re.compile(
     rf"@[{_FORMAT_CHARACTERS}]*(files|filegroups|research):([a-z0-9-]+)",

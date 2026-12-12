@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from inqtrix.auth.permissions import AccessMode, ResourceAccess, SharePermission
 from inqtrix.auth.shares import ShareFacts
+from inqtrix.content.writers import LastEditor, last_editor_kind
 
 if TYPE_CHECKING:
     from inqtrix.auth.memory_authority import MemoryAuthorityCoordinator
@@ -38,12 +39,28 @@ prompt (:data:`~inqtrix.agents.skills_runtime.SKILL_DELIVERABLE_FORMAT_LINES`).
 ``email`` shapes the text only — there is no sending integration."""
 
 SKILL_REQUIRES_PLAN = ("always", "auto", "never")
-"""Approval policy: ``always`` keeps a run under the approval gates even
-in Auto (an attached skill runs an autonomous run under the balanced gates;
-loading such a skill mid-run in Auto is refused), ``auto`` (default)
-follows the permission mode, and ``never`` changes nothing in the kernel.
-The STRICTEST value across activated skills wins; ``propose_editor_patch``
-gates in every mode regardless."""
+"""The values a write may send for the approval field: ``always`` keeps a run
+under the approval gates even in Auto (an attached skill runs an autonomous run
+under the balanced gates; loading such a skill mid-run in Auto is refused), and
+``auto`` (default) follows the permission mode. ``never`` is read as ``auto``
+(:func:`approval_policy`): it never changed anything in the kernel. The
+STRICTEST value across activated skills wins; ``propose_editor_patch`` gates in
+every mode regardless."""
+
+
+def approval_policy(requires_plan: str) -> str:
+    """What a skill's approval field says: ``always`` asks in every mode, anything else lets the mode decide.
+
+    A stored or sent ``never`` reads as ``auto``; the field has two values.
+    """
+    return "always" if requires_plan == "always" else "auto"
+
+
+SKILL_MODEL_TIERS = ("", "high", "mid", "fast")
+"""The model tier a skill may ask for ('' = the run decides)."""
+
+SKILL_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh")
+"""The reasoning effort a skill may ask for ('' = the run decides)."""
 
 SKILL_INVOCATIONS = ("user_only", "model_allowed")
 """Who may activate the skill: only the user (``/``-mention) or also the
@@ -58,6 +75,7 @@ SKILL_ALLOWED_TOOLS = (
     "read_project_document",
     "web_instant",
     "run_web_research",
+    "delegate_batch",
     "write_canvas",
     "read_editor_document",
     "search_editor_document",
@@ -66,10 +84,18 @@ SKILL_ALLOWED_TOOLS = (
 """The closed ``allowed_tools`` vocabulary (kernel tool names; the
 library editor mirrors this list). A name outside it would be a silent
 misconfiguration: the runtime union would restrict the run without any
-tool ever matching the typo."""
+tool ever matching the typo. ``delegate_batch`` allows the batch only: each
+assignment still needs the tool it stands for in the list
+(``run_web_research`` or ``search_project_knowledge``)."""
 
 MAX_CLARIFICATION_POINTS = 5
 """Hard cap on declared clarification points per skill."""
+
+CLARIFICATION_POINT_FIELDS = ("id", "name", "question", "options", "required", "default_assumption")
+"""The keys of one stored clarification point, as the service writes them."""
+
+CLARIFICATION_OPTION_FIELDS = ("id", "label", "description")
+"""The keys of one option of a clarification point, as the service writes them."""
 
 MAX_POINT_OPTIONS = 4
 """Options per clarification point, mirroring
@@ -122,7 +148,11 @@ class SkillRecord:
         allowed_tools: Tool allowlist enforced at dispatch when
             non-empty (union over activated skills); empty = no
             restriction.
-        requires_plan: One of :data:`SKILL_REQUIRES_PLAN`.
+        requires_plan: ``auto`` or ``always`` (:func:`approval_policy`). A
+            record stored before the field had two values may still hold
+            ``never``; the record reads it as ``auto`` when it is built, so
+            every reader and every comparison of the owner's fields sees
+            the same two values.
         invocation: One of :data:`SKILL_INVOCATIONS`.
         argument_hint: Composer hint after the ``/``-token (free text).
         model_tier: Optional tier pin: '' or high|mid|fast.
@@ -132,6 +162,12 @@ class SkillRecord:
         created_at: Unix timestamp of creation.
         revision: Monotonic compare-and-swap version, starting at one.
         updated_at: Unix timestamp of the last write, used for display only.
+        updated_by_user_id: Who saved the current version. The repository
+            stamps it in the write itself (the owner on create, the
+            signed-in actor on update) and ignores the value handed in;
+            ``None`` means not recorded (saved before writers were
+            recorded, or the writer's account was erased) or an ownerless
+            record. Read it through :func:`last_editor`.
     """
 
     id: str
@@ -154,6 +190,16 @@ class SkillRecord:
     revision: int = 1
     created_at: float = 0.0
     updated_at: float = 0.0
+    updated_by_user_id: uuid.UUID | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "requires_plan", approval_policy(self.requires_plan))
+
+
+def last_editor(record: SkillRecord) -> LastEditor | None:
+    """Who saved the current version of *record*, as a kind, never a person
+    (:func:`~inqtrix.content.writers.last_editor_kind`)."""
+    return last_editor_kind(record.owner_user_id, record.updated_by_user_id)
 
 
 def model_may_activate(record: SkillRecord, access: ResourceAccess) -> bool:
@@ -163,21 +209,32 @@ def model_may_activate(record: SkillRecord, access: ResourceAccess) -> bool:
     Re-arming a loaded skill on resume does not: it restores what the run
     already activated, as far as the segment's actor may still see the
     skill, and adds no activation rule of its own. Only a ``model_allowed``
-    skill the caller owns qualifies, or an ownerless one in the modes
-    without user accounts. A shared-in skill carries another user's
-    instructions: the recipient may attach it, the recipient's model may
-    not activate it. The access modes are an allow-list, so a mode added
-    later stays blocked until it is named here.
+    skill the caller owns qualifies, and only in a version the owner saved
+    (:func:`last_editor`), or an ownerless one in the modes without user
+    accounts. A shared-in skill carries another user's instructions: the
+    recipient may attach it, the recipient's model may not activate it. A
+    version another user saved, or one whose writer is not recorded,
+    carries text the owner may never have seen: the owner may attach it,
+    the owner's model may not activate it until the owner saves it. The
+    access modes are an allow-list, so a mode added later stays blocked
+    until it is named here.
     """
-    return record.invocation == "model_allowed" and access.mode in (
-        AccessMode.OWNER,
-        AccessMode.UNSCOPED,
-    )
+    if record.invocation != "model_allowed":
+        return False
+    if access.mode is AccessMode.UNSCOPED:
+        return True
+    return access.mode is AccessMode.OWNER and last_editor(record) == "owner"
 
 
 @runtime_checkable
 class SkillRepository(Protocol):
-    """Persistence port for skills (memory + Postgres)."""
+    """Persistence port for skills (memory + Postgres).
+
+    Each write stamps ``updated_by_user_id`` together with the content, in
+    the same write: :meth:`create` the owner, :meth:`update` the
+    ``actor_user_id`` it is called with. The value on the record handed in
+    is never stored. Both return the stamped record.
+    """
 
     async def create(self, record: SkillRecord) -> SkillRecord: ...
 
@@ -263,7 +320,7 @@ class MemorySkillRepository:
         if self._authority is None:
             yield
             return
-        from inqtrix.execution_authority import AuthorizationRevoked
+        from inqtrix.harness.contracts.errors import AuthorizationRevoked
 
         try:
             with self._authority.resource_access_guard(
@@ -280,6 +337,7 @@ class MemorySkillRepository:
             raise SkillNotFound(record.id) from exc
 
     async def create(self, record: SkillRecord) -> SkillRecord:
+        record = replace(record, updated_by_user_id=record.owner_user_id)
         with self._lock:
             guard = (
                 self._authority.creation_guard(
@@ -354,6 +412,7 @@ class MemorySkillRepository:
                     owner_user_id=current.owner_user_id,
                     revision=current.revision + 1,
                     updated_at=time.time(),
+                    updated_by_user_id=actor_user_id,
                 )
                 self._records[record.id] = stored
                 if self._authority is not None:

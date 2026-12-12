@@ -71,7 +71,7 @@ export function CanvasCommentPopover({
 
   return createPortal(
     <div
-      className="fixed z-50 w-[26rem] max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-lg"
+      className="fixed z-(--layer-overlay) w-[26rem] max-w-[calc(100vw-2rem)] inqtrix-menu-surface p-1.5"
       ref={containerRef}
       style={position}
     >
@@ -81,7 +81,7 @@ export function CanvasCommentPopover({
         </p>
         <Button
           aria-label={cancelLabel}
-          className="size-5 shrink-0 text-muted-foreground hover:text-foreground"
+          className="shrink-0"
           onClick={onCancel}
           size="icon"
           type="button"
@@ -93,7 +93,7 @@ export function CanvasCommentPopover({
       <div className="flex items-end gap-1">
         <Textarea
           autoFocus
-          className="min-h-8 flex-1 resize-none border-0 bg-transparent px-1 py-1 text-sm shadow-none focus-visible:ring-0 [scrollbar-width:thin]"
+          className="min-h-control flex-1 resize-none border-0 bg-transparent px-1 py-1 text-sm shadow-none focus-visible:ring-0 [scrollbar-width:thin]"
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && !event.shiftKey) {
@@ -109,7 +109,7 @@ export function CanvasCommentPopover({
         />
         <Button
           aria-label={submitLabel}
-          className="size-7 shrink-0 text-muted-foreground hover:text-foreground disabled:opacity-40"
+          className="shrink-0"
           disabled={!text.trim()}
           onClick={submit}
           size="icon"

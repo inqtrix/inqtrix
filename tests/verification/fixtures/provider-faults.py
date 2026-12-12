@@ -74,16 +74,16 @@ class ProviderFaults:
         )
         return kind("Controlled verification fault.", response=response, body=body)
 
-    def dispatch(self, original, kwargs):
+    async def adispatch(self, original, kwargs):
         purpose = current_purpose()
         if purpose is None or purpose.purpose != "agent_kernel":
-            return original(**kwargs)
+            return await original(**kwargs)
         from inqtrix.agents.kernel.deps import kernel_deps
 
         try:
             question = kernel_deps().question
         except RuntimeError:
-            return original(**kwargs)
+            return await original(**kwargs)
         messages = kwargs.get("messages") or []
         marker = next((
             candidate for candidate in CASES
@@ -94,7 +94,7 @@ class ProviderFaults:
             )
         ), None)
         if marker is None:
-            return original(**kwargs)
+            return await original(**kwargs)
         case = CASES[marker]
         with self.lock:
             count = self.counts.get(case, 0) + 1
@@ -118,7 +118,7 @@ class ProviderFaults:
                 return self.response(kwargs, name="web_instant", arguments=json.dumps({
                     "query": "Welcher abschließende Prüfwert steht im fiktiven Abnahmedatensatz?",
                 }), call_id="fixture_bulk_result")
-            return original(**kwargs)
+            return await original(**kwargs)
         if case == "seed":
             if count == 1:
                 return self.response(kwargs, name="write_canvas", arguments=json.dumps({
@@ -132,11 +132,11 @@ class ProviderFaults:
                     # Only storage receives the tail fact. It cannot reach the
                     # model until the real read_canvas call retrieves that range.
                     source = "Neutrales Archivmaterial. " * 3_000 + "\nMARKEZIEL=83\n"
-                    source_id = deps.append_context_archive("Archive source", source)
+                    source_id = await deps.append_context_archive("Archive source", source)
                     arguments = {"artifact_id": source_id}
                 else:
                     for title, value in (("Alpha", 11), ("Beta", 29), ("Gamma", 47)):
-                        deps.append_context_archive(title, f"MARKEKATALOG={value}")
+                        await deps.append_context_archive(title, f"MARKEKATALOG={value}")
                     arguments = {"artifact_id": deps.context_archive_prefix, "limit": 2}
                 return self.response(kwargs, name="read_canvas", arguments=json.dumps(arguments),
                                      call_id=f"fixture_{case}_first")
@@ -163,7 +163,7 @@ class ProviderFaults:
                 return self.response(kwargs, name="read_canvas", arguments=json.dumps({
                     "artifact_id": data["sources"][0]["source_id"],
                 }), call_id="fixture_archive_catalogue_read")
-            return original(**kwargs)
+            return await original(**kwargs)
         if case == "context":
             if count == 1:
                 prompt = "\n".join(m.get("content") or "" for m in messages if m.get("role") == "user")
@@ -176,7 +176,7 @@ class ProviderFaults:
             if not self.context_rejected:
                 self.context_rejected = True
                 raise self.error(BadRequestError, 400, code="context_length_exceeded", param="messages")
-            return original(**kwargs)
+            return await original(**kwargs)
         if case == "context_unreducible":
             raise self.error(BadRequestError, 400, code="context_length_exceeded", param="messages")
         if case == "output_limit":
@@ -185,7 +185,7 @@ class ProviderFaults:
             if case == "arguments_exhausted" or count == 1:
                 return self.response(kwargs, name="write_todos", arguments='{"todos": [',
                                      call_id=f"fixture_invalid_{count}")
-            return original(**kwargs)
+            return await original(**kwargs)
         if case == "transport":
             if count == 1:
                 raise self.error(InternalServerError, 503, code="service_unavailable")
@@ -205,25 +205,37 @@ class ProviderFaults:
     def install(self):
         import inqtrix.providers as providers
 
-        build = providers._build_llm_provider
+        # The faults ride on the OpenAI SDK client, which the Azure adapter
+        # builds; every Azure profile passes through this builder.
+        build = providers._make_azure_openai
 
         @wraps(build)
         def instrument(*args, **kwargs):
             provider = build(*args, **kwargs)
-            resource = provider._client.chat.completions
-            if getattr(resource, "_verification_run", None) != self.run_id:
-                original = resource.create
+            # The adapter builds its SDK client per event loop on first use,
+            # so every client it hands out is controlled, once.
+            client_of_loop = provider._async_client
 
-                @wraps(original)
-                def controlled(**create_kwargs):
-                    return self.dispatch(original, create_kwargs)
+            @wraps(client_of_loop)
+            def controlled_client():
+                client = client_of_loop()
+                resource = client.chat.completions
+                if getattr(resource, "_verification_run", None) != self.run_id:
+                    original = resource.create
 
-                resource.create = controlled
-                resource._verification_run = self.run_id
+                    @wraps(original)
+                    async def controlled(**create_kwargs):
+                        return await self.adispatch(original, create_kwargs)
+
+                    resource.create = controlled
+                    resource._verification_run = self.run_id
+                return client
+
+            provider._async_client = controlled_client
             print(json.dumps({"verification_provider_ready": self.run_id}), flush=True)
             return provider
 
-        providers._build_llm_provider = instrument
+        providers._make_azure_openai = instrument
         build_search = providers._build_search_provider
 
         @wraps(build_search)

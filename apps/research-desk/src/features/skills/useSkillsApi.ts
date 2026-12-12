@@ -10,7 +10,8 @@ import {
   type ClientOptions,
   type InqtrixRequestError,
 } from '@/api/inqtrixClient'
-import type { SkillInfo, SkillPayload } from './skillLibrary'
+import { splitImport, type ImportedSkill, type SkillInfo, type SkillPayload } from './skillLibrary'
+import { DEMO_SKILLS } from './demoSkills'
 
 /**
  * Server-first skill state: skills are a separate vertical
@@ -44,87 +45,14 @@ export type SkillsApiHandle = {
   /** SKILL.md text of one skill, or null on failure (error is set). */
   exportMarkdown: (skillId: string) => Promise<string | null>
   /** Create a skill from SKILL.md text (server-validated). */
-  importMarkdown: (markdown: string) => Promise<SkillInfo | null>
+  importMarkdown: (markdown: string) => Promise<ImportedSkill | null>
 }
 
-const DEMO_SKILLS: SkillInfo[] = [
-  {
-    access: { mode: 'owner' },
-    id: 'sk_demo_sprechzettel',
-    label: 'sprechzettel',
-    title: 'Sprechzettel',
-    description: 'Kompakter Sprechzettel für Termine und Gremien.',
-    when_to_use:
-      'Wenn Stichpunkte für einen Termin oder Auftritt gebraucht werden.',
-    instructions_markdown:
-      'Erstelle einen Sprechzettel für {{anlass}} mit Blick auf '
-      + '{{publikum}}.\n\n- Kernbotschaften zuerst\n- Maximal eine Seite',
-    clarification_points: [
-      {
-        id: 'p1',
-        name: 'anlass',
-        question: 'Für welchen Anlass ist der Sprechzettel?',
-        options: [
-          { id: 'p1_o1', label: 'Vorstandssitzung' },
-          { id: 'p1_o2', label: 'Kundentermin' },
-        ],
-        required: true,
-        default_assumption: 'Interner Termin',
-      },
-      {
-        id: 'p2',
-        name: 'publikum',
-        question: 'Wer ist das Publikum?',
-        options: [],
-        required: false,
-        default_assumption: 'Fachpublikum',
-      },
-    ],
-    deliverable: 'talking_points',
-    allowed_tools: [],
-    requires_plan: 'never',
-    invocation: 'model_allowed',
-    argument_hint: 'Anlass und Kernbotschaft',
-    model_tier: '',
-    effort: '',
-    include_in_autocomplete: true,
-    revision: 1,
-    created_at: 1751328000,
-    updated_at: 1751328000,
-  },
-  {
-    access: { mode: 'owner' },
-    id: 'sk_demo_email_stil',
-    label: 'email-stil',
-    title: 'E-Mail-Stil',
-    description: 'Formuliert E-Mail-Entwürfe im Hausstil.',
-    when_to_use: 'Wenn eine E-Mail entworfen oder umformuliert werden soll.',
-    instructions_markdown:
-      'Schreibe E-Mails knapp, freundlich und ohne Floskeln. '
-      + 'Adressiere {{empfaenger}} passend zur Beziehung.',
-    clarification_points: [
-      {
-        id: 'p1',
-        name: 'empfaenger',
-        question: 'An wen geht die E-Mail?',
-        options: [],
-        required: true,
-        default_assumption: '',
-      },
-    ],
-    deliverable: 'email',
-    allowed_tools: ['search_project_knowledge', 'write_canvas'],
-    requires_plan: 'auto',
-    invocation: 'model_allowed',
-    argument_hint: 'Empfänger und Anliegen',
-    model_tier: '',
-    effort: '',
-    include_in_autocomplete: true,
-    revision: 1,
-    created_at: 1751328000,
-    updated_at: 1751328000,
-  },
-]
+/** A demo skill after the owner saved it: like the server, the save makes
+ * the version the owner's own. */
+export function demoSavedSkill(existing: SkillInfo, payload: SkillPayload, now: number): SkillInfo {
+  return { ...existing, ...payload, last_editor: 'owner', revision: existing.revision + 1, updated_at: now }
+}
 
 export function useSkillsApi({
   clientOptions,
@@ -208,6 +136,7 @@ export function useSkillsApi({
         const record: SkillInfo = {
           ...payload,
           access: { mode: 'owner' },
+          last_editor: 'owner',
           id: `sk_demo_neu_${demoCounter.current}`,
           revision: 1,
           created_at: now,
@@ -246,12 +175,7 @@ export function useSkillsApi({
           setError('Der Skill wurde zwischenzeitlich geändert.')
           return null
         }
-        const updated: SkillInfo = {
-          ...existing,
-          ...payload,
-          revision: existing.revision + 1,
-          updated_at: Date.now() / 1000,
-        }
+        const updated = demoSavedSkill(existing, payload, Date.now() / 1000)
         setSkills((current) =>
           current.map((skill) => (skill.id === skillId ? updated : skill)))
         return updated
@@ -326,10 +250,11 @@ export function useSkillsApi({
     async (markdown: string) => {
       if (demo || !clientOptions) return null
       try {
-        const record = await importSkillMarkdown(markdown, clientOptions)
-        setSkills((current) => [record, ...current])
+        const imported = await importSkillMarkdown(markdown, clientOptions)
+        const { skill } = splitImport(imported)
+        setSkills((current) => [skill, ...current])
         setError('')
-        return record
+        return imported
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : String(cause))
         return null

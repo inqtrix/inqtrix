@@ -3,7 +3,8 @@
 Same gating and conventions as the sibling suites. Pins the behaviors
 token security depends on across replicas: the guarded revoke (live
 row of the right owner flips exactly once), the single-statement
-last-used throttle, and the disable-cascade helper.
+last-used throttle, the disable-cascade helper, and which accounts'
+tokens the running sign-in admits.
 """
 
 from __future__ import annotations
@@ -16,19 +17,31 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, text
+from fastapi import HTTPException
+from sqlalchemy import or_, select, text
 
 import inqtrix.storage.pat_postgres as pat_postgres_module
+from inqtrix.auth.credentials import LOCAL_ISSUER, LocalCredential
+from inqtrix.auth.directory import SignInIssuer
+from inqtrix.auth.lifecycle import LoginCommand
 from inqtrix.auth.pat import (
     PatService,
     PatVerifier,
     PersonalAccessToken,
 )
 from inqtrix.auth.permissions import AuditEntry
+from inqtrix.auth.sessions import AuthSession
+from inqtrix.storage.auth_orm import auth_sessions
+from inqtrix.storage.auth_postgres import PostgresUserDirectory
+from inqtrix.storage.credentials_orm import local_credentials
 from inqtrix.storage.db import build_engine, build_session_factory
-from inqtrix.storage.identity_orm import audit_log
+from inqtrix.storage.identity_orm import audit_log, users
+from inqtrix.storage.identity_postgres import PostgresIdentityBackend
 from inqtrix.storage.migrate import run_migrations
+from inqtrix.storage.pat_orm import personal_access_tokens
 from inqtrix.storage.pat_postgres import PostgresPatStore
+from inqtrix.storage.user_event_orm import user_events
+from inqtrix.storage.user_lifecycle_postgres import PostgresUserLifecycleTransaction
 from tests.storage._canonical_users import (
     canonical_user_id,
     ensure_canonical_users,
@@ -46,7 +59,7 @@ OWNER_2_ID = canonical_user_id("pat-owner-2")
 class ActiveUserLookup:
     async def find_by_user_id(self, *, tenant_id, user_id):
         if tenant_id == "default" and user_id == OWNER_1_ID:
-            return SimpleNamespace(disabled_at=None)
+            return SimpleNamespace(disabled_at=None, issuer=LOCAL_ISSUER)
         return None
 
 
@@ -253,6 +266,7 @@ async def test_bound_sink_does_not_duplicate_atomic_store_audit(
         pepper="integration-pat-pepper",
         user_lookup=ActiveUserLookup(),
         audit=audit,
+        sign_in_issuer=SignInIssuer(LOCAL_ISSUER),
     )
     minted = await service.create_token(
         tenant_id="default",
@@ -342,3 +356,159 @@ async def test_disable_cascade_revokes_only_that_owner(store):
     )
     assert revoked == 2
     assert (await store.get("tok3")).revoked_at is None
+
+
+IDP_ISSUER = "https://idp.pat-sign-in.example"
+
+
+async def _remove_accounts(factory, user_ids: list[uuid.UUID]) -> None:
+    """Remove what the accounts of one test leave in the shared tenant."""
+    async with factory() as session:
+        async with session.begin():
+            await session.execute(
+                auth_sessions.delete().where(auth_sessions.c.user_id.in_(user_ids))
+            )
+            await session.execute(
+                personal_access_tokens.delete().where(
+                    personal_access_tokens.c.owner_user_id.in_(user_ids)
+                )
+            )
+            await session.execute(
+                user_events.delete().where(user_events.c.target_user_id.in_(user_ids))
+            )
+            await session.execute(
+                audit_log.delete().where(
+                    or_(
+                        audit_log.c.actor_user_id.in_(user_ids),
+                        audit_log.c.resource_id.in_([str(user_id) for user_id in user_ids]),
+                    )
+                )
+            )
+            await session.execute(
+                local_credentials.delete().where(local_credentials.c.user_id.in_(user_ids))
+            )
+            await session.execute(users.delete().where(users.c.id.in_(user_ids)))
+
+
+@pytest.mark.asyncio
+async def test_a_token_counts_only_where_the_running_sign_in_signs_its_owner_in(
+    store, engine
+):
+    """The issuer each account is stored under decides which mode admits its token.
+
+    A local account comes from ``create_local_account``, an OIDC account
+    from a login whose ``iss`` ends in a slash. Each token counts under
+    its own mode, the OIDC one despite the slash, and answers 401 under
+    the other mode with a stored ``pat.rejected`` row for
+    ``foreign_issuer``. Tokens live in the default tenant, so the
+    accounts do too, and the test removes exactly its own rows.
+    """
+    factory = build_session_factory(engine)
+    lifecycle = PostgresUserLifecycleTransaction(
+        session_factory=factory, app_role=APP_ROLE, source_issuer=None
+    )
+    marker = uuid.uuid4().hex[:12]
+    admin_id, local_id, idp_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    try:
+        async with factory() as session:
+            async with session.begin():
+                await session.execute(
+                    users.insert().values(
+                        id=admin_id,
+                        tenant_id="default",
+                        issuer=IDP_ISSUER,
+                        subject=f"pat-sign-in-admin-{marker}",
+                        email=f"admin-{marker}@pat-sign-in.example",
+                        email_verified=True,
+                        display_name="Admin",
+                        instance_role="admin",
+                    )
+                )
+        local_user = await lifecycle.create_local_account(
+            tenant_id="default",
+            credential=LocalCredential(
+                user_id=local_id,
+                subject=f"pat-sign-in-local-{marker}",
+                email=f"owner-{marker}@pat-sign-in.example",
+                password_hash="hash",
+                display_name="Owner",
+                created_at=time.time(),
+            ),
+            role="user",
+            session=None,
+            first_only=False,
+            actor_user_id=admin_id,
+        )
+        assert local_user is not None
+        now = time.time()
+        idp_user = await lifecycle.provision_login(
+            LoginCommand(
+                tenant_id="default",
+                issuer=IDP_ISSUER + "/",
+                subject=f"pat-sign-in-idp-{marker}",
+                email="",
+                email_verified=False,
+                display_name=None,
+                session=AuthSession(
+                    id=f"session-{uuid.uuid4()}",
+                    user_id=idp_id,
+                    issuer=IDP_ISSUER + "/",
+                    subject=f"pat-sign-in-idp-{marker}",
+                    email=None,
+                    display_name=None,
+                    groups=(),
+                    csrf_random=uuid.uuid4().hex,
+                    created_at=now,
+                    expires_at=now + 3600,
+                ),
+            )
+        )
+        assert idp_user.user_id == idp_id
+        service = PatService(store=store, pepper="integration-pat-pepper")
+        local_token = await service.create_token(
+            tenant_id="default", owner_user_id=local_id, name="local"
+        )
+        idp_token = await service.create_token(
+            tenant_id="default", owner_user_id=idp_id, name="idp"
+        )
+        directory = PostgresUserDirectory(session_factory=factory, app_role=APP_ROLE)
+        audit = PostgresIdentityBackend(session_factory=factory, app_role=APP_ROLE)
+
+        def verifier(sign_in_issuer: SignInIssuer) -> PatVerifier:
+            return PatVerifier(
+                store=store,
+                pepper="integration-pat-pepper",
+                user_lookup=directory,
+                audit=audit,
+                sign_in_issuer=sign_in_issuer,
+            )
+
+        local_mode = verifier(SignInIssuer(LOCAL_ISSUER))
+        oidc_mode = verifier(SignInIssuer(IDP_ISSUER, ignores_trailing_slashes=True))
+        assert (await local_mode.verify(local_token.plaintext)).user_id == local_id
+        assert (await oidc_mode.verify(idp_token.plaintext)).user_id == idp_id
+        for mode, foreign in ((local_mode, idp_token), (oidc_mode, local_token)):
+            with pytest.raises(HTTPException) as refused:
+                await mode.verify(foreign.plaintext)
+            assert refused.value.status_code == 401
+
+        async with factory() as session:
+            rejected = (
+                await session.execute(
+                    select(audit_log.c.resource_id, audit_log.c.detail, audit_log.c.outcome)
+                    .where(
+                        audit_log.c.action == "pat.rejected",
+                        audit_log.c.resource_id.in_(
+                            [local_token.record.token_id, idp_token.record.token_id]
+                        ),
+                    )
+                    .order_by(audit_log.c.id)
+                )
+            ).all()
+        # The stored outcome is what the audit filters and exports read.
+        assert [(row.resource_id, row.detail.get("reason"), row.outcome) for row in rejected] == [
+            (idp_token.record.token_id, "foreign_issuer", "failure"),
+            (local_token.record.token_id, "foreign_issuer", "failure"),
+        ]
+    finally:
+        await _remove_accounts(factory, [admin_id, local_id, idp_id])

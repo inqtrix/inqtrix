@@ -24,9 +24,11 @@ from inqtrix.server.app import _vector_write_slots as _vector_write_slots_of_api
 from inqtrix.server.container import build_chat_store
 from inqtrix.settings import (
     AuthSettings,
+    AzureProfileSettings,
     CollaborationSettings,
     EditorGuestLinkSettings,
     KnowledgeSettings,
+    ProviderSettings,
     QueueSettings,
     QuotaSettings,
     ServerSettings,
@@ -45,7 +47,7 @@ from tests.test_knowledge_routes import KnowledgeStubLLM
 _URL = "postgresql+asyncpg://u:p@127.0.0.1:1/db"
 
 
-def _everything_on(*, queue_backend: str = "memory") -> Settings:
+def _everything_on(*, queue_backend: str = "memory", vectors: str = "qdrant") -> Settings:
     return Settings(
         server=ServerSettings(public_base_url="https://inqtrix.example"),
         storage=StorageSettings(backend="postgres", database_url=_URL),
@@ -54,9 +56,15 @@ def _everything_on(*, queue_backend: str = "memory") -> Settings:
         quota=QuotaSettings(enabled=True),
         knowledge=KnowledgeSettings(
             enabled=True,
-            # Without Qdrant the vectors stay inside each process, which the
-            # composition announces with a WARNING (pinned below).
-            vector_backend="memory",
+            # Beside Postgres the vectors live in Qdrant; without it the
+            # composition refuses to start (pinned below). The address is
+            # unreachable and the lexical branch off: building the index sends
+            # no request of ours; only the client's own version check tries
+            # the address and warns (ignored for all tests in pyproject.toml).
+            vector_backend=vectors,
+            qdrant_url="http://127.0.0.1:1",
+            qdrant_api_key="k",
+            sparse="off",
             embedding_model="text-embedding-3-small",
             embedding_api_key="k",
             embedding_base_url="http://127.0.0.1:1",
@@ -69,6 +77,16 @@ def _everything_on(*, queue_backend: str = "memory") -> Settings:
         ),
         editor_guest_links=EditorGuestLinkSettings(
             enabled=True, token_hmac_secret="g" * 40
+        ),
+        # A worker builds its stacks from the profiles; the address is
+        # unreachable and building a provider sends no request.
+        providers=ProviderSettings(
+            llm_providers=["azure"],
+            azure_openai_endpoint="http://127.0.0.1:1",
+            azure_openai_api_key="k",
+        ),
+        azure_profile=AzureProfileSettings(
+            high_model="gpt-6.1-terra", mid_model="gpt-6.1-terra", fast_model="gpt-6-luna"
         ),
     )
 
@@ -124,33 +142,21 @@ def test_the_worker_builds_one_engine_for_everything(built) -> None:
     assert not isinstance(built[0].pool, NullPool)
 
 
-# The composition's own warning text: a reword must be caught here.
-_VOLATILE_INDEX = (
-    "INQTRIX_VECTOR_BACKEND=memory keeps the knowledge vectors in this process "
-    "while documents and chunks live in Postgres."
-)
+def test_everything_on_without_qdrant_refuses_the_api_and_the_worker() -> None:
+    """Postgres keeps the documents while the vectors would stay in the process.
 
-
-def _volatile_index_warnings(caplog: pytest.LogCaptureFixture) -> int:
-    return sum(
-        1
-        for record in caplog.records
-        if record.levelno == logging.WARNING and _VOLATILE_INDEX in record.getMessage()
-    )
-
-
-def test_everything_on_without_qdrant_warns_in_the_api_and_refuses_the_worker(caplog) -> None:
-    """Postgres keeps the documents while the vectors stay in the process.
-
-    The API on the in-process queue warns once. A worker always runs behind
+    The API on the in-process queue refuses: after a restart its searches
+    would miss everything indexed before it. A worker always runs behind
     Valkey (the worker entry refuses the in-process queue), where the
-    in-process index cannot be shared, so its composition refuses to start."""
-    with caplog.at_level(logging.WARNING, logger="inqtrix"):
-        create_app(settings=_everything_on(), providers=_providers())
-    assert _volatile_index_warnings(caplog) == 1
+    in-process index cannot be shared, so its composition refuses as well."""
+    with pytest.raises(RuntimeError, match="while Postgres keeps the documents and chunks"):
+        create_app(settings=_everything_on(vectors="memory"), providers=_providers())
 
     with pytest.raises(RuntimeError, match="cannot be shared with INQTRIX_QUEUE_BACKEND=valkey"):
-        _compose_worker(_everything_on(queue_backend="valkey"), SimpleNamespace(check=lambda: None))
+        _compose_worker(
+            _everything_on(queue_backend="valkey", vectors="memory"),
+            SimpleNamespace(check=lambda: None),
+        )
 
 
 def test_every_store_of_the_api_sits_on_the_engine(built) -> None:

@@ -233,6 +233,8 @@ class MemoryIdentityStore:
         resource_id: str,
         scope: str,
         additional_targets: Sequence[uuid.UUID] = (),
+        outcome: str = "success",
+        correlation: dict[str, str] | None = None,
     ) -> None:
         """Append one resource audit and its invalidations atomically."""
         self._record_effect_locked(
@@ -241,6 +243,8 @@ class MemoryIdentityStore:
             action=action,
             resource_type=resource_type,
             resource_id=resource_id,
+            outcome=outcome,
+            correlation=correlation,
         )
         self._emit_resource_invalidation_locked(
             tenant_id=tenant_id,
@@ -876,6 +880,16 @@ class MemoryIdentityStore:
     ) -> WorkspaceRole | None:
         """The member's role, or ``None`` for non-members and unknown
         workspaces alike."""
+        return self.membership_role(tenant_id=tenant_id, user_id=user_id, workspace_id=workspace_id)
+
+    def membership_role(
+        self, *, tenant_id: str, user_id: uuid.UUID, workspace_id: str
+    ) -> WorkspaceRole | None:
+        """:meth:`role_in_workspace` for the synchronous invitation seam (like :meth:`add_member`).
+
+        A caller that holds this store's lock reads it here without awaiting, so no other
+        coroutine of the loop runs while the lock is held.
+        """
         with self._lock:
             workspace = self._workspaces.get(workspace_id)
             if workspace is None or workspace.tenant_id != tenant_id:
@@ -903,7 +917,7 @@ class MemoryIdentityStore:
     ) -> tuple["ShareRecord", ...]:
         """Insert an invite batch atomically, rejecting active duplicates."""
         from inqtrix.auth.shares import ShareConflict, ShareNotAllowed
-        from inqtrix.execution_authority import AuthorizationRevoked
+        from inqtrix.harness.contracts.errors import AuthorizationRevoked
 
         with self._lock:
             if self._authority is not None:
@@ -983,7 +997,7 @@ class MemoryIdentityStore:
     ) -> "ShareRecord | None":
         """CAS-update one active share while retaining consent."""
         from inqtrix.auth.shares import ShareConflict, ShareNotAllowed
-        from inqtrix.execution_authority import AuthorizationRevoked
+        from inqtrix.harness.contracts.errors import AuthorizationRevoked
 
         with self._lock:
             record = self._share_records.get(share_id)
@@ -1050,7 +1064,7 @@ class MemoryIdentityStore:
         import time as _time
         from dataclasses import replace as _replace
 
-        from inqtrix.execution_authority import AuthorizationRevoked
+        from inqtrix.harness.contracts.errors import AuthorizationRevoked
 
         with self._lock:
             record = self._share_records.get(share_id)
@@ -1119,7 +1133,7 @@ class MemoryIdentityStore:
     ) -> "ShareRecord | None":
         import time as _time
 
-        from inqtrix.execution_authority import AuthorizationRevoked
+        from inqtrix.harness.contracts.errors import AuthorizationRevoked
 
         with self._lock:
             record = self._share_records.get(share_id)
@@ -1386,7 +1400,7 @@ class MemoryIdentityStore:
         guard. Share revoke uses only this identity lock, so the mutation and
         revoke have one observable order instead of a check/write window.
         """
-        from inqtrix.execution_authority import AuthorizationRevoked
+        from inqtrix.harness.contracts.errors import AuthorizationRevoked
 
         if self._authority is not None:
             with self._authority.resource_access_guard(

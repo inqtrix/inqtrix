@@ -12,6 +12,7 @@ from inqtrix.agents.evidence import (
     merge_missing_evidence_fields,
 )
 from inqtrix.untrusted_content import UNTRUSTED_FENCE_CLOSE
+from tests._process_loop import run_on_configured_loop
 
 
 def _register_lines(digest: str) -> list[str]:
@@ -204,7 +205,7 @@ def test_kernel_ledger_assigns_stable_labels_across_resume() -> None:
         timeout=1.0,
     )
 
-    registered = first.register_references(
+    registered = run_on_configured_loop(first.register_references(
         [
             {
                 "url": "https://example.com/report?utm_source=first",
@@ -216,7 +217,7 @@ def test_kernel_ledger_assigns_stable_labels_across_resume() -> None:
                 "title": "Internal report",
             },
         ]
-    )
+    ))
 
     assert [item["label"] for item in registered] == ["W1", "K1"]
 
@@ -229,8 +230,8 @@ def test_kernel_ledger_assigns_stable_labels_across_resume() -> None:
         reasoning_effort=None,
         timeout=1.0,
     )
-    resumed.hydrate_evidence()
-    after_resume = resumed.register_references(
+    run_on_configured_loop(resumed.hydrate_evidence())
+    after_resume = run_on_configured_loop(resumed.register_references(
         [
             {
                 "url": "https://example.com/report?utm_source=second",
@@ -238,7 +239,7 @@ def test_kernel_ledger_assigns_stable_labels_across_resume() -> None:
             },
             {"url": "https://example.com/second", "title": "Second web"},
         ]
-    )
+    ))
 
     assert [item["label"] for item in after_resume] == ["W1", "W2"]
     assert after_resume[0]["excerpt"] == "Later source excerpt"
@@ -266,7 +267,7 @@ def test_instant_search_without_urls_keeps_provider_answer_as_evidence() -> None
         "Kroatien. " + ("Zusätzlicher Kontext. " * 60)
     )
 
-    registered = deps.register_instant_web_search(
+    registered = run_on_configured_loop(deps.register_instant_web_search(
         SimpleNamespace(
             answer=provider_answer,
             completion_tokens=32,
@@ -280,7 +281,7 @@ def test_instant_search_without_urls_keeps_provider_answer_as_evidence() -> None
             sources=[],
             started_at="2026-07-23T12:00:00Z",
         )
-    )
+    ))
 
     assert len(registered) == 1
     reference = registered[0]
@@ -320,7 +321,7 @@ def test_a_provider_answer_without_urls_is_cut_like_every_grounded_support() -> 
         reasoning_effort=None,
         timeout=1.0,
     )
-    (reference,) = deps.register_instant_web_search(
+    (reference,) = run_on_configured_loop(deps.register_instant_web_search(
         SimpleNamespace(
             answer="Wort " * 119 + "1 500 000 EUR bleiben offen.",
             completion_tokens=1,
@@ -334,7 +335,7 @@ def test_a_provider_answer_without_urls_is_cut_like_every_grounded_support() -> 
             sources=[],
             started_at="2026-07-23T12:00:00Z",
         )
-    )
+    ))
     assert reference["grounded_support"] == ("Wort " * 119).rstrip() + "…"
 
 
@@ -430,7 +431,7 @@ def test_the_kernel_stores_the_line_that_cites_each_source_of_an_instant_search(
     the source, the same text the ledger keeps at that citation, and the
     register a sufficiency judgement reads names it."""
     deps = _kernel_deps("run_kernel_cited_line")
-    registered = deps.register_instant_web_search(_instant_search(answer, list(expected)))
+    registered = run_on_configured_loop(deps.register_instant_web_search(_instant_search(answer, list(expected))))
 
     citations = deps.web_search_ledger["searches"]["query-cited-line"]["citations"]
     register = evidence_digest(registered)
@@ -447,17 +448,17 @@ def test_a_source_an_earlier_search_cited_takes_the_line_of_the_search_that_regi
 
     deps = _kernel_deps("run_kernel_two_searches")
     earlier = f"Die Verordnung regelt das Recycling von Altbatterien. ([eur-lex.europa.eu]({EURLEX}))"
-    deps.register_web_search_ledger(build_instant_web_search_ledger(
+    run_on_configured_loop(deps.register_web_search_ledger(build_instant_web_search_ledger(
         run_id="run_child",
         query_id="query-earlier",
         query="Was regelt die Batterieverordnung?",
         provider="AzureFoundryWebSearch",
         answer=earlier,
         sources=_cited_sources(earlier, [EURLEX]),
-    ))
-    (reference,) = deps.register_instant_web_search(
+    )))
+    (reference,) = run_on_configured_loop(deps.register_instant_web_search(
         _instant_search(f"{PASSPORT} ([eur-lex.europa.eu]({EURLEX}))", [EURLEX], query_id="query-later")
-    )
+    ))
     assert (reference["grounded_support"], reference["query_id"], reference["query_ids"]) == (
         PASSPORT, "query-later", ["query-later", "query-earlier"],
     )
@@ -470,7 +471,7 @@ def test_a_source_cited_only_by_a_link_that_stands_alone_stays_provider_context_
 
     deps = _kernel_deps("run_kernel_link_alone")
     answer = f"| Jahr | Wert |\n|---|---|\n| 2025 | 3,1 % |\n\n([bundesnetzagentur.example]({AGENCY}))"
-    (reference,) = deps.register_instant_web_search(_instant_search(answer, [AGENCY]))
+    (reference,) = run_on_configured_loop(deps.register_instant_web_search(_instant_search(answer, [AGENCY])))
     (source,) = project_evidence_context([reference], deps.web_search_ledger)["sources"]
     assert ("grounded_support" in reference, source["material_kind"]) == (False, "provider_context")
 
@@ -480,7 +481,7 @@ def test_a_canvas_update_adds_sources_instead_of_replacing_them():
     found source; replacing the list would DELETE every source the
     document already carried — silently, because the write itself
     succeeds. An update merges."""
-    from inqtrix.agents.kernel.tools import _merged_refs
+    from inqtrix.agents.kernel.projections.canvas import _merged_refs
 
     existing = [
         {"reference_id": "ref_a", "label": "W1", "url": "https://a.example"},
@@ -502,7 +503,7 @@ def test_the_same_source_twice_stays_one_entry_with_its_first_row():
     A re-read that produced a THINNER row must not overwrite the richer
     one the document already has, or a source silently loses its
     excerpt while keeping its label."""
-    from inqtrix.agents.kernel.tools import _merged_refs
+    from inqtrix.agents.kernel.projections.canvas import _merged_refs
 
     rich = {
         "reference_id": "ref_a",
@@ -519,7 +520,7 @@ def test_the_same_source_twice_stays_one_entry_with_its_first_row():
 def test_a_reference_without_an_id_is_never_silently_swallowed():
     """A row the ledger could not key must still reach the document:
     dropping it would remove a source the model explicitly attached."""
-    from inqtrix.agents.kernel.tools import _merged_refs
+    from inqtrix.agents.kernel.projections.canvas import _merged_refs
 
     merged = _merged_refs([{"label": "W1"}], [{"label": "W2"}])
     assert len(merged) == 2
@@ -552,17 +553,17 @@ def test_the_run_keeps_which_references_it_gathered_itself_across_a_park() -> No
 
     store = MemoryAgentControlStore()
     first = _ledger_deps(store)
-    handed, = first.register_references(
+    handed, = run_on_configured_loop(first.register_references(
         [{"url": "https://example.com/earlier", "title": "Earlier turn"}],
         gathered=False,
-    )
-    own, = first.register_references(
+    ))
+    own, = run_on_configured_loop(first.register_references(
         [{"url": "https://example.com/own", "title": "This run"}]
-    )
+    ))
     assert first.gathered_reference_ids == {own["reference_id"]}
 
     resumed = _ledger_deps(store)
-    resumed.hydrate_evidence()
+    run_on_configured_loop(resumed.hydrate_evidence())
     assert sorted(resumed.evidence_refs) == sorted(
         [handed["reference_id"], own["reference_id"]]
     )
@@ -570,13 +571,13 @@ def test_the_run_keeps_which_references_it_gathered_itself_across_a_park() -> No
 
     # A search of this run finds the earlier reference again: nothing about
     # the reference changes, and it is this run's source from now on.
-    again, = resumed.register_references([{"url": "https://example.com/earlier"}])
+    again, = run_on_configured_loop(resumed.register_references([{"url": "https://example.com/earlier"}]))
     assert again["reference_id"] == handed["reference_id"]
     both = {own["reference_id"], handed["reference_id"]}
     assert resumed.gathered_reference_ids == both
 
     third = _ledger_deps(store)
-    third.hydrate_evidence()
+    run_on_configured_loop(third.hydrate_evidence())
     assert third.gathered_reference_ids == both
 
 
@@ -606,7 +607,7 @@ def test_a_ledger_stored_before_the_marker_counts_all_of_it_as_gathered() -> Non
         )
     )
     deps = _ledger_deps(store, run_id)
-    deps.hydrate_evidence()
+    run_on_configured_loop(deps.hydrate_evidence())
 
     assert len(deps.evidence_refs) == 2
     assert deps.gathered_reference_ids == set(deps.evidence_refs)

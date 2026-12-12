@@ -44,6 +44,7 @@ import httpx
 from fastapi import HTTPException, Request
 from joserfc import jwt as jose_jwt
 
+from inqtrix.auth.directory import SignInIssuer
 from inqtrix.auth.jwks import OIDC_JWKS_TTL_SECONDS, JwksCache, KeysUnavailable
 from inqtrix.auth.log_redaction import pseudonymous_log_reference
 from inqtrix.auth.mapping import (
@@ -132,7 +133,9 @@ class OidcClient:
 
     Args:
         issuer: Pinned issuer URL; the discovery document and every
-            id_token must echo it exactly.
+            id_token must name it, trailing slashes aside
+            (:class:`~inqtrix.auth.directory.SignInIssuer`). Empty, or only
+            slashes, is a wiring error (``ValueError``).
         client_id: Registered OAuth client id.
         client_secret: Confidential-client secret
             (``client_secret_basic`` at the token endpoint).
@@ -158,7 +161,8 @@ class OidcClient:
         ca_cert: str = "",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._issuer = issuer.rstrip("/")
+        self.sign_in_issuer = SignInIssuer(issuer, ignores_trailing_slashes=True)
+        self._issuer = self.sign_in_issuer.value
         self._client_id = client_id
         self._client_secret = client_secret
         self._redirect_url = redirect_url
@@ -193,10 +197,10 @@ class OidcClient:
             response = await self._http.get(self._discovery_url)
             response.raise_for_status()
             document = response.json()
-            advertised = str(document.get("issuer", "")).rstrip("/")
-            if advertised != self._issuer:
+            advertised = str(document.get("issuer", ""))
+            if not self.sign_in_issuer.matches(advertised):
                 raise OidcExchangeError(
-                    f"Discovery issuer {advertised!r} differs from "
+                    f"Discovery issuer {advertised.rstrip('/')!r} differs from "
                     f"configured issuer {self._issuer!r}."
                 )
             self._metadata = document
@@ -267,7 +271,7 @@ class OidcClient:
                 f"Invalid id_token signature: {exc}"
             ) from exc
         claims = dict(token.claims)
-        if str(claims.get("iss", "")).rstrip("/") != self._issuer:
+        if not self.sign_in_issuer.matches(str(claims.get("iss", ""))):
             raise OidcExchangeError("id_token issuer mismatch.")
         audience = claims.get("aud")
         audiences = audience if isinstance(audience, list) else [audience]
@@ -356,7 +360,10 @@ class OidcAuthProvider(AuthProvider):
         pats: Optional personal-access-token verifier. When set, an
             ``Authorization: Bearer`` header routes EXCLUSIVELY to PAT
             verification — never falling through to the cookie, so a
-            wrong token cannot silently ride an ambient session.
+            wrong token cannot silently ride an ambient session. With a
+            ``client`` it must accept only the accounts this provider
+            signs in (``pats.sign_in_issuer == client.sign_in_issuer``);
+            otherwise ``ValueError``.
         pat_service: Optional token-management service backing the
             ``/api/auth/tokens`` routes; ``None`` leaves those routes
             unmounted.
@@ -385,6 +392,15 @@ class OidcAuthProvider(AuthProvider):
         if not session_secret:
             raise ValueError(
                 f"{type(self).__name__} requires a non-empty session_secret"
+            )
+        if (
+            client is not None
+            and pats is not None
+            and pats.sign_in_issuer != client.sign_in_issuer
+        ):
+            raise ValueError(
+                "the token verifier must accept only accounts this provider "
+                "signs in (its sign_in_issuer must equal the client's)"
             )
         self.client = client
         self.sessions = sessions

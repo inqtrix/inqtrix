@@ -198,13 +198,52 @@ def test_late_completion_is_charged_without_publishing_title(monkeypatch):
         "Betreff : Angebot",
         ": Batteriepass",
         "Batteriepass:",
-        "one two three four five six seven",
+        # Cut after six words, the label still announces itself.
+        "Title: one two three four five six",
         "a" * 61,
     ],
 )
 def test_title_schema_rejects_unusable_labels(title):
     with pytest.raises(ValidationError):
         SessionTitle(title=title)
+
+
+@pytest.mark.parametrize(
+    ("answer", "title"),
+    [
+        # A fast model's answer in a live run: eight words.
+        (
+            "Geschichte der Kartografie von der Antike bis heute",
+            "Geschichte der Kartografie von der Antike",
+        ),
+        # A cut that ends on a separator drops it.
+        (
+            "Kartografie im Wandel der Zeit erklärt: Von Ptolemäus bis GPS",
+            "Kartografie im Wandel der Zeit erklärt",
+        ),
+        (
+            "Die neue EU-Verordnung für Batterien – Pflichten und Fristen",
+            "Die neue EU-Verordnung für Batterien",
+        ),
+    ],
+)
+def test_a_title_longer_than_six_words_is_cut_after_its_sixth_word(answer, title):
+    """A longer label once discarded the whole title, and the session kept
+    the raw question as its name."""
+    assert SessionTitle(title=answer).title == title
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_a_long_title_answer_names_the_session_cut_to_six_words(monkeypatch, native):
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: 100))
+    llm = TitleLLM("Geschichte der Kartografie von der Antike bis heute", native=native)
+    result = generate_title(
+        llm, question="Wie entstand die Kartografie?", language="de", deadline=108
+    )
+    assert (result["title"], result["reason"]) == (
+        "Geschichte der Kartografie von der Antike",
+        None,
+    )
 
 
 @pytest.mark.parametrize(

@@ -1,117 +1,96 @@
 import type { TranslationDictionary } from '@/i18n/translations'
 import { countLabel } from '@/i18n/plural'
 import { isActiveAgentRun, isGateAgentRun, type AgentActivityRecord, type AgentRunRecord, type AgentStepEntry } from './model'
+import {
+  EVIDENCE_GROUP,
+  describeOperation,
+  operationName,
+  translationAt,
+  type OperationDescriptor,
+} from './presentation/operationDescriptors'
 
-export type AgentOperation =
-  | 'knowledge_collections'
-  | 'knowledge_search'
-  | 'web_instant'
-  | 'discovery_summary'
-  | 'model_turn'
-  | 'evidence_read'
-  | 'document_analysis'
+type ActivityFields = Pick<
+  AgentActivityRecord,
+  'current' | 'detail' | 'kind' | 'label' | 'operationCode' | 'purpose' | 'status'
+>
 
-export type AgentActivityIconKind = 'generic' | 'knowledge' | 'web'
+/** The statuses of a line whose work is over: done, failed, or stopped with its run. */
+const SETTLED_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'cancelled'])
 
-export function agentActivityIconKind(
-  operation: AgentOperation | undefined,
-): AgentActivityIconKind {
-  if (operation === 'web_instant') return 'web'
-  if (
-    operation === 'knowledge_collections'
-    || operation === 'knowledge_search'
-    || operation === 'evidence_read'
-    || operation === 'document_analysis'
-  ) {
-    return 'knowledge'
-  }
-  return 'generic'
+/** The descriptor of an activity line: by the code its event carried, or by a
+ * detail or label that is a described name (a probe of a stored run, the
+ * tool row of a record built before the code was kept). */
+function activityDescriptor(
+  activity: Pick<AgentActivityRecord, 'detail' | 'label' | 'operationCode'>,
+): OperationDescriptor | undefined {
+  return describeOperation(activity.operationCode)
+    ?? describeOperation(activity.detail)
+    ?? describeOperation(activity.label)
 }
 
-/** Normalize the stable activity vocabulary and the capability ids emitted by
- * older servers into one presentation contract. Unknown values deliberately
- * remain undefined so their raw label stays visible instead of being guessed. */
-export function normalizeAgentOperation(value: unknown): AgentOperation | undefined {
-  if (typeof value !== 'string') return undefined
-  switch (value) {
-    case 'knowledge_collections':
-    case 'knowledge.collections':
-    case 'knowledge.collections.list':
-      return 'knowledge_collections'
-    case 'knowledge_search':
-    case 'knowledge.search':
-    case 'search_project_knowledge':
-      return 'knowledge_search'
-    case 'web_instant':
-    case 'web.search.instant':
-      return 'web_instant'
-    case 'discovery_summary':
-      return 'discovery_summary'
-    case 'agent.model.turn':
-      return 'model_turn'
-    case 'read_evidence':
-    case 'evidence_read':
-      return 'evidence_read'
-    case 'document_analysis':
-      return 'document_analysis'
-    default:
-      return undefined
-  }
+/** Whether a row belongs to the evidence reads that fold into one group. */
+export function isEvidenceRead(code: string | null | undefined): boolean {
+  return describeOperation(code)?.groupKey === EVIDENCE_GROUP
 }
 
 /** The title of an activity line — its operation or tool in reader words,
  * without the subject, progress or metrics behind it. The run line names
  * the work with this; the step row adds the rest (`activityDisplayText`). */
 export function activityTitle(
-  activity: Pick<
-    AgentActivityRecord,
-    'current' | 'detail' | 'kind' | 'label' | 'operation' | 'operationCode' | 'purpose' | 'status'
-  >,
+  activity: ActivityFields,
   t: TranslationDictionary,
 ): string {
-  const operation = activity.operation
-    ?? normalizeAgentOperation(activity.detail)
-    ?? normalizeAgentOperation(activity.label)
-  const humanDetail = cleanLegacyDetail(activity.detail || activity.purpose || '')
-  return operation
-    ? operation === 'evidence_read' && activity.status === 'failed'
-      ? t.agent.timeline.evidenceReadGroupFailedOne
-      : operation === 'evidence_read' && activity.status === 'completed'
-        ? t.agent.activityOperations.evidenceReadCompleted
-      // A reading that failed says so; the settled noun would claim a
-      // finished analysis the row never delivered. Windows already read
-      // make it a partial analysis, not an unread document.
-      : operation === 'document_analysis' && activity.status === 'failed'
-        ? (activity.current ?? 0) > 0
-          ? t.agent.activityOperations.documentAnalysisPartial
-          : t.agent.activityOperations.documentAnalysisFailed
-      : operationLabel(operation, t, activity.status === 'completed' || activity.status === 'failed')
-    : (activity.label && kernelToolLabel(activity.label, t))
+  const descriptor = activityDescriptor(activity)
+  const humanDetail = cleanDetail(activity.detail || activity.purpose || '')
+  if (!descriptor) {
+    return activity.label
       || humanDetail
       || activity.operationCode
       || fallbackKindLabel(activity.kind, t)
+  }
+  if (descriptor.groupKey === EVIDENCE_GROUP) {
+    if (activity.status === 'failed') return t.agent.timeline.evidenceReadGroupFailedOne
+    if (activity.status === 'completed') return t.agent.activityOperations.evidenceReadCompleted
+    return t.agent.activityOperations.evidenceRead
+  }
+  // A reading that failed says so; the settled noun would claim a finished
+  // analysis the row never delivered. Work already read makes it a partial
+  // analysis, not an unread document.
+  const failedKey = activity.status === 'failed'
+    ? (activity.current ?? 0) > 0
+      ? descriptor.partialLabelKey ?? descriptor.failedLabelKey
+      : descriptor.failedLabelKey
+    : undefined
+  const running = !SETTLED_STATUSES.has(activity.status ?? '')
+  const key = failedKey
+    ?? (running ? descriptor.activeLabelKey : undefined)
+    ?? descriptor.labelKey
+  return translationAt(t, key)
+    ?? operationName(activity.operationCode || activity.label || '', t)
 }
 
 export function activityDisplayText(
   activity: Pick<
     AgentActivityRecord,
-    'count' | 'current' | 'detail' | 'kind' | 'label' | 'metrics' | 'operation' | 'operationCode' | 'purpose' | 'status' | 'total'
+    'count' | 'current' | 'detail' | 'kind' | 'label' | 'metrics' | 'operationCode' | 'purpose' | 'status' | 'total'
   >,
   t: TranslationDictionary,
 ): string {
-  const operation = activity.operation
-    ?? normalizeAgentOperation(activity.detail)
-    ?? normalizeAgentOperation(activity.label)
-  const humanDetail = cleanLegacyDetail(activity.detail || activity.purpose || '')
+  const descriptor = activityDescriptor(activity)
+  const humanDetail = cleanDetail(activity.detail || activity.purpose || '')
   const title = activityTitle(activity, t)
-  const detail = operation
-    ? cleanOperationDetail(humanDetail, operation)
+  const detail = descriptor
+    ? humanDetail
     : activity.label && humanDetail !== activity.label
       ? humanDetail
       : ''
-  const progress = operation === 'evidence_read' ? '' : activityProgress(activity, t)
-  const metrics = activityMetrics(activity.metrics, operation, t)
-  return [title, detail, progress, metrics].filter(Boolean).join(' · ')
+  const evidence = descriptor?.groupKey === EVIDENCE_GROUP
+  // The state word stands right behind the title: the row shows one
+  // line, and a long detail would cut it away.
+  const ending = evidence ? '' : activityEnding(activity.status, t)
+  const progress = evidence ? '' : activityProgress(activity, t)
+  const metrics = activityMetrics(activity.metrics, t)
+  return [title, ending, detail, progress, metrics].filter(Boolean).join(' · ')
 }
 
 /** Both the live line and the disclosure describe the same invocation states. */
@@ -155,7 +134,6 @@ export function activityStepDisplayText(
       detail: (entry.artifactId && documentName?.(entry.artifactId)) || entry.detail || '',
       kind: entry.activityKind ?? 'working',
       label: entry.label,
-      operation: entry.activityOperation,
       operationCode: entry.activityOperationCode,
       metrics: entry.metrics,
       purpose: entry.purpose,
@@ -166,127 +144,40 @@ export function activityStepDisplayText(
   )
 }
 
-/** Human label of a kernel wire tool id for gate cards. Unknown ids stay
- * visible verbatim — an unmapped tool must never hide behind a guess. */
-export function kernelToolLabel(
-  tool: string,
-  t: TranslationDictionary,
-): string {
-  switch (tool) {
-    case 'web_instant':
-      return t.agent.tools.webInstant
-    case 'search_project_knowledge':
-      return t.agent.tools.knowledgeSearch
-    case 'run_web_research':
-      return t.agent.tools.webResearch
-    case 'run_deep_mission':
-      // Retired: the delegation tool of stored kernel runs to the retired
-      // mission engine; their rows keep its name.
-      return t.agent.tools.deepMission
-    case 'review_role':
-      // Not a model tool: the Deep review runs as a bounded role child, and
-      // its delegation row rides the same tool-row protocol.
-      return t.agent.tools.reviewRole
-    case 'section_role':
-      // A stored run of the retired mission engine: one memo section
-      // written by a role, on the same tool-row protocol as the review.
-      return t.agent.tools.sectionRole
-    case 'delegate_batch':
-      return t.agent.tools.delegateBatch
-    case 'load_skill':
-      return t.agent.tools.loadSkill
-    case 'propose_editor_patch':
-      return t.agent.tools.proposeEditorPatch
-    case 'read_project_document':
-      return t.agent.tools.readProjectDocument
-    case 'cite_document_passages':
-      return t.agent.tools.citeDocumentPassages
-    case 'analyze_document':
-      return t.agent.tools.analyzeDocument
-    case 'read_editor_document':
-      return t.agent.tools.readEditorDocument
-    case 'search_editor_document':
-      return t.agent.tools.searchEditorDocument
-    case 'read_canvas':
-      return t.agent.tools.readCanvas
-    case 'search_context':
-      return t.agent.tools.searchContext
-    case 'read_context':
-      return t.agent.tools.readContext
-    case 'read_evidence':
-      return t.agent.tools.readEvidence
-    case 'read_research_report':
-      return t.agent.tools.readResearchReport
-    case 'write_canvas':
-      return t.agent.tools.writeCanvas
-    case 'ask_user':
-      return t.agent.tools.askUser
-    default:
-      return tool
-  }
-}
-
-function operationLabel(
-  operation: AgentOperation,
-  t: TranslationDictionary,
-  settled = false,
-): string {
-  switch (operation) {
-    case 'evidence_read':
-      return t.agent.activityOperations.evidenceRead
-    case 'knowledge_collections':
-      return settled ? t.agent.activityOperations.knowledgeCollectionsSummary : t.agent.activityOperations.knowledgeCollections
-    case 'knowledge_search':
-      return settled ? t.agent.tools.knowledgeSearch : t.agent.activityOperations.knowledgeSearch
-    case 'web_instant':
-      return settled ? t.agent.tools.webInstant : t.agent.activityOperations.webInstant
-    case 'discovery_summary':
-      return settled ? t.agent.activityOperations.discoverySummaryNoun : t.agent.activityOperations.discoverySummary
-    case 'model_turn':
-      // One word whether a turn runs or settled: every turn of the run
-      // rides ONE row, so a tense pair flipped the row's word with each
-      // turn. The glyph carries the state.
-      return t.agent.activityOperations.modelTurnSummary
-    case 'document_analysis':
-      return settled
-        ? t.agent.activityOperations.documentAnalysisSummary
-        : t.agent.activityOperations.documentAnalysis
-  }
-}
-
-function cleanOperationDetail(
-  detail: string,
-  operation: AgentOperation | undefined,
-): string {
-  const cleaned = cleanLegacyDetail(detail)
-  if (!cleaned) return ''
-  return normalizeAgentOperation(cleaned) === operation ? '' : cleaned
-}
-
-function cleanLegacyDetail(detail: string): string {
-  return normalizeAgentOperation(detail) ? '' : detail.trim()
+/** A detail that is itself a published name (a stored run's probe) says nothing beyond the title. */
+function cleanDetail(detail: string): string {
+  return describeOperation(detail.trim()) ? '' : detail.trim()
 }
 
 function activityProgress(
-  activity: Pick<AgentActivityRecord, 'count' | 'current' | 'status' | 'total'>,
+  activity: Pick<AgentActivityRecord, 'count' | 'current' | 'total'>,
   t: TranslationDictionary,
 ): string {
-  let progress = ''
   if (
     typeof activity.current === 'number'
     && typeof activity.total === 'number'
     && activity.total > 0
   ) {
-    progress = t.agent.activityOperations.progress
+    return t.agent.activityOperations.progress
       .replace('{current}', String(activity.current))
       .replace('{total}', String(activity.total))
-  } else if ((activity.count ?? 0) > 1) {
-    progress = t.agent.activityOperations.operations.replace(
+  }
+  if ((activity.count ?? 0) > 1) {
+    return t.agent.activityOperations.operations.replace(
       '{count}',
       String(activity.count),
     )
   }
-  return [progress, activity.status === 'failed' ? t.status.failed : ''].filter(Boolean).join(' · ')
+  return ''
+}
+
+/** The word of a line that failed or stopped; every other state is the glyph's. */
+function activityEnding(
+  status: AgentActivityRecord['status'],
+  t: TranslationDictionary,
+): string {
+  if (status === 'failed') return t.status.failed
+  return status === 'cancelled' ? t.status.cancelled : ''
 }
 
 function fallbackKindLabel(kind: string, t: TranslationDictionary): string {
@@ -296,7 +187,6 @@ function fallbackKindLabel(kind: string, t: TranslationDictionary): string {
 
 function activityMetrics(
   metrics: Record<string, unknown> | undefined,
-  operation: AgentOperation | undefined,
   t: TranslationDictionary,
 ): string {
   if (!metrics) return ''
@@ -306,10 +196,7 @@ function activityMetrics(
   const references = finiteMetric(metrics.reference_count)
   const claims = finiteMetric(metrics.claim_count)
   if (results !== undefined) {
-    // What a collection listing returns are collections, not results.
-    counts.push(operation === 'knowledge_collections'
-      ? countLabel(results, labels.collectionsOne, labels.collections)
-      : countLabel(results, labels.resultsOne, labels.results))
+    counts.push(countLabel(results, labels.resultsOne, labels.results))
   }
   if (references !== undefined) {
     counts.push(countLabel(references, labels.referencesOne, labels.references))

@@ -131,12 +131,12 @@ it empty.
 
 | You need (one per row) | What it's for |
 |---|---|
-| **An LLM provider key:** Anthropic, Azure OpenAI, AWS Bedrock, or any OpenAI-compatible gateway via LiteLLM (this reaches OpenAI, OpenRouter, vLLM, Ollama today; a native OpenAI provider is coming) | the reasoning: query planning, summarisation, claim extraction, and answer writing |
+| **An LLM provider key:** Anthropic, Azure OpenAI or AWS Bedrock; one installation can list several, and each user picks one | the reasoning: query planning, summarisation, claim extraction, and answer writing |
 | **A web-search provider key:** Perplexity, or Azure AI Foundry Web Search | the actual web search each research round runs |
 | **Docker or Podman** | runs the stack (no account needed) |
 | **Three secrets:** a Postgres password, `INQTRIX_SESSION_SECRET`, `INQTRIX_PAT_PEPPER` | local random strings you generate yourself (no account needed) |
 
-Want a knowledge base (RAG) over your own documents too? Then you also need an **embedding provider** for indexing. It usually runs through your LLM provider when that is OpenAI-compatible (the LiteLLM gateway); with Anthropic or Bedrock you point it at a separate OpenAI-compatible endpoint or Azure. A **reranker** (Cohere, or served via Azure or Bedrock; tested with Cohere) is optional but recommended for the best retrieval quality. You configure both in Step 2's optional block.
+Want a knowledge base (RAG) over your own documents too? Then you also need an **embedding provider** for indexing. It runs on an OpenAI-compatible embeddings endpoint or an Azure deployment; Anthropic and Bedrock offer none, so with them you point it at one of those. A **reranker** (Cohere, or served via Azure or Bedrock; tested with Cohere) is optional but recommended for the best retrieval quality. You configure both in Step 2's optional block.
 
 ### Step 2: Clone and configure
 
@@ -169,8 +169,8 @@ credential lines and leave every unused provider credential commented — the
 preflight rejects duplicate keys in either file.
 
 One combination is spelled out below so you can copy, paste and run. The
-others — LiteLLM or any OpenAI-compatible gateway, Azure OpenAI, all-Azure
-with Foundry web search, AWS Bedrock — and the workload-identity alternatives
+others (Azure OpenAI, all-Azure with Foundry web search, AWS Bedrock, several
+providers side by side) and the workload-identity alternatives
 are in [Provider recipes](docs/getting-started/provider-recipes.md), in the
 same copy-paste shape.
 
@@ -180,14 +180,13 @@ same copy-paste shape.
 Configuration:
 
 ```dotenv
-INQTRIX_LLM_PROVIDER=anthropic
-REASONING_MODEL=claude-opus-4-8
-TIER_HIGH_MODEL=claude-opus-4-8
-TIER_MID_MODEL=claude-sonnet-4-6
-TIER_FAST_MODEL=claude-haiku-4-5
-TIER_HIGH_EFFORT=medium
+INQTRIX_LLM_PROVIDERS=anthropic
+INQTRIX_ANTHROPIC_HIGH_MODEL=claude-opus-4-8
+INQTRIX_ANTHROPIC_MID_MODEL=claude-sonnet-4-6
+INQTRIX_ANTHROPIC_FAST_MODEL=claude-haiku-4-5
+INQTRIX_ANTHROPIC_HIGH_EFFORT=medium
 INQTRIX_SEARCH_PROVIDER=perplexity
-INQTRIX_SELECTABLE_CHAT_MODELS=claude-opus-4-8,claude-sonnet-4-6,claude-haiku-4-5
+INQTRIX_ANTHROPIC_PICKER_MODELS=claude-opus-4-8,claude-sonnet-4-6,claude-haiku-4-5
 ```
 
 Credentials:
@@ -217,11 +216,11 @@ INQTRIX_QDRANT_URL=http://qdrant:6333
 # INQTRIX_QDRANT_API_KEY=generate-a-long-random-value
 
 # --- Embedding model for indexing ---
-# Reuses your OpenAI-compatible (LiteLLM) gateway by default. With Anthropic/Bedrock LLMs,
-# set a dedicated embedding endpoint or use Azure (uncomment below).
+# An OpenAI-compatible embeddings endpoint (its key, INQTRIX_EMBEDDING_API_KEY, goes in
+# deploy/.env.stack.secrets) or an Azure deployment (INQTRIX_EMBEDDING_PROVIDER=azure).
 INQTRIX_EMBEDDING_MODEL=text-embedding-3-small
+INQTRIX_EMBEDDING_BASE_URL=https://your-gateway.example/v1
 # INQTRIX_EMBEDDING_PROVIDER=azure
-# INQTRIX_EMBEDDING_BASE_URL=...
 
 # --- Optional reranker for the best retrieval quality (tested with Cohere) ---
 # INQTRIX_RERANKER_PROVIDER=cohere
@@ -256,7 +255,8 @@ docker compose -f deploy/compose/compose.stack.yaml \
 The first build pulls images and installs dependencies (a few minutes); later starts are fast. Then open <http://localhost:8080>; the first visit walks you through creating the owner account. Verify with:
 
 ```bash
-curl http://localhost:8080/health          # active providers + models
+curl http://localhost:8080/health          # status and provider readiness
+curl http://localhost:8080/v1/stacks       # every LLM provider with its models
 curl http://localhost:8080/v1/capabilities # which features are on (knowledge, files, sharing, ...)
 ```
 
@@ -447,10 +447,10 @@ Every endpoint accepts a top-level `mode`: `research` (the full loop), `direct_l
 
 | Route | Method | Purpose |
 |---|---|---|
-| `/health` | GET | Liveness, active providers/models, `auth_mode`. *(open)* |
+| `/health` | GET | Liveness, provider readiness, `auth_mode`. *(open)* |
 | `/v1/models` | GET | OpenAI-style model discovery. *(open)* |
 | `/v1/capabilities` | GET | Feature manifest, which features are configured. *(open)* |
-| `/v1/stacks` | GET | Multi-stack deployments: per-stack provider/model discovery. *(open)* |
+| `/v1/stacks` | GET | Every LLM provider with its models: the one source of model data. *(open)* |
 | `/v1/chat/completions` | POST | OpenAI-compatible, streaming and non-streaming. *(gated)* |
 | `/v1/runs` | POST | Submit a native run; returns immediately into a FIFO queue. *(gated)* |
 | `/v1/runs/{id}/events` | GET | Buffered + live SSE event stream, the UI contract. |
@@ -514,7 +514,7 @@ agent = ResearchAgent(AgentConfig(llm=llm, search=search))
 result = agent.research("Was ist der aktuelle Stand der GKV-Reform?")
 ```
 
-LLM providers: `LiteLLM`, `AnthropicLLM`, `AzureOpenAILLM`, `BedrockLLM`. Search providers: `PerplexitySearch`, `AzureFoundryWebSearch`. `AgentConfig` carries *behaviour* (`max_rounds`, `confidence_stop`, `report_profile`, ...); `.stream(...)` yields live progress then answer chunks. From async code and notebooks, `await agent.aresearch(...)` and `async for chunk in agent.astream(...)` do the same without blocking the event loop. The returned `ResearchResult` exposes `answer`, `metrics` (`confidence`, `total_citations`, `rounds`, ...), `top_sources`, `references`, and `top_claims`.
+LLM providers: `AnthropicLLM`, `AzureOpenAILLM`, `BedrockLLM`. Search providers: `PerplexitySearch`, `AzureFoundryWebSearch`. `AgentConfig` carries *behaviour* (`max_rounds`, `confidence_stop`, `report_profile`, ...); `.stream(...)` yields live progress then answer chunks. From async code and notebooks, `await agent.aresearch(...)` and `async for chunk in agent.astream(...)` do the same without blocking the event loop. The returned `ResearchResult` exposes `answer`, `metrics` (`confidence`, `total_citations`, `rounds`, ...), `top_sources`, `references`, and `top_claims`.
 
 **Deeper:** [Library mode](docs/deployment/library-mode.md) (Option A vs B, model tiers, streaming) · [Agent config](docs/configuration/agent-config.md) (every field) · [Public API](docs/architecture/library-api.md).
 
@@ -556,7 +556,7 @@ Each component, and the role it plays:
 
 - **Postgres:** durable run rows, identity, knowledge metadata, prompt templates. The Compose deployment defaults to it; the `migrate` service applies the schema once before the API starts.
 - **Collaboration service:** a private, single-replica Node/Hocuspocus coordinator for Yjs synchronization. FastAPI remains the identity and persistence authority, and the sidecar has neither a public port nor database credentials.
-- **Qdrant:** the persistent vector + document store; the only backend with hybrid dense+BM25 retrieval (BM25 runs inside the Qdrant server itself, no client-side model). Without `INQTRIX_VECTOR_BACKEND=qdrant` the knowledge engine keeps its vectors in memory, which suits a trial only: dense-only, inside one process, without a size limit, and empty after every restart. The start is refused when that index would have to serve workers (`INQTRIX_QUEUE_BACKEND=valkey`) or more than one replica (`INQTRIX_REPLICA_COUNT`), and beside Postgres it starts with a warning. Memory is never a fallback: when a configured Qdrant is down, knowledge is reported unavailable until Qdrant answers again.
+- **Qdrant:** the persistent vector + document store; the only backend with hybrid dense+BM25 retrieval (BM25 runs inside the Qdrant server itself, no client-side model). Without `INQTRIX_VECTOR_BACKEND=qdrant` the knowledge engine keeps its vectors in memory, which suits a trial only: dense-only, inside one process, without a size limit, and empty after every restart. The start is refused when that index would have to serve workers (`INQTRIX_QUEUE_BACKEND=valkey`) or more than one replica (`INQTRIX_REPLICA_COUNT`), and beside Postgres, which keeps the documents while the vectors are gone after a restart. Memory is never a fallback: when a configured Qdrant is down, knowledge is reported unavailable until Qdrant answers again.
 - **Valkey + worker:** dispatches native runs to separate worker processes for horizontal scaling and restart survival. The worker refuses to start without both Postgres and Valkey.
 - **Object store:** storage for uploaded file blobs; a local volume by default, or any S3 endpoint (SeaweedFS is the bundled reference).
 - **OIDC IdP:** browser SSO. An external enterprise provider is configured

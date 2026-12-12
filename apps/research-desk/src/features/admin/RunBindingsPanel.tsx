@@ -2,7 +2,8 @@ import { useRef, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
-import { StatusBadge } from '@/features/settings/parts'
+import { State } from '@/components/ui/state'
+import { SettingsFact, SettingsSection } from '@/components/ui/settings-list'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { countLabel } from '@/i18n/plural'
 import type { TranslationDictionary } from '@/i18n/translations'
@@ -12,6 +13,7 @@ import {
   serverContracts,
 } from './runBindingsModel'
 import { useAdminRunBindings } from './useAdminRunBindings'
+import { fill } from '@/i18n/fill'
 
 type Notice = { tone: 'success' | 'error'; text: string }
 
@@ -35,6 +37,7 @@ function statusLabel(status: string, t: TranslationDictionary): string {
  */
 export function RunBindingsPanel({ demo }: { demo: boolean }) {
   const { t } = useLocale()
+  const s = t.adminSystem
   const { cancel, reload, state } = useAdminRunBindings({ demo, enabled: true })
   const [confirming, setConfirming] = useState<RunBindingGroup | null>(null)
   const [busy, setBusy] = useState(false)
@@ -51,10 +54,10 @@ export function RunBindingsPanel({ demo }: { demo: boolean }) {
       const outcome = await cancel(group.mode)
       setNotice({
         tone: 'success',
-        text: t.adminSystem.runBindingsResult(outcome.cancelled, outcome.cancel_requested),
+        text: s.runBindingsResult(outcome.cancelled, outcome.cancel_requested),
       })
     } catch (error) {
-      setNotice({ tone: 'error', text: t.adminSystem.runBindingsCancelFailed(messageOf(error)) })
+      setNotice({ tone: 'error', text: s.runBindingsCancelFailed(messageOf(error)) })
     } finally {
       setBusy(false)
       setConfirming(null)
@@ -62,12 +65,9 @@ export function RunBindingsPanel({ demo }: { demo: boolean }) {
   }
 
   return (
-    <section className="min-w-0 bg-transparent" data-testid="admin-run-bindings">
-      <div className="flex items-center justify-between gap-2 border-b border-border/65 px-3 py-2">
-        <h3 className="t-section text-foreground" ref={headingRef} tabIndex={-1}>
-          {t.adminSystem.runBindingsTitle}
-        </h3>
-        {demo ? null : (
+    <div className="min-w-0" data-testid="admin-run-bindings">
+      <SettingsSection
+        action={demo ? undefined : (
           <Button
             data-testid="admin-run-bindings-reload"
             disabled={busy || state.status === 'loading'}
@@ -76,29 +76,24 @@ export function RunBindingsPanel({ demo }: { demo: boolean }) {
             type="button"
             variant="ghost"
           >
-            {t.adminSystem.runBindingsReload}
+            {s.runBindingsReload}
           </Button>
         )}
-      </div>
-      <div className="grid gap-2 py-2">
-        <p className="px-3 t-meta text-muted-foreground">{t.adminSystem.runBindingsIntro}</p>
+        description={s.runBindingsIntro}
+        title={s.runBindingsTitle}
+        titleRef={headingRef}
+      >
         {state.bindings ? (
           <>
-            <div className="grid min-h-9 gap-2 rounded-md px-3 py-2 sm:grid-cols-[220px_minmax(0,1fr)] sm:items-center sm:gap-6">
-              <h4 className="t-list text-foreground">{t.adminSystem.runBindingsServerVersions}</h4>
-              <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:justify-end">
+            <SettingsFact label={s.runBindingsServerVersions}>
+              <span className="inline-flex max-w-full flex-wrap items-center gap-x-3 gap-y-0.5" data-run-binding-contracts>
                 {serverContracts(state.bindings).map(([mode, contract]) => (
-                  <StatusBadge
-                    density="table"
-                    key={mode}
-                    label={t.adminSystem.runBindingsModeVersion(mode, contract)}
-                    tone="neutral"
-                  />
+                  <span key={mode}>{s.runBindingsModeVersion(mode, contract)}</span>
                 ))}
-              </div>
-            </div>
+              </span>
+            </SettingsFact>
             {groups.length === 0 ? (
-              <p className="px-3 py-1 t-meta text-muted-foreground">{t.adminSystem.runBindingsNone}</p>
+              <p className="py-2 t-meta text-muted-foreground">{s.runBindingsNone}</p>
             ) : (
               groups.map((group) => (
                 <RunBindingGroupRow
@@ -112,50 +107,29 @@ export function RunBindingsPanel({ demo }: { demo: boolean }) {
             )}
           </>
         ) : (
-          <p className="px-3 py-1 t-meta text-muted-foreground">
+          <p className="py-2 t-meta text-muted-foreground">
             {state.status === 'loading' || state.status === 'idle'
-              ? t.adminSystem.runBindingsLoading
-              : state.error ?? t.adminSystem.runBindingsUnavailable}
+              ? s.runBindingsLoading
+              : state.error ?? s.runBindingsUnavailable}
           </p>
         )}
-        {notice ? (
-          <p
-            className={
-              notice.tone === 'error'
-                ? 'px-3 t-meta text-destructive'
-                : 'px-3 t-meta text-muted-foreground'
-            }
-            role="status"
-          >
-            {notice.text}
-          </p>
-        ) : null}
-      </div>
+      </SettingsSection>
+      {notice ? (
+        <p
+          className={notice.tone === 'error' ? 'pt-2 t-meta text-destructive' : 'pt-2 t-meta text-muted-foreground'}
+          role="status"
+        >
+          {notice.text}
+        </p>
+      ) : null}
       {confirming ? (
         <Dialog
-          closeLabel={t.adminSystem.runBindingsBack}
+          closeLabel={t.common.back}
           description={confirming.mode}
-          onClose={() => setConfirming(null)}
-          open
-          returnFocusTarget={headingRef.current}
-          title={countLabel(
-            confirming.outsideRuns,
-            t.adminSystem.runBindingsConfirmTitleOne,
-            t.adminSystem.runBindingsConfirmTitle,
-          )}
-        >
-          <div className="space-y-4">
-            <p className="t-body text-foreground">
-              {countLabel(
-                confirming.outsideRuns,
-                t.adminSystem.runBindingsConfirmBodyOne,
-                t.adminSystem.runBindingsConfirmBody,
-              ).replaceAll('{mode}', () => confirming.mode)}
-            </p>
-            <p className="t-meta text-muted-foreground">{t.adminSystem.runBindingsConfirmNote}</p>
-            <div className="flex items-center justify-end gap-2 pt-1">
+          footer={(
+            <>
               <Button onClick={() => setConfirming(null)} size="sm" type="button" variant="ghost">
-                {t.adminSystem.runBindingsBack}
+                {t.common.back}
               </Button>
               <Button
                 data-testid="admin-run-bindings-confirm"
@@ -165,19 +139,41 @@ export function RunBindingsPanel({ demo }: { demo: boolean }) {
                 type="button"
                 variant="destructive"
               >
-                {t.adminSystem.runBindingsConfirmAction}
+                {s.runBindingsConfirmAction}
               </Button>
-            </div>
+            </>
+          )}
+          onClose={() => setConfirming(null)}
+          open
+          returnFocusTarget={headingRef.current}
+          title={countLabel(
+            confirming.outsideRuns,
+            s.runBindingsConfirmTitleOne,
+            s.runBindingsConfirmTitle,
+          )}
+        >
+          <div className="flex flex-col gap-2">
+            <p className="t-body text-foreground">
+              {fill(countLabel(
+                confirming.outsideRuns,
+                s.runBindingsConfirmBodyOne,
+                s.runBindingsConfirmBody,
+              ), { mode: confirming.mode })}
+            </p>
+            <p className="t-meta text-muted-foreground">{s.runBindingsConfirmNote}</p>
           </div>
         </Dialog>
       ) : null}
-    </section>
+    </div>
   )
 }
 
 /**
- * One mode's counts and its cancel. While a cancel runs, the button stays in
- * place, disabled, instead of leaving the layout.
+ * One mode's counts and its cancel: the mode as the server calls it and the
+ * version this server runs, then a line per version and status with how many
+ * runs stand there. Runs no worker of this server will run are marked as
+ * needing attention. While a cancel runs, the button stays in place,
+ * disabled, instead of leaving the layout.
  */
 export function RunBindingGroupRow({
   busy,
@@ -191,24 +187,25 @@ export function RunBindingGroupRow({
   showCancel: boolean
 }) {
   const { t } = useLocale()
+  const s = t.adminSystem
   const outsideShown = group.rows.some((row) => row.outside && !row.asked)
 
   return (
-    <div className="grid gap-1.5 rounded-md px-3 py-2 transition-colors hover:bg-surface/45">
+    <div className="flex flex-col gap-1.5 py-2" data-run-binding-group={group.mode}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="t-mono text-foreground">{group.mode}</span>
           <span className="t-meta text-muted-foreground">
-            {t.adminSystem.runBindingsServerContract(group.serverContract)}
+            {s.runBindingsServerContract(group.serverContract)}
           </span>
         </div>
         {group.outsideRuns > 0 && showCancel ? (
           <Button
-            aria-label={countLabel(
+            aria-label={fill(countLabel(
               group.outsideRuns,
-              t.adminSystem.runBindingsCancelAriaOne,
-              t.adminSystem.runBindingsCancelAria,
-            ).replaceAll('{mode}', () => group.mode)}
+              s.runBindingsCancelAriaOne,
+              s.runBindingsCancelAria,
+            ), { mode: group.mode })}
             data-testid={`admin-run-bindings-cancel-${group.mode}`}
             disabled={busy}
             onClick={onCancel}
@@ -218,31 +215,34 @@ export function RunBindingGroupRow({
           >
             {countLabel(
               group.outsideRuns,
-              t.adminSystem.runBindingsCancelOne,
-              t.adminSystem.runBindingsCancel,
+              s.runBindingsCancelOne,
+              s.runBindingsCancel,
             )}
           </Button>
         ) : null}
       </div>
-      <ul className="grid gap-0.5">
+      <ul className="flex flex-col gap-0.5">
         {group.rows.map((row) => (
           <li
-            className="grid grid-cols-[6rem_minmax(0,1fr)_auto] items-center gap-2 t-meta"
+            className="grid grid-cols-[6rem_minmax(0,1fr)_auto] items-center gap-2 t-list-regular"
+            data-run-binding-row
             key={`${row.contract}:${row.status}`}
           >
-            <span className="t-mono text-foreground">{t.adminSystem.runBindingsVersion(row.contract)}</span>
+            <span className="text-foreground">{s.runBindingsVersion(row.contract)}</span>
             <span className="text-muted-foreground">{statusLabel(row.status, t)}</span>
-            <span className="flex items-center justify-end gap-1.5 tabular-nums text-foreground">
+            <span className="flex items-center justify-end gap-3 tabular-nums text-foreground">
               {row.outside && !row.asked ? (
-                <StatusBadge density="table" label={t.adminSystem.runBindingsOutside} tone="warning" />
+                <State data-run-binding-outside tone="attention">
+                  {s.runBindingsOutside}
+                </State>
               ) : null}
-              {countLabel(row.runs, t.adminSystem.runBindingsRunsOne, t.adminSystem.runBindingsRuns)}
+              {countLabel(row.runs, s.runBindingsRunsOne, s.runBindingsRuns)}
             </span>
           </li>
         ))}
       </ul>
       {outsideShown ? (
-        <p className="t-hint text-muted-foreground">{t.adminSystem.runBindingsOutsideHint}</p>
+        <p className="t-meta text-muted-foreground">{s.runBindingsOutsideHint}</p>
       ) : null}
     </div>
   )

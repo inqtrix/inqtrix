@@ -11,11 +11,13 @@ around the placeholder/point rules).
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+import re
+from dataclasses import dataclass
+from typing import Any, Literal, Mapping
 
 import yaml
 
-from inqtrix.content.skills import SkillRecord
+from inqtrix.content.skills import CLARIFICATION_OPTION_FIELDS, CLARIFICATION_POINT_FIELDS, SkillRecord
 
 _FRONTMATTER_DELIMITER = "---"
 
@@ -39,6 +41,66 @@ description) and the body (``instructions_markdown``)."""
 
 class SkillMarkdownError(ValueError):
     """Raised when a SKILL.md file cannot be parsed (maps to HTTP 400)."""
+
+
+_STANDARD_KEYS = ("name", "description", "x-inqtrix")
+"""Frontmatter keys the import maps: the two standard fields and the Inqtrix extension."""
+
+PRE_APPROVAL_KEY = "allowed-tools"
+"""The standard field that pre-approves tools: they would run without asking. Inqtrix never takes it over."""
+
+
+@dataclass(frozen=True)
+class NotTaken:
+    """One part of an imported SKILL.md the skill does not carry.
+
+    Attributes:
+        field: The frontmatter key, ``x-inqtrix.<key>`` for a key of the extension, its path for a
+            key of a clarification point or option, ``instructions`` for a file the instructions name.
+        reason: ``pre_approval`` for ``allowed-tools`` (a pre-approval, never taken over),
+            ``not_supported`` for a field Inqtrix does not know, ``file_reference`` for a file the
+            instructions refer to: a SKILL.md carries no files, so the reference points at nothing.
+        value: The pre-approval as the file wrote it, or the referenced file; empty for any other field.
+    """
+
+    field: str
+    reason: Literal["pre_approval", "not_supported", "file_reference"]
+    value: str = ""
+
+
+_FILE_REFERENCE = re.compile(r"(?<![\w/.-])(?:\./)?((?:scripts|references|assets)/[\w./-]*[\w-])")
+"""A path into one of the folders a standard skill bundles beside its SKILL.md."""
+
+
+def _unknown_point_keys(points: Any) -> list[NotTaken]:
+    """The keys of the clarification points and their options under ``x-inqtrix`` that Inqtrix does not know."""
+    found: list[NotTaken] = []
+    for index, point in enumerate(points if isinstance(points, list) else []):
+        if not isinstance(point, Mapping):
+            continue
+        where = f"x-inqtrix.clarification_points[{index}]"
+        found += [
+            NotTaken(field=f"{where}.{key}", reason="not_supported")
+            for key in point
+            if key not in CLARIFICATION_POINT_FIELDS
+        ]
+        options = point.get("options")
+        for opt_index, option in enumerate(options if isinstance(options, list) else []):
+            if isinstance(option, Mapping):
+                found += [
+                    NotTaken(field=f"{where}.options[{opt_index}].{key}", reason="not_supported")
+                    for key in option
+                    if key not in CLARIFICATION_OPTION_FIELDS
+                ]
+    return found
+
+
+@dataclass(frozen=True)
+class SkillImport:
+    """One SKILL.md read as a skill: the writable payload, and what the import did not take over."""
+
+    payload: dict[str, Any]
+    not_taken: tuple[NotTaken, ...]
 
 
 class _NoAliasSafeLoader(yaml.SafeLoader):
@@ -91,12 +153,14 @@ def skill_to_markdown(record: SkillRecord) -> str:
     )
 
 
-def skill_from_markdown(text: str) -> dict[str, Any]:
-    """Parse one SKILL.md document into the writable payload shape.
+def skill_from_markdown(text: str) -> SkillImport:
+    """Parse one SKILL.md document into the writable payload shape, and name what it leaves out.
 
-    Foreign skills (no ``x-inqtrix`` block) import with Inqtrix
-    defaults; unknown extension keys are ignored VISIBLY by simply not
-    round-tripping (the export writes only the known set).
+    Foreign skills (no ``x-inqtrix`` block) import with Inqtrix defaults.
+    A foreign ``allowed-tools`` is a pre-approval in the standard, never
+    taken over: the skill imports without restriction, and the import names
+    it. Any other key Inqtrix does not know, at the top or under
+    ``x-inqtrix``, is left out and named as well.
 
     Raises:
         SkillMarkdownError: Missing/invalid frontmatter or a non-string
@@ -139,4 +203,17 @@ def skill_from_markdown(text: str) -> dict[str, Any]:
     # A foreign skill carries no display title — the label doubles as
     # one so the import never fails on a missing cosmetic field.
     payload.setdefault("title", name.strip())
-    return payload
+    not_taken: list[NotTaken] = []
+    for key, value in frontmatter.items():
+        if key == PRE_APPROVAL_KEY:
+            written = " ".join(str(item) for item in value) if isinstance(value, list) else str(value)
+            not_taken.append(NotTaken(field=PRE_APPROVAL_KEY, reason="pre_approval", value=written))
+        elif key not in _STANDARD_KEYS:
+            not_taken.append(NotTaken(field=str(key), reason="not_supported"))
+    not_taken.extend(
+        NotTaken(field=f"x-inqtrix.{key}", reason="not_supported") for key in extension if key not in _X_INQTRIX_FIELDS
+    )
+    not_taken.extend(_unknown_point_keys(extension.get("clarification_points")))
+    referenced = dict.fromkeys(match.group(1) for match in _FILE_REFERENCE.finditer(payload["instructions_markdown"]))
+    not_taken.extend(NotTaken(field="instructions", reason="file_reference", value=path) for path in referenced)
+    return SkillImport(payload=payload, not_taken=tuple(not_taken))

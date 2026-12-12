@@ -14,6 +14,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -47,6 +48,7 @@ from tests.agents.test_harness_kernel_contract import (
     _tool_call_turn,
     echo_tool,
 )
+from tests._process_loop import AwaitedRunnable, run_on_configured_loop
 
 
 # -- shared helpers ---------------------------------------------------------- #
@@ -92,19 +94,28 @@ def _exception_events(span: Any) -> list[Any]:
     return [event for event in span.events if event.name == "exception"]
 
 
-def _production_kernel(provider: Any, tools: list[Any]) -> Any:
-    """The compiled kernel graph in the shape ``_compiled_graph`` builds."""
-    from inqtrix.agents.kernel.policy import interrupt_config_for
+def _wrapped(middleware: Any, request: Any, handler: Callable[[Any], Any]) -> Any:
+    """The span's hook around one call, awaited as the tool node awaits it; *handler* answers or raises."""
 
-    return build_kernel_agent(
-        build_tool_chat_model(provider),
+    async def execute(request: Any) -> Any:
+        return handler(request)
+
+    return run_on_configured_loop(middleware.awrap_tool_call(request, execute))
+
+
+def _production_kernel(provider: Any, tools: list[Any]) -> Any:
+    """The compiled kernel graph in the shape ``_compiled_graph`` builds, driven awaited as a run drives it."""
+    from tests._catalog import gate_table
+
+    return AwaitedRunnable(build_kernel_agent(
+        build_tool_chat_model(provider.achat),
         tools=tools,
         system_prompt="Test.",
-        interrupt_on=interrupt_config_for("balanced"),
+        interrupt_on=gate_table("balanced"),
         checkpointer=MemorySaver(),
         max_tool_calls=30,
         context_keep_messages=20,
-    )
+    ))
 
 
 def _user_input(question: str) -> dict[str, Any]:
@@ -266,7 +277,9 @@ def test_tool_span_middleware_is_the_outermost_result_changing_tool_layer(
         if type(m).wrap_tool_call is not AgentMiddleware.wrap_tool_call
         or type(m).awrap_tool_call is not AgentMiddleware.awrap_tool_call
     ]
-    assert tool_layers == ["KernelToolSpanMiddleware"]
+    # The approval layer wraps tool calls too (it tells the model when a person
+    # replaced a call); it sits inside the span, which still sees the final result.
+    assert tool_layers == ["KernelToolSpanMiddleware", "KernelApprovalMiddleware"]
     assert names.index("KernelToolSpanMiddleware") == 0
     span_cls = type(stack[names.index("KernelToolSpanMiddleware")])
     for hook in (
@@ -282,28 +295,28 @@ def test_tool_span_middleware_is_the_outermost_result_changing_tool_layer(
         assert getattr(span_cls, hook) is getattr(AgentMiddleware, hook), hook
 
     observed: list[Any] = []
-    original_wrap = span_cls.wrap_tool_call
+    original_wrap = span_cls.awrap_tool_call
 
-    def spy_wrap(self: Any, request: Any, handler: Any) -> Any:
-        result = original_wrap(self, request, handler)
+    async def spy_wrap(self: Any, request: Any, handler: Any) -> Any:
+        result = await original_wrap(self, request, handler)
         observed.append(result)
         return result
 
-    monkeypatch.setattr(span_cls, "wrap_tool_call", spy_wrap)
+    monkeypatch.setattr(span_cls, "awrap_tool_call", spy_wrap)
     left_chain: list[Any] = []
-    real_chain = agent_factory._chain_tool_call_wrappers
+    real_chain = agent_factory._chain_async_tool_call_wrappers
 
     def spy_chain(wrappers: Any) -> Any:
         composed = real_chain(wrappers)
 
-        def recorded(request: Any, execute: Any) -> Any:
-            result = composed(request, execute)
+        async def recorded(request: Any, execute: Any) -> Any:
+            result = await composed(request, execute)
             left_chain.append(result)
             return result
 
         return recorded
 
-    monkeypatch.setattr(agent_factory, "_chain_tool_call_wrappers", spy_chain)
+    monkeypatch.setattr(agent_factory, "_chain_async_tool_call_wrappers", spy_chain)
     provider = _ScriptedProvider(
         [
             _tool_call_turn("c_unoffered", "read_file", {"file_path": "/secret"}),
@@ -372,14 +385,14 @@ def test_capture_off_keeps_args_result_artifact_and_exception_text_out_of_the_sp
 
     def drive() -> None:
         middleware = _span_middleware()
-        middleware.wrap_tool_call(request, returns)
+        _wrapped(middleware, request, returns)
         with pytest.raises(RuntimeError) as failed:
-            middleware.wrap_tool_call(request, fails)
+            _wrapped(middleware, request, fails)
         assert failed.value is exc
         with pytest.raises(GraphInterrupt) as parked:
-            middleware.wrap_tool_call(request, parks)
+            _wrapped(middleware, request, parks)
         assert parked.value is interrupt
-        middleware.wrap_tool_call(unknown, lambda request: invented)
+        _wrapped(middleware, unknown, lambda request: invented)
 
     _capture(monkeypatch, on=False)
     drive()
@@ -414,6 +427,27 @@ def test_capture_off_keeps_args_result_artifact_and_exception_text_out_of_the_sp
             assert marker not in exported, (marker, span.name)
 
 
+def test_a_stop_that_cancels_the_runs_task_ends_the_call_cancelled(recording, monkeypatch):
+    """The stop of a run cancels its task: the call in flight ends ``cancelled``, never ``error``."""
+    import asyncio
+
+    _capture(monkeypatch, on=False)
+
+    async def stopped(request: Any) -> Any:
+        raise asyncio.CancelledError()
+
+    async def call() -> bool:
+        try:
+            await _span_middleware().awrap_tool_call(_request(), stopped)
+        except asyncio.CancelledError:
+            return True
+        return False
+
+    assert run_on_configured_loop(call())
+    [span] = _tool_spans(recording)
+    assert span.attributes["inqtrix.outcome"] == "cancelled"
+
+
 def test_cancel_and_token_budget_stops_are_distinct_and_never_error(
     recording, monkeypatch
 ):
@@ -433,7 +467,7 @@ def test_cancel_and_token_budget_stops_are_distinct_and_never_error(
             raise stop
 
         with pytest.raises(AgentCancelled) as excinfo:
-            middleware.wrap_tool_call(_request(), raises)
+            _wrapped(middleware, _request(), raises)
         assert excinfo.value is stop
 
     cancelled, exceeded = _tool_spans(recording)
@@ -458,7 +492,7 @@ def test_a_call_without_an_id_records_no_id_attribute(recording, monkeypatch):
     leaves the id attribute out instead of exporting the text 'None'."""
     _capture(monkeypatch, on=False)
     result = ToolMessage("ok", tool_call_id="")
-    assert _span_middleware().wrap_tool_call(_request(call_id=None), lambda request: result) is result
+    assert _wrapped(_span_middleware(), _request(call_id=None), lambda request: result) is result
     (span,) = _tool_spans(recording)
     assert "gen_ai.tool.call.id" not in span.attributes
     assert span.attributes["gen_ai.tool.name"] == "web_instant"
@@ -509,7 +543,7 @@ def test_visible_failures_are_warnings_not_errors(recording, monkeypatch):
     ]
     middleware = _span_middleware()
     for result, _ in cases:
-        assert middleware.wrap_tool_call(_request(), lambda request, r=result: r) is result
+        assert _wrapped(middleware, _request(), lambda request, r=result: r) is result
 
     spans = _tool_spans(recording)
     assert [s.attributes["langfuse.observation.status_message"] for s in spans] == [
@@ -546,7 +580,7 @@ def test_result_shapes_are_read_and_an_unreadable_result_is_said(
     middleware = _span_middleware()
     with caplog.at_level(logging.WARNING, logger="inqtrix"):
         for result in (as_dict, in_list, foreign, no_messages):
-            returned = middleware.wrap_tool_call(_request(), lambda request, r=result: r)
+            returned = _wrapped(middleware, _request(), lambda request, r=result: r)
             assert returned is result
 
     dict_span, list_span, foreign_span, empty_span = _tool_spans(recording)
@@ -586,7 +620,7 @@ def test_a_non_interrupt_bubble_up_passes_without_an_outcome(
     with caplog.at_level(logging.WARNING, logger="inqtrix"):
         for _ in range(2):
             with pytest.raises(ParentCommand) as excinfo:
-                middleware.wrap_tool_call(_request(), raises)
+                _wrapped(middleware, _request(), raises)
             assert excinfo.value is bubble
 
     for span in _tool_spans(recording):
@@ -625,7 +659,7 @@ def test_untraced_tool_call_is_a_pure_passthrough_and_never_reads_the_policy(
     monkeypatch.setattr(content_module, "active_content_policy", policy_read)
     sentinel = object()
     with caplog.at_level(logging.WARNING, logger="inqtrix"):
-        returned = _span_middleware().wrap_tool_call(_request(), lambda request: sentinel)
+        returned = _wrapped(_span_middleware(), _request(), lambda request: sentinel)
     assert returned is sentinel
     assert reads == []
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
@@ -651,7 +685,7 @@ def test_tool_span_telemetry_failure_never_breaks_the_call_and_warns_once(
     middleware = _span_middleware()
     with caplog.at_level(logging.WARNING, logger="inqtrix"):
         for _ in range(2):
-            assert middleware.wrap_tool_call(_request(), lambda request: result) is result
+            assert _wrapped(middleware, _request(), lambda request: result) is result
 
     spans = _tool_spans(recording)
     assert [s.attributes["inqtrix.outcome"] for s in spans] == ["completed", "completed"]
@@ -900,19 +934,92 @@ def test_tool_spans_join_timeline_rows_with_explicit_exceptions(
     } <= started_ids
 
 
+def test_a_parked_segment_names_its_wait_and_the_resume_names_the_decision(recording, monkeypatch):
+    """A reader of the trace sees what a parked segment waits for, on which card, and the decision that resumed it."""
+    from tests.agents.test_kernel_prompt_events import ScriptedToolLLM, make_client, wait_status
+
+    _capture(monkeypatch, on=False)
+    llm = ScriptedToolLLM(
+        [
+            _desk_turn(ToolCallRequest(id="c_rej", name="web_instant", arguments={"query": "extern"})),
+            _desk_text("Ohne Websuche beantwortet."),
+        ]
+    )
+    client = make_client(llm)
+    with client:
+        response = client.post(
+            "/v1/runs",
+            json={"question": "Suche bitte die aktuelle Quelle.", "mode": "agent_kernel", "autonomy": "strict"},
+        )
+        assert response.status_code == 202, response.text
+        run_id = response.json()["run_id"]
+        wait_status(client, run_id, {"waiting_for_approval"})
+        (approval,) = client.get(f"/v1/runs/{run_id}/approvals").json()["data"]
+        decided = client.post(
+            f"/v1/runs/{run_id}/approvals/{approval['approval_id']}",
+            json={"decision": "reject", "note": "Keine externe Suche."},
+        )
+        assert decided.status_code == 200, decided.text
+        wait_status(client, run_id, {"completed"})
+        (settled,) = client.get(f"/v1/runs/{run_id}/approvals").json()["data"]
+
+    def both_segments() -> list[Any]:
+        segments = [
+            span
+            for span in recording.get_finished_spans()
+            if span.name == "inqtrix.run" and span.attributes.get("inqtrix.run_id") == run_id
+        ]
+        return segments if len(segments) == 2 else []
+
+    segments = _wait_for(both_segments)
+    assert segments, "the run spans of both segments never closed"
+    parked, resumed = sorted(segments, key=lambda span: span.start_time)
+    assert parked.attributes["inqtrix.waiting_for"] == "waiting_for_approval"
+    assert parked.attributes["inqtrix.approval.id"] == approval["approval_id"]
+    assert resumed.attributes["inqtrix.approval.id"] == approval["approval_id"]
+    assert resumed.attributes["inqtrix.approval.decision"] == "reject"
+    # Which tool the decision was about, and when it was made.
+    assert resumed.attributes["inqtrix.approval.tools"] == ("web_instant",)
+    assert resumed.attributes["inqtrix.approval.decided_at"] == datetime.fromtimestamp(
+        settled["decided_at"], tz=timezone.utc
+    ).isoformat(timespec="seconds")
+    assert "inqtrix.waiting_for" not in resumed.attributes
+
+
 def test_child_run_parents_to_the_parked_tool_span(recording, monkeypatch):
     """A child submitted from a tool body carries the context of the tool
     span that submitted it, which parks; the resumed tool execution is a
     second span with the same call id under the next segment's run span and
     finds the child instead of submitting another."""
+    import threading
+
+    import inqtrix.harness.children as bound_children
+    import inqtrix.research.web_research as web_research_module
     from tests.agents.test_kernel_child_runs import (
         ScriptedToolLLM,
         _text_turn as _child_text_turn,
         _tool_turn as _child_tool_turn,
+        fake_child_graph,
         make_client,
         wait_status,
     )
 
+    # A tool parks only on a child that is still open when it waits. The child
+    # stays open until its parent has waited for it once, so the tool parks.
+    waited = threading.Event()
+    wait = bound_children.await_outcomes
+
+    async def wait_once_seen(ctx: Any, port: Any, child_run_ids: Any) -> Any:
+        try:
+            return await wait(ctx, port, child_run_ids)
+        finally:
+            waited.set()
+
+    def child_open_until_waited_for(question: str, **kwargs: Any) -> dict[str, Any]:
+        waited.wait(timeout=10)
+        return fake_child_graph(question, **kwargs)
+
+    monkeypatch.setattr(bound_children, "await_outcomes", wait_once_seen)
     _capture(monkeypatch, on=False)
     llm = ScriptedToolLLM(
         [
@@ -925,6 +1032,8 @@ def test_child_run_parents_to_the_parked_tool_span(recording, monkeypatch):
         ]
     )
     client = make_client(monkeypatch, llm)
+    # After make_client, which patches the child graph itself.
+    monkeypatch.setattr(web_research_module, "run_web_graph", child_open_until_waited_for)
     with client:
         response = client.post(
             "/v1/runs",

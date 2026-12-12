@@ -1,0 +1,47 @@
+@layer components {
+  /* The tile that says what kind of thing a card, a row or an empty page is
+     about: 36 px, for an empty page 48 px. */
+  .inqtrix-icon-tile {
+    display: grid;
+    flex: none;
+    width: 2.25rem;
+    height: 2.25rem;
+    place-items: center;
+    border-radius: var(--radius);
+    background: var(--brand-subtle);
+    color: var(--brand);
+  }
+
+  .inqtrix-icon-tile > svg {
+    width: 1.125rem;
+    height: 1.125rem;
+  }
+
+  .inqtrix-icon-tile[data-size="sm"] {
+    width: 1.5rem;
+    height: 1.5rem;
+    border-radius: var(--radius-md);
+  }
+
+  .inqtrix-icon-tile[data-size="sm"] > svg {
+    width: 0.875rem;
+    height: 0.875rem;
+  }
+
+  /* Where many tiles stand in one list, they are quiet. */
+  .inqtrix-icon-tile[data-tone="quiet"] {
+    background: var(--accent);
+    color: var(--muted-foreground);
+  }
+
+  .inqtrix-icon-tile[data-size="lg"] {
+    width: 3rem;
+    height: 3rem;
+    border-radius: var(--radius-xl);
+  }
+
+  .inqtrix-icon-tile[data-size="lg"] > svg {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+}

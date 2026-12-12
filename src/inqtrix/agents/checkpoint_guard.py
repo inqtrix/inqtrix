@@ -8,11 +8,9 @@ was read successfully and all of them are empty.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
-
     from inqtrix.agents.control_ports import AgentControlStore
     from inqtrix.runs.ports import RunStorePort
 
@@ -21,16 +19,11 @@ class CheckpointRestartUnsafe(RuntimeError):
     """A checkpoint-less agent run cannot be proven to be fresh."""
 
 
-class _AsyncRunner(Protocol):
-    def __call__(self, awaitable: "Awaitable[Any]") -> Any: ...
-
-
-def ensure_checkpoint_restart_safe(
+async def ensure_checkpoint_restart_safe(
     run_id: str,
     *,
     control: "AgentControlStore",
     run_store: "RunStorePort",
-    run_async: _AsyncRunner,
 ) -> None:
     """Allow a checkpoint-less start only after a complete empty probe.
 
@@ -43,19 +36,16 @@ def ensure_checkpoint_restart_safe(
         run_id: Root agent run whose checkpoint is absent.
         control: Canonical gate, clarification and artifact store.
         run_store: Canonical child-run store.
-        run_async: Sync bridge used by the kernel's worker thread.
 
     Raises:
         CheckpointRestartUnsafe: Negotiated/executed state exists, or any
             source could not be read with certainty.
     """
     try:
-        approvals = run_async(control.list_approvals(run_id))
-        clarifications = run_async(control.list_clarifications(run_id))
-        artifacts, _cursor = run_async(
-            control.list_artifacts(run_id, limit=1)
-        )
-        children = run_store.children(run_id)
+        approvals = await control.list_approvals(run_id)
+        clarifications = await control.list_clarifications(run_id)
+        artifacts, _cursor = await control.list_artifacts(run_id, limit=1)
+        children = await run_store.achildren(run_id)
     except Exception as exc:
         raise CheckpointRestartUnsafe(
             ("Checkpoint status for this agent run could not be fully verified; the run "

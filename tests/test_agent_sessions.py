@@ -300,3 +300,58 @@ async def test_the_session_list_carries_each_settings_body() -> None:
     listed = await service.list_sessions(caller_user_id=ALICE, workspace_id=None)
 
     assert [(session.id, session.items_json) for session in listed] == [("as_listed", body)]
+
+
+@pytest.mark.asyncio
+async def test_a_run_joins_an_agent_session_only_in_its_namespace() -> None:
+    """A run in another namespace would be stored outside the session: missing from
+    its history and deleted by the retention. Such a claim reads like an unknown
+    session."""
+    service = AgentSessionsService(store=MemoryAgentSessionStore(), run_store=_HistoricalRuns())
+    claim = dict(title="Q", caller_user_id=ALICE, visible_to=_user(ALICE))
+    await service.claim_session("as_ns", workspace_id="ws-a", **claim)
+
+    for other in ("ws-b", None):
+        with pytest.raises(AgentSessionNotFound):
+            await service.claim_session("as_ns", workspace_id=other, **claim)
+    again = await service.claim_session("as_ns", workspace_id="ws-a", **claim)
+    assert again.workspace_id == "ws-a"
+
+
+@pytest.mark.asyncio
+async def test_an_agent_session_without_a_namespace_admits_every_namespace() -> None:
+    service = AgentSessionsService(store=MemoryAgentSessionStore(), run_store=_HistoricalRuns())
+    claim = dict(title="Q", caller_user_id=ALICE, visible_to=_user(ALICE))
+    await service.claim_session("as_legacy", workspace_id=None, **claim)
+
+    claimed = await service.claim_session("as_legacy", workspace_id="ws-b", **claim)
+    assert claimed.workspace_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_claim_in_another_namespace_reads_like_an_unknown_session() -> None:
+    """The read sees no session yet, but a concurrent claim has just stored it in
+    another namespace; the insert then returns that row, and the check holds there too."""
+
+    class _RacingStore(MemoryAgentSessionStore):
+        missed = False
+
+        async def get_session(self, session_id):
+            if not self.missed:
+                self.missed = True
+                raise AgentSessionNotFound(session_id)
+            return await super().get_session(session_id)
+
+    store = _RacingStore()
+    await MemoryAgentSessionStore.claim_session(
+        store, id="as_race", title="Other", created_at=1.0, title_source="manual",
+        created_by_user_id=ALICE, workspace_id="ws-a",
+    )
+    service = AgentSessionsService(store=store, run_store=_HistoricalRuns())
+
+    with pytest.raises(AgentSessionNotFound):
+        await service.claim_session(
+            "as_race", title="Q", caller_user_id=ALICE, workspace_id="ws-b", visible_to=_user(ALICE),
+        )
+    assert store.missed is True
+

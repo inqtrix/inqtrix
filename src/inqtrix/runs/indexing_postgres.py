@@ -62,7 +62,7 @@ from inqtrix.contextualization_circuit import (
     ContextualizationCircuitView,
     circuit_admission,
 )
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.runs.indexing_auto_resume import (
     AutoResumePolicy,
     DueResume,
@@ -80,12 +80,12 @@ from inqtrix.runs.durable_store import (
 )
 from inqtrix.runs.indexing_records import (
     ACTIVE_INDEXING_STATUS_VALUES,
+    INDEXING_INVALIDATION_SCOPE,
     FencedIndexingJobHandle,
     TERMINAL_INDEXING_EVENTS,
     TERMINAL_INDEXING_STATUSES,
     IndexingExecutionSpec,
     IndexingJobConflict,
-    IndexingJobHandle,
     IndexingJobNotFound,
     IndexingJobRecord,
     IndexingJobStatus,
@@ -290,8 +290,9 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         """Make orphans of the previous process terminal before the first client read.
 
         That includes the active-collection checks the deletion services
-        consult. A failure keeps the one-shot flag set; the lazy first-cleanup
-        fallback remains, so startup gains no new hard dependency.
+        consult. A failure loses nothing: the flag clears only once a sweep
+        committed, so a later cleanup pass retries it, at most every
+        ``_RESTART_SWEEP_RETRY_SECONDS``; startup gains no new hard dependency.
         """
         if not self._sweep_orphans:
             return
@@ -299,8 +300,8 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             await self._startup_cleanup_db()
         except Exception as boot_exc:  # noqa: BLE001 — lazy cleanup remains
             log.warning(
-                "Startup cleanup failed; it will be retried on the next database "
-                "access (error_type=%s).",
+                "Startup cleanup failed; a later database access retries it "
+                "(error_type=%s).",
                 type(boot_exc).__name__,
             )
 
@@ -1269,9 +1270,6 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
 
     # -- in-process execution hooks (no-queue mode) ---------------------- #
 
-    def _make_handle(self, job_id: str, cancel_event) -> IndexingJobHandle:
-        return IndexingJobHandle(self, job_id, cancel_event)
-
     def _make_claimed_handle(
         self,
         job_id: str,
@@ -1585,7 +1583,7 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             action=action,
             resource_type="knowledge_collection",
             resource_id=row["collection_id"],
-            scope="indexing",
+            scope=INDEXING_INVALIDATION_SCOPE,
             outcome=(
                 "failure"
                 if action.endswith((".failed", ".cancelled"))
@@ -1664,7 +1662,9 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             ) >= self._max_concurrent:
                 raise IndexingQueueFull("indexing queue is full")
 
-            created_at = time.time()
+            # Never before the store's construction: the restart sweep keeps
+            # its hands off every job this process creates.
+            created_at = max(time.time(), self._own_rows_since)
             try:
                 # Keep the outer transaction usable if a concurrent submit
                 # reaches the partial unique index first. The savepoint rolls
@@ -2773,7 +2773,7 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             action="indexing.authorization_revoked",
             resource_type="knowledge_collection",
             resource_id=landed.collection_id,
-            scope="indexing",
+            scope=INDEXING_INVALIDATION_SCOPE,
             additional_targets=requester_targets,
             # The job terminalizes as FAILED here — the index row must
             # never read as success, and the drawer needs the job id.
@@ -3196,7 +3196,12 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         re-check under lock absorbs races.
         """
         now = time.time()
-        recover_orphans = self._sweep_orphans
+        recover_orphans = self._sweep_orphans and self._restart_sweep_due()
+        if recover_orphans:
+            # The flag clears once THIS transaction committed: a pass that
+            # rolls back (a failed statement, a failed commit, the caller's
+            # own error) leaves the sweep to a later cleanup pass.
+            self._retire_restart_sweep_after_commit(session)
         recovery_rows = []
         if recover_orphans:
             recovery_rows = (
@@ -3204,7 +3209,11 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
                     select(
                         indexing_jobs.c.job_id,
                         indexing_jobs.c.collection_id,
-                    ).where(indexing_jobs.c.status.in_(_RESTART_ORPHAN_VALUES))
+                    ).where(
+                        indexing_jobs.c.status.in_(_RESTART_ORPHAN_VALUES),
+                        # Only jobs of the earlier process, however late the sweep runs.
+                        indexing_jobs.c.created_at < self._own_rows_since,
+                    )
                 )
             ).all()
         recovery_ids = {row.job_id for row in recovery_rows}
@@ -3234,8 +3243,6 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             for row in (*recovery_rows, *lost_rows, *candidate_rows, *history_rows)
         }
         if not candidate_pairs:
-            if recover_orphans:
-                self._sweep_orphans = False
             return
 
         collection_ids = tuple(
@@ -3311,10 +3318,6 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
                 action=action,
                 now=now,
             )
-        if recover_orphans:
-            # Retry on the next transaction if any recovery mutation above
-            # raises and rolls this transaction back.
-            self._sweep_orphans = False
 
     async def _retention_candidate_rows_db(
         self,
@@ -3483,7 +3486,7 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             action=action.action,
             resource_type="knowledge_collection",
             resource_id=row["collection_id"],
-            scope="indexing",
+            scope=INDEXING_INVALIDATION_SCOPE,
             additional_targets=requester_targets,
             # server_restarted terminalizes the job as FAILED — mirror
             # that in the read model instead of the success default.

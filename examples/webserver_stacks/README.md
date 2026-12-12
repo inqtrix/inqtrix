@@ -68,7 +68,6 @@ to the run block.
 
 | Script | LLM | Search |
 |---|---|---|
-| [`litellm_perplexity.py`](litellm_perplexity.py) | LiteLLM | PerplexitySearch |
 | [`anthropic_perplexity.py`](anthropic_perplexity.py) | AnthropicLLM | PerplexitySearch |
 | [`bedrock_perplexity.py`](bedrock_perplexity.py) | BedrockLLM | PerplexitySearch |
 | [`azure_openai_perplexity.py`](azure_openai_perplexity.py) | AzureOpenAILLM | PerplexitySearch |
@@ -150,8 +149,6 @@ stack is registered only when its required vars are present, so
 
 | Variable | Stacks | Required | Default |
 |---|---|---|---|
-| `LITELLM_API_KEY` | litellm_perplexity, multi_stack | yes (for litellm) | – |
-| `LITELLM_BASE_URL` | litellm_perplexity, multi_stack | no | `http://localhost:4000/v1` |
 | `ANTHROPIC_API_KEY` | anthropic_perplexity, multi_stack | yes (for anthropic) | – |
 | `PERPLEXITY_API_KEY` | anthropic_/bedrock_/azure_openai_perplexity, multi_stack | yes (for any perplexity stack) | – |
 | `AWS_PROFILE` | bedrock_perplexity, multi_stack | no | AWS default |
@@ -245,11 +242,11 @@ provider combination available in your environment.
 
 ```bash
 # uv: single-stack, then multi-stack
-uv run python examples/webserver_stacks/litellm_perplexity.py
+uv run python examples/webserver_stacks/anthropic_perplexity.py
 uv run python examples/webserver_stacks/multi_stack.py
 
 # standard Python/pip: the same entry points
-python examples/webserver_stacks/litellm_perplexity.py
+python examples/webserver_stacks/anthropic_perplexity.py
 python examples/webserver_stacks/multi_stack.py
 ```
 
@@ -366,7 +363,7 @@ Reproducible with bash and four background calls:
 
 ```bash
 # Setup: start the server in one terminal
-python examples/webserver_stacks/litellm_perplexity.py
+python examples/webserver_stacks/anthropic_perplexity.py
 
 # In a second terminal, fire four calls in parallel
 for i in 1 2 3 4; do
@@ -383,7 +380,7 @@ Expected: three `200`, one `429`. Bump the cap when you need more
 parallelism:
 
 ```bash
-MAX_CONCURRENT=10 python examples/webserver_stacks/litellm_perplexity.py
+MAX_CONCURRENT=10 python examples/webserver_stacks/anthropic_perplexity.py
 ```
 
 Scaling notes:
@@ -412,7 +409,7 @@ log line up front from the lifespan handler.
 Single-stack scripts emit one provider line:
 
 ```
-Inqtrix server starting | llm=LiteLLM ready=True | search=PerplexitySearch ready=True
+Inqtrix server starting | llm=AnthropicLLM ready=True | search=PerplexitySearch ready=True
 | report_profile=deep | max_concurrent=3 | run_completed_ttl_seconds=300
 | api_key_gate=off | cors=off
 INFO:     Started server process [12345]
@@ -449,8 +446,9 @@ By design the server only opens connections to the providers you
 configured:
 
 - **FastAPI / Starlette**: do not phone home; the OpenAPI docs UI is
-  disabled by setting `docs_url=None`, `redoc_url=None` and
-  `openapi_url=None`.
+  off unless `INQTRIX_ENABLE_OPENAPI=true`, and when it is on, `/docs`
+  and `/redoc` load their scripts from `cdn.jsdelivr.net` in the
+  viewer's browser, not from the server.
 - **uvicorn**: emits the standard `Server: uvicorn` response header
   but contacts no external services.
 - **Pydantic / Pydantic-Settings**: do not phone home.
@@ -571,24 +569,23 @@ What this means in practice:
 True sub-second cancellation would require provider-specific support to
 interrupt calls mid-flight; that remains a separate follow-up task.
 
-## Search engine identifier in /health and /v1/stacks
+## Search engine identifier in /v1/stacks
 
-Both endpoints surface a `search_model` field that mirrors the
+Each stack in `/v1/stacks` carries a `search_model` field that mirrors the
 constructor-supplied identifier of the active search backend so
 operators (and UIs rendering stack chips) can verify which engine a
 request actually routes through. Examples:
 
 | Stack | `search_model` value |
 |---|---|
-| `litellm_perplexity`, `anthropic_perplexity`, `bedrock_perplexity`, `azure_openai_perplexity` | `fast-search` |
+| `anthropic_perplexity`, `bedrock_perplexity`, `azure_openai_perplexity` | `fast-search` |
 | `azure_foundry_web_search` | `foundry-web:<agent_name>@<version_or_latest>` |
 | Any custom `SearchProvider` subclass without override | `<ClassName>(unknown)` (intentional loud default) |
 
 The standardized [`SearchProvider.search_model`](../../src/inqtrix/providers/base.py)
 property makes this identifier provider-controlled instead of
-heuristic-guessed, so the multi-stack discovery does not show the
-global `Settings.models.search_model` LiteLLM default
-(`perplexity-sonar-pro-agent`) on Azure-only stacks, which would
+heuristic-guessed, so the multi-stack discovery does not show a
+configured `SEARCH_MODEL` on Azure-only stacks, which would
 mislead operators.
 
 ## Test coverage

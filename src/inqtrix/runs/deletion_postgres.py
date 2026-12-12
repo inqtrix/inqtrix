@@ -395,7 +395,10 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
                                     DeletionOperationStatus.QUEUED.value,
                                     DeletionOperationStatus.RUNNING.value,
                                 )
-                            )
+                            ),
+                            # Only operations of the earlier process, however
+                            # late the sweep runs.
+                            deletion_operations.c.created_at < self._own_rows_since,
                         )
                     )
                 )
@@ -1495,7 +1498,10 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
                         ),
                         workspace_id=workspace_id,
                         created_by_user_id=created_by_user_id,
-                        created_at=now,
+                        # Never before the store's construction: the restart
+                        # sweep keeps its hands off every operation this
+                        # process creates.
+                        created_at=max(now, self._own_rows_since),
                         updated_at=now,
                     )
                 )

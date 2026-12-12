@@ -269,8 +269,9 @@ class MemoryInvitationStore:
                         accepted.append(consumed)
                 for invitation in accepted:
                     # Never downgrade an existing membership; mirrors the
-                    # Postgres backend's on_conflict_do_nothing semantics.
-                    existing_role = await self._identity.role_in_workspace(
+                    # Postgres backend's on_conflict_do_nothing semantics. Read
+                    # without awaiting: the thread locks stay held.
+                    existing_role = self._identity.membership_role(
                         tenant_id=tenant_id,
                         user_id=user_id,
                         workspace_id=invitation.workspace_id,

@@ -12,23 +12,7 @@ import {
 } from './inspector/collaborationAdapter'
 import type { CollaborationEditRefusal } from './tiptap'
 import { serializeEditorMarkdown } from './tiptap'
-
-const COPY = {
-  de: {
-    backupFileSuffix: 'Sicherung',
-    downloadBackup: 'Sicherung herunterladen',
-    openRecoveryCopy: 'Kopie öffnen',
-    recoveryCopyKept: 'Ihr nicht gespeicherter Stand wurde als Wiederherstellungskopie abgelegt.',
-    reload: 'Neu laden',
-  },
-  en: {
-    backupFileSuffix: 'backup',
-    downloadBackup: 'Download backup',
-    openRecoveryCopy: 'Open copy',
-    recoveryCopyKept: 'Your unsaved state was kept as a recovery copy.',
-    reload: 'Reload',
-  },
-} as const
+import { translations } from '@/i18n/translations'
 
 /** The editor's last refusal of a local change, until a change goes through
  * or another editor is bound. */
@@ -94,7 +78,7 @@ export function CollaborationRecoveryCopyNotice({
   locale: 'de' | 'en'
   onOpenCopy: () => void
 }) {
-  const labels = COPY[locale]
+  const labels = translations[locale].collaborationNotices
   return (
     <div
       className="flex min-h-9 flex-wrap items-center gap-x-2 border-b border-border bg-muted/40 px-3 py-1"
@@ -103,7 +87,7 @@ export function CollaborationRecoveryCopyNotice({
     >
       <Info aria-hidden className="icon-sm shrink-0 text-muted-foreground" />
       <p className="t-meta min-w-0 flex-1 text-foreground">{labels.recoveryCopyKept}</p>
-      <Button className="h-7 px-1" onClick={onOpenCopy} size="sm" type="button" variant="link">
+      <Button className="px-1" onClick={onOpenCopy} size="sm" type="button" variant="link">
         {labels.openRecoveryCopy}
       </Button>
     </div>
@@ -124,7 +108,7 @@ export function CollaborationRejectionBar({
   onDownloadBackup: (() => void) | null
   onReload: () => void
 }) {
-  const labels = COPY[locale]
+  const labels = translations[locale].collaborationNotices
   return (
     <div
       className="flex flex-wrap items-center gap-2 border-b border-warning/40 bg-warning-subtle px-3 py-2"
@@ -163,7 +147,7 @@ export function collaborationBackupFile(
     .trim()
   return {
     contents: markdown,
-    fileName: `${base || 'Inqtrix'} - ${COPY[locale].backupFileSuffix} ${fileNameTimestamp(now)}.md`,
+    fileName: `${base || 'Inqtrix'} - ${translations[locale].collaborationNotices.backupFileSuffix} ${fileNameTimestamp(now)}.md`,
   }
 }
 

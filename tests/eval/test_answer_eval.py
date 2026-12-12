@@ -20,7 +20,7 @@ import os
 import pytest
 
 from inqtrix.core.context import RunContext, RuntimeContext
-from inqtrix.core.results import RunRequest
+from inqtrix.harness.contracts.results import RunRequest
 from inqtrix.knowledge.algorithm import KnowledgeAlgorithm
 from inqtrix.knowledge.stores.memory import MemoryKnowledgeStore
 from inqtrix.knowledge.stores.ports import KnowledgeProviderContext
@@ -122,7 +122,6 @@ def make_run_algorithm():
     settings = Settings()
     runtime = RuntimeContext(
         settings=settings,
-        registry=None,
         providers=ProviderContext(llm=llm, search=StubSearch()),
         strategies=None,
     )
@@ -133,7 +132,7 @@ def make_run_algorithm():
             strategies=None,
             agent_settings=settings.agent,
         )
-        return algorithm.run(
+        return algorithm.run_sync(
             RunRequest(
                 mode="knowledge",
                 question=question,

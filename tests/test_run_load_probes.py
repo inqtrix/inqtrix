@@ -8,7 +8,6 @@ here would report a healthy system no matter how the system behaves.
 from __future__ import annotations
 
 import asyncio
-import collections
 import importlib.util
 import json
 import sys
@@ -200,47 +199,37 @@ def test_null_pool_connections_are_counted(probes_module, restored_pools):
     assert probes.null_pool_connects == 3
 
 
-def test_a_held_saver_lock_shows_wait_and_queueing(probes_module):
-    wait = probes_module.Durations()
-    by_writers = collections.defaultdict(probes_module.Durations)
-    lock = probes_module.TimedLock(wait, by_writers=by_writers)
-    lock.acquire()
-
-    def writer() -> None:
-        with lock:
-            time.sleep(0.01)
-
-    threads = [threading.Thread(target=writer) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    time.sleep(0.25)
-    lock.release()
-    for thread in threads:
-        thread.join(5)
-    assert wait.summary()["max_ms"] >= 200
-    assert lock.max_waiting == 2
-    assert by_writers["1"].count >= 1
-    assert by_writers["2"].summary()["max_ms"] >= 200
-
-
-def test_the_saver_probe_replaces_the_lock_of_the_real_saver(probes_module):
+def test_the_saver_probe_times_the_writes_of_the_real_saver(probes_module, monkeypatch):
     from unittest.mock import MagicMock
 
-    from langgraph.checkpoint.postgres import PostgresSaver
-    from psycopg_pool import ConnectionPool
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+    from psycopg_pool import AsyncConnectionPool
 
-    saved = PostgresSaver.__init__, PostgresSaver.put, PostgresSaver.put_writes, ConnectionPool.__init__
+    async def write(self, *args, **kwargs):
+        await asyncio.sleep(0.01)
+
+    # The probe wraps what it finds, so these writes need no database; the
+    # monkeypatch restores the real methods after the probe replaced them.
+    monkeypatch.setattr(AsyncPostgresSaver, "aput", write)
+    monkeypatch.setattr(AsyncPostgresSaver, "aput_writes", write)
+    monkeypatch.setattr(AsyncPostgresSaver, "__init__", AsyncPostgresSaver.__init__)
+    monkeypatch.setattr(AsyncConnectionPool, "__init__", AsyncConnectionPool.__init__)
     probes = probes_module.Probes("test")
     probes_module.install_saver_probes(probes)
-    try:
-        saver = PostgresSaver(MagicMock())
-    finally:
-        PostgresSaver.__init__, PostgresSaver.put, PostgresSaver.put_writes, ConnectionPool.__init__ = saved
-    assert isinstance(saver.lock, probes_module.TimedLock)
-    with saver.lock:
-        pass
-    assert probes.snapshot()["saver"]["instances"] == 1
-    assert probes.saver_lock_wait.count == 1
+
+    async def build_and_write() -> None:
+        saver = AsyncPostgresSaver(MagicMock())
+        await saver.aput({}, {}, {}, {})
+        await saver.aput_writes({}, [], "task")
+        # A kernel thread's sync write is the same coroutine on this loop.
+        await asyncio.to_thread(saver.put, {}, {}, {}, {})
+
+    asyncio.run(build_and_write())
+    saver = probes.snapshot()["saver"]
+    assert saver["instances"] == 1
+    assert saver["put"]["n"] == 2
+    assert saver["put_writes"]["n"] == 1
+    assert saver["put"]["max_ms"] >= 10
 
 
 def test_the_statements_of_an_engine_are_counted(probes_module):

@@ -80,7 +80,7 @@ existing tuple is the wrong one.
 FILE NAMES (``artifact_names``); ``answer`` and ``critic_report`` are
 read by a person without being in it, so a surface writing one of those
 could have claimed ``NOT_READ`` and passed. Held against
-:data:`~inqtrix.agents.control_ports.ARTIFACT_KINDS` so a renamed or
+:data:`~inqtrix.harness.contracts.ports.ARTIFACT_KINDS` so a renamed or
 retired kind fails here instead of quietly widening the exemption.
 """
 
@@ -129,41 +129,45 @@ READER_TEXT_AUTHOR: dict[str, str] = {
     # question, the deep review's own prose, a child's report - and each
     # passes the run's reader guard inside the emitter.
     "agents.kernel.algorithm:emit_narration.text="
-    "t({'language': resolve_answer_language(deps.question).code}, "
+    "t({'language': deps.answer_language.code}, "
     "'agent_limit_tokens_narration')": RUNTIME_TEXT,
     "agents.kernel.algorithm:emit_narration.text="
-    "t({'language': resolve_answer_language(deps.question).code}, "
+    "t({'language': deps.answer_language.code}, "
     "'agent_memory_detail_unavailable')": RUNTIME_TEXT,
     "agents.kernel.algorithm:emit_narration.text=record.question": (
         MODEL_TEXT_GUARDED
     ),
     "agents.kernel.algorithm:emit_narration.text="
-    "t(_review_words, 'kernel_review_prefix', text=text)": MODEL_TEXT_GUARDED,
-    "agents.kernel.tools:emit_narration.text=text": MODEL_TEXT_GUARDED,
+    "t({'language': deps.answer_language.code}, "
+    "'kernel_review_prefix', text=text)": MODEL_TEXT_GUARDED,
+    "agents.kernel.projections.children:emit_narration.text=text": MODEL_TEXT_GUARDED,
     # Three lines that spell the event name themselves. All three are
     # message-table text, so no model text reaches the reader through
     # them; they are listed here so that stays a checked property rather
     # than luck.
     "agents.kernel.compaction:emit_narration.text="
-    "t({'language': resolve_answer_language(deps.question).code}, "
+    "t({'language': deps.answer_language.code}, "
     "'kernel_context_compacted')": RUNTIME_TEXT,
     "agents.kernel.middleware:emit_narration.text="
-    "t({'language': resolve_answer_language(deps.question).code}, "
+    "t({'language': deps.answer_language.code}, "
     "'kernel_batchguard_ask_first' if ask_turn else "
     "'kernel_batchguard_bundled')": RUNTIME_TEXT,
     "agents.kernel.model_recovery:emit_narration.text="
-    "t({'language': resolve_answer_language(self.deps.question).code}, "
+    "t({'language': self.deps.answer_language.code}, "
     "f'kernel_recovery_{reason}')": RUNTIME_TEXT,
     # -- artifact rows ----------------------------------------------- #
     # The kernel's evidence ledger: machinery, and the reason stands at the
     # call site.
     "agents.kernel.deps:upsert_artifact.title='Kernel evidence'": NOT_READ,
     "agents.kernel.deps:upsert_artifact.content_markdown=''": RUNTIME_TEXT,
-    # The kernel canvas: title and body are checked together in the tool.
-    "agents.kernel.tools:upsert_artifact.title="
-    "current.title if current is not None else title": MODEL_TEXT_GUARDED,
-    "agents.kernel.tools:upsert_artifact.content_markdown="
-    "normalized_markdown": MODEL_TEXT_GUARDED,
+    # The segment's artifact port is a transport, like the answer row below:
+    # the operation that hands it a title and a body has them checked first.
+    # The canvas operation gets both from the kernel, which checks title and
+    # body together (``canvas_write_input``).
+    "runs.harness_ports:upsert_artifact.title=title": MODEL_TEXT_GUARDED,
+    "runs.harness_ports:upsert_artifact.content_markdown=content_markdown": (
+        MODEL_TEXT_GUARDED
+    ),
     # The answer row: named from the message table in the question's
     # language (the name is built once in ``publish``), body checked by
     # the producing algorithm before this transport is handed it.
@@ -186,19 +190,20 @@ READER_TEXT_AUTHOR: dict[str, str] = {
     ),
     "services.run_service:emit_answer.answer=answer": MODEL_TEXT_GUARDED,
     # -- a clarification round ---------------------------------------- #
-    # The prompts and option labels a person is asked. Two call sites, one
-    # shared projection over the question shape
-    # (``clarification.guarded_questions``); each passes the run's guard.
-    "agents.kernel.tools:build_clarification.questions="
+    # The prompts and option labels a person is asked when the model asks,
+    # through the projection over the question shape
+    # (``clarification.guarded_questions``) with the run's guard.
+    "agents.kernel.projections.interaction:build_clarification.questions="
     "guarded_questions(questions, deps.guard_reader_text)": MODEL_TEXT_GUARDED,
     # The assumption the run proceeds under if nobody answers. Written by
     # the model that asked, shown under the question.
-    "agents.kernel.tools:build_clarification.default_assumption="
+    "agents.kernel.projections.interaction:build_clarification.default_assumption="
     "deps.guard_reader_text(default_assumption)": MODEL_TEXT_GUARDED,
-    "agents.kernel.middleware:build_clarification.questions="
-    "guarded_questions(questions, deps.guard_reader_text)": (
-        MODEL_TEXT_GUARDED
-    ),
+    # A round that asks a skill's inputs: the questions and options the
+    # skill's author declared before any run, carried through unchanged.
+    # A skill the run was started with the user chose; a skill the model
+    # loads is the user's own (``model_may_activate``).
+    "services.skill_service:build_clarification.questions=questions": USER_TEXT,
 }
 """Whose words every reader surface of this server carries.
 

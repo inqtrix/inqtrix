@@ -26,6 +26,8 @@ import {
 } from 'docx'
 import JSZip from 'jszip'
 import { type Element as XmlElement, js2xml, xml2js } from 'xml-js'
+
+import { intlLocale } from '@/lib/time'
 import {
   type DocxLook,
   DOCX_MIME,
@@ -372,7 +374,7 @@ export async function buildDocxFromTemplate(
     patches: {
       date: {
         type: PatchType.PARAGRAPH,
-        children: [new TextRun(options.now.toLocaleDateString(options.locale))],
+        children: [new TextRun(options.now.toLocaleDateString(intlLocale(options.locale)))],
       },
       title: { type: PatchType.PARAGRAPH, children: [new TextRun(exportTitle(title))] },
       [contentKey]: {

@@ -9,6 +9,7 @@ not enforced here.
 
 from __future__ import annotations
 
+import re
 import uuid
 from inqtrix.agents.tier_policy import AGENT_TIERS
 from inqtrix.model_routing import TIER_NAMES
@@ -27,6 +28,8 @@ _VALID_LAST_RESEARCH_PROFILE = frozenset(profile.value for profile in ReportProf
 """The report profiles a research run accepts, plus ``''`` for no pick yet."""
 
 _VALID_LAST_AGENT_TIER = frozenset(AGENT_TIERS) | {""}
+_MODEL_PROVIDER = re.compile(r"[a-z0-9_]{0,64}")
+"""The shape of a provider stack name; ``''`` is no choice."""
 """The Stufen of the tier table, plus ``''`` for no pick yet."""
 
 _VALID_CONTRAST = frozenset({"standard", "high"})
@@ -77,6 +80,7 @@ class AccountPreferencesService:
         agent_model_tier="",
         last_research_profile="",
         last_agent_tier="",
+        model_provider="",
     ) -> AccountPreferences:
         if contrast_mode not in _VALID_CONTRAST:
             raise AccountPreferencesValidationError(f"unknown contrast mode: {contrast_mode!r}")
@@ -106,10 +110,14 @@ class AccountPreferencesService:
             raise AccountPreferencesValidationError(
                 f"unknown last agent tier: {last_agent_tier!r}"
             )
+        if not _MODEL_PROVIDER.fullmatch(model_provider):
+            # The names differ per installation; the shape is that of a stack name.
+            raise AccountPreferencesValidationError(f"not a provider name: {model_provider!r}")
         return await self._store.upsert_preferences(
             user_id=user_id, contrast_mode=contrast_mode, locale=locale, theme=theme,
             theme_preset=theme_preset, user_bubble_tone=user_bubble_tone,
             updated_at=updated_at, enable_agent_memory=bool(enable_agent_memory),
             chat_model_tier=chat_model_tier, agent_model_tier=agent_model_tier,
             last_research_profile=last_research_profile, last_agent_tier=last_agent_tier,
+            model_provider=model_provider,
         )

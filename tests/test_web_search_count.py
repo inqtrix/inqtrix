@@ -17,11 +17,11 @@ pytest.importorskip("langchain")
 
 from langchain_core.messages import ToolMessage
 
-from inqtrix.agents.kernel import tools as kernel_tools
 from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
 from inqtrix.agents.source_policy import SourcePolicy, execution_payload
 from inqtrix.runs.shared import build_child_progress_payload
 from inqtrix.state import build_run_snapshot
+from tests._process_loop import run_on_configured_loop
 
 
 def test_a_research_run_names_the_searches_its_provider_ran():
@@ -79,15 +79,20 @@ def test_an_instant_search_counts_and_a_delegation_does_not():
     """The budget takes a delegation as one web use; the provider ran no
     search for the parent there, its child counts its own."""
 
-    class _Registry:
-        async def invoke(self, capability_id, payload, context):
-            return SimpleNamespace(answer="", sources=[], prompt_tokens=0, completion_tokens=0)
+    from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.agents.source_policy import SourcePolicy
+    from tests._catalog import catalog, kernel_tools
+    from tests.test_capabilities import ANON, HOST, _StubSearch
 
     deps = _deps()
-    deps.capability_registry = _Registry()
+    deps.control = MemoryAgentControlStore()
+    deps.plugin_registry = catalog(host=HOST, search=_StubSearch())
+    deps.execution = ANON
+    deps.source_policy = SourcePolicy(web="available", knowledge="disabled")
     set_kernel_deps(deps)
     try:
-        kernel_tools._invoke_capability_inner("web.search.instant", {"query": "Frist"})
+        search = {tool.name: tool for tool in kernel_tools(deps.plugin_registry)}["web_instant"]
+        run_on_configured_loop(search.ainvoke({"type": "tool_call", "id": "call_ws", "name": "web_instant", "args": {"query": "Frist"}}))
         deps.record_source_tool_use("web")  # what a delegation spends of the budget
     finally:
         set_kernel_deps(None)
@@ -147,3 +152,58 @@ def test_a_kernel_run_counts_its_searches_across_its_parks():
         summary = wait_status(client, run_id, {"completed"})
     execution = summary["snapshot"]["execution"]
     assert (len(search.queries), execution["web_searches"]) == (2, 2)
+
+
+def test_a_search_that_finished_beside_a_question_still_counts_after_the_answer():
+    """One model turn searches and asks the user. The search finishes; the
+    question parks the run inside the same tool step, so the search's
+    message is no part of the checkpoint's values yet, only of the step's
+    finished writes. The segment that resumes with the answer counts the
+    search all the same: the run reports the one search that ran, and each
+    call of the turn ends once."""
+    from inqtrix.providers.base import ChatTurn, ToolCallRequest
+    from tests.agents.test_kernel_read_tools_policy import (
+        RecordingSearch,
+        ScriptedToolLLM,
+        _text_turn,
+        make_client,
+        wait_status,
+    )
+
+    search_and_ask = ChatTurn(
+        text="",
+        tool_calls=(
+            ToolCallRequest(id="call_w1", name="web_instant", arguments={"query": "Frage eins"}),
+            ToolCallRequest(id="call_ask", name="ask_user", arguments={
+                "question": "Für welches Jahr?",
+                "options": ["2025", "2026"],
+                "default_assumption": "Für 2026.",
+            }),
+        ),
+        finish_reason="tool_calls",
+        model="high-model",
+        prompt_tokens=10,
+        completion_tokens=5,
+        raw=None,
+    )
+    llm = ScriptedToolLLM([search_and_ask, _text_turn("Antwort.")])
+    search = RecordingSearch()
+    client = make_client(llm, search)
+    with client:
+        response = client.post("/v1/runs", json={
+            "question": "Was ist neu beim EU AI Act?", "mode": "agent_kernel", "autonomy": "autonomous",
+        })
+        assert response.status_code == 202, response.text
+        run_id = response.json()["run_id"]
+        wait_status(client, run_id, {"waiting_for_input"})
+        [row] = client.get(f"/v1/runs/{run_id}/clarifications").json()["data"]
+        answered = client.post(
+            f"/v1/runs/{run_id}/clarifications/{row['clarification_id']}", json={"answer": "2026"},
+        )
+        assert answered.status_code == 200, answered.text
+        summary = wait_status(client, run_id, {"completed"})
+        events = client.get(f"/v1/runs/{run_id}/events?format=json").json()["data"]
+    execution = summary["snapshot"]["execution"]
+    assert (search.queries, execution["web_searches"]) == (["Frage eins"], 1)
+    ended = [event["data"]["tool_call_id"] for event in events if event["type"] == "inqtrix.agent.tool.finished"]
+    assert sorted(ended) == ["call_ask", "call_w1"]

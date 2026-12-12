@@ -1,7 +1,7 @@
 """Direct Anthropic adapter for the LLMProvider interface.
 
 This module calls the Anthropic Messages API with ``httpx`` on the process
-loop, one async client per adapter and loop — no SDK, no LiteLLM proxy.
+loop, one async client per adapter and loop — no SDK, no gateway.
 Each request is one attempt of the shared retry loop
 (:func:`~inqtrix.providers.attempts.call_with_retries`), and the sync methods
 are faces of the async ones.  The direct approach gives full control over
@@ -34,6 +34,8 @@ Key design decisions:
 
 from __future__ import annotations
 
+from inqtrix.providers.headers import check_extra_headers
+
 import asyncio
 import json
 import logging
@@ -62,6 +64,7 @@ from inqtrix.providers._anthropic_messages import (
     with_instruction,
 )
 from inqtrix.providers._claude import (
+    sampling_temperature,
     THINKING_BINDING_BETA,
     model_supports_effort,
     models_rejecting_sampling,
@@ -76,6 +79,7 @@ from inqtrix.providers.attempts import (
     estimate_request_tokens,
 )
 from inqtrix.providers.base import (
+    close_loop_client,
     ChatTurn,
     LLMResponse,
     StructuredLLMResponse,
@@ -243,9 +247,8 @@ class AnthropicLLM(
     Use this provider when you want native Anthropic behavior, direct
     access to the Messages API, and explicit control over headers,
     retries, and extended thinking. It is the right choice when the
-    deployment should not depend on LiteLLM and when reasoning quality or
-    Anthropic-specific diagnostics matter more than sharing one generic
-    gateway.
+    deployment should not depend on a gateway and when reasoning quality
+    or Anthropic-specific diagnostics matter.
 
     Attributes:
         _api_key (str): API key used for direct Anthropic requests.
@@ -399,7 +402,8 @@ class AnthropicLLM(
             )
         self._api_key = api_key
         self._base_url = base_url
-        self._default_headers = dict(default_headers or {})
+        # A provider sets its own key and framing: a caller's header for them is refused.
+        self._default_headers = check_extra_headers(default_headers or {}, setting="default_headers")
         # Tests put a transport here; the client is built per loop on first use.
         self._client_kwargs: dict[str, Any] = {}
         self._clients: weakref.WeakKeyDictionary[
@@ -417,7 +421,6 @@ class AnthropicLLM(
         self._effort = effort
         self._models = ModelSettings(
             reasoning_model=default_model,
-            search_model="",
             classify_model=classify_model,
             claim_extract_model=claim_extract_model,
             evaluate_model=evaluate_model,
@@ -539,6 +542,10 @@ class AnthropicLLM(
             client = httpx.AsyncClient(**self._client_kwargs)
             self._clients[loop] = client
         return client
+
+    async def aclose(self) -> None:
+        """Close the client of the running loop; a serving process calls it at shutdown."""
+        await close_loop_client(self._clients)
 
     async def _arequest_json(
         self,
@@ -828,8 +835,11 @@ class AnthropicLLM(
         }
         if system:
             payload["system"] = system
-        if self._temperature is not None:
-            payload["temperature"] = self._temperature
+        temperature = sampling_temperature(
+            self._temperature, thinking=thinking_cfg is not None, model=use_model, label="anthropic"
+        )
+        if temperature is not None:
+            payload["temperature"] = temperature
         if use_thinking:
             payload["thinking"] = thinking_cfg
         # Effort rides inside output_config (top-level returns HTTP 400). The
@@ -933,8 +943,11 @@ class AnthropicLLM(
             payload["tools"] = [to_anthropic_tool(tool) for tool in tools]
         if choice is not None:
             payload["tool_choice"] = choice
-        if self._temperature is not None:
-            payload["temperature"] = self._temperature
+        temperature = sampling_temperature(
+            self._temperature, thinking=thinking_cfg is not None, model=use_model, label="anthropic"
+        )
+        if temperature is not None:
+            payload["temperature"] = temperature
         if thinking_cfg is not None:
             payload["thinking"] = thinking_cfg
         if effort_value is not None:
@@ -1045,8 +1058,11 @@ class AnthropicLLM(
         }
         if system:
             payload["system"] = system
-        if self._temperature is not None:
-            payload["temperature"] = self._temperature
+        temperature = sampling_temperature(
+            self._temperature, thinking=thinking_cfg is not None, model=use_model, label="anthropic"
+        )
+        if temperature is not None:
+            payload["temperature"] = temperature
         if use_thinking:
             payload["thinking"] = thinking_cfg
 

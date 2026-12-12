@@ -1,6 +1,6 @@
 import { Globe2 } from '@/components/icons'
 import { Button } from '@/components/ui/button'
-import { StatusBadge } from '@/features/settings/parts'
+import { StatusBadge } from '@/components/ui/status-badge'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { safeEvidenceHttpUrl } from './evidenceProvenance'
 import type { TaskResultReference } from './taskResultReferences'

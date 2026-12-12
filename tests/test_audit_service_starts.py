@@ -12,6 +12,7 @@ from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import RunStatus
 from inqtrix.auth.audit_entries import build_audit_entry
 from inqtrix.services.audit_service import AuditService
+from tests._run_bodies import on_lane
 
 
 class _RecordingAuthority:
@@ -67,7 +68,7 @@ def test_completed_run_writes_index_row_with_metadata():
     summary = store.submit(
         mode="research",
         workflow_contract=1,
-        question="index", stack_name="default", work=work
+        question="index", stack_name="default", work=on_lane(work)
     )
     _wait_terminal(store, summary["run_id"])
     rows = [r for r in authority.rows if r["action"] == "run.completed"]
@@ -89,7 +90,7 @@ def test_failed_run_writes_failure_index_row():
     def work(handle):
         raise RuntimeError("boom")
 
-    summary = store.submit(mode="research", workflow_contract=1, question="x", stack_name="default", work=work)
+    summary = store.submit(mode="research", workflow_contract=1, question="x", stack_name="default", work=on_lane(work))
     _wait_terminal(store, summary["run_id"])
     rows = [r for r in authority.rows if r["action"] == "run.failed"]
     assert len(rows) == 1

@@ -21,8 +21,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from inqtrix.core.algorithms import AlgorithmId
-from inqtrix.core.results import AgentResult, RunRequest
+from inqtrix.legacy_lane import LegacyLaneRunner
+from inqtrix.harness.contracts.workflows import WorkflowDefinition
+from inqtrix.harness.contracts.results import RunResult, RunRequest
 from inqtrix.graph import run as run_web_graph
 from inqtrix.graph import run_test as run_web_graph_test  # noqa: F401  — /v1/test/run seam
 
@@ -41,7 +42,7 @@ def _execute_graph(
     effective even when patched after app construction.
 
     Optional seams (``progress_queue``, ``cancel_event``, ``run_id``,
-    ``run_event_sink``, ``web_recency``) are only passed when set, preserving
+    ``run_event_sink``, ``web_recency``, ``time_zone``) are only passed when set, preserving
     the exact historical call shape per protocol path: request/response chat
     passes none of them, the native run worker passes the cancel/event
     trio. Omitting a ``None`` is semantically identical for the graph
@@ -61,6 +62,8 @@ def _execute_graph(
         optional_kwargs["token_budget"] = context.token_budget
     if request.web_recency is not None:
         optional_kwargs["web_recency"] = request.web_recency
+    if request.time_zone:
+        optional_kwargs["time_zone"] = request.time_zone
     return run_web_graph(
         request.question,
         history=request.history,
@@ -71,74 +74,64 @@ def _execute_graph(
     )
 
 
-class WebResearchAlgorithm:
+class WebResearchAlgorithm(LegacyLaneRunner):
     """Iterative web research (classify -> plan -> search -> evaluate -> answer)."""
 
-    id = AlgorithmId.RESEARCH.value
-    display_name = "Web Research"
-    contract_version = 1
-
-    def capabilities(self) -> dict:
-        """Manifest entry for the capability endpoint and clients.
-
-        ``terminal_node`` is the snapshot node name a completed native
-        run reports.
-        """
-        return {
-            "requires": ["llm", "web_search"],
-            "streams_events": True,
-            "supports_chat_completions": True,
-            "terminal_node": "answer",
-            "produces": ["answer", "citations", "claims", "sources"],
-        }
-
-    def run(
+    def run_sync(
         self,
         request: RunRequest,
         *,
         runtime: "RuntimeContext",
         context: "RunContext",
-    ) -> AgentResult:
+    ) -> RunResult:
         """Execute the research graph and wrap its raw result."""
         from inqtrix.agents.source_policy import require_web_research_allowed
 
         require_web_research_allowed(policy=request.source_policy)
         raw = _execute_graph(request, context)
-        return AgentResult(
+        return RunResult(
             answer=str(raw.get("answer", "")),
-            result_type="research_result",
             raw=raw,
         )
 
 
-class DirectLlmAlgorithm:
+class DirectLlmAlgorithm(LegacyLaneRunner):
     """Direct LLM chat without web search (``skip_search`` path)."""
 
-    id = AlgorithmId.DIRECT_LLM.value
-    display_name = "Direct LLM"
-    contract_version = 1
-
-    def capabilities(self) -> dict:
-        """Manifest entry for the capability endpoint and clients."""
-        return {
-            "requires": ["llm"],
-            "streams_events": True,
-            "supports_chat_completions": True,
-            "terminal_node": "direct_llm",
-            "produces": ["answer"],
-        }
-
-    def run(
+    def run_sync(
         self,
         request: RunRequest,
         *,
         runtime: "RuntimeContext",
         context: "RunContext",
-    ) -> AgentResult:
+    ) -> RunResult:
         """Execute the direct-chat branch of the graph."""
         raw = _execute_graph(request, context)
-        return AgentResult(
+        return RunResult(
             answer=str(raw.get("answer", "")),
-            result_type="direct_llm_result",
             raw=raw,
         )
+
+
+def research_workflow() -> WorkflowDefinition:
+    """Iterative web research as a declared workflow; a completed run ends on ``answer``."""
+    return WorkflowDefinition(
+        workflow_id="research",
+        contract_version=1,
+        display_name="Web Research",
+        supports_chat_completions=True,
+        terminal_node="answer",
+        runner=WebResearchAlgorithm(),
+    )
+
+
+def direct_llm_workflow() -> WorkflowDefinition:
+    """The direct model chat as a declared workflow."""
+    return WorkflowDefinition(
+        workflow_id="direct_llm",
+        contract_version=1,
+        display_name="Direct LLM",
+        supports_chat_completions=True,
+        terminal_node="direct_llm",
+        runner=DirectLlmAlgorithm(),
+    )

@@ -1,5 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import type { ResearchRunEvent, ResearchRunSummary } from '@/features/researchRuns/types'
 import { translations } from '@/i18n/translations'
@@ -106,6 +108,10 @@ const MISSION_EXECUTION = {
   tool_use_counts: { web: 3, knowledge: 0 },
 }
 
+// The desk shows every tool through the descriptors the server publishes.
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
+
 describe('a stored run of the retired mission engine', () => {
   const run = () => replay(
     storedRun('run-retired-mission', 'workspace_agent', MISSION_EXECUTION),
@@ -118,7 +124,7 @@ describe('a stored run of the retired mission engine', () => {
     // longer reads as retired changes them.
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} historical run={run()} />)
     expect(visibleLines(html)).toEqual([
-      'Sie TS Standard',
+      'Du TS Standard',
       QUESTION,
       'Arbeit abgeschlossen',
       '00:07:33 Laufzeit ·',

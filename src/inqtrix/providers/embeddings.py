@@ -5,8 +5,8 @@ embedding is a separate capability with its own ABC, mirrored
 constructor discipline (Constructor-First — no env reads), and its own
 selectable-model surface feeding the embedding catalog.
 
-First implementation: :class:`LiteLLMEmbeddings` against any
-OpenAI-compatible ``/embeddings`` endpoint (LiteLLM proxy, OpenAI,
+First implementation: :class:`OpenAICompatibleEmbeddings` against any
+OpenAI-compatible ``/embeddings`` endpoint (an API gateway, OpenAI,
 vLLM, Ollama) — zero new dependencies, reusing the ``openai`` SDK
 already in the tree. A local in-process provider is a staged
 alternative behind the same ABC for deployments without an embeddings
@@ -15,12 +15,15 @@ endpoint.
 
 from __future__ import annotations
 
+from inqtrix.providers.headers import check_extra_headers
+
 import logging
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from typing import Any
 
-from inqtrix.constants import REASONING_TIMEOUT
+from inqtrix.constants import QUERY_EMBEDDING_TIMEOUT, REASONING_TIMEOUT
 from inqtrix.urls import sanitize_error
 
 log = logging.getLogger(__name__)
@@ -115,12 +118,12 @@ class _OpenAISDKEmbeddings(EmbeddingProvider):
         """Model used when a collection names none explicitly."""
         return self._default_model
 
-    def _embed(self, texts: list[str], model: str | None) -> list[list[float]]:
+    def _embed(self, texts: list[str], model: str | None, client: Any = None) -> list[list[float]]:
         active_model = (model or "").strip() or self._default_model
         if not texts:
             return []
         try:
-            response = self._client.embeddings.create(
+            response = (client or self._client).embeddings.create(
                 model=active_model,
                 input=texts,
             )
@@ -151,12 +154,18 @@ class _OpenAISDKEmbeddings(EmbeddingProvider):
         return self._embed(texts, model)
 
     def embed_query(self, text: str, *, model: str | None = None) -> list[float]:
-        """Embed one retrieval query."""
-        vectors = self._embed([text], model)
+        """Embed one retrieval query.
+
+        A search waits on it, so the call gets its own short deadline and one
+        retry (:data:`~inqtrix.constants.QUERY_EMBEDDING_TIMEOUT`) instead of the
+        client's reasoning timeout; document batches keep the client's options.
+        """
+        client = self._client.with_options(timeout=QUERY_EMBEDDING_TIMEOUT, max_retries=1)
+        vectors = self._embed([text], model, client)
         return vectors[0]
 
 
-class LiteLLMEmbeddings(_OpenAISDKEmbeddings):
+class OpenAICompatibleEmbeddings(_OpenAISDKEmbeddings):
     """Embeddings via an OpenAI-compatible ``/embeddings`` endpoint.
 
     Args:
@@ -185,7 +194,7 @@ class LiteLLMEmbeddings(_OpenAISDKEmbeddings):
         from openai import OpenAI
 
         if not (api_key or "").strip():
-            raise ValueError("LiteLLMEmbeddings requires a non-empty api_key")
+            raise ValueError("OpenAICompatibleEmbeddings requires a non-empty api_key")
         self._timeout = float(timeout)
         super().__init__(
             client=OpenAI(
@@ -193,7 +202,7 @@ class LiteLLMEmbeddings(_OpenAISDKEmbeddings):
                 base_url=base_url,
                 timeout=timeout,
                 max_retries=0,
-                default_headers=dict(default_headers or {}),
+                default_headers=check_extra_headers(default_headers or {}, setting="default_headers"),
             ),
             default_model=default_model,
             selectable_models=selectable_models,
@@ -258,7 +267,7 @@ class AzureOpenAIEmbeddings(_OpenAISDKEmbeddings):
                 api_version=api_version,
                 timeout=timeout,
                 max_retries=0,
-                default_headers=dict(default_headers or {}),
+                default_headers=check_extra_headers(default_headers or {}, setting="default_headers"),
             ),
             default_model=default_model,
             selectable_models=selectable_models,

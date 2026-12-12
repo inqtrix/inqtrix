@@ -15,10 +15,8 @@ from typing import Callable
 
 import pytest
 
-from inqtrix.agents.control_ports import (
-    ApprovalRecord,
-    ClarificationRecord,
-)
+from inqtrix.harness.contracts.ports import ApprovalRecord
+from inqtrix.harness.contracts.ports import ClarificationRecord
 from inqtrix.services.agent_sessions_service import AgentSessionsService
 from tests.test_runs_sharing import (
     OWNER,
@@ -30,6 +28,7 @@ from tests.test_runs_sharing import (
     make_sharing_client,
     scoped,
 )
+from tests._run_bodies import on_lane
 
 OWNER_USER_ID = OWNER
 RECIPIENT_USER_ID = RECIPIENT
@@ -64,7 +63,7 @@ def _parked_agent_run(client, *, sub: str = OWNER) -> str:
         workflow_contract=1,
         question="Agentenauftrag",
         stack_name="default",
-        work=segmented,
+        work=on_lane(segmented),
         kind="agent",
         created_by_user_id=uuid.UUID(sub),
         created_by_tenant_id="default",

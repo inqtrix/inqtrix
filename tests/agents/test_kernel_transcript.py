@@ -16,16 +16,20 @@ from inqtrix.agents.context_sources import SOURCE_RECEIPT
 from inqtrix.agents.control_memory import MemoryAgentControlStore
 from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
 from inqtrix.agents.kernel.transcript import archive_checkpoint
-from inqtrix.capabilities import CapabilityContext, CapabilityError
+from inqtrix.harness.contracts.errors import OperationError
 from inqtrix.exceptions import AgentContextArchiveError
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.settings import AgentPlatformSettings
+from tests._segments import SegmentsHost
+from tests._process_loop import run_on_configured_loop
+
+HOST = SegmentsHost()
 
 
 def dependencies():
     return KernelDeps(run_id="transcript_run", control=MemoryAgentControlStore(),
         platform=AgentPlatformSettings(), llm=None, model=None, reasoning_effort=None, timeout=10,
-        capability_context=CapabilityContext(principal=None, run_id="transcript_run"))
+        execution=HOST.open(principal=None, run_id="transcript_run"))
 
 
 def snapshot(messages):
@@ -42,7 +46,7 @@ def test_checkpoint_keeps_structured_calls_invalid_arguments_and_exact_tool_body
         ToolMessage(content=" \r\nExact result\t ", tool_call_id="valid", name="search_context",
                     artifact={SOURCE_RECEIPT: {"owner_origin_run_ids": ["earlier"]}})]
     state = snapshot(messages)
-    source_id = archive_checkpoint(deps, state, None)
+    source_id = run_on_configured_loop(archive_checkpoint(deps, state))
     window = asyncio.run(deps.control.read_context_archive(deps.run_id, source_id, include_private=True))
     body = json.loads(window.text)
     assert body["messages"] == [message.model_dump(mode="json") for message in messages]
@@ -51,7 +55,7 @@ def test_checkpoint_keeps_structured_calls_invalid_arguments_and_exact_tool_body
     assert body["usage"] == {"prompt_tokens": 15}
     record, _ = asyncio.run(deps.control.get_artifact(deps.run_id, source_id, include_private=True))
     assert record.payload["kernel_transcript"]["owner_origin_run_ids"] == ["earlier"]
-    assert archive_checkpoint(deps, state, None) == source_id
+    assert run_on_configured_loop(archive_checkpoint(deps, state)) == source_id
     assert len(deps.control._artifacts) == 1
 
 
@@ -60,7 +64,7 @@ def test_failed_transcript_capture_is_loud_and_preserves_checkpoint(failure, cap
     deps = dependencies()
     state = snapshot([HumanMessage(content="Original"), AIMessage(content="Answer")])
     before = list(state.values["messages"])
-    def broken_state():
+    async def broken_state():
         raise ConnectionError("Checkpoint unavailable")
     async def broken_store(**kwargs):
         raise ConnectionError("Archive unavailable")
@@ -70,8 +74,8 @@ def test_failed_transcript_capture_is_loud_and_preserves_checkpoint(failure, cap
         state_reader = broken_state
     state_reader = state if failure == "store" else state_reader
     with pytest.raises(AgentContextArchiveError, match="checkpoint was retained"):
-        archive_checkpoint(deps, state_reader, None)
-    assert archive_checkpoint(deps, state_reader, None, required=False) == ""
+        run_on_configured_loop(archive_checkpoint(deps, state_reader))
+    assert run_on_configured_loop(archive_checkpoint(deps, state_reader, required=False)) == ""
     assert "checkpoint was retained" in caplog.text
     assert state.values["messages"] == before
 
@@ -95,7 +99,7 @@ def test_source_authority_is_restored_and_checked_after_resume(location):
             self.calls += 1
             assert actual["owner_origin_run_ids"] == ["old_run"]
             if self.revoked:
-                raise CapabilityError("context.not_found", "Source unavailable")
+                raise OperationError.domain("context.not_found", "Source unavailable")
     service = SourceService()
     deps.source_service = service
     deps.check_abort()
@@ -121,6 +125,36 @@ def test_terminal_archive_failure_leaves_real_kernel_checkpoint(monkeypatch):
         assert handle.saver().get_tuple({"configurable": {"thread_id": run_id}}) is not None
         artifacts = client.get(f"/v1/runs/{run_id}/artifacts").json()["data"]
         assert not any(item["kind"] == "answer" for item in artifacts)
+    set_kernel_deps(None)
+
+
+@pytest.mark.parametrize(("exit_setup", "status"), [
+    pytest.param("_model_boundary_cancel", "cancelled", id="cancel-archived-by-the-body"),
+    pytest.param("_graph_error", "failed", id="failure-archived-by-the-body"),
+    pytest.param("_revision_error", "failed", id="failure-the-body-archived-nothing-for"),
+])
+def test_an_ended_run_keeps_its_transcript_and_loses_its_checkpoint(monkeypatch, exit_setup, status):
+    """A cancelled or failed run ends its thread like a completed one: after the
+    terminal write the transcript is archived, where the body archived none, and
+    the checkpoint goes."""
+    from inqtrix import aio
+    from inqtrix.services.run_service import drain_segment_rest
+    from tests.agents import test_kernel_outcome_record as exits
+
+    client, start = getattr(exits, exit_setup)(monkeypatch)
+    with client:
+        run_id = start()
+        aio.call_from_thread(drain_segment_rest())
+        ended = client.get(f"/v1/runs/{run_id}").json()["status"]
+        archives = asyncio.run(
+            client.container.agent_control_service.store.list_context_archive_sources(
+                run_id, include_private=True,
+            )
+        )
+        checkpoint = client.container.agent_checkpointer.saver().get_tuple(
+            {"configurable": {"thread_id": run_id}}
+        )
+    assert (ended, len(archives), checkpoint) == (status, 1, None)
     set_kernel_deps(None)
 
 
@@ -169,7 +203,7 @@ def test_transcript_descriptor_names_materials_from_producing_tools_only():
         ToolMessage(content="web answer", tool_call_id="w", name="web_instant", artifact=relayed),
     ]
     deps = dependencies()
-    source_id = archive_checkpoint(deps, snapshot(messages), None)
+    source_id = run_on_configured_loop(archive_checkpoint(deps, snapshot(messages)))
     record, _ = asyncio.run(deps.control.get_artifact(deps.run_id, source_id, include_private=True))
     descriptor = record.payload["kernel_transcript"]
     assert descriptor["materials"] == {
@@ -182,7 +216,7 @@ def test_transcript_descriptor_names_materials_from_producing_tools_only():
     assert descriptor["restricted_inputs"] is False
     locked = dependencies()
     locked.context_has_external_inputs = True
-    locked_id = archive_checkpoint(locked, snapshot(messages), None)
+    locked_id = run_on_configured_loop(archive_checkpoint(locked, snapshot(messages)))
     locked_record, _ = asyncio.run(locked.control.get_artifact(locked.run_id, locked_id, include_private=True))
     assert locked_record.payload["kernel_transcript"]["restricted_inputs"] is True
 
@@ -202,12 +236,12 @@ def test_transcript_descriptor_binds_rule_revisions_like_skills():
         ToolMessage(content="Earlier transcript", tool_call_id="r", name="read_context",
                     artifact={SOURCE_RECEIPT: {"rule_revisions": {"pt_earlier": 5}}}),
     ]
-    source_id = archive_checkpoint(deps, snapshot(messages), None)
+    source_id = run_on_configured_loop(archive_checkpoint(deps, snapshot(messages)))
     record, _ = asyncio.run(deps.control.get_artifact(deps.run_id, source_id, include_private=True))
     assert record.payload["kernel_transcript"]["rule_revisions"] == {"pt_own": 2, "pt_earlier": 5}
     # Control: a run without rules writes the descriptor it always wrote.
     plain = dependencies()
-    plain_id = archive_checkpoint(plain, snapshot([HumanMessage(content="Frage")]), None)
+    plain_id = run_on_configured_loop(archive_checkpoint(plain, snapshot([HumanMessage(content="Frage")])))
     plain_record, _ = asyncio.run(plain.control.get_artifact(plain.run_id, plain_id, include_private=True))
     assert "rule_revisions" not in plain_record.payload["kernel_transcript"]
 

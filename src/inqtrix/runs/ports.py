@@ -43,9 +43,20 @@ class RunStoreMetrics:
 class CheckpointCleanup(Protocol):
     """Deletes one run's checkpoint thread inside an authorized delete gate.
 
-    ``never_claimed`` says the run never ran and so has no thread; the
-    cleanup then needs no checkpoint store. A store that cannot tell leaves
-    it unset, and the cleanup deletes or fails visibly.
+    The durable store awaits it on the process loop. ``never_claimed`` says
+    the run never ran and so has no thread; the cleanup then needs no
+    checkpoint store. A store that cannot tell leaves it unset, and the
+    cleanup deletes or fails visibly.
+    """
+
+    async def __call__(self, run_id: str, mode: str, *, never_claimed: bool = False) -> None:
+        """Delete the thread of *run_id*, a run of *mode*."""
+
+
+class InProcessCheckpointCleanup(Protocol):
+    """:class:`CheckpointCleanup` of the in-process store: sync, like that store.
+
+    The store may call it on the loop thread; its volatile saver needs no loop.
     """
 
     def __call__(self, run_id: str, mode: str, *, never_claimed: bool = False) -> None:
@@ -280,7 +291,10 @@ class RunStorePort(Protocol):
         ...
 
     def bind_checkpoint_cleanup(self, cleanup: CheckpointCleanup) -> None:
-        """Remove external execution caches before authorized run/retention deletion."""
+        """Remove external execution caches before authorized run/retention deletion.
+
+        The in-process store takes the sync form, :class:`InProcessCheckpointCleanup`.
+        """
         ...
 
     def sweep(self) -> None:
@@ -341,6 +355,17 @@ class RunStorePort(Protocol):
         """Creator and question of each listed run regardless of
         visibility, in one read: the share layer's batch resolver behind
         the owner listing. Unknown runs are absent."""
+        ...
+
+    def attempt_markers(self, run_id: str) -> list[dict[str, Any]]:
+        """The attempt markers of the run's calls that are not idempotent, oldest first.
+
+        Read where the run's events are written, under the store's default tenant, whatever
+        tenant the actor of a segment has: read under the actor's tenant they would be hidden,
+        and a call that is not idempotent would run again. A resumed segment counts them to
+        name the attempt of each call; a store keeps them even where it drops a long run's
+        older events.
+        """
         ...
 
     def trace_id(self, run_id: str) -> str | None:
@@ -411,12 +436,16 @@ class RunStorePort(Protocol):
         payload: dict[str, Any] | None = None,
         *,
         fence_attempt: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Append one event (worker-handle write path).
 
         Args:
             fence_attempt: Durable claim-attempt fence (see
                 :meth:`mark_waiting`); in-process backends ignore it.
+
+        Returns:
+            ``False`` where the event was dropped: the run is terminal, or the
+            fence found another attempt owning it.
         """
         ...
 
@@ -469,8 +498,10 @@ class RunStorePort(Protocol):
 
     def mark_waiting(
         self, run_id: str, *, status: Any, fence_attempt: int | None = None
-    ) -> None:
-        """Park a RUNNING run in a waiting status (agent interrupt).
+    ) -> bool:
+        """Park a RUNNING run in a waiting status (agent interrupt); whether it parked.
+
+        ``False`` when a pending cancel request turned the park into a cancel.
 
         Non-terminal: the run keeps its work/payload for a later
         :meth:`resume_run`; sweeps exclude waiting runs, only the
@@ -583,6 +614,8 @@ class RunStorePort(Protocol):
 
     async def atrace_id(self, *args: Any, **kwargs: Any) -> str | None: ...
 
+    async def aattempt_markers(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]: ...
+
     async def aexecution_request_body(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
 
     async def asource_request_body(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
@@ -595,7 +628,7 @@ class RunStorePort(Protocol):
 
     async def atotal_elapsed_seconds(self, *args: Any, **kwargs: Any) -> float: ...
 
-    async def aemit(self, *args: Any, **kwargs: Any) -> None: ...
+    async def aemit(self, *args: Any, **kwargs: Any) -> bool: ...
 
     async def acomplete(self, *args: Any, **kwargs: Any) -> None: ...
 
@@ -603,7 +636,7 @@ class RunStorePort(Protocol):
 
     async def amark_cancelled(self, *args: Any, **kwargs: Any) -> None: ...
 
-    async def amark_waiting(self, *args: Any, **kwargs: Any) -> None: ...
+    async def amark_waiting(self, *args: Any, **kwargs: Any) -> bool: ...
 
     async def aresume_run(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
 

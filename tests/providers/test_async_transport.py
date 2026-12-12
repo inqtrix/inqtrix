@@ -1,8 +1,10 @@
 """The async transport of the built-in adapters: one loop, one attempt per request.
 
-The adapters reach a real ``AsyncOpenAI`` client whose HTTP transport is an
-``httpx.MockTransport``: every request the SDK sends is counted here, so a
-retry hidden inside the SDK would show.
+The adapters on the OpenAI SDK reach a real ``AsyncOpenAI`` client whose HTTP
+transport is a mock transport of the SDK's own ``httpx2`` stack
+(``tests/providers/_sdk_transport.py``); our own adapters (Anthropic, the
+reranker) get an ``httpx.MockTransport``. Every request a client sends is
+counted here, so a retry hidden inside a client would show.
 """
 
 from __future__ import annotations
@@ -20,12 +22,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 
 from inqtrix import aio
 from inqtrix.exceptions import AgentProviderTimeout
 from inqtrix.providers import base as provider_base
-from inqtrix.providers import litellm as litellm_module
 from inqtrix.providers.attempts import (
     AsyncNativeLLMProvider,
     AttemptInfo,
@@ -40,17 +42,20 @@ from inqtrix.providers.anthropic import AnthropicLLM
 from inqtrix.providers.azure import AzureOpenAILLM
 from inqtrix.providers.bedrock import BedrockLLM
 from inqtrix.providers.base import ProviderAttemptBudget, provider_attempt_scope
-from inqtrix.providers.litellm import LiteLLM
 from inqtrix.providers.rerankers import CohereRerank, RerankerError
 from inqtrix.providers import azure as azure_module
 from inqtrix.providers import azure_web_search as foundry_module
 from inqtrix.providers import perplexity as perplexity_module
 from inqtrix.providers.azure_web_search import AzureFoundryWebSearch
 from inqtrix.providers.perplexity import PerplexitySearch
-from inqtrix.exceptions import AgentModelCapacityError
+from inqtrix.exceptions import AgentModelCapacityError, AzureOpenAIAPIError
 from openai import APIStatusError
 
-Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
+from tests.providers._sdk_transport import sdk_async_client, sdk_async_transport
+
+# A handler reads the request of either stack (``httpx2`` for the SDK clients,
+# ``httpx`` for our own adapters); both share the request interface.
+Handler = Callable[[Any], Awaitable[httpx.Response]]
 
 
 def _completion(text: str = "ok") -> httpx.Response:
@@ -85,9 +90,10 @@ class Gateway:
         return self.responses.pop(0)
 
 
-def _litellm(handler: Handler) -> LiteLLM:
-    llm = LiteLLM(api_key="test-key", base_url="http://gateway.test/v1", default_model="m")
-    llm._client_kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+def _openai(handler: Handler) -> AzureOpenAILLM:
+    """The adapter on the OpenAI SDK, its HTTP stack served by *handler*."""
+    llm = AzureOpenAILLM(api_key="test-key", base_url="http://gateway.test/openai/v1/", default_model="m")
+    llm._client_kwargs["http_client"] = sdk_async_client(handler)
     return llm
 
 
@@ -99,7 +105,7 @@ def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_each_request_is_one_attempt_of_the_one_loop() -> None:
     """Two 503 then an answer: three requests, three attempts, two retries reported."""
     gateway = Gateway(_error(503), _error(503), _completion())
-    llm = _litellm(gateway)
+    llm = _openai(gateway)
     budget = ProviderAttemptBudget()
     notices: list[dict[str, Any]] = []
 
@@ -114,7 +120,7 @@ def test_each_request_is_one_attempt_of_the_one_loop() -> None:
 
 def test_a_rate_limit_is_an_attempt_like_any_other() -> None:
     gateway = Gateway(_error(429), _completion())
-    llm = _litellm(gateway)
+    llm = _openai(gateway)
     budget = ProviderAttemptBudget()
 
     with provider_attempt_scope(budget):
@@ -122,6 +128,58 @@ def test_a_rate_limit_is_an_attempt_like_any_other() -> None:
 
     assert len(gateway.requests) == 2
     assert budget.used == 2
+
+
+@pytest.mark.parametrize("failure", [httpx2.ConnectError, httpx2.ReadTimeout], ids=["connect", "read-timeout"])
+def test_a_transport_error_of_the_sdk_stack_is_retried(failure: type[httpx2.TransportError]) -> None:
+    """The SDK wraps the failures of its own ``httpx2`` stack, and Inqtrix retries what it wraps."""
+    requests: list[Any] = []
+
+    async def flaky(request: Any) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            raise failure("the transport failed", request=request)
+        return _completion()
+
+    budget = ProviderAttemptBudget()
+    with provider_attempt_scope(budget):
+        assert _openai(flaky).complete("Frage") == "ok"
+
+    assert len(requests) == 2
+    assert budget.used == 2
+
+
+def test_a_request_through_the_proxy_client_carries_the_call_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every call through the proxy client is bounded by its own timeout.
+
+    The SDK sends each request with a timeout of its own, and every call
+    passes its bounded one: it reaches the transport in all four fields.
+    """
+    seen: dict[str, Any] = {}
+
+    async def answer(request: Any) -> httpx.Response:
+        seen["timeout"] = request.extensions["timeout"]
+        return _completion()
+
+    sdk_client = azure_module.DefaultAsyncHttpx2Client
+
+    def proxy_client(*, proxy: str) -> Any:
+        seen["proxy"] = proxy
+        return sdk_client(transport=sdk_async_transport(answer))
+
+    monkeypatch.setattr(azure_module, "DefaultAsyncHttpx2Client", proxy_client)
+    llm = AzureOpenAILLM(
+        azure_endpoint="https://test.openai.azure.com/",
+        api_key="k",
+        default_model="m",
+        proxy_url="http://proxy.corp.local:8080",
+    )
+
+    assert llm.complete("Frage", timeout=7.0) == "ok"
+    assert seen["proxy"] == "http://proxy.corp.local:8080"
+    assert sorted(seen["timeout"]) == ["connect", "pool", "read", "write"]
+    assert len(set(seen["timeout"].values())) == 1
+    assert 6.0 < seen["timeout"]["connect"] <= 7.0
 
 
 def test_an_attempt_past_its_deadline_claims_nothing() -> None:
@@ -146,11 +204,11 @@ def test_one_client_serves_every_call_of_an_adapter_on_a_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     gateway = Gateway(_completion(), _completion(), _completion())
-    llm = _litellm(gateway)
+    llm = _openai(gateway)
     built: list[Any] = []
-    real = litellm_module.AsyncOpenAI
+    real = azure_module.AsyncOpenAI
     monkeypatch.setattr(
-        litellm_module, "AsyncOpenAI", lambda **kwargs: built.append(kwargs) or real(**kwargs)
+        azure_module, "AsyncOpenAI", lambda **kwargs: built.append(kwargs) or real(**kwargs)
     )
 
     llm.complete("eins")
@@ -180,7 +238,7 @@ def test_cancelling_the_waiting_task_cancels_the_request() -> None:
             raise
         return _completion()
 
-    llm = _litellm(hanging)
+    llm = _openai(hanging)
 
     async def main() -> bool:
         call = asyncio.ensure_future(llm.acomplete("Frage"))
@@ -201,7 +259,7 @@ def test_the_operation_deadline_ends_a_hanging_request_as_its_timeout() -> None:
         await asyncio.sleep(10)
         return _completion()
 
-    llm = _litellm(hanging)
+    llm = _openai(hanging)
     started = time.monotonic()
 
     with pytest.raises(AgentProviderTimeout):
@@ -212,7 +270,7 @@ def test_the_operation_deadline_ends_a_hanging_request_as_its_timeout() -> None:
 
 @pytest.mark.refuses_the_bridge_on_purpose
 def test_a_sync_face_refuses_on_the_loop_it_would_wait_for() -> None:
-    llm = _litellm(Gateway(_completion()))
+    llm = _openai(Gateway(_completion()))
 
     async def on_the_loop() -> str:
         return llm.complete("Frage")
@@ -240,11 +298,11 @@ def test_an_adapter_without_an_async_method_cannot_be_built() -> None:
     with pytest.raises(TypeError, match="achat"):
         Partial()
     assert issubclass(AzureOpenAILLM, AsyncNativeLLMProvider)
-    assert issubclass(LiteLLM, AsyncNativeLLMProvider)
+    assert issubclass(AzureOpenAILLM, AsyncNativeLLMProvider)
 
 
 def test_the_clients_never_retry_on_their_own() -> None:
-    assert LiteLLM(api_key="k", base_url="http://gateway.test/v1")._client_kwargs["max_retries"] == 0
+    assert AzureOpenAILLM(api_key="k", base_url="http://gateway.test/openai/v1/")._client_kwargs["max_retries"] == 0
     azure = AzureOpenAILLM(azure_endpoint="https://test.openai.azure.com/", api_key="k")
     assert azure._client_kwargs["max_retries"] == 0
     assert json.dumps(azure._client_kwargs["base_url"]) == '"https://test.openai.azure.com/openai/v1/"'
@@ -490,7 +548,7 @@ def test_the_generation_counts_the_requests_of_its_call() -> None:
     from inqtrix.observability import semconv
 
     gateway = Gateway(_error(503), _error(503), _completion())
-    traced, exporter = _traced(_litellm(gateway))
+    traced, exporter = _traced(_openai(gateway))
 
     assert traced.complete("Frage") == "ok"
 
@@ -578,7 +636,7 @@ def test_observers_see_each_attempt_and_how_it_ended() -> None:
     from inqtrix.observability.context import bind_purpose
 
     gateway = Gateway(_error(503), _error(503), _completion())
-    llm = _litellm(gateway)
+    llm = _openai(gateway)
     seen = _Recorder()
 
     with bind_purpose("classify"), bind_attempt_observer(seen):
@@ -586,7 +644,7 @@ def test_observers_see_each_attempt_and_how_it_ended() -> None:
 
     sent = json.loads(gateway.requests[0].content)
     assert [info.attempt for info in seen.infos] == [1, 2, 3]
-    assert {(info.purpose, info.provider, info.model) for info in seen.infos} == {("classify", "LiteLLM", "m")}
+    assert {(info.purpose, info.provider, info.model) for info in seen.infos} == {("classify", "AzureOpenAI", "m")}
     assert seen.infos[0].max_output_tokens == sent[llm._token_budget_parameter] == 321
     assert seen.infos[0].estimated_input_tokens > 0
     assert [outcome.status for outcome in seen.outcomes] == ["failed", "failed", "ok"]
@@ -619,7 +677,7 @@ def test_the_attempt_carries_the_output_budget_actually_sent() -> None:
 def test_azure_and_bedrock_report_the_budget_they_send() -> None:
     gateway = Gateway(_completion())
     azure = AzureOpenAILLM(azure_endpoint="https://test.openai.azure.com/", api_key="k", default_model="m")
-    azure._client_kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(gateway))
+    azure._client_kwargs["http_client"] = sdk_async_client(gateway)
     sent_params: list[dict[str, Any]] = []
 
     def converse(**params: Any) -> dict[str, Any]:
@@ -704,7 +762,7 @@ def test_a_server_error_that_names_its_wait_is_retried_after_it(monkeypatch: pyt
     monkeypatch.setattr(provider_base, "_retry_delay_seconds", delay)
     busy = httpx.Response(503, headers={"retry-after": "2"}, json={"error": {"message": "busy", "code": "503"}})
 
-    assert _litellm(Gateway(busy, _completion())).complete("Frage") == "ok"
+    assert _openai(Gateway(busy, _completion())).complete("Frage") == "ok"
     assert asked == ["2"]
 
 
@@ -728,7 +786,7 @@ def test_a_cancelled_run_closes_the_request_it_waits_for() -> None:
     timer.start()
     started = time.monotonic()
     with provider_cancel_scope(cancelled.is_set), bind_attempt_observer(seen), pytest.raises(AgentCancelled):
-        _litellm(hang).complete("Frage")
+        _openai(hang).complete("Frage")
     timer.cancel()
 
     assert time.monotonic() - started < 3
@@ -737,7 +795,7 @@ def test_a_cancelled_run_closes_the_request_it_waits_for() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The transport rules hold for every adapter, not only LiteLLM
+# The transport rules hold for every adapter, not only the one on the OpenAI SDK
 # ---------------------------------------------------------------------------
 
 
@@ -754,7 +812,7 @@ def _mock_client(handler: Handler) -> httpx.AsyncClient:
 
 def _azure(handler: Handler) -> AzureOpenAILLM:
     llm = AzureOpenAILLM(azure_endpoint="https://test.openai.azure.com/", api_key="k", default_model="m")
-    llm._client_kwargs["http_client"] = _mock_client(handler)
+    llm._client_kwargs["http_client"] = sdk_async_client(handler)
     return llm
 
 
@@ -768,7 +826,7 @@ def _foundry(handler: Handler) -> AzureFoundryWebSearch:
     search = AzureFoundryWebSearch(
         project_endpoint="https://test.ai.azure.com/api/projects/p", agent_name="web-search-agent", api_key="k"
     )
-    search._client_kwargs["http_client"] = _mock_client(handler)
+    search._client_kwargs["http_client"] = sdk_async_client(handler)
     return search
 
 
@@ -821,7 +879,7 @@ def _anthropic(handler: Handler) -> AnthropicLLM:
     return llm
 
 
-@pytest.mark.parametrize("build", [_litellm, _anthropic], ids=["litellm", "anthropic"])
+@pytest.mark.parametrize("build", [_openai, _anthropic], ids=["openai", "anthropic"])
 def test_a_cancelled_call_closes_its_request_and_ends_as_unknown(build: Callable[[Handler], Any]) -> None:
     """Anthropic sends through its own httpx client; both paths must pass the cancellation on."""
     started, cancelled = asyncio.Event(), threading.Event()
@@ -855,10 +913,10 @@ def test_a_cancelled_call_closes_its_request_and_ends_as_unknown(build: Callable
 def test_observers_see_a_rate_limit_and_a_last_failed_attempt() -> None:
     """429, 503, 503: three attempts, the last one fails for good and announces no retry."""
     gateway = Gateway(_error(429), _error(503), _error(503))
-    llm = _litellm(gateway)
+    llm = _openai(gateway)
     seen = _Recorder()
 
-    with bind_attempt_observer(seen), pytest.raises((APIStatusError, AgentModelCapacityError)):
+    with bind_attempt_observer(seen), pytest.raises((APIStatusError, AgentModelCapacityError, AzureOpenAIAPIError)):
         llm.complete("Frage")
 
     assert [info.attempt for info in seen.infos] == [1, 2, 3]
@@ -876,13 +934,13 @@ def test_a_chat_generation_shows_the_output_budget_it_sent() -> None:
     from inqtrix.providers.tracing import TracingLLMProvider
 
     gateway = Gateway(_completion())
-    llm = _litellm(gateway)
+    llm = _openai(gateway)
     exporter = InMemorySpanExporter()
     tracer = TracerProvider()
     tracer.add_span_processor(SimpleSpanProcessor(exporter))
     traced = TracingLLMProvider(
         llm,
-        provider_name="litellm",
+        provider_name="azure",
         policy=ContentCapturePolicy(configured_capture=False, max_attr_bytes=32_768),
         tracer_provider=tracer,
     )
@@ -901,8 +959,8 @@ def test_a_wait_past_the_deadline_is_not_taken(monkeypatch: pytest.MonkeyPatch) 
     gateway = Gateway(busy, _completion())
     started = time.monotonic()
 
-    with pytest.raises((APIStatusError, AgentModelCapacityError)):
-        _litellm(gateway).complete("Frage", timeout=5.0)
+    with pytest.raises((APIStatusError, AgentModelCapacityError, AzureOpenAIAPIError)):
+        _openai(gateway).complete("Frage", timeout=5.0)
 
     assert time.monotonic() - started < 1.0
     assert len(gateway.requests) == 1
@@ -922,7 +980,7 @@ def test_a_failing_cancel_probe_is_logged_once(caplog: pytest.LogCaptureFixture)
         return _completion()
 
     with caplog.at_level(logging.DEBUG, logger="inqtrix.providers.base"), provider_cancel_scope(broken):
-        assert _litellm(slow).complete("Frage") == "ok"
+        assert _openai(slow).complete("Frage") == "ok"
 
     failed = [record for record in caplog.records if record.getMessage().startswith("Provider cancel probe failed")]
     assert sum(record.levelno == logging.ERROR for record in failed) == 1
@@ -932,16 +990,18 @@ def test_a_failing_cancel_probe_is_logged_once(caplog: pytest.LogCaptureFixture)
 def test_importing_the_package_loads_the_client_resources_the_adapters_call() -> None:
     """The OpenAI client imports a resource's modules lazily, at its first call.
 
-    That first call runs on the event loop every run and request shares: about
-    40 ms for chat completions and 60 ms for responses, once per process. A
-    fresh interpreter shows what importing the package alone has loaded (it
-    imports every adapter).
+    That first call runs on the event loop every run and request shares: with
+    openai 3.60 about 7 ms for chat completions and 25 ms for responses, once
+    per process. A fresh interpreter shows what importing the package alone has
+    loaded (it imports every adapter). The resource packages resolve their
+    names lazily, so the check names the modules that hold the classes.
     """
     script = (
         "import sys\n"
         "import inqtrix\n"
         "print([name in sys.modules for name in "
-        "('openai.resources.chat.completions', 'openai.resources.responses')])\n"
+        "('openai.resources.chat.chat', 'openai.resources.chat.completions.completions', "
+        "'openai.resources.responses.responses')])\n"
     )
     done = subprocess.run(
         [sys.executable, "-c", script],
@@ -951,5 +1011,5 @@ def test_importing_the_package_loads_the_client_resources_the_adapters_call() ->
         timeout=60,
     )
     assert done.returncode == 0, done.stderr[-2000:]
-    assert done.stdout.strip().splitlines()[-1] == "[True, True]"
+    assert done.stdout.strip().splitlines()[-1] == "[True, True, True]"
 

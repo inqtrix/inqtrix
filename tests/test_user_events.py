@@ -778,16 +778,20 @@ def test_shared_poll_of_one_tenant_never_names_or_wakes_another_tenants_streams(
         woken: dict[str, float | None] = {}
         started = time.monotonic()
 
-        async def wait(name: str, tenant_id: str, user: uuid.UUID) -> None:
+        async def wait(
+            name: str, tenant_id: str, user: uuid.UUID, timeout: float = 0.4
+        ) -> None:
             await store.wait_for_change(
-                tenant_id=tenant_id, target_user_id=user, cursor=5, timeout=0.4
+                tenant_id=tenant_id, target_user_id=user, cursor=5, timeout=timeout
             )
             elapsed = time.monotonic() - started
             woken[name] = elapsed if elapsed < 0.3 else None
 
+        # The two streams of tenant b end at different deadlines, so the poll
+        # also runs while only one of them still waits.
         await asyncio.gather(
             wait("tenant b, same user id", "tenant-b", POLL_USER),
-            wait("tenant b, other user", "tenant-b", OTHER_POLL_USER),
+            wait("tenant b, other user", "tenant-b", OTHER_POLL_USER, timeout=0.5),
             wait("tenant a", "tenant-a", POLL_USER),
         )
         return woken
@@ -798,9 +802,14 @@ def test_shared_poll_of_one_tenant_never_names_or_wakes_another_tenants_streams(
     assert woken["tenant b, same user id"] is None
     assert woken["tenant b, other user"] is None
     assert {tenant for tenant, _users in polls} == {"tenant-a", "tenant-b"}
+    # A poll names the users of its own tenant's waiting streams, never one of
+    # another tenant: all of them while all wait, fewer once a stream ended.
     for tenant, users in polls:
-        expected = (
-            {POLL_USER} if tenant == "tenant-a" else {POLL_USER, OTHER_POLL_USER}
-        )
-        assert users == expected, (tenant, users)
+        own = {POLL_USER} if tenant == "tenant-a" else {POLL_USER, OTHER_POLL_USER}
+        assert users and users <= own, (tenant, users)
+    first_of_b = next(users for tenant, users in polls if tenant == "tenant-b")
+    assert first_of_b == {POLL_USER, OTHER_POLL_USER}
+    # The other user's stream waits longest, so no poll of tenant b may leave
+    # it out while it waits.
+    assert all(OTHER_POLL_USER in users for tenant, users in polls if tenant == "tenant-b"), polls
     assert store._change_polls == {}

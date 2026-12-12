@@ -1,13 +1,16 @@
 import { Search, X } from '@/components/icons'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { getEditorAccessSummary, searchUsers } from '@/api/inqtrixClient'
 import { InitialsAvatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Segmented } from '@/components/ui/segmented'
 import { useModalFocusTrap } from '@/components/ui/use-modal-focus-trap'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { cn } from '@/lib/utils'
-import { formatCount } from '@/lib/time'
+import { formatCount, intlLocale } from '@/lib/time'
 import { searchDemoUsers } from './demoShares'
 import {
   personLabel,
@@ -23,6 +26,7 @@ import type {
 } from './types'
 import { useShares } from './useShares'
 import { EditorGuestLinksSection } from './EditorGuestLinksSection'
+import { translations } from '@/i18n/translations'
 
 const SEARCH_DEBOUNCE_MS = 250
 const MIN_QUERY_LENGTH = 2
@@ -61,13 +65,20 @@ type ShareDialogProps = {
   returnFocusTarget?: HTMLElement | null
 }
 
+/** The share dialog, drawn at the end of the page like every dialog: its
+ * focus trap takes the focus back from what lies before it, such as the menu
+ * that opened it, and Escape reaches it. */
+export function ShareDialog(props: ShareDialogProps) {
+  return createPortal(<ShareDialogPanel {...props} />, document.body)
+}
+
 /**
  * Share dialog: typeahead over the user mirror,
  * batch selection as chips with ONE permission picker, and the live
  * access list below (owner pinned, revoke hover-revealed). Server is
  * the only source of truth — every mutation re-reads the listing.
  */
-export function ShareDialog({
+export function ShareDialogPanel({
   collaborationGeneration,
   documentDetails,
   demo = false,
@@ -133,11 +144,7 @@ export function ShareDialog({
    * never render for a recipient, the only person who can leave. */
   const [uncopiedSecret, setUncopiedSecret] = useState(false)
   const closeGuarded = () => {
-    if (uncopiedSecret && !window.confirm(locale === 'de'
-      ? 'Der Gastlink wurde noch nicht kopiert. Er wird nur einmal angezeigt '
-        + 'und ist danach nicht mehr abrufbar. Trotzdem schließen?'
-      : 'The guest link has not been copied yet. It is shown only once and '
-        + 'cannot be retrieved afterwards. Close anyway?')) {
+    if (uncopiedSecret && !window.confirm(translations[locale].shareDialog.theGuestLinkHas)) {
       return
     }
     onClose()
@@ -324,7 +331,7 @@ export function ShareDialog({
   return (
     <div
       className={cn(
-        'fixed inset-0 z-50 flex overflow-y-auto bg-background/75 backdrop-blur',
+        'fixed inset-0 z-(--layer-overlay) flex overflow-y-auto inqtrix-veil',
         isEditorDocument
           ? 'items-stretch justify-end p-0'
           : 'items-start justify-center px-4 py-8',
@@ -350,33 +357,35 @@ export function ShareDialog({
           <div className="min-w-0">
             <h2 className="t-section truncate text-foreground" id={titleId}>
               {isEditorDocument
-                ? (locale === 'de' ? 'Dokumentdetails' : 'Document details')
+                ? (translations[locale].shareDialog.documentDetails)
                 : t.sharing.dialogTitle}
             </h2>
             <p className="truncate t-meta text-muted-foreground">
               {isEditorDocument ? resourceTitle : t.sharing.dialogHint}
             </p>
           </div>
-          <button
-            aria-label={t.sharing.close}
-            className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+          <Button
+            aria-label={t.common.close}
+            className="shrink-0"
             onClick={closeGuarded}
+            size="icon"
             type="button"
+            variant="ghost"
           >
-            <X className="size-4" />
-          </button>
+            <X />
+          </Button>
         </div>
 
         {isEditorDocument ? (
           <div
-            aria-label={locale === 'de' ? 'Dokumentdetails' : 'Document details'}
+            aria-label={translations[locale].shareDialog.documentDetails}
             className="grid grid-cols-3 border-b border-border px-3"
             role="tablist"
           >
             {([
-              ['overview', locale === 'de' ? 'Übersicht' : 'Overview'],
-              ['access', locale === 'de' ? 'Zugriff' : 'Access'],
-              ['activity', locale === 'de' ? 'Aktivität' : 'Activity'],
+              ['overview', translations[locale].shareDialog.overview],
+              ['access', translations[locale].shareDialog.access],
+              ['activity', translations[locale].shareDialog.activity],
             ] as const).map(([value, label]) => (
               <button
                 aria-controls={`${tabsId}-${value}-panel`}
@@ -409,54 +418,52 @@ export function ShareDialog({
             tabIndex={0}
           >
             <DetailsFact
-              label={locale === 'de' ? 'Eigentümer' : 'Owner'}
+              label={translations[locale].shareDialog.owner}
               value={recipientAccess?.ownerName
                 ?? personLabel(ownerName, ownerEmail, t.sharing.you)}
             />
             <DetailsFact
-              label={locale === 'de' ? 'Ablageort' : 'Location'}
+              label={translations[locale].shareDialog.location}
               value={isRecipient
-                ? (locale === 'de' ? 'Mit mir geteilt' : 'Shared with me')
-                : (locale === 'de' ? 'Meine Dokumente' : 'My documents')}
+                ? (translations[locale].shareDialog.sharedWithMe)
+                : (translations[locale].shareDialog.myDocuments)}
             />
             {documentDetails ? (
               <>
                 <DetailsFact
-                  label={locale === 'de' ? 'Erstellt' : 'Created'}
+                  label={translations[locale].shareDialog.created}
                   value={formatDetailsDate(documentDetails.createdAt, locale)}
                 />
                 <DetailsFact
-                  label={locale === 'de' ? 'Geändert' : 'Modified'}
+                  label={translations[locale].shareDialog.modified}
                   value={formatDetailsDate(documentDetails.updatedAt, locale)}
                 />
                 <DetailsFact
-                  label={locale === 'de' ? 'Wörter' : 'Words'}
-                  value={new Intl.NumberFormat(locale).format(documentDetails.wordCount)}
+                  label={translations[locale].shareDialog.words}
+                  value={new Intl.NumberFormat(intlLocale(locale)).format(documentDetails.wordCount)}
                 />
                 <DetailsFact
-                  label={locale === 'de' ? 'Offene Kommentare' : 'Open comments'}
+                  label={translations[locale].shareDialog.openComments}
                   value={formatOptionalCount(documentDetails.openCommentCount, locale)}
                 />
                 <DetailsFact
-                  label={locale === 'de' ? 'Offene Vorschläge' : 'Open suggestions'}
+                  label={translations[locale].shareDialog.openSuggestions}
                   value={formatOptionalCount(documentDetails.openSuggestionCount, locale)}
                 />
                 <DetailsFact
-                  label={locale === 'de' ? 'Aktive Teilnehmende' : 'Active participants'}
+                  label={translations[locale].shareDialog.activeParticipants}
                   value={formatOptionalCount(documentDetails.participantCount, locale)}
                 />
               </>
             ) : null}
             {!isRecipient ? (
               <DetailsFact
-                label={locale === 'de' ? 'Direkte Freigaben' : 'Direct shares'}
+                label={translations[locale].shareDialog.directShares}
                 value={String(state.records.length)}
               />
             ) : null}
             <p className="border-t border-border pt-3 t-meta text-muted-foreground">
-              {locale === 'de'
-                ? 'Kommentare und Vorschläge bleiben bewusst im Dokument-Inspector; hier verwalten Sie Eigenschaften und Zugriff.'
-                : 'Comments and suggestions stay in the document inspector; properties and access are managed here.'}
+              {translations[locale].shareDialog.commentsAndSuggestionsStay}
             </p>
           </div>
         ) : isEditorDocument && detailsTab === 'activity' ? (
@@ -469,81 +476,66 @@ export function ShareDialog({
           >
             {isRecipient ? (
               <p className="t-meta text-muted-foreground">
-                {locale === 'de'
-                  ? 'Detaillierte Zugriffsstatistiken sind nur für den Eigentümer sichtbar.'
-                  : 'Detailed access metrics are visible only to the owner.'}
+                {translations[locale].shareDialog.detailedAccessMetricsAre}
               </p>
             ) : (
               <>
                 <div className="flex items-center justify-between gap-3">
                   <h3 className="t-caption text-muted-foreground">
-                    {locale === 'de' ? 'Zugriff' : 'Access'}
+                    {translations[locale].shareDialog.access}
                   </h3>
                   {guestLinksEnabled ? (
-                    <div className="flex rounded-md bg-surface p-0.5">
-                      {(['7d', '30d'] as const).map((value) => (
-                        <button
-                          aria-pressed={accessWindow === value}
-                          className={cn(
-                            'h-6 rounded px-2 t-meta-sm',
-                            accessWindow === value
-                              ? 'bg-background text-foreground shadow-sm'
-                              : 'text-muted-foreground',
-                          )}
-                          key={value}
-                          onClick={() => setAccessWindow(value)}
-                          type="button"
-                        >
-                          {value === '7d'
-                            ? (locale === 'de' ? '7 Tage' : '7 days')
-                            : (locale === 'de' ? '30 Tage' : '30 days')}
-                        </button>
-                      ))}
-                    </div>
+                    <Segmented
+                      label={translations[locale].shareDialog.accessWindow}
+                      onChange={setAccessWindow}
+                      options={[
+                        { label: translations[locale].shareDialog.sevenDays, value: '7d' },
+                        { label: translations[locale].shareDialog.thirtyDays, value: '30d' },
+                      ]}
+                      value={accessWindow}
+                    />
                   ) : null}
                 </div>
                 <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border">
                   <MetricFact
-                    label={locale === 'de' ? 'Direkte Freigaben' : 'Direct shares'}
+                    label={translations[locale].shareDialog.directShares}
                     value={accessSummary?.direct_share_count ?? state.records.length}
                   />
                   <MetricFact
-                    label={locale === 'de' ? 'Aktive Gastlinks' : 'Active guest links'}
+                    label={translations[locale].shareDialog.activeGuestLinks}
                     value={accessSummary?.guest_link_count ?? 0}
                   />
                   <MetricFact
-                    label={locale === 'de' ? 'Gastöffnungen' : 'Guest opens'}
+                    label={translations[locale].shareDialog.guestOpens}
                     value={accessSummary?.guest_open_count ?? 0}
                   />
                   <MetricFact
-                    label={locale === 'de' ? 'Gastsitzungen' : 'Guest sessions'}
+                    label={translations[locale].shareDialog.guestSessions}
                     value={accessSummary?.guest_session_count ?? 0}
                   />
                 </div>
                 {accessSummaryStatus === 'loading' ? (
                   <p className="t-meta text-muted-foreground">
-                    {locale === 'de' ? 'Zugriff wird geladen …' : 'Loading access …'}
+                    {translations[locale].shareDialog.loadingAccess}
                   </p>
                 ) : accessSummaryStatus === 'error' ? (
                   <p className="t-meta text-destructive">
-                    {locale === 'de'
-                      ? 'Die Gastzugriffsstatistik konnte nicht geladen werden.'
-                      : 'Guest access metrics could not be loaded.'}
+                    {translations[locale].shareDialog.guestAccessMetricsCould}
                   </p>
                 ) : accessSummary?.last_guest_accessed_at ? (
                   <p className="t-meta text-muted-foreground">
-                    {locale === 'de' ? 'Letzter Gastzugriff' : 'Last guest access'}
+                    {translations[locale].shareDialog.lastGuestAccess}
                     {' · '}
                     {formatEpochDate(accessSummary.last_guest_accessed_at, locale)}
                   </p>
                 ) : null}
                 <div>
                   <h3 className="t-caption text-muted-foreground">
-                    {locale === 'de' ? 'Letzte Freigaben' : 'Recent shares'}
+                    {translations[locale].shareDialog.recentShares}
                   </h3>
                   {state.records.length === 0 ? (
                     <p className="mt-3 t-meta text-muted-foreground">
-                      {locale === 'de' ? 'Noch keine Freigabeaktivität.' : 'No sharing activity yet.'}
+                      {translations[locale].shareDialog.noSharingActivityYet}
                     </p>
                   ) : (
                     <ul className="mt-2 divide-y divide-border">
@@ -553,7 +545,7 @@ export function ShareDialog({
                             {personLabel(record.display_name, record.email, record.recipient_user_id)}
                           </p>
                           <p className="t-meta-sm text-muted-foreground">
-                            {locale === 'de' ? 'Freigabe erstellt' : 'Share created'}
+                            {translations[locale].shareDialog.shareCreated}
                             {' · '}
                             {formatEpochDate(record.created_at, locale)}
                           </p>
@@ -595,7 +587,7 @@ export function ShareDialog({
                         {recipientAccess.ownerName}
                       </span>
                       <span className="block truncate t-meta-sm text-muted-foreground">
-                        {locale === 'de' ? 'Dokumenteigentümer' : 'Document owner'}
+                        {translations[locale].shareDialog.documentOwner}
                       </span>
                     </span>
                     <span className="shrink-0 t-meta text-muted-foreground">
@@ -610,10 +602,10 @@ export function ShareDialog({
                     />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate t-list text-foreground">
-                        {locale === 'de' ? 'Sie' : 'You'}
+                        {translations[locale].shareDialog.you}
                       </span>
                       <span className="block truncate t-meta-sm text-muted-foreground">
-                        {locale === 'de' ? 'Aktive Freigabe' : 'Active share'}
+                        {translations[locale].shareDialog.activeShare}
                       </span>
                     </span>
                     <span className="rounded border border-border px-1.5 py-0.5 t-meta-sm text-muted-foreground">
@@ -628,9 +620,7 @@ export function ShareDialog({
               </div>
               <div className="rounded-md border border-border p-3">
                 <p className="t-meta text-muted-foreground">
-                  {locale === 'de'
-                    ? 'Wenn Sie die Freigabe verlassen, verschwindet das Dokument aus „Mit mir geteilt“. Andere Freigaben bleiben unverändert.'
-                    : 'Leaving removes this document from “Shared with me”. Your other shares remain unchanged.'}
+                  {translations[locale].shareDialog.leavingRemovesThisDocument}
                 </p>
                 <Button
                   className="mt-3"
@@ -641,14 +631,12 @@ export function ShareDialog({
                   variant="outline"
                 >
                   {leaveStatus === 'leaving'
-                    ? (locale === 'de' ? 'Wird verlassen …' : 'Leaving …')
-                    : (locale === 'de' ? 'Freigabe verlassen' : 'Leave share')}
+                    ? (translations[locale].shareDialog.leaving)
+                    : (translations[locale].shareDialog.leaveShare)}
                 </Button>
                 {leaveStatus === 'error' ? (
                   <p className="mt-2 t-meta text-destructive">
-                    {locale === 'de'
-                      ? 'Die Freigabe konnte nicht verlassen werden.'
-                      : 'The share could not be left.'}
+                    {translations[locale].shareDialog.theShareCouldNot}
                   </p>
                 ) : null}
               </div>
@@ -656,9 +644,10 @@ export function ShareDialog({
           ) : (
           <>
           <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <input
-              className="h-8 w-full rounded-md border border-border bg-background pl-8 pr-3 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-brand"
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 icon-sm -translate-y-1/2 text-muted-foreground" />
+            <Input
+              aria-label={t.sharing.searchPlaceholder}
+              className="pl-8"
               onChange={(event) => setQuery(event.target.value)}
               placeholder={t.sharing.searchPlaceholder}
               ref={searchInputRef}
@@ -751,30 +740,16 @@ export function ShareDialog({
                 ))}
               </div>
               <div className="flex items-center justify-between gap-3">
-                <div
-                  aria-label={t.sharing.permissionLabel}
-                  className="flex h-7 items-center gap-0.5 rounded-md bg-surface p-0.5"
-                  role="group"
-                >
-                  {permissionOptions.map((value) => (
-                    <button
-                      aria-pressed={permission === value}
-                      className={cn(
-                        'h-6 rounded px-2 text-xs font-medium transition-colors',
-                        permission === value
-                          ? 'bg-background text-foreground shadow-sm'
-                          : 'text-muted-foreground hover:text-foreground',
-                      )}
-                      key={value}
-                      onClick={() => setPermission(value)}
-                      type="button"
-                    >
-                      {sharePermissionLabel(value, locale, permissionLabels)}
-                    </button>
-                  ))}
-                </div>
+                <Segmented
+                  label={t.sharing.permissionLabel}
+                  onChange={setPermission}
+                  options={permissionOptions.map((value) => ({
+                    label: sharePermissionLabel(value, locale, permissionLabels),
+                    value,
+                  }))}
+                  value={permission}
+                />
                 <Button
-                  className="h-8 bg-brand px-3 text-xs text-brand-foreground hover:bg-brand/90"
                   disabled={submitState === 'submitting'}
                   onClick={() => void submitGrant()}
                   size="sm"
@@ -828,64 +803,61 @@ export function ShareDialog({
               ) : (
                 state.records.map((record) => (
                   <li
-                    className="group flex items-center gap-2 rounded-md px-1.5 py-1.5 hover:bg-accent/50"
+                    className="group flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-1.5 py-1.5 hover:bg-accent/50"
+                    data-share-record
                     key={record.id}
                   >
-                    <InitialsAvatar
-                      displayName={record.display_name}
-                      email={record.email}
-                      size="sm"
-                    />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate t-list text-foreground">
-                        {personLabel(record.display_name, record.email, record.recipient_user_id)}
-                      </span>
-                      {record.email && (
-                        <span className="block truncate t-meta-sm text-muted-foreground">
-                          {record.email}
+                    {/* The person keeps room for a name; where the row is too
+                        narrow for the name and the controls, the controls go
+                        to a second line at its end. */}
+                    <span className="flex min-w-40 flex-1 items-center gap-2">
+                      <InitialsAvatar
+                        displayName={record.display_name}
+                        email={record.email}
+                        size="sm"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate t-list text-foreground">
+                          {personLabel(record.display_name, record.email, record.recipient_user_id)}
                         </span>
-                      )}
-                    </span>
-                    {record.accepted_at === null ? (
-                      <span className="shrink-0 rounded-md border border-warning/25 bg-warning-subtle px-1.5 py-0.5 t-meta-sm font-medium text-warning">
-                        {t.sharing.pending}
+                        {record.email && (
+                          <span className="block truncate t-meta-sm text-muted-foreground">
+                            {record.email}
+                          </span>
+                        )}
                       </span>
-                    ) : null}
-                    <div
-                      aria-label={t.sharing.permissionLabel}
-                      className="flex h-7 shrink-0 items-center gap-0.5 rounded-md bg-surface p-0.5"
-                      role="group"
-                    >
-                      {permissionOptions.map((value) => (
-                        <button
-                          aria-pressed={record.permission === value}
-                          className={cn(
-                            'h-6 rounded px-2 text-xs font-medium transition-colors',
-                            record.permission === value
-                              ? 'bg-background text-foreground shadow-sm'
-                              : 'text-muted-foreground hover:text-foreground',
-                          )}
-                          disabled={updatingShareId === record.id}
-                          key={value}
-                          onClick={() => {
-                            if (record.permission === value) return
-                            void submitPermissionUpdate(record.id, value, record.revision)
-                          }}
-                          type="button"
-                        >
-                          {sharePermissionLabel(value, locale, permissionLabels)}
-                        </button>
-                      ))}
-                    </div>
-                    <button
-                      aria-label={t.sharing.revoke}
-                      className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
-                      onClick={() => void submitRevoke(record.id)}
-                      title={t.sharing.revoke}
-                      type="button"
-                    >
-                      <X className="size-3.5" />
-                    </button>
+                    </span>
+                    <span className="ml-auto flex shrink-0 items-center gap-2" data-share-record-controls>
+                      {record.accepted_at === null ? (
+                        <span className="shrink-0 rounded-md border border-warning/25 bg-warning-subtle px-1.5 py-0.5 t-meta-sm font-medium text-warning">
+                          {t.sharing.pending}
+                        </span>
+                      ) : null}
+                      <Segmented
+                        disabled={updatingShareId === record.id}
+                        label={t.sharing.permissionLabel}
+                        onChange={(value) => {
+                          if (record.permission === value) return
+                          void submitPermissionUpdate(record.id, value, record.revision)
+                        }}
+                        options={permissionOptions.map((value) => ({
+                          label: sharePermissionLabel(value, locale, permissionLabels),
+                          value,
+                        }))}
+                        value={record.permission}
+                      />
+                      <Button
+                        aria-label={t.sharing.revoke}
+                        className="shrink-0 opacity-0 transition-opacity hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
+                        onClick={() => void submitRevoke(record.id)}
+                        size="icon"
+                        title={t.sharing.revoke}
+                        type="button"
+                        variant="ghost"
+                      >
+                        <X />
+                      </Button>
+                    </span>
                   </li>
                 ))
               )}
@@ -941,14 +913,14 @@ function formatDetailsDate(value: string, locale: 'de' | 'en'): string {
   const date = new Date(value)
   return Number.isNaN(date.getTime())
     ? '—'
-    : new Intl.DateTimeFormat(locale, {
+    : new Intl.DateTimeFormat(intlLocale(locale), {
         dateStyle: 'medium',
         timeStyle: 'short',
       }).format(date)
 }
 
 function formatEpochDate(value: number, locale: 'de' | 'en'): string {
-  return new Intl.DateTimeFormat(locale, {
+  return new Intl.DateTimeFormat(intlLocale(locale), {
     dateStyle: 'medium',
     timeStyle: 'short',
   }).format(new Date(value * 1_000))

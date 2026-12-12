@@ -1,0 +1,255 @@
+@layer components {
+
+  /* Surface tiers (applied during component migration, kept here as the
+     reference): radius — controls/inputs rounded-md, cards/panels rounded-lg,
+     overlays/composer rounded-xl. Shadow — cards shadow-[0_1px_2px_var(--shadow-hairline)],
+     floating shadow-[0_8px_28px_-12px_var(--shadow-soft)], menus shadow-lg. */
+
+  .chat-markdown pre[data-theme*=" "],
+  .chat-markdown code[data-theme*=" "],
+  .chat-markdown code[data-theme*=" "] span,
+  .report-markdown pre[data-theme*=" "],
+  .report-markdown code[data-theme*=" "],
+  .report-markdown code[data-theme*=" "] span {
+    color: var(--shiki-light);
+    background-color: transparent;
+  }
+
+  /* The document style sets its running text a step below the page's type;
+     lists carry the same size in the renderer. */
+  .report-markdown :where(p, blockquote, table) {
+    font-size: var(--text-sm);
+  }
+
+  /* Inline citation markers (#kref-K#) emitted by linkifyCitationLabels: small
+     superscript brand chips with their own horizontal rhythm, so a glued cluster
+     like K6K15 reads as two discrete badges instead of one run-together
+     underlined link. Element style on the markdown surface, which has its own
+     reading scale, NOT a .t-* role. line-height:0 keeps the raised chip from growing the line box. */
+  :where(.chat-markdown, .report-markdown) a[href^="#kref-"] {
+    font-size: 0.72em;
+    font-weight: 600;
+    line-height: 0;
+    vertical-align: super;
+    margin-inline: 0.14em 0.04em;
+    padding: 0.12em 0.34em;
+    border-radius: var(--radius-sm);
+    text-decoration: none;
+    color: var(--brand);
+    background-color: color-mix(in oklab, var(--brand) 12%, transparent);
+    transition: background-color var(--motion-hover);
+  }
+  :where(.chat-markdown, .report-markdown) a[href^="#kref-"]:hover {
+    background-color: color-mix(in oklab, var(--brand) 22%, transparent);
+  }
+
+  .chat-markdown [data-line],
+  .report-markdown [data-line] {
+    padding-inline: 0.75rem;
+  }
+
+  .chat-markdown [data-line]:empty::after,
+  .report-markdown [data-line]:empty::after {
+    content: " ";
+  }
+
+  /* Rendered code contains line wrappers; editor highlighting contains tokens. */
+  .chat-markdown:not(.editor-prose) pre code,
+  .report-markdown pre code {
+    display: grid;
+    min-width: max-content;
+  }
+
+  .chat-markdown .katex .fbox,
+  .report-markdown .katex .fbox,
+  .editor-prose .katex .fbox {
+    border-style: none !important;
+    border-width: 0 !important;
+  }
+
+  .chat-markdown .katex .boxpad,
+  .report-markdown .katex .boxpad,
+  .editor-prose .katex .boxpad {
+    padding: 0 !important;
+  }
+
+  /* The review's mark in a reviewed answer (`reviewMarks.ts`): the mark of
+     the design on each block the review changed, a quiet tint and a straight
+     bar of 2 px in the brand at the block's start. The bar stands on the
+     straight part of the edge, with straight ends, and never follows the
+     rounding of the corners. It keeps the mark visible without colour
+     perception; the line under the answer says what it means. */
+  .chat-markdown [data-review-changed]:not(tr, pre) {
+    border-radius: var(--radius-sm);
+    background:
+      linear-gradient(var(--brand), var(--brand)) left center / 2px calc(100% - 2 * var(--radius-sm)) no-repeat,
+      color-mix(in oklab, var(--brand-subtle) 85%, transparent);
+    padding-inline-start: 0.5rem;
+  }
+
+  .chat-markdown tr[data-review-changed] > :where(td, th) {
+    background: color-mix(in oklab, var(--brand-subtle) 85%, transparent);
+  }
+
+  /* A row's cells have no rounding: the bar runs the whole height of its
+     first cell. */
+  .chat-markdown tr[data-review-changed] > :first-child {
+    box-shadow: inset 2px 0 0 var(--brand);
+  }
+
+  .chat-markdown pre[data-review-changed] {
+    outline: 2px solid color-mix(in oklab, var(--brand) 45%, transparent);
+    outline-offset: 2px;
+  }
+
+  /* A statement the review marked as insufficiently supported
+     (`claimMarks.ts`): a quiet dotted underline, kept by its style when
+     colour is not perceived; tapping or focusing it shows its note under
+     the text. */
+  .chat-markdown .claim-mark[data-claim-state] {
+    text-decoration-line: underline;
+    text-decoration-style: dotted;
+    text-decoration-thickness: 1.5px;
+    text-decoration-color: color-mix(in oklab, var(--warning) 75%, transparent);
+    text-underline-offset: 0.22em;
+    cursor: help;
+  }
+
+  .chat-markdown .claim-mark[data-claim-first]:focus-visible {
+    border-radius: var(--radius-xs);
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+  }
+
+  /* The conversation's heading scale, also in the editor embedded in it,
+     over the editor's document scale. */
+  .chat-markdown h1, .editor-prose.chat-markdown h1 { @apply text-lg leading-7; }
+  .chat-markdown h2, .editor-prose.chat-markdown h2 { @apply text-base leading-7; }
+  .chat-markdown h3, .editor-prose.chat-markdown h3 { @apply text-[15px] leading-6; }
+  .chat-markdown h4, .editor-prose.chat-markdown h4 { @apply text-sm leading-6; }
+  .chat-markdown h5,
+  .chat-markdown h6,
+  .editor-prose.chat-markdown h5,
+  .editor-prose.chat-markdown h6 { @apply text-xs; }
+  .chat-markdown p { line-height: 1.42; }
+  .chat-markdown li p { line-height: inherit; }
+  .chat-markdown table { @apply text-xs; line-height: 1.4; }
+  .chat-markdown :where(th, td) p { line-height: inherit; }
+
+  /* An item the review changed keeps the distance between the bar of its mark
+     and its text that a marked paragraph has (the mark's rule stands in the
+     layer of components, which the rule above, outside any layer, would win
+     against). */
+  .chat-markdown li[data-review-changed] {
+    padding-left: 0.5rem;
+  }
+
+  /* A table or a diagram wider than its column says so at the edge where
+     more of it lies: a quiet shade, gone at either end (`overflowEdges.ts`).
+     It lies over the table inside its frame's line, or at the edge of a
+     diagram, which has no frame, and takes no click. */
+  .inqtrix-scroll-more {
+    position: absolute;
+    top: 1px;
+    bottom: 1px;
+    z-index: var(--layer-raised);
+    width: 1.5rem;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--motion-control);
+  }
+
+  .inqtrix-scroll-more[data-shown] {
+    opacity: 1;
+  }
+
+  .inqtrix-scroll-more[data-edge="start"] {
+    left: 1px;
+    border-radius: calc(var(--radius-md) - 1px) 0 0 calc(var(--radius-md) - 1px);
+    background: linear-gradient(to right, color-mix(in oklab, var(--foreground) 12%, transparent), transparent);
+  }
+
+  .inqtrix-scroll-more[data-edge="end"] {
+    right: 1px;
+    border-radius: 0 calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px) 0;
+    background: linear-gradient(to left, color-mix(in oklab, var(--foreground) 12%, transparent), transparent);
+  }
+
+  .inqtrix-scroll-more[data-variant="report"][data-edge="start"] {
+    border-radius: calc(var(--radius-lg) - 1px) 0 0 calc(var(--radius-lg) - 1px);
+  }
+
+  .inqtrix-scroll-more[data-variant="report"][data-edge="end"] {
+    border-radius: 0 calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0;
+  }
+
+  .inqtrix-scroll-more[data-variant="figure"] {
+    top: 0;
+    bottom: 0;
+    border-radius: 0;
+  }
+
+  .inqtrix-scroll-more[data-variant="figure"][data-edge="start"] {
+    left: 0;
+  }
+
+  .inqtrix-scroll-more[data-variant="figure"][data-edge="end"] {
+    right: 0;
+  }
+
+  .inqtrix-markdown-block-actions {
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity var(--motion-hover);
+  }
+
+  .inqtrix-markdown-block:hover > .inqtrix-markdown-block-actions,
+  .inqtrix-markdown-block:focus-within > .inqtrix-markdown-block-actions {
+    pointer-events: auto;
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .inqtrix-markdown-block-actions {
+      pointer-events: auto;
+      opacity: 1;
+    }
+  }
+
+  @media print {
+    .inqtrix-markdown-block-actions {
+      display: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    body {
+      background: Canvas;
+      color: CanvasText;
+    }
+
+    * {
+      border-color: CanvasText;
+    }
+
+    :focus-visible {
+      outline: 2px solid Highlight !important;
+      outline-offset: 2px;
+    }
+
+    a,
+    .chat-markdown a,
+    .report-markdown a {
+      color: LinkText;
+    }
+
+    button,
+    input,
+    textarea,
+    [role="button"],
+    [role="menuitem"],
+    [role="tab"] {
+      border-color: ButtonText;
+    }
+  }
+}

@@ -1,4 +1,5 @@
 import type { KnowledgeQuoteRecord, KnowledgeReferenceRecord } from '@/features/project/types'
+import { fill } from '@/i18n/fill'
 
 /**
  * View model for one citation row, shared by the answer's source list and the
@@ -56,7 +57,7 @@ export function citationView(
   const snippetSource = quoteText || excerpt || ''
   const sectionLabel =
     typeof reference.chunkIndex === 'number'
-      ? sectionLabelTemplate.replace('{n}', String(reference.chunkIndex + 1))
+      ? fill(sectionLabelTemplate, { n: String(reference.chunkIndex + 1) })
       : null
   return {
     canOpen: Boolean(reference.documentId),

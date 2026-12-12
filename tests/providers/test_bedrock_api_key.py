@@ -19,7 +19,7 @@ from botocore.awsrequest import AWSResponse
 
 from inqtrix.providers import create_providers
 from inqtrix.providers.bedrock import BedrockLLM
-from inqtrix.settings import ModelSettings, ProviderSettings, Settings
+from inqtrix.settings import BedrockProfileSettings, ProviderSettings, Settings
 
 KEY = "ABSKQmVkcm9ja0FQSUtleS1leGFtcGxl"
 _BODY = json.dumps({
@@ -144,10 +144,17 @@ def test_a_profile_next_to_the_environment_key_is_named_as_unused(
     assert "profile team is not used" in caplog.text
 
 
+_SONNET = "eu.anthropic.claude-sonnet-4-6"
+
+
+def _bedrock_profile() -> BedrockProfileSettings:
+    return BedrockProfileSettings(high_model=_SONNET, mid_model=_SONNET, fast_model=_SONNET)
+
+
 def _bedrock_settings(**providers: Any) -> Settings:
     return Settings(
-        providers=ProviderSettings(llm_provider="bedrock", **providers),
-        models=ModelSettings(reasoning_model="eu.anthropic.claude-sonnet-4-6"),
+        providers=ProviderSettings(llm_providers=["bedrock"], **providers),
+        bedrock_profile=_bedrock_profile(),
     )
 
 
@@ -182,11 +189,9 @@ def test_a_key_in_the_dotenv_file_signs_the_servers_calls(tmp_path: Path, monkey
     """boto3 never sees the dotenv file; the setting carries the key to the provider."""
     (tmp_path / ".env").write_text(f"AWS_BEARER_TOKEN_BEDROCK={KEY}\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    providers = ProviderSettings(_env_file=".env", llm_provider="bedrock")
+    providers = ProviderSettings(_env_file=".env", llm_providers=["bedrock"])
 
-    llm = create_providers(Settings(
-        providers=providers, models=ModelSettings(reasoning_model="eu.anthropic.claude-sonnet-4-6")
-    )).llm
+    llm = create_providers(Settings(providers=providers, bedrock_profile=_bedrock_profile())).llm
 
     assert "AWS_BEARER_TOKEN_BEDROCK" not in os.environ
     while not isinstance(llm, BedrockLLM):

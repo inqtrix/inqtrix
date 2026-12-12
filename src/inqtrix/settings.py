@@ -2,9 +2,11 @@
 
 This module bridges the user-facing ``.env`` / process-env surface to typed
 Python objects consumed by :class:`~inqtrix.agent.ResearchAgent` and the HTTP
-server. Three concerns are split into dedicated classes (``ModelSettings``,
-``AgentSettings``, ``ServerSettings``) and re-aggregated by :class:`Settings`
-so providers, agents, and routes can subscribe only to the slice they need.
+server. Concerns are split into dedicated classes (``AgentSettings``,
+``ServerSettings``, ``ProviderSettings``, one profile per LLM provider, ...)
+and re-aggregated by :class:`Settings` so providers, agents, and routes can
+subscribe only to the slice they need. :class:`ModelSettings` is no setting:
+it holds the model names a provider was built with.
 
 Precedence (highest wins):
 
@@ -23,7 +25,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode
 
 from inqtrix import aio
@@ -45,6 +47,7 @@ from inqtrix.constants import (
     SEARCH_TIMEOUT,
 )
 from inqtrix.model_routing import resolve_model, validate_model_tier
+from inqtrix.urls import is_time_zone
 from inqtrix.report_profiles import (
     ReportProfile,
     ReportProfileTuning,
@@ -84,6 +87,7 @@ class RetiredSetting:
 
 
 _KERNEL_LIMITS = "the agent kernel's limits (INQTRIX_AGENT_KERNEL_*)"
+_PROFILE_TIERS = "INQTRIX_<PROVIDER>_HIGH_MODEL, _MID_MODEL and _FAST_MODEL (each role runs on its tier)"
 
 
 RETIRED_SETTINGS: tuple[RetiredSetting, ...] = (
@@ -165,6 +169,63 @@ RETIRED_SETTINGS: tuple[RetiredSetting, ...] = (
         "no setting (agent_kernel is the only agent mode)",
         "abort",
     ),
+    # Local mode never mounted a self-signup route; ``open`` only set an
+    # advisory flag in the auth config, so ignoring the value undoes no choice.
+    RetiredSetting(
+        "INQTRIX_LOCAL_REGISTRATION",
+        "no setting (local accounts come from the first-run owner setup, an admin or an invitation)",
+        "warn",
+    ),
+    # One LLM provider per installation gave way to provider profiles. A
+    # silently ignored model or provider choice would run calls on models
+    # nobody picked, so each old name stops the start.
+    RetiredSetting(
+        "INQTRIX_LLM_PROVIDER",
+        "INQTRIX_LLM_PROVIDERS (one or more of azure, anthropic, bedrock; the first is the default)",
+        "abort",
+    ),
+    *(
+        RetiredSetting(name, _PROFILE_TIERS, "abort")
+        for name in (
+            "REASONING_MODEL",
+            "CLASSIFY_MODEL",
+            "CLAIM_EXTRACT_MODEL",
+            "EVALUATE_MODEL",
+            "PLAN_MODEL",
+            "ANSWER_MODEL",
+            "DIRECT_CHAT_MODEL",
+        )
+    ),
+    *(
+        RetiredSetting(f"TIER_{tier}_{kind}", f"INQTRIX_<PROVIDER>_{tier}_{kind} in each provider's profile", "abort")
+        for tier in ("HIGH", "MID", "FAST")
+        for kind in ("MODEL", "EFFORT")
+    ),
+    RetiredSetting("INQTRIX_SELECTABLE_CHAT_MODELS", "INQTRIX_<PROVIDER>_PICKER_MODELS", "abort"),
+    RetiredSetting("INQTRIX_LLM_EXTRA_HEADERS", "INQTRIX_<PROVIDER>_EXTRA_HEADERS", "abort"),
+    # The LiteLLM gateway served the chat and, as a fallback, the embeddings.
+    RetiredSetting(
+        "LITELLM_BASE_URL",
+        "INQTRIX_EMBEDDING_BASE_URL for the embeddings; chat runs on the providers of INQTRIX_LLM_PROVIDERS",
+        "abort",
+    ),
+    RetiredSetting(
+        "LITELLM_API_KEY",
+        "INQTRIX_EMBEDDING_API_KEY for the embeddings; chat runs on the providers of INQTRIX_LLM_PROVIDERS",
+        "abort",
+    ),
+    # The two fields stay as carriers of a request's choice; as installation
+    # defaults they would bypass every profile.
+    RetiredSetting(
+        "MODEL_OVERRIDE",
+        "the request field agent_overrides.model, or the tier models INQTRIX_<PROVIDER>_*_MODEL",
+        "abort",
+    ),
+    RetiredSetting(
+        "EFFORT_OVERRIDE",
+        "the request field agent_overrides.effort, or the tier efforts INQTRIX_<PROVIDER>_*_EFFORT",
+        "abort",
+    ),
 )
 
 
@@ -238,51 +299,32 @@ def _configured_auth_mode(file_values: dict[str, str | None]) -> str:
     return ""
 
 
-class ModelSettings(BaseSettings):
-    """Per-role model identifiers loaded from environment variables.
+class ModelSettings(BaseModel):
+    """The per-role model identifiers of one LLM provider.
 
     Inqtrix dispatches each agent role (reasoning, classify, claim extraction,
-    evaluate, search) to a named model. This class collects the env-var
-    bindings for those names and provides ``effective_*_model`` properties
-    that fall back to ``reasoning_model`` whenever a role-specific name is
-    empty. Concrete provider classes such as :class:`~inqtrix.providers.LiteLLM`
-    or :class:`~inqtrix.providers.AzureOpenAILLM` translate these names to
-    their backend (OpenAI model id, Azure deployment name, Bedrock model id).
-
-    Use this when running in env-driven mode. In Baukasten / explicit-
-    provider mode, provider constructors take model names directly and
-    ``ModelSettings`` is bypassed.
+    evaluate) to a named model. A provider builds this object from
+    its constructor arguments and exposes it as ``llm.models``; the
+    ``effective_*_model`` properties fall back to ``reasoning_model``
+    whenever a role-specific name is empty. It reads no environment: in
+    env-driven mode the names come from the provider profiles
+    (``INQTRIX_LLM_PROVIDERS`` and ``INQTRIX_<PROVIDER>_*_MODEL``).
     """
 
-    model_config = _SETTINGS_MODEL_CONFIG
-
     reasoning_model: str = Field(
-        "claude-opus-4.6-agent",
-        alias="REASONING_MODEL",
+        "",
         description=(
             "Identifier of the primary reasoning model used for plan and "
             "answer synthesis (and as the fallback for unset role-"
             "specific models). Format depends on the provider: an "
-            "OpenAI/LiteLLM model id (``gpt-4o``), an Anthropic model "
+            "OpenAI model id (``gpt-5.4``), an Anthropic model "
             "name (``claude-opus-4-20250514``), or an Azure deployment "
             "name when used together with ``AzureOpenAILLM``."
         ),
     )
-    """Identifier of the primary reasoning model used for plan and answer synthesis (and as the fallback for unset role-specific models). Format depends on the provider: an OpenAI/LiteLLM model id (``gpt-4o``), an Anthropic model name (``claude-opus-4-20250514``), or an Azure deployment name when used together with ``AzureOpenAILLM``."""
-    search_model: str = Field(
-        "",
-        alias="SEARCH_MODEL",
-        description=(
-            "Identifier of the search model called by ``PerplexitySearch`` "
-            "or any LiteLLM-routed search adapter. Ignored when the "
-            "configured search provider is non-LLM (e.g. "
-            "``AzureFoundryWebSearch`` that uses an agent reference)."
-        ),
-    )
-    """Identifier of the search model called by ``PerplexitySearch`` or any LiteLLM-routed search adapter. Ignored when the configured search provider is non-LLM (e.g. ``AzureFoundryWebSearch`` that uses an agent reference)."""
+    """Identifier of the primary reasoning model used for plan and answer synthesis (and as the fallback for unset role-specific models). Format depends on the provider: an OpenAI model id (``gpt-5.4``), an Anthropic model name (``claude-opus-4-20250514``), or an Azure deployment name when used together with ``AzureOpenAILLM``."""
     classify_model: str = Field(
         "",
-        alias="CLASSIFY_MODEL",
         description=(
             "Optional cheaper model used by the classify node. Empty "
             "string falls back to ``reasoning_model``. Setting a smaller "
@@ -293,7 +335,6 @@ class ModelSettings(BaseSettings):
     """Optional cheaper model used by the classify node. Empty string falls back to ``reasoning_model``. Setting a smaller model here is the standard cost optimisation: classify runs on every request and rarely needs frontier reasoning."""
     claim_extract_model: str = Field(
         "",
-        alias="CLAIM_EXTRACT_MODEL",
         description=(
             "Optional cheaper model used by claim-extraction calls. "
             "Empty string falls back to "
@@ -305,7 +346,6 @@ class ModelSettings(BaseSettings):
     """Optional cheaper model used by claim-extraction calls. Empty string falls back to ``reasoning_model``. This is the highest-volume role in a research run (one call per search hit), so a smaller model here typically delivers the largest cost saving."""
     evaluate_model: str = Field(
         "",
-        alias="EVALUATE_MODEL",
         description=(
             "Optional per-node override for the evaluate node. Empty string "
             "falls back to the node's tier model and then to "
@@ -316,7 +356,6 @@ class ModelSettings(BaseSettings):
     """Optional per-node override for the evaluate node. Empty string falls back to the node's tier model and then to ``reasoning_model``. Be careful: an under-powered evaluate model is a common cause of premature stops on contested topics."""
     plan_model: str = Field(
         "",
-        alias="PLAN_MODEL",
         description=(
             "Optional per-node override for the plan node (search-query "
             "generation). Empty string falls back to the node's tier model "
@@ -326,7 +365,6 @@ class ModelSettings(BaseSettings):
     """Optional per-node override for the plan node (search-query generation). Empty string falls back to the node's tier model and then to ``reasoning_model``."""
     answer_model: str = Field(
         "",
-        alias="ANSWER_MODEL",
         description=(
             "Optional per-node override for the answer node (final report "
             "synthesis). Empty string falls back to the node's tier model "
@@ -336,7 +374,6 @@ class ModelSettings(BaseSettings):
     """Optional per-node override for the answer node (final report synthesis). Empty string falls back to the node's tier model and then to ``reasoning_model``."""
     direct_chat_model: str = Field(
         "",
-        alias="DIRECT_CHAT_MODEL",
         description=(
             "Optional per-node override for the direct-chat node (skip-search "
             "conversational answer). Empty string falls back to the node's "
@@ -347,7 +384,6 @@ class ModelSettings(BaseSettings):
 
     tier_high_model: str = Field(
         "",
-        alias="TIER_HIGH_MODEL",
         description=(
             "Model for the 'high' tier (strongest). Assigned to the answer "
             "node by default. Empty string falls back to ``reasoning_model``."
@@ -356,7 +392,6 @@ class ModelSettings(BaseSettings):
     """Model for the 'high' tier (strongest). Assigned to the answer node by default. Empty string falls back to ``reasoning_model``."""
     tier_mid_model: str = Field(
         "",
-        alias="TIER_MID_MODEL",
         description=(
             "Model for the 'mid' tier. Assigned to the plan, evaluate, and "
             "direct_chat nodes by default. Empty string falls back to "
@@ -366,7 +401,6 @@ class ModelSettings(BaseSettings):
     """Model for the 'mid' tier. Assigned to the plan, evaluate, and direct_chat nodes by default. Empty string falls back to ``reasoning_model``."""
     tier_fast_model: str = Field(
         "",
-        alias="TIER_FAST_MODEL",
         description=(
             "Model for the 'fast' tier (cheapest/quickest). Assigned to the "
             "classify and claim_extract nodes by default. Empty string falls "
@@ -377,7 +411,6 @@ class ModelSettings(BaseSettings):
 
     tier_high_effort: str = Field(
         "",
-        alias="TIER_HIGH_EFFORT",
         description=(
             "Reasoning effort for the 'high' tier. One of ``none``, "
             "``minimal``, ``low``, ``medium``, ``high``, ``xhigh``. Empty "
@@ -389,7 +422,6 @@ class ModelSettings(BaseSettings):
     """Reasoning effort for the 'high' tier. One of ``none``, ``minimal``, ``low``, ``medium``, ``high``, ``xhigh``. Empty string inherits the provider's constructor default (no implicit reasoning). For Anthropic any non-empty/non-none value turns on adaptive thinking; the provider maps the level to its backend."""
     tier_mid_effort: str = Field(
         "",
-        alias="TIER_MID_EFFORT",
         description=(
             "Reasoning effort for the 'mid' tier. See ``tier_high_effort`` "
             "for accepted values and semantics."
@@ -398,7 +430,6 @@ class ModelSettings(BaseSettings):
     """Reasoning effort for the 'mid' tier. See ``tier_high_effort`` for accepted values and semantics."""
     tier_fast_effort: str = Field(
         "",
-        alias="TIER_FAST_EFFORT",
         description=(
             "Reasoning effort for the 'fast' tier. See ``tier_high_effort`` "
             "for accepted values and semantics."
@@ -786,6 +817,23 @@ class AgentSettings(BaseSettings):
         ),
     )
     """When ``True``, bypasses the plan/search/evaluate loop and routes the request directly to the LLM provider with the question plus conversation history. Used by UI clients to offer a 'chat without web search' mode. The answer is returned without citations and ``round`` stays at ``0``."""
+    time_zone: str = Field(
+        "",
+        alias="INQTRIX_TIME_ZONE",
+        description=(
+            "IANA time zone (``Europe/Berlin``) of the date in the prompts of a "
+            "run whose user sent no zone the server knows. Empty: the server's "
+            "own clock, UTC in the images."
+        ),
+    )
+    """IANA time zone (``Europe/Berlin``) of the date in the prompts of a run whose user sent no zone the server knows. Empty: the server's own clock, UTC in the images."""
+
+    @field_validator("time_zone")
+    @classmethod
+    def _known_time_zone(cls, value: str) -> str:
+        if value and not is_time_zone(value):
+            raise ValueError(f"INQTRIX_TIME_ZONE is no time zone this server knows: {value!r}")
+        return value
 
     @property
     def report_tuning(self) -> ReportProfileTuning:
@@ -902,28 +950,6 @@ class ServerSettings(BaseSettings):
         description="Generate one optional short conversation title with a configured Fast-tier model.",
     )
 
-    litellm_base_url: str = Field(
-        "http://litellm-proxy:4000/v1",
-        alias="LITELLM_BASE_URL",
-        description=(
-            "Base URL of the LiteLLM proxy (or any OpenAI-compatible "
-            "gateway) used by the auto-created ``LiteLLM`` provider in "
-            "server mode. Must include the ``/v1`` suffix. Default "
-            "matches a typical Docker-Compose service name."
-        ),
-    )
-    """Base URL of the LiteLLM proxy (or any OpenAI-compatible gateway) used by the auto-created ``LiteLLM`` provider in server mode. Must include the ``/v1`` suffix. Default matches a typical Docker-Compose service name."""
-    litellm_api_key: str = Field(
-        "sk-placeholder",
-        alias="LITELLM_API_KEY",
-        description=(
-            "API key forwarded as ``Authorization: Bearer ...`` to the "
-            "LiteLLM proxy. The placeholder default is intentionally "
-            "obvious so misconfigured deployments fail loudly during "
-            "the first upstream call."
-        ),
-    )
-    """API key forwarded as ``Authorization: Bearer ...`` to the LiteLLM proxy. The placeholder default is intentionally obvious so misconfigured deployments fail loudly during the first upstream call."""
     perplexity_api_key: str = Field(
         "",
         alias="PERPLEXITY_API_KEY",
@@ -931,11 +957,11 @@ class ServerSettings(BaseSettings):
             "API key for the native Perplexity Agent API used by the "
             "auto-created ``PerplexitySearch`` provider in server mode. "
             "Perplexity search runs against its own endpoint, not the "
-            "LiteLLM proxy, so it needs a dedicated key. Empty default "
+            "gateway of an LLM provider, so it needs a dedicated key. Empty default "
             "leaves the auto-created search provider unconfigured until set."
         ),
     )
-    """API key for the native Perplexity Agent API used by the auto-created ``PerplexitySearch`` provider in server mode. Perplexity search runs against its own endpoint, not the LiteLLM proxy, so it needs a dedicated key. Empty default leaves the auto-created search provider unconfigured until set."""
+    """API key for the native Perplexity Agent API used by the auto-created ``PerplexitySearch`` provider in server mode. Perplexity search runs against its own endpoint, not the gateway of an LLM provider, so it needs a dedicated key. Empty default leaves the auto-created search provider unconfigured until set."""
     perplexity_base_url: str = Field(
         "",
         alias="PERPLEXITY_BASE_URL",
@@ -1482,14 +1508,16 @@ class StorageSettings(BaseSettings):
         ge=1,
         description=(
             "How many replicas of this process the deployment runs — "
-            "an operator-injected hint (Helm sets it from "
-            "api.replicaCount), not something a single process can "
-            "detect itself. Guards refuse per-replica-disk state above "
+            "an operator-injected hint (Helm derives it from the pods "
+            "that share the store: the API ceiling of api.replicaCount "
+            "or the autoscaler maximum, plus the worker replicas), not "
+            "something a single process can detect itself. Guards refuse "
+            "per-replica-disk state above "
             "1: the local object-store backend would 404 every blob on "
             "the replica that did not write it."
         ),
     )
-    """Deployment-injected replica count of this process (default 1). A single process cannot detect its siblings, so multi-replica safety guards (e.g. rejecting the per-replica-disk ``local`` object store) key on this hint; Helm derives it from ``api.replicaCount``."""
+    """Deployment-injected replica count of this process (default 1). A single process cannot detect its siblings, so multi-replica safety guards (e.g. rejecting the per-replica-disk ``local`` object store) key on this hint; Helm derives it from the pods that share the store (the API ceiling plus the worker replicas)."""
     object_store_backend: Literal["local", "s3"] = Field(
         "local",
         alias="INQTRIX_OBJECT_STORE_BACKEND",
@@ -1766,12 +1794,14 @@ class AuthSettings(BaseSettings):
             "OIDC issuer URL (e.g. ``https://login.example.com/realms/x`` "
             "or the Dex dev issuer ``http://127.0.0.1:5556/dex``). "
             "Discovery is fetched from "
-            "``{issuer}/.well-known/openid-configuration`` and the "
-            "document's ``issuer`` must match this value exactly. "
+            "``{issuer}/.well-known/openid-configuration``; the "
+            "document's ``issuer`` and every id_token must name this "
+            "value, trailing slashes aside. The same rule decides which "
+            "personal access tokens count. "
             "Required for ``INQTRIX_AUTH_MODE=oidc``."
         ),
     )
-    """OIDC issuer URL; discovery is fetched from ``{issuer}/.well-known/openid-configuration`` and must echo this exact value. Required for mode ``oidc``."""
+    """OIDC issuer URL; discovery is fetched from ``{issuer}/.well-known/openid-configuration``, and the document and every id_token must name this value, trailing slashes aside; the same rule decides which personal access tokens count. Required for mode ``oidc``."""
     oidc_client_id: str = Field(
         "",
         alias="INQTRIX_OIDC_CLIENT_ID",
@@ -2083,21 +2113,6 @@ class AuthSettings(BaseSettings):
         ),
     )
     """Admission policy for first-time OIDC and gateway logins. ``open`` (default) keeps the historical admit-everyone behaviour; ``invite`` requires a matching open invitation for a confirmed email address of unknown users (403 otherwise, before any user record exists) and the postgres storage backend. In gateway mode it is a start error with header assertions (no verified email) and with SCIM enabled (SCIM is then the only way an account is created)."""
-    local_registration: Literal["closed", "open"] = Field(
-        "closed",
-        alias="INQTRIX_LOCAL_REGISTRATION",
-        description=(
-            "Self-signup policy for ``INQTRIX_AUTH_MODE=local``. "
-            "``closed`` (default, secure): the first-run setup creates "
-            "the owner, and every further account is created by an admin "
-            "or via an invitation — there is no public registration "
-            "route. ``open``: a public self-signup route is mounted "
-            "(logged loudly at startup) so anyone can create an account. "
-            "Independent of the OIDC ``registration`` field above."
-        ),
-    )
-    """Self-signup policy for ``local`` mode. ``closed`` (default): owner via first-run setup, further accounts admin-created/invited, no public registration. ``open``: a public self-signup route is mounted (logged loudly). Independent of the OIDC ``registration`` field."""
-
     login_rate_limit_enabled: bool = Field(
         True,
         alias="INQTRIX_LOGIN_RATE_LIMIT_ENABLED",
@@ -2490,14 +2505,17 @@ class KnowledgeSettings(BaseSettings):
         alias="INQTRIX_VECTOR_BACKEND",
         description=(
             "Vector/document store backend. ``memory`` (in-process, "
-            "lost on restart, default) needs no services; ``qdrant`` "
+            "lost on restart, default) needs no services and serves one "
+            "process without Postgres: with knowledge enabled the start "
+            "refuses it behind Valkey workers, across replicas and beside "
+            "Postgres. ``qdrant`` "
             "persists collections/documents/chunks in a Qdrant "
             "instance and enables hybrid (dense + BM25) retrieval — "
             "requires the ``knowledge-qdrant`` extra and "
             "``qdrant_url``."
         ),
     )
-    """Vector/document store backend. ``memory`` (in-process, lost on restart, default) needs no services; ``qdrant`` persists in a Qdrant instance and enables hybrid (dense + BM25) retrieval — requires the ``knowledge-qdrant`` extra and ``qdrant_url``."""
+    """Vector/document store backend. ``memory`` (in-process, lost on restart, default) needs no services and serves one process without Postgres: with knowledge enabled the start refuses it behind Valkey workers, across replicas and beside Postgres. ``qdrant`` persists in a Qdrant instance and enables hybrid (dense + BM25) retrieval — requires the ``knowledge-qdrant`` extra and ``qdrant_url``."""
     qdrant_url: str = Field(
         "http://127.0.0.1:6333",
         alias="INQTRIX_QDRANT_URL",
@@ -2570,9 +2588,9 @@ class KnowledgeSettings(BaseSettings):
         alias="INQTRIX_RERANKER_EXTRA_HEADERS",
         description=(
             "Extra HTTP headers for every call of the ``cohere`` reranker, in "
-            "the form of ``INQTRIX_LLM_EXTRA_HEADERS``. The ``llm`` reranker "
-            "calls the LLM provider, which carries the LLM headers; with it "
-            "a value set here is ignored with a WARNING."
+            "the form of ``INQTRIX_<PROVIDER>_EXTRA_HEADERS``. The ``llm`` "
+            "reranker calls the LLM provider, which carries its profile's "
+            "headers; with it a value set here is ignored with a WARNING."
         ),
     )
     """Extra HTTP headers (JSON object) for every call of the ``cohere`` reranker; values never logged."""
@@ -2691,8 +2709,8 @@ class KnowledgeSettings(BaseSettings):
         description=(
             "How the embedding endpoint authenticates. "
             "``openai_compatible`` (default) posts to "
-            "``{base_url}/embeddings`` with a Bearer key (LiteLLM "
-            "proxy, OpenAI, vLLM, Azure v1 surface). ``azure`` uses "
+            "``{base_url}/embeddings`` with a Bearer key (an API "
+            "gateway, OpenAI, vLLM, Azure v1 surface). ``azure`` uses "
             "Azure deployment-based auth (api-key header + "
             "api-version) for resources without the OpenAI-compatible "
             "surface; it reads the ``embedding_azure_*`` fields, which "
@@ -2743,28 +2761,29 @@ class KnowledgeSettings(BaseSettings):
         "",
         alias="INQTRIX_EMBEDDING_BASE_URL",
         description=(
-            "OpenAI-compatible ``/embeddings`` endpoint base URL. "
-            "Empty (default) reuses ``LITELLM_BASE_URL`` so a standard "
-            "LiteLLM-proxy deployment needs no extra configuration."
+            "OpenAI-compatible ``/embeddings`` endpoint base URL, "
+            "including ``/v1``. Required while knowledge is on with "
+            "``INQTRIX_EMBEDDING_PROVIDER=openai_compatible``; empty stops "
+            "the start instead of sending document text elsewhere."
         ),
     )
-    """OpenAI-compatible ``/embeddings`` endpoint base URL. Empty (default) reuses ``LITELLM_BASE_URL`` so a standard LiteLLM-proxy deployment needs no extra configuration."""
+    """OpenAI-compatible ``/embeddings`` endpoint base URL; required while knowledge is on with ``openai_compatible`` embeddings."""
     embedding_api_key: str = Field(
         "",
         alias="INQTRIX_EMBEDDING_API_KEY",
         description=(
-            "API key for the embeddings endpoint. Empty (default) "
-            "reuses ``LITELLM_API_KEY``."
+            "API key of the OpenAI-compatible embeddings endpoint; it "
+            "belongs in the secrets file."
         ),
     )
-    """API key for the embeddings endpoint. Empty (default) reuses ``LITELLM_API_KEY``."""
+    """API key of the OpenAI-compatible embeddings endpoint; it belongs in the secrets file."""
     embedding_extra_headers: str = Field(
         "",
         alias="INQTRIX_EMBEDDING_EXTRA_HEADERS",
         description=(
             "Extra HTTP headers for every embedding call, in the form of "
-            "``INQTRIX_LLM_EXTRA_HEADERS``. Its own setting even when the "
-            "embeddings reuse the LiteLLM gateway, so headers for one "
+            "``INQTRIX_<PROVIDER>_EXTRA_HEADERS``. Its own setting even when the "
+            "embeddings sit behind the gateway of an LLM provider, so headers for one "
             "endpoint never reach another one."
         ),
     )
@@ -3073,6 +3092,16 @@ class QueueSettings(BaseSettings):
     )
     """Threads per process for long synchronous provider calls, kept apart from short work. Defaults to min(32, CPU count + 4)."""
 
+    @model_validator(mode="after")
+    def _reclaim_only_after_missed_heartbeats(self) -> "QueueSettings":
+        """Heartbeats share the worker's event loop, so a short stall stops them too; the margin keeps it from
+        handing healthy runs to another worker."""
+        if self.worker_claim_idle_seconds < 6 * self.worker_heartbeat_seconds:
+            raise ValueError(
+                "INQTRIX_WORKER_CLAIM_IDLE_SECONDS must be at least six times INQTRIX_WORKER_HEARTBEAT_SECONDS"
+            )
+        return self
+
 
 class QuotaSettings(BaseSettings):
     """Per-user usage quotas for multi-user (cookie-session) deployments.
@@ -3210,71 +3239,133 @@ class QuotaSettings(BaseSettings):
     """Optional hard per-run token budget; ``0`` = off. Cancels a run gracefully at the next node boundary via the existing cancel token."""
 
 
-class ProviderSettings(BaseSettings):
-    """Server-mode provider selection plus the credentials and inference knobs
-    that have no other Settings home.
+LLM_PROFILE_PROVIDERS: tuple[str, ...] = ("azure", "anthropic", "bedrock")
+"""The LLM providers an installation may list in ``INQTRIX_LLM_PROVIDERS``, each with a profile."""
 
-    This is the env-driven, mix-and-match front door for the HTTP server: the
-    two independent axes ``llm_provider`` and ``search_provider`` pick which
-    concrete providers :func:`~inqtrix.providers.create_providers` builds, and
-    the remaining fields supply the per-provider credentials and the
-    construction knobs (selectable model catalogue, temperature, token-budget
-    parameter, search preset/instructions) that are not already covered by
-    :class:`ModelSettings` (model names/tiers) or :class:`ServerSettings`
-    (LiteLLM/Perplexity creds).
 
-    Backward compatibility: the defaults ``litellm``/``perplexity`` reproduce
-    the historical auto-create stack byte for byte. Library-mode users
-    (explicit ``AgentConfig`` providers) bypass this class entirely. Per the
-    constructor-first rule, providers never read these env vars themselves —
-    only the factory translates them into constructor arguments.
+class LLMProfileSettings(BaseSettings):
+    """One LLM provider's profile: its three tier models and what goes with them.
+
+    Every role of a run resolves within the profile of the run's provider, its
+    helpers included; there is no model outside it to fall back to. A provider's
+    credentials keep their own names (``AZURE_OPENAI_*``, ``ANTHROPIC_API_KEY``,
+    ``AWS_*``). Each provider reads its profile under its own prefix,
+    ``INQTRIX_<PROVIDER>_``.
     """
 
     model_config = _SETTINGS_MODEL_CONFIG
 
-    llm_provider: Literal["litellm", "anthropic", "azure", "bedrock"] = Field(
-        "litellm",
-        alias="INQTRIX_LLM_PROVIDER",
+    high_model: str = Field("", description="Model of the 'high' tier.")
+    """Model of the 'high' tier; also the provider's default model."""
+    mid_model: str = Field("", description="Model of the 'mid' tier.")
+    """Model of the 'mid' tier."""
+    fast_model: str = Field("", description="Model of the 'fast' tier.")
+    """Model of the 'fast' tier."""
+    high_effort: str = Field("", description="Reasoning effort of the 'high' tier; empty leaves the model's own.")
+    """Reasoning effort of the 'high' tier; empty leaves the model's own."""
+    mid_effort: str = Field("", description="Reasoning effort of the 'mid' tier; empty leaves the model's own.")
+    """Reasoning effort of the 'mid' tier; empty leaves the model's own."""
+    fast_effort: str = Field("", description="Reasoning effort of the 'fast' tier; empty leaves the model's own.")
+    """Reasoning effort of the 'fast' tier; empty leaves the model's own."""
+    picker_models: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        description="Comma-separated further models the picker offers besides the tier models.",
+    )
+    """Comma-separated further models the picker offers besides the tier models."""
+    extra_headers: str = Field(
+        "",
         description=(
-            "Selects the LLM axis of the server-mode provider stack. One of "
-            "``litellm`` (OpenAI-compatible gateway, default and historical "
-            "behaviour), ``anthropic`` (direct Messages API), ``azure`` "
-            "(Azure OpenAI), ``bedrock`` (AWS Bedrock). Independent of "
-            "``search_provider`` — any LLM pairs with any search provider. "
-            "An unknown value is rejected loudly at ``Settings()`` construction."
+            "Extra HTTP headers for every call of this provider, as a JSON object; it may carry a "
+            "gateway key, so it belongs in the secrets file."
         ),
     )
-    """Selects the LLM axis of the server-mode provider stack (``litellm`` default). Independent of ``search_provider``; an unknown value fails loudly at construction."""
+    """Extra HTTP headers for every call of this provider (JSON object); belongs in the secrets file."""
+
+    @field_validator("picker_models", mode="before")
+    @classmethod
+    def _split_picker(cls, value: object) -> object:
+        """Accept a comma-separated env string or a list; empties drop out."""
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+
+class AzureProfileSettings(LLMProfileSettings):
+    """The profile of the Azure OpenAI provider (``INQTRIX_AZURE_*``)."""
+
+    model_config = {**_SETTINGS_MODEL_CONFIG, "env_prefix": "INQTRIX_AZURE_"}
+
+
+class AnthropicProfileSettings(LLMProfileSettings):
+    """The profile of the direct Anthropic provider (``INQTRIX_ANTHROPIC_*``)."""
+
+    model_config = {**_SETTINGS_MODEL_CONFIG, "env_prefix": "INQTRIX_ANTHROPIC_"}
+
+
+class BedrockProfileSettings(LLMProfileSettings):
+    """The profile of the AWS Bedrock provider (``INQTRIX_BEDROCK_*``)."""
+
+    model_config = {**_SETTINGS_MODEL_CONFIG, "env_prefix": "INQTRIX_BEDROCK_"}
+
+
+class ProviderSettings(BaseSettings):
+    """Server-mode provider selection plus the credentials and inference knobs
+    that have no other Settings home.
+
+    This is the env-driven front door for the HTTP server: ``llm_providers``
+    names the LLM providers, each one a stack with its profile
+    (:class:`AzureProfileSettings`, :class:`AnthropicProfileSettings`,
+    :class:`BedrockProfileSettings`), and ``search_provider`` picks the search
+    provider all stacks share. The remaining fields supply the per-provider
+    credentials and the construction knobs (temperature, token-budget
+    parameter, search model, preset and instructions).
+
+    Library-mode users (explicit ``AgentConfig`` providers) bypass this class
+    entirely. Per the constructor-first rule, providers never read these env
+    vars themselves — only the factory translates them into constructor
+    arguments.
+    """
+
+    model_config = _SETTINGS_MODEL_CONFIG
+
+    llm_providers: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        alias="INQTRIX_LLM_PROVIDERS",
+        description=(
+            "Comma-separated LLM providers, each one a stack of its own: "
+            "``azure``, ``anthropic``, ``bedrock``. The first is the default. "
+            "Each needs its profile, ``INQTRIX_<PROVIDER>_HIGH_MODEL``, "
+            "``_MID_MODEL`` and ``_FAST_MODEL``. The server does not start "
+            "without at least one."
+        ),
+    )
+    """Comma-separated LLM providers, each a stack with its own profile; the first is the default. The server needs at least one."""
     search_provider: Literal["perplexity", "azure_foundry"] = Field(
         "perplexity",
         alias="INQTRIX_SEARCH_PROVIDER",
         description=(
-            "Selects the search axis of the server-mode provider stack. One "
-            "of ``perplexity`` (native Perplexity Agent API, default) or "
-            "``azure_foundry`` (Azure AI Foundry Web Search agent). "
-            "Independent of ``llm_provider``."
+            "Selects the search provider every stack shares. One of "
+            "``perplexity`` (native Perplexity Agent API, default) or "
+            "``azure_foundry`` (Azure AI Foundry Web Search agent)."
         ),
     )
-    """Selects the search axis of the server-mode provider stack (``perplexity`` default). Independent of ``llm_provider``."""
-    llm_extra_headers: str = Field(
+    """Selects the search provider every stack shares (``perplexity`` default)."""
+    search_model: str = Field(
         "",
-        alias="INQTRIX_LLM_EXTRA_HEADERS",
+        alias="SEARCH_MODEL",
         description=(
-            "Extra HTTP headers for every call of the selected LLM provider, "
-            "as a JSON object of header names to text values, for example the "
-            "subscription header of an API gateway. The values may be secrets: "
-            "the log names the headers, never their values. Authentication and "
-            "framing headers are refused, and so is ``llm_provider=bedrock``; "
-            "an invalid value stops the start."
+            "Identifier of the search model called by ``PerplexitySearch``. "
+            "Ignored when the configured search provider is non-LLM (e.g. "
+            "``AzureFoundryWebSearch`` that uses an agent reference)."
         ),
     )
-    """Extra HTTP headers (JSON object) for every call of the selected LLM provider; values never logged."""
+    """Identifier of the search model called by ``PerplexitySearch``; ignored by a search provider that uses an agent reference."""
     search_extra_headers: str = Field(
         "",
         alias="INQTRIX_SEARCH_EXTRA_HEADERS",
         description=(
             "Extra HTTP headers for every call of the selected search "
-            "provider, in the form of ``INQTRIX_LLM_EXTRA_HEADERS``. Kept "
+            "provider, in the form of ``INQTRIX_<PROVIDER>_EXTRA_HEADERS``. Kept "
             "apart from the LLM headers so a gateway header never reaches a "
             "search provider outside the gateway."
         ),
@@ -3286,11 +3377,11 @@ class ProviderSettings(BaseSettings):
         alias="ANTHROPIC_API_KEY",
         description=(
             "API key for the direct Anthropic Messages API. Required when "
-            "``llm_provider=anthropic``; the factory fails loudly at startup "
+            "``INQTRIX_LLM_PROVIDERS`` lists ``anthropic``; the factory fails loudly at startup "
             "if it is empty in that case."
         ),
     )
-    """API key for the direct Anthropic Messages API. Required when ``llm_provider=anthropic``."""
+    """API key for the direct Anthropic Messages API. Required when ``INQTRIX_LLM_PROVIDERS`` lists ``anthropic``."""
     anthropic_base_url: str = Field(
         "",
         alias="ANTHROPIC_BASE_URL",
@@ -3307,20 +3398,20 @@ class ProviderSettings(BaseSettings):
         description=(
             "Azure OpenAI resource endpoint such as "
             "``https://<resource>.openai.azure.com/``. Required when "
-            "``llm_provider=azure``. Do not append ``/openai/v1`` — the "
+            "``INQTRIX_LLM_PROVIDERS`` lists ``azure``. Do not append ``/openai/v1`` — the "
             "provider does that internally."
         ),
     )
-    """Azure OpenAI resource endpoint. Required when ``llm_provider=azure``; the provider appends the ``/openai/v1`` path itself."""
+    """Azure OpenAI resource endpoint. Required when ``INQTRIX_LLM_PROVIDERS`` lists ``azure``; the provider appends the ``/openai/v1`` path itself."""
     azure_openai_api_key: str = Field(
         "",
         alias="AZURE_OPENAI_API_KEY",
         description=(
             "Azure OpenAI API key of the resource. Required when "
-            "``llm_provider=azure``; Azure is reached with keys only."
+            "``INQTRIX_LLM_PROVIDERS`` lists ``azure``; Azure is reached with keys only."
         ),
     )
-    """Azure OpenAI API key of the resource. Required when ``llm_provider=azure``."""
+    """Azure OpenAI API key of the resource. Required when ``INQTRIX_LLM_PROVIDERS`` lists ``azure``."""
 
     aws_profile: str = Field(
         "",
@@ -3347,9 +3438,9 @@ class ProviderSettings(BaseSettings):
     aws_region: str = Field(
         "eu-central-1",
         alias="AWS_REGION",
-        description="AWS region for the Bedrock endpoint when ``llm_provider=bedrock``.",
+        description="AWS region for the Bedrock endpoint when ``INQTRIX_LLM_PROVIDERS`` lists ``bedrock``.",
     )
-    """AWS region for the Bedrock endpoint when ``llm_provider=bedrock``."""
+    """AWS region for the Bedrock endpoint when ``INQTRIX_LLM_PROVIDERS`` lists ``bedrock``."""
 
     azure_ai_project_endpoint: str = Field(
         "",
@@ -3398,43 +3489,29 @@ class ProviderSettings(BaseSettings):
     )
     """Per-process Azure Foundry web-search concurrency ceiling shared by every caller of the provider instance (default ``6``)."""
 
-    selectable_chat_models: Annotated[list[str], NoDecode] = Field(
-        default_factory=list,
-        alias="INQTRIX_SELECTABLE_CHAT_MODELS",
-        description=(
-            "Comma-separated model ids offered in the UI model picker. Passed "
-            "to every LLM provider as ``selectable_models``; the model is "
-            "resolved against the model-card catalogue and surfaced in "
-            "``/health.models_catalog``. Empty (default) leaves the explicit "
-            "picker unfed (tier routing still applies)."
-        ),
-    )
-    """Comma-separated model ids for the UI picker; passed as ``selectable_models`` and surfaced in ``/health.models_catalog``."""
     temperature: float | None = Field(
         None,
         alias="INQTRIX_TEMPERATURE",
         description=(
             "Optional sampling temperature for the Anthropic/Azure/Bedrock "
-            "LLM providers. ``None`` (default) leaves it unset. LiteLLM is a "
-            "generic gateway and ignores this; setting it under "
-            "``llm_provider=litellm`` logs a visible warning. Under "
+            "LLM providers. ``None`` (default) leaves it unset. Under "
             "``anthropic`` or ``bedrock``, a configured Claude model that "
             "rejects sampling parameters stops the provider at start."
         ),
     )
-    """Optional sampling temperature (Anthropic/Azure/Bedrock). Ignored by LiteLLM (logged when set); a Claude model that rejects it stops the Anthropic or Bedrock provider at start."""
+    """Optional sampling temperature (Anthropic/Azure/Bedrock); a Claude model that rejects it stops the Anthropic or Bedrock provider at start."""
     token_budget_parameter: str = Field(
         "",
         alias="INQTRIX_TOKEN_BUDGET_PARAMETER",
         description=(
-            "Output-budget request field for the LiteLLM/Azure providers: "
+            "Output-budget request field for the Azure provider: "
             "``max_tokens`` or ``max_completion_tokens`` (the latter is "
             "required by OpenAI o-series). Empty (default) uses each "
             "provider's own default. Anthropic/Bedrock ignore this; setting "
             "it there logs a visible warning."
         ),
     )
-    """Output-budget request field (``max_tokens``/``max_completion_tokens``) for LiteLLM/Azure. Empty uses the provider default."""
+    """Output-budget request field (``max_tokens``/``max_completion_tokens``) for Azure. Empty uses the provider default."""
     search_preset: str = Field(
         "",
         alias="INQTRIX_SEARCH_PRESET",
@@ -3458,10 +3535,10 @@ class ProviderSettings(BaseSettings):
     )
     """Optional system instructions for the Perplexity search agent. Ignored by ``azure_foundry``."""
 
-    @field_validator("llm_provider", "search_provider", mode="before")
+    @field_validator("search_provider", mode="before")
     @classmethod
     def _normalize_selector(cls, value: object) -> object:
-        """Lower-case and strip the axis selectors so ``Anthropic`` resolves.
+        """Lower-case and strip the search selector so ``Azure_Foundry`` resolves.
 
         Keeps the env surface forgiving (case/whitespace) while the ``Literal``
         type still rejects genuinely unknown values loudly at construction.
@@ -3470,23 +3547,28 @@ class ProviderSettings(BaseSettings):
             return value.strip().lower()
         return value
 
-    @field_validator("selectable_chat_models", mode="before")
+    @field_validator("llm_providers", mode="before")
     @classmethod
-    def _split_selectable(cls, value: object) -> object:
-        """Accept a comma-separated env string or an explicit list.
-
-        Splits on commas, strips each entry, and drops empties so a trailing
-        comma or stray whitespace never produces a phantom model id. A present
-        but empty value collapses to ``[]`` (treated as unset).
-
-        The field is annotated ``NoDecode`` for exactly this reason: without it,
-        pydantic-settings JSON-decodes ``list[str]`` env values before any
-        validator runs, so a comma string (the documented format) would raise a
-        ``SettingsError`` and this splitter would never be reached. Keep both
-        together.
-        """
+    def _split_providers(cls, value: object) -> object:
+        """Accept a comma-separated env string or a list, as lower-case names."""
         if isinstance(value, str):
-            return [item.strip() for item in value.split(",") if item.strip()]
+            value = value.split(",")
+        if isinstance(value, list):
+            return [str(item).strip().lower() for item in value if str(item).strip()]
+        return value
+
+    @field_validator("llm_providers")
+    @classmethod
+    def _known_providers(cls, value: list[str]) -> list[str]:
+        """Every listed provider has a profile, and none stands twice."""
+        unknown = [name for name in value if name not in LLM_PROFILE_PROVIDERS]
+        if unknown:
+            raise ValueError(
+                f"INQTRIX_LLM_PROVIDERS names {', '.join(unknown)}; a provider with a profile is one of "
+                f"{', '.join(LLM_PROFILE_PROVIDERS)}."
+            )
+        if len(set(value)) != len(value):
+            raise ValueError("INQTRIX_LLM_PROVIDERS names a provider twice.")
         return value
 
     @field_validator("temperature", mode="before")
@@ -3502,6 +3584,25 @@ class ProviderSettings(BaseSettings):
         if isinstance(value, str) and value.strip() == "":
             return None
         return value
+
+    @model_validator(mode="after")
+    def _refuse_the_sdk_header_variable(self) -> "ProviderSettings":
+        """Refuse to start while ``OPENAI_CUSTOM_HEADERS`` is set.
+
+        The OpenAI SDK reads that variable itself and sends its headers with
+        every call; an ``Authorization`` line in it would replace the key the
+        provider settings name, past the reserved names the extra header
+        settings refuse. The message names the variable, never its value.
+        """
+        if os.environ.get("OPENAI_CUSTOM_HEADERS", "").strip():
+            raise ValueError(
+                "OPENAI_CUSTOM_HEADERS is set. The OpenAI SDK would send its headers with every "
+                "call, and an Authorization line among them would replace the configured key. "
+                "Unset it and give extra headers through INQTRIX_<PROVIDER>_EXTRA_HEADERS, "
+                "INQTRIX_SEARCH_EXTRA_HEADERS, INQTRIX_EMBEDDING_EXTRA_HEADERS or "
+                "INQTRIX_RERANKER_EXTRA_HEADERS."
+            )
+        return self
 
 
 class SharingSettings(BaseSettings):
@@ -4656,15 +4757,6 @@ class Settings(BaseSettings):
     class explicitly.
     """
 
-    models: ModelSettings = Field(
-        default_factory=ModelSettings,
-        description=(
-            "Per-role model identifiers. Initialised from environment "
-            "variables on instantiation. Replace with a custom "
-            "instance to inject test fixtures."
-        ),
-    )
-    """Per-role model identifiers. Initialised from environment variables on instantiation. Replace with a custom instance to inject test fixtures."""
     agent: AgentSettings = Field(
         default_factory=AgentSettings,
         description=(
@@ -4684,13 +4776,27 @@ class Settings(BaseSettings):
     providers: ProviderSettings = Field(
         default_factory=ProviderSettings,
         description=(
-            "Server-mode provider selection (LLM and search axes) plus the "
-            "credentials and inference knobs not covered by ``models``/"
-            "``server``. Defaults reproduce the historical LiteLLM+Perplexity "
-            "stack. Ignored in pure library mode."
+            "Server-mode provider selection (the listed LLM providers and the "
+            "shared search provider) plus their credentials and inference "
+            "knobs. Ignored in pure library mode."
         ),
     )
-    """Server-mode provider selection + credentials/inference knobs. Defaults to the historical LiteLLM+Perplexity stack."""
+    """Server-mode provider selection (listed LLM providers, shared search) + credentials/inference knobs."""
+    azure_profile: AzureProfileSettings = Field(
+        default_factory=AzureProfileSettings,
+        description="The Azure OpenAI profile, read when INQTRIX_LLM_PROVIDERS lists ``azure``.",
+    )
+    """The Azure OpenAI profile, read when INQTRIX_LLM_PROVIDERS lists ``azure``."""
+    anthropic_profile: AnthropicProfileSettings = Field(
+        default_factory=AnthropicProfileSettings,
+        description="The Anthropic profile, read when INQTRIX_LLM_PROVIDERS lists ``anthropic``.",
+    )
+    """The Anthropic profile, read when INQTRIX_LLM_PROVIDERS lists ``anthropic``."""
+    bedrock_profile: BedrockProfileSettings = Field(
+        default_factory=BedrockProfileSettings,
+        description="The AWS Bedrock profile, read when INQTRIX_LLM_PROVIDERS lists ``bedrock``.",
+    )
+    """The AWS Bedrock profile, read when INQTRIX_LLM_PROVIDERS lists ``bedrock``."""
     auth: AuthSettings = Field(
         default_factory=AuthSettings,
         description=(
@@ -4773,6 +4879,31 @@ class Settings(BaseSettings):
         ),
     )
     """Trace-sink selection and volume knobs (``INQTRIX_TRACING``)."""
+
+    def llm_profile(self, provider: str) -> LLMProfileSettings:
+        """The profile of *provider*, one of :data:`LLM_PROFILE_PROVIDERS`."""
+        return getattr(self, f"{provider}_profile")
+
+    @model_validator(mode="after")
+    def _every_listed_provider_has_its_tiers(self) -> "Settings":
+        """A listed provider without one of its three tier models stops the start.
+
+        The roles of a run resolve within its provider's profile; an empty tier
+        would silently put them on another model.
+        """
+        for provider in self.providers.llm_providers:
+            profile = self.llm_profile(provider)
+            missing = [
+                f"INQTRIX_{provider.upper()}_{tier.upper()}_MODEL"
+                for tier in ("high", "mid", "fast")
+                if not getattr(profile, f"{tier}_model").strip()
+            ]
+            if missing:
+                raise ValueError(
+                    f"INQTRIX_LLM_PROVIDERS lists {provider!r}, but {', '.join(missing)} is empty; "
+                    "every listed provider needs its high, mid and fast model."
+                )
+        return self
 
     @model_validator(mode="after")
     def _warn_forensic_without_recording_sink(self) -> "Settings":

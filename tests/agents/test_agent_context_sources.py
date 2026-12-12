@@ -9,19 +9,27 @@ from types import SimpleNamespace
 
 import pytest
 
-from inqtrix.agents.context_archive import text_hash
-from inqtrix.agents.context_sources import ContextReadInput, ContextSearchInput, encode_source
+from inqtrix.harness.contracts.sources import text_hash
+from inqtrix.agents.context_sources import encode_source
+from inqtrix.plugins.context.ports import ContextReadInput, ContextSearchInput
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.control_ports import ArtifactNotFound
+from inqtrix.harness.contracts.ports import ArtifactNotFound
 from inqtrix.auth.permissions import AccessMode, ResourceAccess, SharePermission
+from inqtrix.content.prompt_templates import PromptTemplateRecord
 from inqtrix.auth.principal import Principal, UserContext
-from inqtrix.capabilities import CapabilityContext, CapabilityError
+from inqtrix.harness.contracts.errors import ErrorCode, OperationError
 from inqtrix.project.agent_sessions_memory import MemoryAgentSessionStore
 from inqtrix.services.agent_sessions_service import AgentSessionsService
 from inqtrix.services.agent_source_service import AgentSourceService
 from inqtrix.exceptions import RunNotFound
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import RunRecord, RunStatus
+from tests._catalog import answering
+from tests._segments import SegmentsHost
+from tests.test_capabilities import ANON
+from tests._catalog import declared_tool_names
+
+HOST = SegmentsHost()
 
 
 OWNER = uuid.UUID("11111111-1111-4111-8111-111111111111")
@@ -38,9 +46,9 @@ def sources():
     session_store = MemoryAgentSessionStore()
     sessions = AgentSessionsService(store=session_store, run_store=runs)
     control = MemoryAgentControlStore()
-    service = AgentSourceService(sessions=sessions, run_store=runs, control=control)
+    service = AgentSourceService(host=HOST, sessions=sessions, run_store=runs, control=control)
     scope = identity()
-    context = CapabilityContext(principal=scope.principal, visible_to=scope, workspace_id="desk", run_id="current")
+    context = HOST.open(principal=scope.principal, visible_to=scope, workspace_id="desk", run_id="current")
     for index, run_id in enumerate(("old", "current")):
         runs._records[run_id] = RunRecord(
             workflow_contract=1,
@@ -91,13 +99,13 @@ async def test_source_references_never_grant_private_session_access(sources, cha
     context = s.context
     if change == "reader":
         scope = identity(READER)
-        context = replace(context, principal=scope.principal, visible_to=scope)
+        context = HOST.reopen(context, principal=scope.principal, visible_to=scope)
         s.runs._share_lookup = lambda **kwargs: SharePermission.VIEW
     elif change == "shared_origin":
         s.runs._records["old"].created_by_user_id = READER
         s.runs._share_lookup = lambda **kwargs: SharePermission.VIEW
     elif change == "workspace":
-        context = replace(context, workspace_id="other")
+        context = HOST.reopen(context, workspace_id="other")
     elif change == "other_session":
         s.runs._records["old"].session_id = "other"
     elif change == "deleted_session":
@@ -105,8 +113,8 @@ async def test_source_references_never_grant_private_session_access(sources, cha
     elif change == "deleting_session":
         s.session_store._sessions["conversation"] = replace(s.session_store._sessions["conversation"], lifecycle_status="deleting")
     else:
-        context = replace(context, visible_to=None)
-    with pytest.raises(CapabilityError, match="unavailable"):
+        context = HOST.reopen(context, visible_to=None)
+    with pytest.raises(OperationError, match="unavailable"):
         await s.service.read(ContextReadInput(source_id=ref), context)
 
 
@@ -157,9 +165,9 @@ async def test_old_full_question_and_changed_source_cursor(sources):
     page = await s.service.search(ContextSearchInput(), s.context)
     assert len(page.sources) == 50 and page.next_cursor
     await transcript(s, "Newly available original")
-    with pytest.raises(CapabilityError) as caught:
+    with pytest.raises(OperationError) as caught:
         await s.service.search(ContextSearchInput(cursor=page.next_cursor), s.context)
-    assert caught.value.code == "context.cursor_changed"
+    assert caught.value.detail_code == "context.cursor_changed"
 
 
 @pytest.mark.asyncio
@@ -167,21 +175,21 @@ async def test_dependency_revocation_and_missing_file_adapter_are_explicit(sourc
     s = await saved(sources)
     rows = await transcript(s, "Knowledge original", collection_ids=["collection"])
     ref = encode_source("transcript", "old", rows[0].artifact_id, text_hash("Knowledge original"))
-    context = replace(s.context, knowledge_collection_ids=frozenset({"collection"}))
+    context = HOST.reopen(s.context, knowledge_collection_ids=frozenset({"collection"}))
     class Knowledge:
         allowed = True
         async def assert_collections_visible(self, ids, *, visible_to):
-            assert ids == ["collection"] and visible_to == context.visible_to
+            assert ids == ["collection"] and visible_to == HOST.visible_to(context)
             if not self.allowed:
                 raise LookupError("Collection revoked")
     s.service.knowledge = Knowledge()
     result = await s.service.read(ContextReadInput(source_id=ref), context)
     s.service.knowledge.allowed = False
-    with pytest.raises(CapabilityError):
+    with pytest.raises(OperationError):
         await s.service.validate_receipt(context, result._authorization_receipt)
     rows = await transcript(s, "Attachment body", restricted_inputs=True)
     ref = encode_source("transcript", "old", rows[0].artifact_id, text_hash("Attachment body"))
-    with pytest.raises(CapabilityError):
+    with pytest.raises(OperationError):
         await s.service.read(ContextReadInput(source_id=ref), s.context)
 
 
@@ -192,7 +200,7 @@ async def test_owner_origin_dependency_does_not_accept_a_result_share(sources):
     await s.service.validate_receipt(s.context, receipt)
     s.runs._records["old"].created_by_user_id = READER
     s.runs._share_lookup = lambda **kwargs: SharePermission.VIEW
-    with pytest.raises(CapabilityError):
+    with pytest.raises(OperationError):
         await s.service.validate_receipt(s.context, receipt)
 
 
@@ -202,14 +210,14 @@ async def test_saved_session_owns_retention_until_deletion(sources):
     old = s.runs._records["old"]
     old.finished_monotonic = time.monotonic() - 120
     s.runs._records["ordinary"] = replace(old, run_id="ordinary", kind="standard", session_id=None)
-    assert s.runs.get("old", visible_to=s.context.visible_to)["run_id"] == "old"
+    assert s.runs.get("old", visible_to=HOST.visible_to(s.context))["run_id"] == "old"
     with pytest.raises(RunNotFound):
-        s.runs.get("ordinary", visible_to=s.context.visible_to)
+        s.runs.get("ordinary", visible_to=HOST.visible_to(s.context))
     s.session_store._sessions["conversation"] = replace(s.session_store._sessions["conversation"], lifecycle_status="deleting")
-    assert s.runs.get("old", visible_to=s.context.visible_to)["run_id"] == "old"
+    assert s.runs.get("old", visible_to=HOST.visible_to(s.context))["run_id"] == "old"
     s.session_store._sessions.clear()
     with pytest.raises(RunNotFound):
-        s.runs.get("old", visible_to=s.context.visible_to)
+        s.runs.get("old", visible_to=HOST.visible_to(s.context))
 
 
 @pytest.mark.asyncio
@@ -234,9 +242,9 @@ async def test_source_metadata_cannot_expose_credentials_from_an_original_title(
     assert "private-title-value" not in result.model_dump_json()
     question = next(item for item in result.sources if item.kind == "question")
     assert "[REDACTED]" in question.title
-    with pytest.raises(CapabilityError) as caught:
+    with pytest.raises(OperationError) as caught:
         await s.service.read(ContextReadInput(source_id=question.source_id), s.context)
-    assert caught.value.code == "context.protected_content"
+    assert caught.value.detail_code == "context.protected_content"
 
 
 @pytest.mark.asyncio
@@ -261,12 +269,12 @@ async def test_checkpoint_cleanup_is_after_owner_and_terminal_checks(sources):
     s.runs.bind_checkpoint_cleanup(unavailable)
     with pytest.raises(RunCleanupFailed):
         s.runs.delete("old", requester_user_id=OWNER)
-    assert s.runs.get("old", visible_to=s.context.visible_to)["run_id"] == "old"
+    assert s.runs.get("old", visible_to=HOST.visible_to(s.context))["run_id"] == "old"
     s.runs.bind_checkpoint_cleanup(lambda run_id, mode: calls.append((run_id, mode)))
     s.runs.delete("old", requester_user_id=OWNER)
     assert calls == [("old", "agent_kernel")]
     with pytest.raises(RunNotFound):
-        s.runs.get("old", visible_to=s.context.visible_to)
+        s.runs.get("old", visible_to=HOST.visible_to(s.context))
 
 
 @pytest.mark.asyncio
@@ -280,11 +288,11 @@ async def test_retention_retries_failed_checkpoint_cleanup_without_losing_anchor
     def unavailable(run_id, mode):
         raise RunCleanupFailed("Unavailable")
     s.runs.bind_checkpoint_cleanup(unavailable)
-    assert s.runs.get("old", visible_to=s.context.visible_to)["run_id"] == "old"
+    assert s.runs.get("old", visible_to=HOST.visible_to(s.context))["run_id"] == "old"
     calls = []
     s.runs.bind_checkpoint_cleanup(lambda run_id, mode: calls.append((run_id, mode)))
     with pytest.raises(RunNotFound):
-        s.runs.get("old", visible_to=s.context.visible_to)
+        s.runs.get("old", visible_to=HOST.visible_to(s.context))
     assert calls == [("old", "agent_kernel")]
 
 
@@ -376,17 +384,17 @@ async def test_catalogue_continuation_is_directly_callable(sources):
 @pytest.mark.parametrize("incomplete", [True, False])
 def test_context_tool_explains_partial_search_before_source_data(incomplete):
     pytest.importorskip("langchain")
-    from inqtrix.agents.context_sources import ContextSearchOutput
+    from inqtrix.plugins.context.ports import ContextSearchOutput
     from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+    from tests._catalog import bound_kernel_tools
     from inqtrix.settings import AgentPlatformSettings
 
-    from inqtrix.agents.context_sources import ContextSource
+    from inqtrix.plugins.context.ports import ContextSource
 
     later = ContextSource(source_id=encode_source("transcript", "later", "art", "v1"), kind="transcript",
                           title="Kernel transcript · Read the approved guide", origin_run_id="later", version="v1")
 
-    async def invoke(capability, payload, context):
+    async def search(payload, context):
         return ContextSearchOutput(
             sources=[], query="Budget", scan_complete=not incomplete, corpus_complete=not incomplete,
             next_cursor="continuation" if incomplete else None,
@@ -396,12 +404,15 @@ def test_context_tool_explains_partial_search_before_source_data(incomplete):
     deps = KernelDeps(
         run_id="current", control=MemoryAgentControlStore(), platform=AgentPlatformSettings(),
         llm=None, model=None, reasoning_effort=None, timeout=1,
-        capability_registry=SimpleNamespace(invoke=invoke),
+        plugin_registry=answering({"context.search": search}, host=HOST), execution=ANON,
+        tool_names=declared_tool_names(),
     )
     set_kernel_deps(deps)
     try:
-        tool = next(item for item in build_kernel_tools() if item.name == "search_context")
-        result = tool.invoke({"query": "Budget"})
+        tool = {item.name: item for item in bound_kernel_tools()}["search_context"]
+        result = tool.invoke(
+            {"type": "tool_call", "name": "search_context", "id": "call_context", "args": {"query": "Budget"}}
+        ).content
     finally:
         set_kernel_deps(None)
     # Assert on the adapter-owned preamble, not text the source could echo.
@@ -418,6 +429,74 @@ def test_context_tool_explains_partial_search_before_source_data(incomplete):
         assert "unscanned_sources" not in preamble
     # The description tells the model where earlier tool output lives.
     assert "kernel transcript" in tool.description and "source_id" in tool.description
+
+
+@pytest.mark.parametrize(
+    ("error", "text"),
+    [
+        pytest.param(
+            OperationError.domain("context.cursor_changed", "The cursor belongs to another search."),
+            "Tool error (context.cursor_changed): The cursor belongs to another search. Mention this restriction in the answer.",
+            id="domain-code",
+        ),
+        pytest.param(
+            OperationError(ErrorCode.INVALID_RESULT, "The output is not what the operation declares."),
+            "Tool error (invalid_result): The output is not what the operation declares. Mention this restriction in the answer.",
+            id="category",
+        ),
+    ],
+)
+def test_a_refused_context_call_names_its_code(error, text):
+    pytest.importorskip("langchain")
+    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from tests._catalog import bound_kernel_tools
+    from inqtrix.settings import AgentPlatformSettings
+
+    async def search(payload, context):
+        raise error
+
+    deps = KernelDeps(
+        run_id="current", control=MemoryAgentControlStore(), platform=AgentPlatformSettings(),
+        llm=None, model=None, reasoning_effort=None, timeout=1,
+        plugin_registry=answering({"context.search": search}, host=HOST), execution=ANON,
+        tool_names=declared_tool_names(),
+    )
+    set_kernel_deps(deps)
+    try:
+        tool = {item.name: item for item in bound_kernel_tools()}["search_context"]
+        result = tool.invoke(
+            {"type": "tool_call", "name": "search_context", "id": "call_context", "args": {"query": "Budget"}}
+        ).content
+    finally:
+        set_kernel_deps(None)
+
+    assert result == text
+
+
+def test_a_context_tool_without_its_operation_reads_as_not_set_up():
+    """A conversation tool is generated like every other: it names a missing
+    operation as not set up on this server, in the one failure form."""
+    pytest.importorskip("langchain")
+    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from tests._catalog import bound_kernel_tools
+    from inqtrix.settings import AgentPlatformSettings
+
+    deps = KernelDeps(
+        run_id="current", control=MemoryAgentControlStore(), platform=AgentPlatformSettings(),
+        llm=None, model=None, reasoning_effort=None, timeout=1,
+        plugin_registry=answering({}, host=HOST), execution=ANON,
+        tool_names=declared_tool_names(),
+    )
+    set_kernel_deps(deps)
+    try:
+        tool = {item.name: item for item in bound_kernel_tools()}["search_context"]
+        result = tool.invoke(
+            {"type": "tool_call", "name": "search_context", "id": "call_context", "args": {"query": "Budget"}}
+        ).content
+    finally:
+        set_kernel_deps(None)
+
+    assert result == "Tool unavailable: context.search is not set up on this server. Name the gap in the answer."
 
 
 # -- a reader must be able to pick the turn and address the remainder -- #
@@ -555,7 +634,7 @@ async def _material_transcript(s):
 async def test_transcript_materials_stay_readable_while_their_documents_exist(sources):
     s = await saved(sources)
     ref = await _material_transcript(s)
-    context = replace(s.context, knowledge_collection_ids=frozenset({"collection"}))
+    context = HOST.reopen(s.context, knowledge_collection_ids=frozenset({"collection"}))
     s.service.knowledge, s.service.editor = _KnowledgeMaterials(), _EditorMaterials()
     result = await s.service.read(ContextReadInput(source_id=ref), context)
     assert result.text == "Window text of both documents"
@@ -581,7 +660,7 @@ async def test_transcript_materials_stay_readable_while_their_documents_exist(so
 async def test_transcript_closes_when_a_transferred_material_is_gone(sources, revoke, code, reason):
     s = await saved(sources)
     ref = await _material_transcript(s)
-    context = replace(s.context, knowledge_collection_ids=frozenset({"collection"}))
+    context = HOST.reopen(s.context, knowledge_collection_ids=frozenset({"collection"}))
     knowledge, editor = _KnowledgeMaterials(), _EditorMaterials()
     s.service.knowledge, s.service.editor = knowledge, editor
     result = await s.service.read(ContextReadInput(source_id=ref), context)
@@ -597,11 +676,11 @@ async def test_transcript_closes_when_a_transferred_material_is_gone(sources, re
         s.service.knowledge = None
     elif revoke == "collection":
         knowledge.collections_ok = False
-    with pytest.raises(CapabilityError) as caught:
+    with pytest.raises(OperationError) as caught:
         await s.service.read(ContextReadInput(source_id=ref), context)
-    assert caught.value.code == code
+    assert caught.value.detail_code == code
     # The transfer already made is re-checked too: the run must stop, not continue on stale text.
-    with pytest.raises(CapabilityError):
+    with pytest.raises(OperationError):
         await s.service.validate_receipt(context, result._authorization_receipt)
     listing = await s.service.search(ContextSearchInput(), context)
     entry = next(row for row in listing.sources if row.source_id == ref)
@@ -636,8 +715,10 @@ class _Templates:
         if user != self.visible_for:
             return []
         return [
-            (SimpleNamespace(id=template_id, label=template_id, title=template_id.title(),
-                             revision=revision, content_markdown="Regeltext"),
+            (PromptTemplateRecord(id=template_id, tenant_id="default", owner_user_id=self.visible_for,
+                                  title=template_id.title(), label=template_id, category="instruction",
+                                  content_markdown="Regeltext", revision=revision,
+                                  updated_by_user_id=self.visible_for),
              # The port always annotates the caller's access; this catalog is the owner's.
              ResourceAccess(AccessMode.OWNER))
             for template_id, revision in self.revisions.items()
@@ -669,7 +750,7 @@ async def test_transcript_closes_when_a_bound_rule_changes_or_disappears(sources
         assert result.text == text
         assert result._authorization_receipt["rule_revisions"] == {"pt_rule": 2}
         return
-    with pytest.raises(CapabilityError, match="unavailable"):
+    with pytest.raises(OperationError, match="unavailable"):
         await s.service.read(ContextReadInput(source_id=ref), s.context)
     listing = await s.service.search(ContextSearchInput(), s.context)
     entry = next(row for row in listing.sources if row.source_id == ref)
@@ -688,10 +769,10 @@ async def test_a_role_run_is_no_source_of_the_conversation(sources):
     text = "Role transcript with the full rule text"
     rows = await transcript(s, text)
     ref = encode_source("transcript", "old", rows[0].artifact_id, text_hash(text))
-    with pytest.raises(CapabilityError, match="unavailable"):
+    with pytest.raises(OperationError, match="unavailable"):
         await s.service.read(ContextReadInput(source_id=ref), s.context)
     for kind, local_id, version in (("result", "", "result"), ("question", "", "request")):
-        with pytest.raises(CapabilityError, match="unavailable"):
+        with pytest.raises(OperationError, match="unavailable"):
             await s.service.read(ContextReadInput(source_id=encode_source(kind, "old", local_id, version)),
                                  s.context)
     listing = await s.service.search(ContextSearchInput(), s.context)
@@ -714,7 +795,7 @@ async def test_a_transferred_rule_is_rechecked_before_the_next_model_call(source
     result = await s.service.read(ContextReadInput(source_id=ref), s.context)
     await s.service.validate_receipt(s.context, result._authorization_receipt)
     templates.revisions["pt_rule"] = 3
-    with pytest.raises(CapabilityError):
+    with pytest.raises(OperationError):
         await s.service.validate_receipt(s.context, result._authorization_receipt)
 
 
@@ -743,7 +824,7 @@ async def test_a_run_keeps_reading_its_own_archive_after_its_rule_changes(source
     assert result.text == "Compacted history of this run"
     await s.service.validate_receipt(s.context, result._authorization_receipt)
     taken_over = await own_archive("History quoting an earlier transcript", {"pt_own": 2, "pt_other": 0})
-    with pytest.raises(CapabilityError, match="unavailable"):
+    with pytest.raises(OperationError, match="unavailable"):
         await s.service.read(ContextReadInput(source_id=taken_over), s.context)
 
 
@@ -757,7 +838,7 @@ async def test_a_plain_archive_of_another_run_is_bound_by_that_runs_rules(source
     s.service.prompt_templates = templates
     assert (await s.service.read(ContextReadInput(source_id=ref), s.context)).text == "Captured text"
     templates.revisions["pt_rule"] = 3
-    with pytest.raises(CapabilityError, match="unavailable"):
+    with pytest.raises(OperationError, match="unavailable"):
         await s.service.read(ContextReadInput(source_id=ref), s.context)
 
 
@@ -780,7 +861,7 @@ async def test_an_earlier_approval_names_its_rules_without_their_bodies(sources)
     the typed text instead, like the approvals API."""
     import json
 
-    from inqtrix.agents.control_ports import ApprovalRecord
+    from inqtrix.harness.contracts.ports import ApprovalRecord
 
     s = await saved(sources)
     parts = {"free_text": "Kurz.", "rules": [{"template_id": "pt_rule", "label": "briefing", "revision": 2}]}
@@ -804,3 +885,77 @@ async def test_an_earlier_approval_names_its_rules_without_their_bodies(sources)
     typed = await s.service.read(ContextReadInput(source_id=encode_source("approval", "old", "apr_typed", "decision")),
                                  s.context)
     assert json.loads(typed.text)["decision_payload"] == {}
+
+
+def _context_deps(handlers):
+    from inqtrix.agents.kernel.deps import KernelDeps
+    from inqtrix.settings import AgentPlatformSettings
+
+    return KernelDeps(
+        run_id="current", control=MemoryAgentControlStore(), platform=AgentPlatformSettings(),
+        llm=None, model=None, reasoning_effort=None, timeout=1,
+        plugin_registry=answering(handlers, host=HOST), execution=ANON,
+        tool_names=declared_tool_names(),
+    )
+
+
+def _call(tool_name, args):
+    from tests._catalog import bound_kernel_tools
+
+    tool = {item.name: item for item in bound_kernel_tools()}[tool_name]
+    return tool.invoke({"type": "tool_call", "name": tool_name, "id": f"call_{tool_name}", "args": args})
+
+
+def test_a_role_cannot_read_a_conversation_source_its_handover_did_not_release():
+    """The target is checked before the operation runs: a role re-reads only what its parent reached."""
+    pytest.importorskip("langchain")
+    from inqtrix.agents.kernel.deps import set_kernel_deps
+    from inqtrix.agents.work_profiles import resolve_work_profile
+
+    calls = []
+
+    async def read(payload, context):
+        calls.append(payload.source_id)
+        raise AssertionError("the read ran past the release check")
+
+    deps = _context_deps({"context.read": read})
+    deps.work_profile = resolve_work_profile("review")
+    deps.released_sources = frozenset({("conversation_source", "src_released")})
+    set_kernel_deps(deps)
+    try:
+        message = _call("read_context", {"source_id": "src_other"})
+    finally:
+        set_kernel_deps(None)
+
+    assert message.status == "error"
+    assert message.content.startswith("Tool blocked:")
+    assert calls == []
+
+
+def test_a_context_search_hands_its_receipt_to_the_answer_and_the_run():
+    """The receipt the source service granted travels with the tool message and stays with the run."""
+    pytest.importorskip("langchain")
+    from inqtrix.agents.context_sources import SOURCE_RECEIPT
+    from inqtrix.plugins.context.ports import ContextSearchOutput
+    from inqtrix.agents.kernel.deps import set_kernel_deps
+
+    receipt = {"owner_origin_run_ids": ["run_old"]}
+
+    async def search(payload, context):
+        result = ContextSearchOutput(
+            sources=[], query="Budget", scan_complete=True, corpus_complete=True,
+            next_cursor=None, next_search=None, unscanned_sources=[], unscanned_total=0,
+        )
+        result._authorization_receipt = dict(receipt)
+        return result
+
+    deps = _context_deps({"context.search": search})
+    set_kernel_deps(deps)
+    try:
+        message = _call("search_context", {"query": "Budget"})
+    finally:
+        set_kernel_deps(None)
+
+    assert message.status == "success"
+    assert message.artifact[SOURCE_RECEIPT] == receipt
+    assert deps.source_receipt()["owner_origin_run_ids"] == ["run_old"]

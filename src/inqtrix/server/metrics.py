@@ -77,7 +77,9 @@ _SLOW_SCRAPE_SECONDS = 1.0
 # per-app counter.
 #
 # ASSUMES one metrics-enabled app per process -- the real serving topology
-# (a single create_app per uvicorn process). setup_metrics resets this to
+# (a single create_app or create_multi_stack_app per uvicorn process; the
+# multi-stack app builds one container for all its stacks, so one counter
+# serves them all). setup_metrics resets this to
 # None first, so building a metrics-OFF app cleanly disarms a prior one, and
 # the test suite (sequential apps) is unaffected. If a process ever hosts
 # TWO metrics-enabled apps at once, the last setup_metrics wins the global

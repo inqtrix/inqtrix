@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+import { closeSettings, installBackendFreeDiscoveryRoutes, openArea, openSettings, settingsWindow } from './demoApp'
+
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     // This spec addresses the desk by its German labels, so it states the
@@ -18,63 +20,28 @@ test('mobile file library keeps its primary upload action fully visible', async 
     if (message.type() === 'error') consoleErrors.push(message.text())
     if (message.type() === 'warning') consoleWarnings.push(message.text())
   })
-  const jsonResponse = (body: unknown) => ({
-    body: JSON.stringify(body),
-    contentType: 'application/json',
-    status: 200,
-  })
-  await page.route('**/api/auth/config', (route) => route.fulfill(jsonResponse({
-    auth_mode: 'none',
-    auth_required: false,
-    csrf_header: 'x-csrf-token',
-    csrf_required: false,
-    login_methods: [],
-    pat_available: false,
-    provider_name: null,
-    registration: { needs_owner: false, self_service: false },
-    supports_logout: false,
-  })))
-  await page.route('**/health', (route) => route.fulfill(jsonResponse({
-    auth_mode: 'none',
-    auth_required: false,
-    llm: { provider: 'fixture', status: 'unavailable' },
-    search: { provider: 'fixture', status: 'unavailable' },
-    status: 'degraded',
-  })))
-  await page.route('**/v1/capabilities', (route) => route.fulfill(jsonResponse({
-    algorithms: [],
-    features: {
-      embedding_provider: false,
-      knowledge: false,
-      multi_stack: false,
-      openapi: false,
-    },
-    timeouts: {
-      chat_wait_seconds: 3_630,
-      editor_wait_seconds: 630,
-      text_wait_seconds: 630,
-    },
-  })))
-  await page.route('**/v1/runs?*', (route) => route.fulfill(jsonResponse({
-    data: [],
-    next_cursor: null,
-  })))
+  // The same backend-free server as every other page of the desk.
+  await installBackendFreeDiscoveryRoutes(page)
 
   await page.setViewportSize({ height: 844, width: 390 })
   await page.goto('/')
 
-  await page.getByRole('button', { exact: true, name: 'Einstellungen' }).click()
-  const demoMode = page.getByRole('switch', { name: 'Demo-Modus' })
+  // The demo is turned on from the page under test: an open Agent Desk would
+  // open one of the demo's sessions behind the settings, whose formulas add
+  // a browser's own notices to the console this test keeps empty.
+  await openArea(page, 'Ressourcen')
+  await openSettings(page, 'Allgemein')
+  const demoMode = settingsWindow(page).getByRole('switch', { name: 'Demo-Modus' })
   await expect(demoMode).not.toBeChecked()
   await demoMode.click()
 
-  // The mobile topbar deliberately omits the desktop project status. Re-open
-  // the state-owning Settings control so this cannot pass on a merely seeded
-  // or otherwise similar-looking database screen.
-  await page.getByRole('button', { exact: true, name: 'Einstellungen' }).click()
-  await expect(page.getByRole('switch', { name: 'Demo-Modus' })).toBeChecked()
-  await page.getByRole('button', { exact: true, name: 'Datenbank' }).click()
-  await page.getByRole('button', { name: 'Alle Sammlungen 59' }).click()
+  // The settings stay open over the replaced workspace and show the control
+  // that owns the state, so this cannot pass on a merely seeded or otherwise
+  // similar-looking database screen.
+  await expect(demoMode).toBeChecked()
+  await closeSettings(page)
+  await openArea(page, 'Ressourcen')
+  await expect(page.locator('[data-files-count]')).toHaveText('59 Dateien')
 
   const primaryUpload = () => page
     .getByRole('button', { exact: true, name: 'Hochladen' })
@@ -116,13 +83,20 @@ test('mobile file library keeps its primary upload action fully visible', async 
     expect(geometry.action.right).toBeLessThanOrEqual(width)
     expect(geometry.action.top).toBeGreaterThanOrEqual(0)
     expect(geometry.action.bottom).toBeLessThanOrEqual(844)
-    expect(geometry.action.width).toBeGreaterThanOrEqual(44)
+    // In a narrow place the action shows its sign alone, at the height of a
+    // control of the compact density.
+    expect(geometry.action.width).toBeGreaterThanOrEqual(30)
     expect(geometry.workspace.scrollWidth).toBeLessThanOrEqual(
       geometry.workspace.clientWidth,
     )
   }
 
   await page.setViewportSize({ height: 844, width: 390 })
+  // The frame follows the window with the browser's next word on its width.
+  // Until it stands as the phone's, parts still mount, and one that mounts
+  // under reduced motion makes the motion library say so in the console.
+  await expect(page.locator('[data-frame-sidebar]')).toHaveCount(0)
+  await expect(page.locator('.inqtrix-frame-bar')).toBeVisible()
   await page.emulateMedia({ reducedMotion: 'reduce' })
   expect(await page.evaluate(() => (
     window.matchMedia('(prefers-reduced-motion: reduce)').matches

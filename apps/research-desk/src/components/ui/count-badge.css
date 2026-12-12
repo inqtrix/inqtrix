@@ -1,0 +1,16 @@
+@layer components {
+  /* What waits at an entry, as a count (components/ui/count-badge.tsx). */
+  .inqtrix-count {
+    flex: none;
+    min-width: 14px;
+    padding-inline: 4px;
+    border-radius: var(--radius-pill);
+    background: var(--brand);
+    color: var(--brand-foreground);
+    font-size: 10px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 14px;
+    text-align: center;
+  }
+}

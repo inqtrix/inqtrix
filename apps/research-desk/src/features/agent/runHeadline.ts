@@ -1,6 +1,7 @@
 import type { TranslationDictionary } from '../../i18n/translations'
 import { activityTitle } from './activityPresentation'
 import type { AgentRunRecord, AgentStepEntry } from './model'
+import { describeOperation, translationAt } from './presentation/operationDescriptors'
 import { KERNEL_REVIEW_NARRATION_ID } from './runPresentation'
 import { isEvidenceReadEntry } from './timeline/stepGroups'
 
@@ -39,14 +40,17 @@ export function runHeadline(run: HeadlineRun, t: TranslationDictionary): string 
   const open = newestOpenActivity(run.stepLog)
   if (open) {
     if (isEvidenceReadEntry(open)) return t.agent.activityOperations.evidenceRead
-    if (open.activityOperation === 'model_turn') return t.agent.activity.thinking
+    // A row that names its own headline (a model turn says what the run
+    // does instead of its one-word row).
+    const headlineKey = describeOperation(open.activityOperationCode)?.headlineKey
+    const headline = headlineKey ? translationAt(t, headlineKey) : undefined
+    if (headline) return headline
     return activityTitle(
       {
         current: open.current,
         detail: open.detail ?? '',
         kind: open.activityKind ?? 'working',
         label: open.label,
-        operation: open.activityOperation,
         operationCode: open.activityOperationCode,
         purpose: open.purpose,
         status: open.status,

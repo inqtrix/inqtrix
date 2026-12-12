@@ -13,7 +13,7 @@ from inqtrix.server.text_improvements import (
     parse_text_improvement_response,
     text_looks_sensitive,
 )
-from inqtrix.settings import AgentSettings, ModelSettings, ServerSettings, Settings
+from inqtrix.settings import AgentSettings, ServerSettings, Settings
 
 
 class _CapturingLLM:
@@ -52,7 +52,6 @@ def _make_client(
 ) -> tuple[TestClient, _CapturingLLM]:
     active_llm = llm or _CapturingLLM()
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=server_settings or ServerSettings(),
     )

@@ -14,6 +14,11 @@ from inqtrix.agents.kernel.review_edits import (
 )
 from inqtrix.agents.phase_models import DeepReviewFinding, DeepRevisionBundle
 from inqtrix.agents.report_quality import writer_identifiers
+from inqtrix.prompt_language import AnswerLanguage
+from inqtrix.providers.gateway import ModelGateway
+from tests.harness.dispatch_probe import segment
+from tests.agents._agent_helpers import awaited, event_recorder
+from tests._catalog import declared_tool_names
 
 
 def finding(
@@ -562,6 +567,15 @@ def test_context_check_uses_the_existing_estimate_without_trimming():
     assert not review_context_fits(llm, model=None, prompt="x" * 16000, schema="{}", fallback_window=10)
 
 
+def _routed(deps: KernelDeps) -> KernelDeps:
+    """What ``_build_deps`` sets for a run's model: its gateway, and the compaction trigger of its route."""
+    deps.model_gateway = ModelGateway(
+        deps.llm, models=getattr(deps.llm, "models", None), platform=deps.platform, timeout_seconds=deps.timeout
+    )
+    deps.context_trigger_tokens = deps.model_gateway.route("agent_kernel").context_trigger
+    return deps
+
+
 @pytest.mark.parametrize("initial_revision,concurrent_edit", [(1, False), (4, False), (4, True)])
 def test_deep_revision_uses_the_reviewed_version_and_preserves_concurrent_user_work(initial_revision, concurrent_edit, monkeypatch):
     pytest.importorskip("langchain")
@@ -605,17 +619,35 @@ def test_deep_revision_uses_the_reviewed_version_and_preserves_concurrent_user_w
         unquoted("finding_1"),
     ])
     events = []
-    deps = KernelDeps(run_id="run_review", session_id="session_review", control=store,
-                      platform=None, llm=llm, model="high-model", reasoning_effort="high",
-                      timeout=1, event_sink=lambda event, payload: events.append((event, payload)))
+    deps = _routed(KernelDeps(run_id="run_review", session_id="session_review", control=store,
+                              platform=None, llm=llm, model="high-model", reasoning_effort="high", execution=segment(),
+                              timeout=1, event_sink=lambda event, payload: events.append((event, payload)),
+                              aevent_sink=event_recorder(events)))
     monkeypatch.setattr(
         kernel_algorithm, "request_review",
         lambda host, subject, **kwargs: Review(verdict=verdict),
     )
     owner = SimpleNamespace(
-        _control=store, _user_message=lambda request, deps: "Dokument verbessern.",
+        _control=store, _user_message=lambda request, deps: awaited("Dokument verbessern."),
     )
-    answer = KernelAgentAlgorithm._deep_verify(owner, deps, None, "Chat bleibt.", [record], messages=[])
+    # The run wrote every revision itself: its write receipts, as the
+    # checkpoint holds them, make the whole canvas its own work.
+    from langchain_core.messages import ToolMessage
+
+    from inqtrix.agents.kernel.projections.canvas import CANVAS_WRITE_RECORD
+
+    receipts = [
+        ToolMessage(
+            content="Canvas saved.", name="write_canvas", tool_call_id=f"call_write_{written}",
+            artifact={CANVAS_WRITE_RECORD: {
+                "artifact_id": "doc", "from_revision": written, "revision": written + 1,
+            }},
+        )
+        for written in range(initial_revision)
+    ]
+    answer = KernelAgentAlgorithm._deep_verify(
+        owner, deps, None, "Chat bleibt.", [record], messages=receipts,
+    )
     stored, _ = run_coro(store.get_artifact("run_review", "doc"))
     assert answer == "Chat bleibt."
     assert stored.revision == initial_revision + 1
@@ -644,6 +676,79 @@ def test_deep_revision_uses_the_reviewed_version_and_preserves_concurrent_user_w
         ["Finding not applied (the document changed meanwhile): Gliederung ergänzen."]
         if concurrent_edit else []
     )
+
+
+@pytest.mark.parametrize("case", ["no_receipt", "base_unreadable"])
+def test_a_canvas_whose_scope_cannot_be_told_is_reported_and_the_run_goes_on(case, monkeypatch, caplog):
+    """A canvas of the run without a write receipt (a run that wrote before
+    receipts existed), or one whose base revision the store cannot return,
+    is not revised: its finding is reported, a warning names the cause and
+    the canvas, never text, and the review ends normally."""
+    pytest.importorskip("langchain")
+    from langchain_core.messages import ToolMessage
+
+    from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.harness.contracts.ports import ArtifactNotFound
+    from inqtrix.agents.kernel import algorithm as kernel_algorithm
+    from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
+    from inqtrix.agents.kernel.deps import KernelDeps, run_coro
+    from inqtrix.agents.kernel.review_pass import Review
+    from inqtrix.agents.kernel.projections.canvas import CANVAS_WRITE_RECORD
+    from inqtrix.agents.phase_models import DeepReviewVerdict
+    from tests.agents.test_kernel_deep_mode import StructuredScriptedLLM
+
+    store = MemoryAgentControlStore()
+    for author, body in (("user", "# Dokument\n\nFehler."), ("agent", "# Dokument neu\n\nFehler.")):
+        record = run_coro(store.upsert_artifact(
+            run_id="run_review", session_id="session_review", kind="deliverable",
+            title="Dokument", status="ready", content_markdown=body, payload={}, refs=[],
+            updated_by=author, artifact_id="doc",
+        ))
+    receipts = [] if case == "no_receipt" else [ToolMessage(
+        content="Canvas saved.", name="write_canvas", tool_call_id="call_write",
+        artifact={CANVAS_WRITE_RECORD: {"artifact_id": "doc", "from_revision": 1, "revision": 2}},
+    )]
+    stored_revision = store.get_artifact
+
+    async def unreadable(run_id, artifact_id, *, revision=None, **kwargs):
+        if revision is not None:
+            raise ArtifactNotFound(artifact_id)
+        return await stored_revision(run_id, artifact_id, **kwargs)
+
+    if case == "base_unreadable":
+        monkeypatch.setattr(store, "get_artifact", unreadable)
+    verdict = DeepReviewVerdict.model_validate(
+        {"complete": False, "grounded": True, "contradictions_named": True,
+         "findings": [{"target": "artifact", "artifact_id": "doc", "finding": "Überschrift schärfen.",
+                       "kind": "output_requirement", "quote": "# Dokument neu", "basis_ids": []}]})
+    llm = StructuredScriptedLLM([], [])
+    events = []
+    deps = _routed(KernelDeps(run_id="run_review", session_id="session_review", control=store,
+                              platform=None, llm=llm, model="high-model", reasoning_effort="high", execution=segment(),
+                              timeout=1, event_sink=lambda event, payload: events.append((event, payload)),
+                              aevent_sink=event_recorder(events)))
+    monkeypatch.setattr(
+        kernel_algorithm, "request_review",
+        lambda host, subject, **kwargs: Review(verdict=verdict),
+    )
+    owner = SimpleNamespace(
+        _control=store, _user_message=lambda request, deps: awaited("Schärfe die Überschrift."),
+    )
+    with caplog.at_level("WARNING", logger="inqtrix.agents.kernel.algorithm"):
+        answer = KernelAgentAlgorithm._deep_verify(
+            owner, deps, None, "Chat bleibt.", [record], messages=receipts,
+        )
+    stored, _ = run_coro(stored_revision("run_review", "doc"))
+    assert (answer, stored.revision, llm.structured_calls) == ("Chat bleibt.", 2, [])
+    assert [(result.finding_id, result.reason) for result in deps.review_facts["results"]] == [
+        ("finding_1", "outside_turn"),
+    ]
+    cause = (
+        "the run's write receipts do not reach revision 2 without a gap" if case == "no_receipt"
+        else "its base revision 1 cannot be read (error_type=ArtifactNotFound)"
+    )
+    assert f"The review scope of canvas doc is not determinable: {cause}" in caplog.text
+    assert "Fehler" not in caplog.text, "the warning names the cause, never text"
 
 
 def test_the_revision_evidence_is_narrowed_to_the_bases_the_findings_name():
@@ -750,7 +855,8 @@ def test_the_revision_guard_reads_the_users_words_not_the_composed_assignment():
         evidence={},
         evidence_for=lambda refs: {},
         diagnostic_ids={},
-        evidence_run_id="run_x",
+        evidence_run_id="run_x", answer_language=AnswerLanguage(None, "unresolved"),
+        tool_names=declared_tool_names(),
     )
     assert "kc_2f1a9b3c4d5e" not in subject.user_text
 

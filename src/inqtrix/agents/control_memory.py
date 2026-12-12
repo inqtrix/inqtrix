@@ -23,7 +23,7 @@ from dataclasses import replace
 from typing import Any, Callable
 
 from inqtrix.agents.artifact_lines import count_line_changes
-from inqtrix.agents.control_ports import (
+from inqtrix.harness.contracts.ports import (
     TERMINAL_APPROVAL_SETTLE_NOTE,
     APPROVAL_STATUS_BY_DECISION,
     ApprovalAlreadyDecided,
@@ -32,13 +32,7 @@ from inqtrix.agents.control_ports import (
     ArtifactLocked,
     ContextArchiveImmutable,
     ArtifactBatchRevision,
-    ArtifactNotFound,
-    ArtifactRecord,
-    ArtifactRevisionConflict,
     ArtifactRevisionRecord,
-    ClarificationAlreadyAnswered,
-    ClarificationNotFound,
-    ClarificationRecord,
     PlanNotFound,
     PlanRecord,
     PlanTaskRecord,
@@ -46,12 +40,31 @@ from inqtrix.agents.control_ports import (
     RUN_SINGLETON_ARTIFACT_KINDS,
     check_creatable_approval,
 )
+from inqtrix.harness.contracts.ports import (
+    ClarificationAlreadyAnswered,
+    ClarificationNotFound,
+    ClarificationRecord,
+)
+from inqtrix.harness.contracts.ports import (
+    ArtifactNotFound,
+    ArtifactRecord,
+    ArtifactRevisionConflict,
+)
 from inqtrix.pagination import keyset_page
 from inqtrix.agents.context_archive import (
-    ARCHIVE_PAYLOAD_KEY, ARCHIVE_READ_WINDOW_CHARS, ArchiveCatalogueEntry, ArchiveIntegrityError,
-    ArchiveWindow, catalogue_entry, is_private_archive, is_exact_archive, legacy_window,
-    part_info, prepare_archive, validate_parts, window_bounds, window_from_parts,
+    ARCHIVE_PAYLOAD_KEY,
+    ArchiveIntegrityError,
+    catalogue_entry,
+    is_private_archive,
+    is_exact_archive,
+    legacy_window,
+    part_info,
+    prepare_archive,
+    validate_parts,
+    window_from_parts,
 )
+from inqtrix.harness.contracts.sources import window_bounds
+from inqtrix.harness.contracts.sources import ARCHIVE_READ_WINDOW_CHARS, ArchiveCatalogueEntry, ArchiveWindow
 
 
 class MemoryAgentControlStore:

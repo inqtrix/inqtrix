@@ -283,6 +283,10 @@ describe('serializeFileAsset / parseFileAsset', () => {
     expect(parseFileAsset(file.contents)).toEqual(asset)
   })
 
+  it('writes umlauts out in the export path of a file', () => {
+    expect(serializeFileAsset(makeAsset('f3', 'Übersicht Straße')).path).toBe('files/uebersicht-strasse.md')
+  })
+
   it('round-trips a null group and page count', () => {
     const asset = makeAsset('f2', 'beta')
     expect(parseFileAsset(serializeFileAsset(asset).contents)).toEqual(asset)

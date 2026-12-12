@@ -5,6 +5,7 @@ import type {
 import type { TranslationDictionary } from '@/i18n/translations'
 import { countLabel } from '@/i18n/plural'
 import { asFiniteNumber, asNonEmptyString } from '@/lib/coerce'
+import { fill } from '@/i18n/fill'
 
 type KnowledgeStrings = TranslationDictionary['knowledge']
 
@@ -165,20 +166,19 @@ export function knowledgeRetrievalDegradationText(
   degradation: KnowledgeRetrievalDegradation,
   t: KnowledgeStrings,
 ): string {
-  const pool = countLabel(
+  const pool = fill(countLabel(
     degradation.requested_candidate_pool,
     t.retrievalDegradedCandidatePoolOne,
     t.retrievalDegradedCandidatePool,
-  ).replace('{returned}', String(degradation.returned_candidate_pool))
-  const finalOutcome = (degradation.final_evidence_complete
+  ), { returned: String(degradation.returned_candidate_pool) })
+  const finalOutcome = fill((degradation.final_evidence_complete
     ? countLabel(degradation.final_top_k, t.retrievalDegradedFinalCompleteOne, t.retrievalDegradedFinalComplete)
-    : countLabel(degradation.final_top_k, t.retrievalDegradedFinalIncompleteOne, t.retrievalDegradedFinalIncomplete))
-    .replace('{returned}', String(degradation.returned_hits))
+    : countLabel(degradation.final_top_k, t.retrievalDegradedFinalIncompleteOne, t.retrievalDegradedFinalIncomplete)), { returned: String(degradation.returned_hits) })
   const boundary = degradation.reason === 'vector_candidate_stalled'
     ? t.retrievalDegradedStalledDetail
     : degradation.candidate_cap === null
       ? ''
-      : t.retrievalDegradedCapDetail.replace('{cap}', String(degradation.candidate_cap))
+      : fill(t.retrievalDegradedCapDetail, { cap: String(degradation.candidate_cap) })
   return [pool, finalOutcome, boundary].filter(Boolean).join(' ')
 }
 
@@ -211,19 +211,4 @@ export function knowledgeSearchWarningText(
     return countLabel(warning.count ?? 0, t.findWarningReconcileOne, t.findWarningReconcile)
   }
   return t.retrievalDegradedUnknown
-}
-
-/** A duplicate collapse protects evidence diversity and is informative rather
- * than a technical retrieval degradation. All other additive warning codes
- * remain warnings until their semantics are explicitly classified. */
-export function knowledgeSearchWarningNotice(
-  warning: KnowledgeSearchWarning,
-  t: KnowledgeStrings,
-): KnowledgeSearchWarningNotice {
-  return {
-    message: knowledgeSearchWarningText(warning, t),
-    tone: warning.code === 'duplicate_documents_collapsed'
-      ? 'informational'
-      : 'warning',
-  }
 }

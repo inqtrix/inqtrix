@@ -19,7 +19,7 @@ citation nor malformed; a backslash-escaped bracket (``\\[K2\\]``, what a
 Markdown editor stores) is literal text.
 
 The grammar leaves fenced and inline code and formulas byte-identical (the
-Markdown pieces of :func:`inqtrix.agents.markdown.markdown_pieces`); URLs
+Markdown pieces of :func:`inqtrix.markdown_text.markdown_pieces`); URLs
 are read like prose, since a link destination ends at ``)`` and a label may
 follow it directly. A ``$$`` that never closes is no formula: read as one,
 it would hide every later citation. Digits and separators are ASCII, the
@@ -42,10 +42,11 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
-from inqtrix.agents.markdown import markdown_pieces
+from inqtrix.markdown_text import markdown_pieces
 
 AGENT_FAMILIES = "KW"
 """The labels of an agent run's own evidence register: K (project knowledge)
@@ -177,7 +178,7 @@ _LINK_TEXT = re.compile(r"(?<!\\)!?\[(?:[^\[\]\\\n]|\\.)*\]\(")
 bracket inside: ``[siehe \\[K1\\]](`` or ``![Abb.](``."""
 _BARE_URL = re.compile(r"https?://[^\s<>\"')]+")
 """A bare URL up to the ``)`` that may end a link destination: the URL of
-:func:`inqtrix.agents.markdown.markdown_pieces` without what follows it."""
+:func:`inqtrix.markdown_text.markdown_pieces` without what follows it."""
 
 
 def unescape_citations(text: str, families: str = AGENT_FAMILIES) -> str:
@@ -197,8 +198,48 @@ def unescape_citations(text: str, families: str = AGENT_FAMILIES) -> str:
     brackets written back to back become single brackets divided by a space,
     the form of :func:`canonicalize_citations`. Idempotent.
     """
+    return _unescaped(text, families, lambda _start: True)[0]
+
+
+def unescape_citations_at(
+    text: str,
+    spans: Sequence[tuple[int, int]],
+    families: str = AGENT_FAMILIES,
+) -> tuple[str, list[tuple[int, int]]]:
+    """:func:`unescape_citations` for the brackets that start inside *spans* only.
+
+    The whole text is read once, so a bracket inside a span is read where it
+    stands: in code, a closed formula, the text of a link or a bare URL it
+    stays escaped, as it would in the whole text. Every byte outside the spans
+    stays as it is. A bracket written raw loses its two backslashes, and the
+    second of two brackets back to back gains the space before it, so the
+    spans come back moved to where their characters stand afterwards.
+
+    Args:
+        text: The whole text.
+        spans: ``(start, end)`` character ranges of *text*, end exclusive.
+        families: The label families whose brackets change.
+
+    Returns:
+        The text and the moved spans, in the order given.
+    """
+    if not spans:
+        return text, []
+
+    def inside(index: int) -> bool:
+        return any(start <= index < end for start, end in spans)
+
+    unescaped, edits = _unescaped(text, families, inside)
+    return unescaped, [(_moved(start, edits), _moved(end, edits)) for start, end in spans]
+
+
+def _unescaped(
+    text: str, families: str, admitted: Callable[[int], bool]
+) -> tuple[str, list[tuple[int, int, int]]]:
+    """*text* with every escaped bracket written raw whose start *admitted*
+    accepts, and each change as ``(start, end, written length)`` of *text*."""
     if "\\[" not in text:
-        return text
+        return text, []
     pattern = _escaped_citation(families)
     # *text* with every escaped label raw and padded to its length: an offset
     # in this reading is the same offset in *text*.
@@ -206,6 +247,7 @@ def unescape_citations(text: str, families: str = AGENT_FAMILIES) -> str:
     kept = _kept_spans(text)
     kept_index = 0
     out: list[str] = []
+    edits: list[tuple[int, int, int]] = []
     position = 0
     for kind, piece in _reading_kinds(raw_reading):
         piece_end = position + len(piece)
@@ -223,14 +265,32 @@ def unescape_citations(text: str, families: str = AGENT_FAMILIES) -> str:
                 following == ":" and _only_container_markers_before(text, start)
             ):
                 continue
+            if not admitted(start):
+                continue
             out.append(text[cursor:start])
+            written = f"[{match.group(1)}]"
             if start == previous_end:
-                out.append(" ")
-            out.append(f"[{match.group(1)}]")
+                written = " " + written
+            out.append(written)
+            edits.append((start, match.end(), len(written)))
             cursor = previous_end = match.end()
         out.append(text[cursor:piece_end])
         position = piece_end
-    return "".join(out)
+    return "".join(out), edits
+
+
+def _moved(offset: int, edits: Sequence[tuple[int, int, int]]) -> int:
+    """Where *offset* of the text before *edits* stands after them; an offset
+    inside a changed bracket moves to the end of what replaced it."""
+    shift = 0
+    for start, end, written in edits:
+        if end <= offset:
+            shift += written - (end - start)
+        elif start < offset:
+            return start + shift + written
+        else:
+            break
+    return offset + shift
 
 
 def _kept_spans(text: str) -> list[tuple[int, int]]:

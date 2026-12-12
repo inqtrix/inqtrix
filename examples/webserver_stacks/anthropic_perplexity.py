@@ -7,7 +7,7 @@ injects the providers into ``create_app(...)`` and starts uvicorn.
 
 Architecture
 ------------
-Direct Anthropic + Perplexity, no LiteLLM proxy:
+Direct Anthropic + Perplexity, no gateway in between:
 
 * ``AnthropicLLM`` calls ``https://api.anthropic.com/v1/messages``.
 * ``PerplexitySearch`` calls ``https://api.perplexity.ai`` (OpenAI-
@@ -65,7 +65,6 @@ from inqtrix.server import create_app
 from inqtrix.server.security import resolve_tls_paths
 from inqtrix.settings import (
     AgentSettings,
-    ModelSettings,
     ServerSettings,
     Settings,
     check_retired_settings,
@@ -128,7 +127,6 @@ def _build_settings() -> Settings:
         search_cache_ttl=3600,
     )
     return Settings(
-        models=ModelSettings(),
         agent=agent,
         server=ServerSettings(),
     )

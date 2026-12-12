@@ -37,6 +37,9 @@ const GATEWAY_UNANSWERED: GatewayStateInfo = { state: 'renewGatewaySignIn', outc
 /** The element that holds the state text in gateway mode; it also describes
  * the dialog. */
 const GATEWAY_STATE_ID = 'auth-lock-gateway-state'
+/** The action of the lock screen, in its own colours (auth.css,
+ * `.inqtrix-auth-lock`) over the button's. */
+const AUTH_ACTION = 'inqtrix-auth-action h-11 w-full gap-2 bg-(color:--auth-action) text-(color:--auth-action-foreground) hover:bg-(color:--auth-action-hover)'
 
 type AuthLockScreenProps = {
   error: string | null
@@ -111,7 +114,7 @@ export function AuthLockScreen({
   }
 
   return (
-    <div className="inqtrix-auth-lock fixed inset-0 z-[100] flex min-h-svh items-start justify-center overflow-y-auto bg-background px-4 py-6 text-foreground sm:py-8">
+    <div className="inqtrix-auth-lock fixed inset-0 z-(--layer-gate) flex min-h-svh items-start justify-center overflow-y-auto bg-background px-4 py-6 text-foreground sm:py-8">
       <div className="inqtrix-auth-fade pointer-events-none absolute inset-0" />
       <motion.section
         animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -146,7 +149,7 @@ export function AuthLockScreen({
               <button
                 aria-pressed={locale === nextLocale}
                 className={cn(
-                  'rounded px-2 py-1 text-muted-foreground transition hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  'rounded px-2 py-1 text-muted-foreground transition hover:text-foreground inqtrix-focus',
                   locale === nextLocale && 'bg-brand text-brand-foreground shadow-sm hover:text-brand-foreground',
                 )}
                 key={nextLocale}
@@ -233,7 +236,7 @@ export function AuthLockScreen({
               gatewayAction ? (
                 <div className="mt-6">
                   <Button
-                    className="inqtrix-auth-action h-11 w-full gap-2"
+                    className={AUTH_ACTION}
                     disabled={gatewayBusy}
                     onClick={() => onGatewayAction?.(gatewayAction)}
                     ref={gatewayActionRef}
@@ -294,7 +297,7 @@ export function AuthLockScreen({
                   </p>
                 )}
                 <Button
-                  className="inqtrix-auth-action h-11 w-full gap-2"
+                  className={AUTH_ACTION}
                   disabled={isSubmitting}
                   type="submit"
                 >
@@ -311,7 +314,7 @@ export function AuthLockScreen({
                   </p>
                 )}
                 <Button
-                  className="inqtrix-auth-action h-11 w-full gap-2"
+                  className={AUTH_ACTION}
                   onClick={onSsoLogin}
                   type="button"
                 >
@@ -350,7 +353,7 @@ export function AuthLockScreen({
                     <span>{error}</span>
                   </p>
                 )}
-                <Button className="inqtrix-auth-action h-11 w-full gap-2" disabled={isSubmitting} type="submit">
+                <Button className={AUTH_ACTION} disabled={isSubmitting} type="submit">
                   <LockKeyhole className="size-4" />
                   {isSubmitting ? t.authLock.submitting : t.authLock.submit}
                 </Button>

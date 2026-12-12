@@ -845,3 +845,12 @@ def test_signing_out_ends_the_identity_provider_session_without_asking() -> None
         assert endpoint == provider["oidcConfig"]["issuerURL"] + "/protocol/openid-connect/logout", assertion
         assert parse_qs(backend.query) == {"id_token_hint": ["{id_token}"]}, assertion
 
+
+
+def test_compose_gives_a_draining_worker_its_whole_drain_window() -> None:
+    """Compose kills a container ten seconds after the stop signal unless told otherwise; the worker drains
+    for longer, then flushes its last trace and usage batches."""
+    source = (_ROOT / "src" / "inqtrix" / "worker" / "__main__.py").read_text(encoding="utf-8")
+    drain = float(re.search(r"^_DRAIN_SECONDS = ([0-9.]+)$", source, re.M).group(1))
+    grace = str(_stack_services()["worker"].get("stop_grace_period", "10s"))
+    assert re.fullmatch(r"[0-9]+s", grace) and int(grace[:-1]) >= drain + 15, (grace, drain)

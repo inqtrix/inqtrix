@@ -71,11 +71,12 @@ export function ContextTokenMeter({
         <Button
           aria-label={t.chat.contextMeterTitle}
           className={cn(
-            'h-7 min-w-0 shrink-0 gap-1 rounded-md px-1.5 text-xs font-semibold hover:bg-accent/70 hover:text-foreground focus-visible:ring-1',
+            'min-w-0 shrink-0 gap-1 px-1.5 text-xs font-semibold hover:bg-accent/70 hover:text-foreground',
             'data-[state=open]:bg-accent data-[state=open]:text-foreground',
             colour,
           )}
           disabled={disabled}
+          size="sm"
           type="button"
           variant="ghost"
         >
@@ -94,7 +95,7 @@ export function ContextTokenMeter({
       </DropdownMenuTrigger>
       <DropdownMenuContent
         align="end"
-        className="w-72 max-w-[calc(100vw-2rem)] rounded-xl p-0 shadow-lg"
+        className="w-72 max-w-[calc(100vw-2rem)] p-0"
         side="top"
         sideOffset={8}
       >

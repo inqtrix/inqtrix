@@ -5,7 +5,7 @@ import { cn } from '@/lib/utils'
  * Placeholder for a genuinely cold conversation whose messages/items remain
  * unavailable after the shared structural-loading delay. Warm, prefetched and
  * background-refresh paths keep real content and never mount this component.
- * Shared by Chat, Agent and Knowledge Desk.
+ * Used by the Agent Desk.
  *
  * A skeleton only reads as "the content, still loading" when it occupies the
  * silhouette the content will occupy. In a bounded conversation viewport,

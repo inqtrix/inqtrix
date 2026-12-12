@@ -1,17 +1,27 @@
 /**
- * A run its workflow binding ended, and the way on from it.
+ * A run that ended without completing, and the way on from it.
  *
+ * Every end but completion offers a new run with the same question: a
+ * failure, a person's cancel, and the ends the server or an admin decides.
  * The server ends a run that already ran under a workflow the deployment no
- * longer runs, or whose mode it took out; an instance admin ends one bound to a
- * workflow this server does not run. Nothing of it can continue; a new run
- * with the same question works with what runs now. Starting one goes through
- * the ordinary send, so every check a new run meets applies to it.
+ * longer runs, or whose mode it took out; an instance admin ends one bound to
+ * a workflow this server does not run; a restart of the server ends every
+ * open run of the process before it, parked ones too. Nothing of such a run
+ * can continue. Starting a new one only puts the question into the input and
+ * goes through the ordinary send, so every check a new run meets applies to
+ * it. The same rule holds on every surface that shows a run's end.
  */
 
 import type { TranslationDictionary } from '@/i18n/translations'
 
 import type { AgentRunRecord } from './model'
 import { offersFullQuestion, revealedQuestion } from './questionReveal'
+
+/** Whether a run offers a new start with its question: after every end but
+ * completion, whatever the reason. */
+export function offersRestart(run: Pick<AgentRunRecord, 'status'>): boolean {
+  return run.status === 'failed' || run.status === 'cancelled'
+}
 
 /** The text for a run its binding ended; `null` for every other run. */
 export function bindingEndText(

@@ -1,7 +1,7 @@
 import { formatClockTime } from '@/lib/time'
 import type { Locale, TranslationDictionary } from '../../i18n/translations'
 import { countLabel } from '@/i18n/plural'
-import { kernelToolLabel } from './activityPresentation'
+import { describeOperation, translationAt } from './presentation/operationDescriptors'
 import type { AgentChildProgressRecord } from './model'
 import { shownOutcome } from './runPresentation'
 
@@ -86,9 +86,11 @@ export function childProgressLine(
     // server's count, sampled every few calls. Its start is a server time
     // shown as a clock time: a duration up to the last sampled step stood
     // still between samples and read like a stalled review.
-    const known = kernelToolLabel(child.lastTool ?? '', t)
+    // A step of a tool without a published name is named neutrally.
+    const lastTool = describeOperation(child.lastTool)
     parts.push(
-      !child.lastTool || known === child.lastTool ? t.agent.timeline.childToolStepUnknown : known,
+      (lastTool ? translationAt(t, lastTool.labelKey) : undefined)
+        ?? t.agent.timeline.childToolStepUnknown,
       countLabel(child.toolCalls, t.agent.timeline.childToolStepsOne, t.agent.timeline.childToolSteps),
     )
     if (child.startedAt !== undefined) {

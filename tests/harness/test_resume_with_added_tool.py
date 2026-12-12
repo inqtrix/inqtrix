@@ -23,6 +23,7 @@ from langgraph.types import Command
 from inqtrix.agents.harness import build_kernel_agent
 from inqtrix.agents.kernel.chat_bridge import build_tool_chat_model
 from inqtrix.providers.base import ChatTurn, LLMProvider, ToolCallRequest
+from tests._process_loop import AwaitedRunnable
 
 
 class _ScriptedProvider(LLMProvider):
@@ -70,15 +71,15 @@ def added_tool(query: str) -> str:
 
 def _kernel(provider: _ScriptedProvider, tools: list, saver: MemorySaver):
     # The production slots: approval gate, tool budget, compaction.
-    return build_kernel_agent(
-        build_tool_chat_model(provider),
+    return AwaitedRunnable(build_kernel_agent(
+        build_tool_chat_model(provider.achat),
         tools=tools,
         system_prompt="Test.",
         interrupt_on={"echo_tool": True},
         checkpointer=saver,
         max_tool_calls=5,
         context_keep_messages=20,
-    )
+    ))
 
 
 def _park(saver: MemorySaver, config: dict) -> list:

@@ -53,20 +53,20 @@ describe('editor labels', () => {
   it('says at the original and at the copy where each version is, in the reader\'s language', () => {
     const copyTitle = 'Plan (Konfliktkopie 04.03.2026 05:06:07).md'
     expect(editorConflictCopyNotice('de', 'concurrent_change', 'original', copyTitle)).toBe(
-      'Ihre Fassung ließ sich nicht mit einer inzwischen gespeicherten Änderung zusammenführen. '
-      + 'Das Dokument hat die gespeicherte Fassung übernommen, Ihre liegt in der Kopie '
+      'Deine Fassung ließ sich nicht mit einer inzwischen gespeicherten Änderung zusammenführen. '
+      + 'Das Dokument hat die gespeicherte Fassung übernommen, deine liegt in der Kopie '
       + '„Plan (Konfliktkopie 04.03.2026 05:06:07).md“.',
     )
     expect(editorConflictCopyNotice('de', 'concurrent_change', 'copy', 'Plan.md')).toBe(
-      'Diese Kopie enthält Ihre Fassung von „Plan.md“, die sich nicht mit einer dort inzwischen '
+      'Diese Kopie enthält deine Fassung von „Plan.md“, die sich nicht mit einer dort inzwischen '
       + 'gespeicherten Änderung zusammenführen ließ.',
     )
     expect(editorConflictCopyNotice('de', 'content_mode_changed', 'original', copyTitle)).toBe(
-      'Das Dokument wurde inzwischen in den Modus Zusammenarbeit umgestellt. Ihre Fassung von vor der '
+      'Das Dokument wurde inzwischen in den Modus Zusammenarbeit umgestellt. Deine Fassung von vor der '
       + 'Umstellung liegt in der Kopie „Plan (Konfliktkopie 04.03.2026 05:06:07).md“.',
     )
     expect(editorConflictCopyNotice('de', 'content_mode_changed', 'copy', 'Plan.md')).toBe(
-      'Diese Kopie enthält Ihre Fassung von „Plan.md“ von vor der Umstellung in den Modus Zusammenarbeit.',
+      'Diese Kopie enthält deine Fassung von „Plan.md“ von vor der Umstellung in den Modus Zusammenarbeit.',
     )
     expect(editorConflictCopyNotice('en', 'concurrent_change', 'original', 'Plan (conflicted copy).md')).toBe(
       'Your version could not be merged with a change saved in the meantime. The document took the saved '

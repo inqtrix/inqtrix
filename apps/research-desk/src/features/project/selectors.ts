@@ -1,14 +1,11 @@
-import { countLabel } from '@/i18n/plural'
 import type { Locale } from '@/i18n/translations'
-import { formatTimeOfDay, intlLocale } from '@/lib/time'
+import { formatTimeOfDay } from '@/lib/time'
 import type {
   ChatContextReferenceRecord,
   ChatMessageAttachmentRecord,
   ChatRuleCategory,
   ChatRuleRecord,
   ChatRuleVisibility,
-  ChatThreadGroupRecord,
-  ChatThreadRecord,
   EditorCommentThreadRecord,
   EditorDocumentRecord,
   EditorFolderRecord,
@@ -16,18 +13,16 @@ import type {
   FileAssetRecord,
   FileGroupRecord,
   FileLibrarySectionRecord,
-  KnowledgeSessionGroupRecord,
-  KnowledgeSessionRecord,
   ProjectState,
   ResearchRunRecord,
   VectorIndexMemberRecord,
   VectorIndexRecord,
 } from './types'
-import { type JobPhase, type LocalizedText, type ResearchJob } from '@/features/researchDesk/types'
-import { reportProfileOf } from '@/features/researchDesk/components/Composer'
+import { type LocalizedText, type ResearchJob } from '@/features/researchDesk/types'
+import { reportProfileOf } from '@/features/researchRuns/reportProfile'
 import type { ReferenceDoc } from '@/features/files/referenceBlocks'
-import { sortExplorerFolders, sortExplorerItems } from './explorerSort'
 import {
+  chatRuleAvailability,
   normalizeChatRule,
   normalizeLinkedContextRefs,
 } from './chatRules'
@@ -62,37 +57,11 @@ export type ChatRuleOption = {
 
 export type ChatRuleSurface = 'agent' | 'chat' | 'editor'
 
-export type ChatHistorySection =
-  | {
-    group: ChatThreadGroupRecord
-    groupId: string
-    kind: 'group'
-    threads: ChatThreadRecord[]
-  }
-  | {
-    groupId: null
-    kind: 'ungrouped'
-    threads: ChatThreadRecord[]
-  }
-
-export type KnowledgeSessionHistorySection =
-  | {
-    group: KnowledgeSessionGroupRecord
-    groupId: string
-    kind: 'group'
-    sessions: KnowledgeSessionRecord[]
-  }
-  | {
-    groupId: null
-    kind: 'ungrouped'
-    sessions: KnowledgeSessionRecord[]
-  }
-
 /**
- * Whether a run belongs to the research-desk surface — its job cards, the
- * editor "import report" picker, and the chat `@research` mentions. That is
- * every mode EXCEPT the "Wissen" thread: knowledge-mode runs ride the same
- * run pipeline but belong to the knowledge workspace and must not appear as
+ * Whether a run is a research of its own: one Deep Research lists, the editor
+ * "import report" picker offers and an `@research` mention names. That is
+ * every mode EXCEPT knowledge mode: knowledge-mode runs rode the same run
+ * pipeline as the questions of the knowledge desk and must not appear as
  * importable reports. A missing `mode` is a legacy run and counts as research
  * (so older reports stay visible). This is the SINGLE definition shared by
  * `projectResearchJobs` and `completedReportOptions`, so the desk list and the
@@ -115,176 +84,11 @@ export function projectResearchJobs(state: ProjectState, locale: Locale): Resear
     .map((run) => researchRunToJob(run, locale))
 }
 
-export function projectKnowledgeItems(state: ProjectState) {
-  const selectedSessionId = state.selectedKnowledgeSessionId
-  return projectAllKnowledgeItems(state)
-    .filter((item) => selectedSessionId === null || item.sessionId === selectedSessionId)
-}
-
-export function projectAllKnowledgeItems(state: ProjectState) {
-  return state.knowledgeItemOrder
-    .map((itemId) => state.knowledgeItems[itemId])
-    .filter((item): item is NonNullable<typeof item> => Boolean(item))
-}
-
-export function projectKnowledgeSessions(state: ProjectState): KnowledgeSessionRecord[] {
-  return state.knowledgeSessionOrder
-    .map((sessionId) => state.knowledgeSessions[sessionId])
-    .filter((session): session is KnowledgeSessionRecord => Boolean(session))
-}
-
-export function projectKnowledgeSessionSections(state: ProjectState): KnowledgeSessionHistorySection[] {
-  const groupOrder = state.knowledgeSessionGroupOrder ?? []
-  const groups = state.knowledgeSessionGroups ?? {}
-  const memberships = state.knowledgeSessionGroupMemberships ?? {}
-  const validGroupIds = new Set(groupOrder.filter((groupId) => Boolean(groups[groupId])))
-  const groupedSessions = new Map<string, KnowledgeSessionRecord[]>()
-  const ungroupedSessions: KnowledgeSessionRecord[] = []
-
-  for (const groupId of validGroupIds) {
-    groupedSessions.set(groupId, [])
-  }
-
-  for (const session of projectKnowledgeSessions(state)) {
-    const groupId = memberships[session.id]
-    if (groupId && validGroupIds.has(groupId)) {
-      groupedSessions.get(groupId)?.push(session)
-    } else {
-      ungroupedSessions.push(session)
-    }
-  }
-
-  // Sorting: automatic modes order folder sections alphabetically
-  // and the rows inside every section by activity/name; manual keeps
-  // the explicit arrays (drag placement) untouched.
-  const mode = state.ui.explorerSort.knowledge
-  const groupSections = groupOrder.flatMap((groupId) => {
-    const group = groups[groupId]
-    if (!group) return []
-    return [{
-      group,
-      groupId,
-      kind: 'group' as const,
-      sessions: sortExplorerItems(
-        groupedSessions.get(groupId) ?? [],
-        mode,
-        (session) => session.updatedAt,
-        (session) => session.title,
-      ),
-    }]
-  })
-  const sections: KnowledgeSessionHistorySection[] = sortExplorerFolders(
-    groupSections,
-    mode,
-    (section) => section.group.title,
-  )
-
-  if (ungroupedSessions.length > 0 || sections.length === 0 || groupOrder.length > 0) {
-    sections.push({
-      groupId: null,
-      kind: 'ungrouped',
-      sessions: sortExplorerItems(
-        ungroupedSessions,
-        mode,
-        (session) => session.updatedAt,
-        (session) => session.title,
-      ),
-    })
-  }
-
-  return sections
-}
-
-export function selectedResearchRun(state: ProjectState) {
-  const selectedJobId = state.ui.selectedJobId
-  return selectedJobId ? state.researchRuns[selectedJobId] ?? null : null
-}
-
-/** SSOT for a chat row's activity time: the last message's createdAt,
- * falling back to updatedAt — the sidebar sorts AND labels with this. */
-export function chatThreadActivityTimeIso(thread: ChatThreadRecord): string {
-  return thread.messages[thread.messages.length - 1]?.createdAt ?? thread.updatedAt
-}
-
-export function projectChatThreads(state: ProjectState): ChatThreadRecord[] {
-  return state.chatThreadOrder
-    .map((threadId) => state.chatThreads[threadId])
-    .filter((thread): thread is ChatThreadRecord => Boolean(thread))
-}
-
-export function projectChatHistorySections(state: ProjectState): ChatHistorySection[] {
-  const validGroupIds = new Set(state.chatThreadGroupOrder.filter((groupId) => Boolean(state.chatThreadGroups[groupId])))
-  const groupedThreads = new Map<string, ChatThreadRecord[]>()
-  const ungroupedThreads: ChatThreadRecord[] = []
-
-  for (const groupId of validGroupIds) {
-    groupedThreads.set(groupId, [])
-  }
-
-  for (const thread of projectChatThreads(state)) {
-    const groupId = state.chatThreadGroupMemberships[thread.id]
-    if (groupId && validGroupIds.has(groupId)) {
-      groupedThreads.get(groupId)?.push(thread)
-    } else {
-      ungroupedThreads.push(thread)
-    }
-  }
-
-  // Sorting: same three-mode vocabulary as every desk rail.
-  // Activity time is thread.updatedAt (bumped by every exchange), so
-  // `recent` finally re-bubbles active conversations — the underlying
-  // chatThreadOrder stays the untouched created_at pagination prefix.
-  const mode = state.ui.explorerSort.chat
-  // Activity time == the row's visible age label (last message, with
-  // updatedAt only as fallback) so 'recent' never reorders without a
-  // visible cause (renames/message edits bump updatedAt, not activity).
-  const groupSections = state.chatThreadGroupOrder.flatMap((groupId) => {
-    const group = state.chatThreadGroups[groupId]
-    if (!group) return []
-    return [{
-      group,
-      groupId,
-      kind: 'group' as const,
-      threads: sortExplorerItems(
-        groupedThreads.get(groupId) ?? [],
-        mode,
-        chatThreadActivityTimeIso,
-        (thread) => thread.title,
-      ),
-    }]
-  })
-  const sections: ChatHistorySection[] = sortExplorerFolders(
-    groupSections,
-    mode,
-    (section) => section.group.title,
-  )
-
-  if (ungroupedThreads.length > 0 || sections.length === 0 || state.chatThreadGroupOrder.length > 0) {
-    sections.push({
-      groupId: null,
-      kind: 'ungrouped',
-      threads: sortExplorerItems(
-        ungroupedThreads,
-        mode,
-        chatThreadActivityTimeIso,
-        (thread) => thread.title,
-      ),
-    })
-  }
-
-  return sections
-}
-
 export function projectChatRules(state: ProjectState): ChatRuleRecord[] {
   return state.chatRuleOrder
     .map((ruleId) => state.chatRules[ruleId])
     .filter((rule): rule is ChatRuleRecord => Boolean(rule))
     .map(normalizeChatRule)
-}
-
-export function selectedChatThread(state: ProjectState) {
-  const selectedThreadId = state.ui.selectedChatThreadId
-  return selectedThreadId ? state.chatThreads[selectedThreadId] ?? null : null
 }
 
 export function projectEditorFolders(state: ProjectState): EditorFolderRecord[] {
@@ -303,12 +107,6 @@ export function projectEditorDocuments(state: ProjectState): EditorDocumentRecor
  * resources and therefore cannot be selected as workspace-agent targets. */
 export function projectAgentTargetEditorDocuments(state: ProjectState): EditorDocumentRecord[] {
   return projectEditorDocuments(state).filter((document) => document.recovery === undefined)
-}
-
-export function openEditorDocuments(state: ProjectState): EditorDocumentRecord[] {
-  return state.editorUi.openDocumentIds
-    .map((documentId) => state.editorDocuments[documentId])
-    .filter((document): document is EditorDocumentRecord => Boolean(document))
 }
 
 export function selectedEditorDocument(state: ProjectState) {
@@ -375,11 +173,12 @@ export function chatRuleOptionsFromRules(
 ): ChatRuleOption[] {
   return rules
     .map(normalizeChatRule)
-    .filter((rule) => (
-      surface
-        ? rule.includeInAutocomplete !== false && rule.visibility?.[surface] !== false
-        : true
-    ))
+    .filter((rule) => {
+      if (!surface) return true
+      // The Agent Desk also takes what was made for the chat, whose place it took.
+      if (surface === 'agent') return chatRuleAvailability(rule).agentDesk
+      return rule.includeInAutocomplete !== false && rule.visibility?.[surface] !== false
+    })
     .map((rule) => ({
       category: rule.category ?? 'instruction',
       composedChars: rule.serverComposedChars,
@@ -427,14 +226,6 @@ export function projectFileGroups(state: ProjectState): FileGroupRecord[] {
   return state.fileGroupOrder
     .map((groupId) => state.fileGroups[groupId])
     .filter((group): group is FileGroupRecord => Boolean(group))
-}
-
-export function fileGroupsForSection(state: ProjectState, sectionId: string): FileGroupRecord[] {
-  return projectFileGroups(state).filter((group) => group.sectionId === sectionId)
-}
-
-export function fileAssetsForSection(state: ProjectState, sectionId: string): FileAssetRecord[] {
-  return projectFileAssets(state).filter((asset) => asset.sectionId === sectionId)
 }
 
 export function fileAssetsForGroup(state: ProjectState, groupId: string): FileAssetRecord[] {
@@ -721,72 +512,6 @@ export function vectorIndexMembersResolved(state: ProjectState, indexId: string)
   })
 }
 
-/** Durable reference count for the file-library "used in" column: vector-index
- * memberships plus chat threads that attach the file directly (`file-asset`)
- * or via a group it belongs to (`file-group`). Each thread counts once. Keys
- * on ids, never labels (labels are deduped by withUniqueLabels). */
-export function fileAssetReferenceCount(state: ProjectState, fileId: string): number {
-  const asset = state.fileAssets[fileId]
-  if (!asset) return 0
-  const indexCount = Object.values(state.vectorIndexes).filter((index) =>
-    index.members.some((member) => member.fileId === fileId),
-  ).length
-  const groupId = asset.groupId
-  let threadCount = 0
-  for (const thread of Object.values(state.chatThreads)) {
-    const referenced = thread.messages.some((message) =>
-      (message.attachments ?? []).some((attachment) => {
-        if (attachment.kind === 'file-asset') return attachment.fileId === fileId
-        if (attachment.kind === 'file-group') return groupId != null && attachment.groupId === groupId
-        return false
-      }),
-    )
-    if (referenced) threadCount += 1
-  }
-  return indexCount + threadCount
-}
-
-/** One-pass variant of {@link fileAssetReferenceCount} for whole-list
- * rendering (the library renders a count per row; the per-id scan would be
- * O(rows x (indexes + threads x messages))). Returns the same number per
- * existing asset id; ids referenced by stale members/attachments may appear
- * as extra keys and are simply not looked up. */
-export function fileAssetReferenceCounts(state: ProjectState): Map<string, number> {
-  const counts = new Map<string, number>()
-  const bump = (fileId: string) => counts.set(fileId, (counts.get(fileId) ?? 0) + 1)
-  // Each vector index contributes once per distinct member file.
-  for (const index of Object.values(state.vectorIndexes)) {
-    const seen = new Set<string>()
-    for (const member of index.members) {
-      if (seen.has(member.fileId)) continue
-      seen.add(member.fileId)
-      bump(member.fileId)
-    }
-  }
-  const groupMembers = new Map<string, string[]>()
-  for (const asset of Object.values(state.fileAssets)) {
-    if (asset.groupId == null) continue
-    const list = groupMembers.get(asset.groupId)
-    if (list) list.push(asset.id)
-    else groupMembers.set(asset.groupId, [asset.id])
-  }
-  // Each thread counts once per asset, whether attached directly, via its
-  // group, or both.
-  for (const thread of Object.values(state.chatThreads)) {
-    const referenced = new Set<string>()
-    for (const message of thread.messages) {
-      for (const attachment of message.attachments ?? []) {
-        if (attachment.kind === 'file-asset') referenced.add(attachment.fileId)
-        else if (attachment.kind === 'file-group') {
-          for (const id of groupMembers.get(attachment.groupId) ?? []) referenced.add(id)
-        }
-      }
-    }
-    for (const id of referenced) bump(id)
-  }
-  return counts
-}
-
 export function projectStorageTotalBytes(state: ProjectState): number {
   return projectFileAssets(state).reduce((total, asset) => total + asset.sizeBytes, 0)
 }
@@ -810,12 +535,12 @@ export function fileGroupMentionOptions(state: ProjectState): FileGroupMentionOp
   })))
 }
 
-export function pendingChatAttachments(state: ProjectState): ChatMessageAttachmentRecord[] {
-  return chatAttachmentsFromRefs(state, state.ui.pendingChatAttachmentRefs)
-}
-
-export function pendingChatReportAttachment(state: ProjectState) {
-  return pendingChatAttachments(state).find((attachment) => attachment.kind === 'research-report') ?? null
+/** The mention handle of each file group, by group id: the labels of the
+ * mention menu, a repeated title numbered as there. Every place that shows a
+ * group's handle takes it from here, so a handle copied from one resolves in
+ * the menu. */
+export function fileGroupMentionLabels(state: ProjectState): Map<string, string> {
+  return new Map(fileGroupMentionOptions(state).map((option) => [option.groupId, option.label]))
 }
 
 export function chatAttachmentsFromRefs(
@@ -913,19 +638,6 @@ export function chatContextRefKey(ref: ChatContextReferenceRecord) {
       return `file-group:${ref.groupId}`
     case 'chat-rule':
       return `chat-rule:${ref.ruleId}`
-  }
-}
-
-export function attachmentToRef(attachment: ChatMessageAttachmentRecord): ChatContextReferenceRecord {
-  switch (attachment.kind) {
-    case 'research-report':
-      return { kind: 'research-report', runId: attachment.runId }
-    case 'chat-rule':
-      return { kind: 'chat-rule', ruleId: attachment.ruleId }
-    case 'file-asset':
-      return { fileId: attachment.fileId, kind: 'file-asset' }
-    case 'file-group':
-      return { groupId: attachment.groupId, kind: 'file-group' }
   }
 }
 
@@ -1035,48 +747,13 @@ export function chatAttachmentChipsFromRefs(
           ...readiness,
           fileCount: fileAssetsForGroup(state, ref.groupId).length,
           kind: ref.kind,
-          label: `@filegroups:${slugLabel(group.title, group.id, 'group')}`,
+          label: `@filegroups:${fileGroupMentionLabels(state).get(group.id) ?? slugLabel(group.title, group.id, 'group')}`,
           readiness: readiness.status,
           readinessReason: readiness.reason,
           ref,
           title: group.title,
         }]
       }
-    }
-  })
-}
-
-/**
- * Collapse resolved message attachments back into one chip per logical unit.
- * Group members (stored as N `file-group` records) fold into a single chip with
- * the member count.
- */
-export function chatAttachmentChipsFromAttachments(
-  attachments: readonly ChatMessageAttachmentRecord[],
-): ChatAttachmentChipModel[] {
-  const groupCounts = new Map<string, number>()
-  for (const attachment of attachments) {
-    if (attachment.kind === 'file-group') {
-      groupCounts.set(attachment.groupId, (groupCounts.get(attachment.groupId) ?? 0) + 1)
-    }
-  }
-  const seen = new Set<string>()
-
-  return attachments.flatMap<ChatAttachmentChipModel>((attachment) => {
-    const ref = attachmentToRef(attachment)
-    const key = chatContextRefKey(ref)
-    if (seen.has(key)) return []
-    seen.add(key)
-
-    switch (attachment.kind) {
-      case 'research-report':
-        return [{ error: null, fileCount: null, kind: attachment.kind, label: `@research:${attachment.label ?? attachment.title}`, readiness: 'ready', readinessReason: null, ref, retryAssetIds: [], title: attachment.title }]
-      case 'chat-rule':
-        return [{ error: null, fileCount: null, kind: attachment.kind, label: `@rules:${attachment.label}`, readiness: 'ready', readinessReason: null, ref, retryAssetIds: [], title: attachment.title }]
-      case 'file-asset':
-        return [{ error: null, fileCount: null, kind: attachment.kind, label: `@files:${attachment.label}`, readiness: 'ready', readinessReason: null, ref, retryAssetIds: [], title: attachment.title }]
-      case 'file-group':
-        return [{ error: null, fileCount: groupCounts.get(attachment.groupId) ?? 1, kind: attachment.kind, label: `@filegroups:${attachment.groupLabel}`, readiness: 'ready', readinessReason: null, ref, retryAssetIds: [], title: attachment.groupLabel }]
     }
   })
 }
@@ -1108,7 +785,6 @@ export function researchRunToJob(run: ResearchRunRecord, locale: Locale): Resear
       })),
     id: run.runId,
     metrics: run.metrics,
-    phaseVisitCounts: phaseVisitCountsFromEvents(run),
     queueNote: run.summary.queueNote ? text(run.summary.queueNote) : undefined,
     // The server stores the request as admitted (`report_profile`); a run
     // the demo starts in the browser keeps the composer's request
@@ -1124,76 +800,6 @@ export function researchRunToJob(run: ResearchRunRecord, locale: Locale): Resear
     submittedAt: formatTimeOfDay(run.submittedAt, locale),
     title: text(run.summary.title),
   }
-}
-
-export function displayDateTime(iso: string, locale: Locale) {
-  return new Intl.DateTimeFormat(intlLocale(locale), {
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    month: '2-digit',
-  }).format(new Date(iso))
-}
-
-export function displayRelativeDate(iso: string, locale: Locale) {
-  const now = new Date()
-  const value = new Date(iso)
-  if (Number.isNaN(value.getTime())) return ''
-
-  const diffMs = now.getTime() - value.getTime()
-  const oneDay = 24 * 60 * 60 * 1000
-
-  if (isSameCalendarDay(value, now)) {
-    if (diffMs >= 0 && diffMs < 60 * 1000) return locale === 'de' ? 'Gerade eben' : 'Just now'
-    return displayTime(value, locale)
-  }
-
-  const yesterday = new Date(now)
-  yesterday.setDate(now.getDate() - 1)
-  if (isSameCalendarDay(value, yesterday)) {
-    const label = locale === 'de' ? 'Gestern' : 'Yesterday'
-    return `${label}, ${displayTime(value, locale)}`
-  }
-
-  if (diffMs >= 0 && diffMs < oneDay * 2) return locale === 'de' ? 'Gestern' : 'Yesterday'
-  return displayDateTime(iso, locale)
-}
-
-export function displayRelativeAge(iso: string, locale: Locale, now = new Date()) {
-  const value = new Date(iso)
-  if (Number.isNaN(value.getTime()) || Number.isNaN(now.getTime())) return ''
-
-  const diffMs = Math.max(0, now.getTime() - value.getTime())
-  const minuteMs = 60 * 1000
-  const hourMs = 60 * minuteMs
-  const dayMs = 24 * hourMs
-  const weekMs = 7 * dayMs
-
-  if (diffMs < minuteMs) return locale === 'de' ? 'Gerade eben' : 'Just now'
-  if (diffMs < hourMs) return `${Math.floor(diffMs / minuteMs)} ${locale === 'de' ? 'Min.' : 'min'}`
-  if (diffMs < dayMs) return `${Math.floor(diffMs / hourMs)} ${locale === 'de' ? 'Std.' : 'h'}`
-  if (diffMs < weekMs) {
-    const days = Math.floor(diffMs / dayMs)
-    return locale === 'de'
-      ? countLabel(days, '1 Tag', '{count} Tage')
-      : `${days} d`
-  }
-  return `${Math.floor(diffMs / weekMs)} ${locale === 'de' ? 'W' : 'w'}`
-}
-
-function displayTime(value: Date, locale: Locale) {
-  return new Intl.DateTimeFormat(intlLocale(locale), {
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(value)
-}
-
-function isSameCalendarDay(left: Date, right: Date) {
-  return (
-    left.getFullYear() === right.getFullYear()
-    && left.getMonth() === right.getMonth()
-    && left.getDate() === right.getDate()
-  )
 }
 
 function text(value: string): LocalizedText {
@@ -1230,35 +836,6 @@ function isDisplayableResearchEvent(event: ResearchRunRecord['events'][number]) 
     || /^started\s+\w+/i.test(title)
     || /^finished\s+\w+/i.test(title)
   )
-}
-
-function phaseVisitCountsFromEvents(run: ResearchRunRecord): Record<JobPhase, number> {
-  const counts = emptyPhaseVisitCounts()
-  let previousPhase: JobPhase | null = null
-
-  for (const event of run.events.filter(isDisplayableResearchEvent)) {
-    const phase = event.phase
-    if (!phase || phase === previousPhase) continue
-
-    counts[phase] += 1
-    previousPhase = phase
-  }
-
-  if (run.status === 'running' && counts[run.phaseState.activePhase] === 0) {
-    counts[run.phaseState.activePhase] = 1
-  }
-
-  return counts
-}
-
-function emptyPhaseVisitCounts(): Record<JobPhase, number> {
-  return {
-    analysis: 0,
-    answer: 0,
-    evaluation: 0,
-    planning: 0,
-    search: 0,
-  }
 }
 
 function formatDuration(seconds: number) {

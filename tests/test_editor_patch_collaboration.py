@@ -21,6 +21,9 @@ from inqtrix.services.collaboration_client import (
     CollaborationSuggestionResult,
 )
 from inqtrix.services.editor_patch_service import EditorPatchService
+from tests._segments import SegmentsHost
+
+HOST = SegmentsHost()
 
 
 OWNER_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
@@ -510,26 +513,23 @@ async def test_agent_proposal_is_refused_when_the_document_turns_collaborative_b
 @pytest.mark.asyncio
 async def test_patch_capability_names_the_collaboration_refusal() -> None:
     """The agent's capability answers with the one code and the one text."""
-    from inqtrix.capabilities import (
-        CapabilityContext,
-        CapabilityError,
-        build_capability_registry,
-    )
+    from tests._catalog import call, catalog
+    from inqtrix.harness.contracts.errors import OperationError
 
     harness = _Harness(actor_id=SUGGESTER_ID, permission=SharePermission.SUGGEST)
-    registry = build_capability_registry(editor_patch_service=harness.service)
-    context = CapabilityContext(
+    registry = catalog(host=HOST, editor_patches=harness.service)
+    context = HOST.open(
         principal=harness.principal, visible_to=harness.context, run_id="run_agent"
     )
 
-    with pytest.raises(CapabilityError) as refused:
-        await registry.invoke(
+    with pytest.raises(OperationError) as refused:
+        await call(registry,
             "editor.patch.propose",
             {"document_id": DOCUMENT_ID, "edits": _edits()},
             context,
         )
 
-    assert refused.value.code == "editor.collaboration_document"
+    assert refused.value.detail_code == "editor.collaboration_document"
     assert refused.value.message == (
         "Documents in collaboration mode do not accept agent proposals; "
         "describe the change in your answer instead."
@@ -542,29 +542,24 @@ async def test_patch_capability_names_the_collaboration_refusal() -> None:
 @pytest.mark.asyncio
 async def test_patch_capability_names_an_unavailable_projection() -> None:
     """A projection the barrier cannot confirm is a visible capability failure."""
-    from inqtrix.capabilities import (
-        CapabilityContext,
-        CapabilityError,
-        build_capability_registry,
-    )
+    from tests._catalog import call, catalog
+    from inqtrix.harness.contracts.errors import OperationError
 
     harness = _Harness(actor_id=SUGGESTER_ID, permission=SharePermission.SUGGEST)
     documents = _ProjectionFails(_document(), {SUGGESTER_ID: SharePermission.SUGGEST})
-    registry = build_capability_registry(
-        editor_patch_service=_service(harness, documents, _Audit())
-    )
-    context = CapabilityContext(
+    registry = catalog(host=HOST, editor_patches=_service(harness, documents, _Audit()))
+    context = HOST.open(
         principal=harness.principal, visible_to=harness.context, run_id="run_agent"
     )
 
-    with pytest.raises(CapabilityError) as failed:
-        await registry.invoke(
+    with pytest.raises(OperationError) as failed:
+        await call(registry,
             "editor.patch.propose",
             {"document_id": DOCUMENT_ID, "edits": _edits()},
             context,
         )
 
-    assert failed.value.code == "editor.collaboration_projection_unavailable"
+    assert failed.value.detail_code == "editor.collaboration_projection_unavailable"
     assert failed.value.message == (
         "The current collaboration state could not be persisted."
     )

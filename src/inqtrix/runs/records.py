@@ -7,13 +7,12 @@ in-memory store behind :mod:`inqtrix.runs.memory_store`.
 from __future__ import annotations
 
 import logging
-import threading
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
 from queue import Queue
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from inqtrix.auth.principal import Principal
 from inqtrix.runs.shared import (
@@ -27,13 +26,15 @@ from inqtrix.harness.contracts.events import (
     ANSWER_READY_EVENT,
     ANSWER_STARTED_EVENT,
 )
+from inqtrix.harness.contracts.segments import CancelSignal
 
 if TYPE_CHECKING:
     from inqtrix.runs.memory_store import RunStore
 
 log = logging.getLogger(__name__)
 
-RunWork = Callable[["RunHandle"], None]
+RunWork = Callable[["RunHandle"], Awaitable[None]]
+"""A run body: the store's dispatch awaits it on the process loop."""
 
 #: Largest ``inqtrix.output_text.delta`` of a published answer, in UTF-8
 #: bytes. A finished answer of 65 KB becomes about 33 durable events instead
@@ -46,8 +47,11 @@ class RunStatus(StrEnum):
 
     The ``waiting_*`` statuses are the parked, NON-terminal states of
     an agent run suspended mid-graph: the run holds no execution slot,
-    is excluded from orphan/stuck sweeps (it is legitimately idle), and
-    resumes through ``resume_run``. ``waiting_for_approval`` and
+    is excluded from the lost-execution fence and the stuck-row failsafe
+    (it is legitimately idle), and resumes through ``resume_run``.
+    Without a queue worker its work lives in the process that parked it,
+    so the restart sweep ends a parked run of an earlier process at the
+    start. ``waiting_for_approval`` and
     ``waiting_for_input`` wait on a human decision;
     ``waiting_for_children`` waits on the terminal write of the last
     child research run the agent submitted (the store wakes the parent
@@ -210,7 +214,7 @@ class RunRecord:
     snapshot: dict[str, Any] = field(default_factory=dict)
     result: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
-    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    cancel_event: CancelSignal = field(default_factory=CancelSignal, repr=False)
     cancel_reason: str | None = None
     """Reason of the latest cancel request on a running run; the cancelled
     terminal names it. Kept apart from ``events``, whose ring drops old
@@ -221,6 +225,9 @@ class RunRecord:
     # bounded SSE replay ring: long runs evict old events from `events`,
     # and the admin trace surface must survive that.
     trace_id: str | None = None
+    # The attempt markers of the run's calls that are not idempotent, captured outside the
+    # bounded replay ring like the trace id: a resumed segment counts them.
+    attempt_markers: list[dict[str, Any]] = field(default_factory=list, repr=False)
     subscribers: list[Queue] = field(default_factory=list, repr=False)
 
     @property
@@ -258,18 +265,40 @@ class RunSubscription:
 
 
 class RunHandle:
-    """Worker-side handle for updating one run without exposing the store."""
+    """Worker-side handle for updating one run without exposing the store.
+
+    The segment awaits the lifecycle methods on the process loop. ``emit`` and
+    ``wait`` stay synchronous for engine bodies on the transition lane.
+    """
 
     def __init__(
-        self, store: "RunStore", run_id: str, cancel_event: threading.Event
+        self,
+        store: "RunStore",
+        run_id: str,
+        cancel_event: CancelSignal,
+        *,
+        segment_id: str | None = None,
+        segment_attempt: int = 0,
     ) -> None:
         self._store = store
         self.run_id = run_id
         self.cancel_event = cancel_event
+        self.segment_id = segment_id
+        """The execution segment this handle runs, named by the dispatch that made it;
+        ``None`` for a handle made outside a dispatch."""
+        self.segment_attempt = segment_attempt
+        """The attempt of that segment: the claim attempt of a durable run, the
+        segment's count in the memory store."""
         self.parked = False
         """This execution parked its run via :meth:`wait` — the worker
         loop reads it to skip the auto-complete safety net and to
         finish the park handoff in its unwind."""
+        self.waiting_for = ""
+        """The status this execution parked its run in; empty while it has not parked."""
+        self.terminal_landed = False
+        """Whether this execution's terminal write landed. ``False`` before one, and
+        where the store refused it because another attempt holds the run: then
+        the segment's end leaves the run's thread to that attempt."""
 
     def emit(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
         """Emit one structured event for this run.
@@ -285,9 +314,13 @@ class RunHandle:
         """
         self._store.emit(self.run_id, event_type, payload or {})
 
-    def effective_principal(self, fallback: Principal | None) -> Principal | None:
+    async def aemit(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
+        """:meth:`emit` for the segment on the process loop."""
+        await self._store.aemit(self.run_id, event_type, payload or {})
+
+    async def effective_principal(self, fallback: Principal | None) -> Principal | None:
         """Return the actor persisted for this execution segment."""
-        return self._store.execution_principal(self.run_id, fallback=fallback)
+        return await self._store.aexecution_principal(self.run_id, fallback=fallback)
 
     @property
     def publication_fence_attempt(self) -> int | None:
@@ -298,7 +331,7 @@ class RunHandle:
         """
         return None
 
-    def total_elapsed_seconds(self) -> float:
+    async def total_elapsed_seconds(self) -> float:
         """Return durable wall time from first start through this segment.
 
         The store performs an internal lifecycle read and uses the same timing
@@ -306,14 +339,14 @@ class RunHandle:
         visibility-gated ``get`` path for its own scoped run.
         """
 
-        return self._store.total_elapsed_seconds(self.run_id)
+        return await self._store.atotal_elapsed_seconds(self.run_id)
 
-    def emit_answer(
+    async def emit_answer(
         self,
         answer: str,
         *,
         reference_labels: "list[str] | None" = None,
-        before_ready: Callable[[], None] | None = None,
+        before_ready: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Publish final Markdown through one explicit answer lifecycle.
 
@@ -334,7 +367,7 @@ class RunHandle:
         """
         artifact_id = answer_artifact_id(self.run_id)
         publication_id = answer_publication_id(self.run_id)
-        self.emit(
+        await self.aemit(
             ANSWER_STARTED_EVENT,
             {
                 "artifact_id": artifact_id,
@@ -359,7 +392,7 @@ class RunHandle:
         stage = "streaming"
         try:
             for chunk in iter_bounded_chunks(answer or "", ANSWER_DELTA_MAX_BYTES):
-                self.emit(
+                await self.aemit(
                     "inqtrix.output_text.delta",
                     {
                         "artifact_id": artifact_id,
@@ -371,9 +404,9 @@ class RunHandle:
                 offset += len(chunk.encode("utf-8"))
             if before_ready is not None:
                 stage = "finalizing"
-                before_ready()
+                await before_ready()
             stage = "publishing_ready"
-            self.emit(
+            await self.aemit(
                 ANSWER_READY_EVENT,
                 {
                     "artifact_id": artifact_id,
@@ -383,7 +416,7 @@ class RunHandle:
                 },
             )
         except BaseException:
-            self.emit(
+            await self.aemit(
                 ANSWER_INTERRUPTED_EVENT,
                 {
                     "artifact_id": artifact_id,
@@ -395,21 +428,27 @@ class RunHandle:
             )
             raise
 
-    def complete(
+    async def complete(
         self, result: dict[str, Any], snapshot: dict[str, Any] | None = None
     ) -> None:
         """Mark the run completed and store its short-lived result payload."""
-        self._store.complete(self.run_id, result, snapshot=snapshot)
+        landed = await self._store.acomplete(self.run_id, result, snapshot=snapshot)
+        self.terminal_landed = landed is not False
 
-    def fail(self, message: str, *, error_type: str = "server_error") -> None:
+    async def fail(self, message: str, *, error_type: str = "server_error") -> None:
         """Mark the run failed."""
-        self._store.fail(self.run_id, message, error_type=error_type)
+        landed = await self._store.afail(self.run_id, message, error_type=error_type)
+        self.terminal_landed = landed is not False
 
-    def cancel(self, reason: str = "cancelled") -> None:
+    async def cancel(self, reason: str = "cancelled") -> None:
         """Mark the run cancelled after the worker observed the cancel event."""
-        self._store.mark_cancelled(self.run_id, reason=reason)
+        if self.terminal_landed:
+            # The store already ended the run (a park that a standing stop turned into a cancel).
+            return
+        landed = await self._store.amark_cancelled(self.run_id, reason=reason)
+        self.terminal_landed = landed is not False
 
-    def wait(self, status: "RunStatus | str") -> None:
+    async def wait(self, status: "RunStatus | str") -> None:
         """Park the run in a waiting status (agent interrupt observed).
 
         The executing closure returns right after calling this; the
@@ -418,5 +457,12 @@ class RunHandle:
         of parked (the closure still returns normally) — a cancelled
         assignment must not sit in a waiting status until its TTL.
         """
-        self._store.mark_waiting(self.run_id, status=status)
+        parked = await self._store.amark_waiting(self.run_id, status=status)
+        if not parked:
+            # A stop stood: the store cancelled the run instead of parking it.
+            from inqtrix.exceptions import AgentCancelled
+
+            self.terminal_landed = True
+            raise AgentCancelled("Run cancelled.")
         self.parked = True
+        self.waiting_for = str(getattr(status, "value", status))

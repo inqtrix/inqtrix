@@ -428,9 +428,11 @@ def build_local_provider(settings: "Settings") -> AuthProvider:
     invitation admission, never to invite-gate a password login).
     """
     from inqtrix.auth.credentials import (
+        LOCAL_ISSUER,
         LocalAuthenticator,
         MemoryCredentialStore,
     )
+    from inqtrix.auth.directory import SignInIssuer
     from inqtrix.auth.invitations import RegistrationGate
     from inqtrix.auth.lifecycle import UserLifecycleService
     from inqtrix.auth.local import LocalAuthProvider
@@ -474,7 +476,12 @@ def build_local_provider(settings: "Settings") -> AuthProvider:
             pat_store=pat_store,
         )
     authenticator = LocalAuthenticator(store=credentials)
-    pat_verifier = PatVerifier(store=pat_store, pepper=auth.pat_pepper, user_lookup=users)
+    pat_verifier = PatVerifier(
+        store=pat_store,
+        pepper=auth.pat_pepper,
+        user_lookup=users,
+        sign_in_issuer=SignInIssuer(LOCAL_ISSUER),
+    )
     pat_service = PatService(
         store=pat_store,
         pepper=auth.pat_pepper,
@@ -497,7 +504,6 @@ def build_local_provider(settings: "Settings") -> AuthProvider:
     provider = LocalAuthProvider(
         authenticator=authenticator,
         credentials=credentials,
-        registration=auth.local_registration,
         sessions=sessions,
         flows=flows,
         users=users,
@@ -560,15 +566,21 @@ def build_oidc_provider(settings: "Settings") -> AuthProvider:
                 "sign in as any person. Use https outside a local test setup.",
                 variable,
             )
-    client = OidcClient(
-        issuer=auth.oidc_issuer,
-        client_id=auth.oidc_client_id,
-        client_secret=auth.oidc_client_secret,
-        redirect_url=redirect_url,
-        scopes=auth.oidc_scopes,
-        discovery_url=auth.oidc_discovery_url,
-        ca_cert=auth.oidc_ca_cert,
-    )
+    try:
+        client = OidcClient(
+            issuer=auth.oidc_issuer,
+            client_id=auth.oidc_client_id,
+            client_secret=auth.oidc_client_secret,
+            redirect_url=redirect_url,
+            scopes=auth.oidc_scopes,
+            discovery_url=auth.oidc_discovery_url,
+            ca_cert=auth.oidc_ca_cert,
+        )
+    except ValueError as exc:
+        raise RuntimeError(
+            "INQTRIX_OIDC_ISSUER must name the identity provider's issuer URL; "
+            f"{exc}."
+        ) from exc
     (
         sessions,
         flows,
@@ -585,7 +597,12 @@ def build_oidc_provider(settings: "Settings") -> AuthProvider:
         users=users,
         registration=auth.registration,
     )
-    pat_verifier = PatVerifier(store=pat_store, pepper=auth.pat_pepper, user_lookup=users)
+    pat_verifier = PatVerifier(
+        store=pat_store,
+        pepper=auth.pat_pepper,
+        user_lookup=users,
+        sign_in_issuer=client.sign_in_issuer,
+    )
     pat_service = PatService(
         store=pat_store,
         pepper=auth.pat_pepper,

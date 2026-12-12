@@ -15,7 +15,7 @@ from inqtrix.agent import AgentConfig, ProviderContext
 from inqtrix.model_routing import describe_resolution, resolve_effort, resolve_model
 from inqtrix.nodes import _resolve_node_llm
 from inqtrix.providers.base import LLMProvider
-from inqtrix.providers.litellm import LiteLLM
+from inqtrix.providers.azure import AzureOpenAILLM
 from inqtrix.server.overrides import AgentOverridesRequest, apply_overrides
 from inqtrix.settings import AgentSettings, ModelSettings
 
@@ -106,11 +106,12 @@ def test_llm_provider_abc_default_selectable_models_is_empty() -> None:
     assert _Bare().selectable_models == []
 
 
-def test_litellm_stores_and_exposes_selectable_models() -> None:
-    """The LiteLLM provider accepts and returns a curated selectable list."""
-    llm = LiteLLM(api_key="x", selectable_models=["gpt-5.4", "gpt-5.4-mini"])
+def test_the_azure_adapter_stores_and_exposes_selectable_models() -> None:
+    """The Azure provider accepts and returns a curated selectable list."""
+    base = "http://gateway.test/openai/v1/"
+    llm = AzureOpenAILLM(api_key="x", base_url=base, selectable_models=["gpt-5.4", "gpt-5.4-mini"])
     assert llm.selectable_models == ["gpt-5.4", "gpt-5.4-mini"]
-    assert LiteLLM(api_key="x").selectable_models == []
+    assert AzureOpenAILLM(api_key="x", base_url=base).selectable_models == []
 
 
 # --------------------------------------------------------------------------- #

@@ -42,8 +42,9 @@ describe('docxFileName', () => {
     expect(name.replace('-20260601-090705.docx', '').length).toBeLessThanOrEqual(40)
   })
 
-  it('folds diacritics and umlauts to ASCII', () => {
-    expect(docxFileName('Übersicht über Ähnliches', at)).toBe('ubersicht-uber-ahnliches-20260601-090705.docx')
+  it('writes umlauts out and folds other diacritics to ASCII', () => {
+    expect(docxFileName('Übersicht über Ähnliches', at)).toBe('uebersicht-ueber-aehnliches-20260601-090705.docx')
+    expect(docxFileName('Straße à la carte', at)).toBe('strasse-a-la-carte-20260601-090705.docx')
   })
 
   it('falls back when the title yields no usable characters', () => {

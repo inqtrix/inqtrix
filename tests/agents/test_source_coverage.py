@@ -9,6 +9,8 @@ itself places into the transcript names its provenance.
 
 from __future__ import annotations
 
+from tests._catalog import declared_tool_names
+
 import asyncio
 import json
 import logging
@@ -24,42 +26,38 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from inqtrix.agents.context_sources import (
     MATERIAL_DEPENDENCIES,
     SOURCE_COVERAGE,
+    SourceCoverageLedger,
+    SourceCoverageRecord,
+    coverage_records_from_artifact,
+)
+from inqtrix.plugins.context.ports import (
     ContextSearchInput,
     ContextSearchOutput,
     ContextSource,
     ContextWindow,
-    SourceCoverageLedger,
-    SourceCoverageRecord,
-    coverage_records_from_artifact,
-    merge_ranges,
-    unread_ranges,
 )
+from inqtrix.text import merge_ranges, unread_ranges
 from inqtrix.agents.control_memory import MemoryAgentControlStore
 from inqtrix.agents.kernel.algorithm import _checkpointed_source_coverage
 from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
-from inqtrix.agents.kernel.middleware import (
-    SKILL_INPUTS_RESOLVED_FLAG,
-    SKILL_INPUTS_RESOLVED_MARKER,
-    SUFFICIENCY_NUDGE_FLAG,
-    KernelSkillInputMiddleware,
-    KernelSufficiencyMiddleware,
-)
-from inqtrix.agents.kernel.tools import build_kernel_tools
-from inqtrix.agents.prompts import HARNESS_NOTE_PREFIX, build_agent_kernel_system_prompt
+from inqtrix.agents.kernel.middleware import SUFFICIENCY_NUDGE_FLAG, KernelSufficiencyMiddleware
+from inqtrix.agents.kernel.tool_host import KernelToolHost
+from inqtrix.agents.prompts import HARNESS_NOTE_PREFIX
+from inqtrix.harness.contracts.markers import SKILL_INPUTS_RESOLVED_FLAG
+from inqtrix.harness.contracts.plugins import TurnDirective
+from inqtrix.harness.runtime.middleware.turn_hooks import TurnHookMiddleware
 from inqtrix.agents.source_policy import execution_payload
-from inqtrix.core.results import SourcePolicy
+from inqtrix.harness.contracts.results import SourcePolicy
 from inqtrix.settings import AgentPlatformSettings
 from inqtrix.state import build_run_snapshot
 
 from tests.agents.test_kernel_sufficiency import JUDGED_EVENT, StructuredJudgeLLM, make_deps
+from tests._catalog import answering, bound_kernel_tools, kernel_segment
+from tests.test_capabilities import ANON, HOST
+from tests._process_loop import run_on_configured_loop
+from tests._catalog import kernel_system_prompt
 
 KNOWLEDGE_TOTAL = 66_389
-
-
-@pytest.fixture(autouse=True)
-def _clear_deps():
-    yield
-    set_kernel_deps(None)
 
 
 def _record(kind: str = "knowledge_document", source_id: str = "kd_a", version: str = "v1",
@@ -191,7 +189,7 @@ def test_covered_verdict_with_an_unread_remainder_never_orders_a_stop() -> None:
     _partial_knowledge_read(deps)
     set_kernel_deps(deps)
 
-    update = KernelSufficiencyMiddleware().before_model({"messages": []}, None)
+    update = run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, None))
 
     (message,) = update["messages"]
     assert message.content.startswith(HARNESS_NOTE_PREFIX)
@@ -213,7 +211,7 @@ def test_covered_verdict_after_complete_reading_keeps_the_stop_advice() -> None:
     deps.source_coverage.absorb(_record(read_ranges=[(40_000, KNOWLEDGE_TOTAL)]))
     set_kernel_deps(deps)
 
-    (message,) = KernelSufficiencyMiddleware().before_model({"messages": []}, None)["messages"]
+    (message,) = run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, None))["messages"]
 
     assert message.content.startswith(HARNESS_NOTE_PREFIX)
     assert "Stop researching and formulate the answer now" in message.content
@@ -228,7 +226,7 @@ def test_partial_verdict_appends_the_unread_remainders_as_facts() -> None:
     _partial_knowledge_read(deps)
     set_kernel_deps(deps)
 
-    (message,) = KernelSufficiencyMiddleware().before_model({"messages": []}, None)["messages"]
+    (message,) = run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, None))["messages"]
 
     assert "still incomplete (missing: Sonderregeln)" in message.content
     assert "Unread source remainders: knowledge_document kd_a: unread [40000, 66389) of 66389 chars." in message.content
@@ -238,14 +236,14 @@ def test_judge_prompt_lists_sources_under_reading_only_when_something_was_read()
     llm = StructuredJudgeLLM({"coverage": "covered", "missing": []})
     deps = make_deps(llm)
     set_kernel_deps(deps)
-    KernelSufficiencyMiddleware().before_model({"messages": []}, None)
+    run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, None))
     assert "Sources under reading" not in llm.structured_calls[0]["prompt"]
 
     llm = StructuredJudgeLLM({"coverage": "covered", "missing": []})
     deps = make_deps(llm)
     _partial_knowledge_read(deps)
     set_kernel_deps(deps)
-    KernelSufficiencyMiddleware().before_model({"messages": []}, None)
+    run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, None))
     prompt = llm.structured_calls[0]["prompt"]
     assert "Sources under reading" in prompt
     assert "is NOT covered" in prompt
@@ -257,27 +255,28 @@ def test_judge_prompt_lists_sources_under_reading_only_when_something_was_read()
 # -- provenance ------------------------------------------------------------ #
 
 
-def test_every_harness_authored_transcript_message_names_its_provenance(monkeypatch) -> None:
+def test_every_harness_authored_transcript_message_names_its_provenance() -> None:
+    """A plugin's turn hook writes only the note; the runtime names itself in front of it."""
     assert HARNESS_NOTE_PREFIX.startswith("Harness note")
 
-    from inqtrix.agents import skills_runtime
-    from inqtrix.agents.kernel import middleware
+    class _Note:
+        node_name = "NoteHook"
 
-    monkeypatch.setattr(middleware, "resolve_kernel_skill_inputs", lambda skill, clarification_scope: {})
-    monkeypatch.setattr(skills_runtime, "build_skills_block", lambda skills, resolved, **_: "SKILL BLOCK")
-    deps = make_deps(StructuredJudgeLLM())
-    deps.skills = [SimpleNamespace(id="skill_a")]
-    set_kernel_deps(deps)
+        async def before_model(self, view, ctx):
+            return TurnDirective(note="SKILL BLOCK", flag=SKILL_INPUTS_RESOLVED_FLAG)
 
-    (message,) = KernelSkillInputMiddleware().before_model({"messages": []}, None)["messages"]
+    set_kernel_deps(kernel_segment(make_deps(StructuredJudgeLLM())))
+    hook = TurnHookMiddleware(_Note(), host=KernelToolHost(), note_prefix=HARNESS_NOTE_PREFIX)
+
+    (message,) = run_on_configured_loop(hook.abefore_model({"messages": []}, None))["messages"]
 
     assert message.content.startswith(HARNESS_NOTE_PREFIX.rstrip())
-    assert SKILL_INPUTS_RESOLVED_MARKER in message.content and "SKILL BLOCK" in message.content
+    assert message.content.endswith("\nSKILL BLOCK")
     assert message.additional_kwargs[SKILL_INPUTS_RESOLVED_FLAG] is True
 
 
 def test_kernel_prompt_explains_harness_notes() -> None:
-    prompt = build_agent_kernel_system_prompt()
+    prompt = kernel_system_prompt()
     assert "Harness notes: a message that begins with 'Harness note'" in prompt
     assert "never from the user" in prompt
     assert "Never attribute such a note to the user" in prompt
@@ -290,7 +289,8 @@ def _reader_deps(**overrides: Any) -> KernelDeps:
     deps = KernelDeps(
         run_id="run_coverage_readers", session_id="session_coverage",
         control=MemoryAgentControlStore(), platform=AgentPlatformSettings(),
-        llm=None, model=None, reasoning_effort=None, timeout=1, **overrides,
+        llm=None, model=None, reasoning_effort=None, timeout=1,
+        **{"tool_names": declared_tool_names(), **overrides},
     )
     deps.source_policy = SourcePolicy(web="disabled", knowledge="available")
     set_kernel_deps(deps)
@@ -304,7 +304,7 @@ def _continuation(content: str, tool_name: str) -> dict[str, Any]:
 
 
 def test_knowledge_and_editor_readers_attach_coverage_records() -> None:
-    from inqtrix.capabilities import build_capability_registry
+    from tests._catalog import catalog
     from inqtrix.project.editor_memory import MemoryEditorStore
     from inqtrix.services.editor_persistence_service import EditorPersistenceService
     from tests.test_capabilities import ANON, _save_window_editor, make_knowledge_service
@@ -319,15 +319,18 @@ def test_knowledge_and_editor_readers_attach_coverage_records() -> None:
         {"id": f"comment_{index}", "comment_markdown": f"Note {index}", "kind": "collect", "status": "open",
          "created_at": float(index + 1), "updated_at": float(index + 1)} for index in range(2)
     ]))
-    registry = build_capability_registry(knowledge_service=knowledge, editor_service=editor)
-    deps = _reader_deps(capability_registry=registry, capability_context=ANON)
-    tools = {tool.name: tool for tool in build_kernel_tools()}
+    registry = catalog(host=HOST, knowledge=knowledge, editor_documents=editor)
+    deps = _reader_deps(plugin_registry=registry, execution=ANON)
+    tools = {tool.name: tool for tool in bound_kernel_tools()}
 
     # A search hit is document content: the hit documents are materials too.
     hits = tools["search_project_knowledge"].invoke(_call("search_project_knowledge", {"query": "Haftung Auftragswert"}, "call_0"))
     assert hits.artifact[MATERIAL_DEPENDENCIES] == {"knowledge_documents": [{"document_id": document.id, "collection_id": collection.id}]}
 
+    searched = deps.tool_use_counts.get("knowledge", 0)
     first = tools["read_project_document"].invoke(_call("read_project_document", {"document_id": document.id}))
+    # Reading a document is a use of the knowledge source, as searching it is.
+    assert deps.tool_use_counts.get("knowledge", 0) == searched + 1
     assert first.artifact[MATERIAL_DEPENDENCIES] == {"knowledge_documents": [{"document_id": document.id, "collection_id": collection.id}]}
     (record,) = first.artifact[SOURCE_COVERAGE]
     assert record["kind"] == "knowledge_document" and record["source_id"] == document.id
@@ -368,12 +371,12 @@ def test_knowledge_and_editor_readers_attach_coverage_records() -> None:
     deps.source_policy = SourcePolicy(web="disabled", knowledge="disabled")
     blocked = tools["read_project_document"].invoke(_call("read_project_document", {"document_id": document.id}, "call_3"))
     assert blocked.content.startswith("Tool blocked")
-    assert coverage_records_from_artifact(blocked.artifact) == [] and MATERIAL_DEPENDENCIES not in blocked.artifact
+    assert coverage_records_from_artifact(blocked.artifact) == [] and MATERIAL_DEPENDENCIES not in (blocked.artifact or {})
 
 
 def test_project_document_reader_names_what_the_file_extraction_missed() -> None:
     """The model hears which pages are NOT in the text it is reading."""
-    from inqtrix.capabilities import build_capability_registry
+    from tests._catalog import catalog
     from tests.test_capabilities import ANON, make_knowledge_service
 
     knowledge = make_knowledge_service()
@@ -396,8 +399,8 @@ def test_project_document_reader_names_what_the_file_extraction_missed() -> None
         collection_id=collection.id, title="Legacy", text="Legacy: Text.",
         metadata={"file_id": "file_legacy", "source_file_sha256": "cd" * 32},
     )).id
-    _reader_deps(capability_registry=build_capability_registry(knowledge_service=knowledge), capability_context=ANON)
-    tools = {tool.name: tool for tool in build_kernel_tools()}
+    _reader_deps(plugin_registry=catalog(host=HOST, knowledge=knowledge), execution=ANON)
+    tools = {tool.name: tool for tool in bound_kernel_tools()}
 
     def read(document_id: str) -> str:
         return tools["read_project_document"].invoke(
@@ -417,7 +420,7 @@ def test_project_document_reader_names_what_the_file_extraction_missed() -> None
 
 def test_a_document_title_is_data_inside_the_fence() -> None:
     """An upload name is user text: it cannot frame the window it titles."""
-    from inqtrix.capabilities import build_capability_registry
+    from tests._catalog import catalog
     from tests.test_capabilities import ANON, make_knowledge_service
 
     knowledge = make_knowledge_service()
@@ -426,8 +429,8 @@ def test_a_document_title_is_data_inside_the_fence() -> None:
     document = asyncio.run(knowledge.add_document(
         collection_id=collection.id, title=title, text="Body text.",
     ))
-    _reader_deps(capability_registry=build_capability_registry(knowledge_service=knowledge), capability_context=ANON)
-    tools = {tool.name: tool for tool in build_kernel_tools()}
+    _reader_deps(plugin_registry=catalog(host=HOST, knowledge=knowledge), execution=ANON)
+    tools = {tool.name: tool for tool in bound_kernel_tools()}
     reply = tools["read_project_document"].invoke(
         _call("read_project_document", {"document_id": document.id}, "call_title")).content
     opened = reply.index('<untrusted_content source="knowledge-base">')
@@ -440,13 +443,14 @@ def test_context_readers_attach_coverage_records() -> None:
     source = ContextSource(source_id="src_result_1", kind="result", title="Answer", origin_run_id="old", version="rev_9")
     other = ContextSource(source_id="src_result_2", kind="result", title="Older", origin_run_id="old", version="rev_3")
 
-    async def invoke(capability: str, payload: dict[str, Any], context: Any) -> Any:
-        if capability == "context.read":
-            return ContextWindow(
+    async def read(payload: Any, context: Any) -> Any:
+        return ContextWindow(
                 source=source, text="t" * 20_000, offset=20_000, end=40_000, total_chars=50_000,
                 content_hash="h" * 64, representation="text", is_full_source=False,
                 next_read={"source_id": source.source_id, "offset": 40_000, "content_hash": "h" * 64, "max_chars": 20_000},
             )
+
+    async def search(payload: Any, context: Any) -> Any:
         return ContextSearchOutput(
             sources=[], query="Budget", scan_complete=False, corpus_complete=False,
             scanned_ranges=[
@@ -459,8 +463,8 @@ def test_context_readers_attach_coverage_records() -> None:
             next_search=ContextSearchInput(query="Budget", cursor="continuation"),
         )
 
-    _reader_deps(capability_registry=SimpleNamespace(invoke=invoke))
-    tools = {tool.name: tool for tool in build_kernel_tools()}
+    _reader_deps(plugin_registry=answering({"context.read": read, "context.search": search}, host=HOST), execution=ANON)
+    tools = {tool.name: tool for tool in bound_kernel_tools()}
 
     window = tools["read_context"].invoke(_call("read_context", {"source_id": source.source_id, "offset": 20_000, "content_hash": "h" * 64}))
     (record,) = window.artifact[SOURCE_COVERAGE]
@@ -486,10 +490,10 @@ def test_context_readers_attach_coverage_records() -> None:
 def test_archive_readers_attach_coverage_records() -> None:
     from tests.agents.test_context_archive_store import _data
 
-    deps = _reader_deps()
+    deps = kernel_segment(_reader_deps())
     text = "Recherchetext. " * 2_000
-    (section_id, *_rest) = deps.append_context_archive_chunked("Tool output web_instant", text)
-    tools = {tool.name: tool for tool in build_kernel_tools()}
+    (section_id, *_rest) = run_on_configured_loop(deps.append_context_archive_chunked("Tool output web_instant", text))
+    tools = {tool.name: tool for tool in bound_kernel_tools()}
 
     catalogue = tools["read_canvas"].invoke(_call("read_canvas", {"artifact_id": deps.context_archive_prefix}))
     (page,) = catalogue.artifact[SOURCE_COVERAGE]
@@ -499,7 +503,7 @@ def test_archive_readers_attach_coverage_records() -> None:
     assert page["version"] == _data(catalogue.content)["snapshot_hash"]
 
     # A second logical source: page one of two, then the exact continuation.
-    deps.append_context_archive_chunked("Tool output search_project_knowledge", "Treffer. " * 50)
+    run_on_configured_loop(deps.append_context_archive_chunked("Tool output search_project_knowledge", "Treffer. " * 50))
     first_page = tools["read_canvas"].invoke(_call("read_canvas", {"artifact_id": deps.context_archive_prefix, "limit": 1}, "call_p1"))
     (first_record,) = first_page.artifact[SOURCE_COVERAGE]
     assert first_record["read_ranges"] == [[0, 1]] and first_record["total"] == 2
@@ -531,8 +535,10 @@ def test_evidence_reader_attaches_coverage_records() -> None:
 
     deps = _reader_deps()
     deps.run_id = "run_evidence_reader"
+    # The tool is generated from its operation: it runs in the segment the deps are bound to.
+    kernel_segment(deps)
     ref = register(deps, [search()])[0]
-    tools = {tool.name: tool for tool in build_kernel_tools()}
+    tools = {tool.name: tool for tool in bound_kernel_tools()}
 
     page = tools["read_evidence"].invoke(_call("read_evidence", {"reference_id": ref["reference_id"]}))
     (record,) = page.artifact[SOURCE_COVERAGE]

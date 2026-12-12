@@ -14,7 +14,7 @@ from typing import get_args
 
 import pytest
 
-from inqtrix.core.results import WebRecency
+from inqtrix.harness.contracts.evidence import WebRecency
 from inqtrix.i18n import MESSAGES, t
 
 _CARD_TEXTS = Path(__file__).resolve().parents[1] / "apps/research-desk/src/i18n/translations.ts"

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from inqtrix.auth.credentials import LOCAL_ISSUER
 from inqtrix.auth.invitations import (
     CONFIRMED_EMAIL_REQUIRED,
     INVITATION_REQUIRED,
@@ -395,7 +396,7 @@ class PostgresUserLifecycleTransaction:
                     .values(
                         id=credential.user_id,
                         tenant_id=tenant_id,
-                        issuer="local",
+                        issuer=LOCAL_ISSUER,
                         subject=credential.subject,
                         email=credential.email,
                         email_verified=True,

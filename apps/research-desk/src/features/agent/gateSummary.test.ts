@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import {
   SEARCH_ANSWER_FORMS,
@@ -18,6 +20,10 @@ import { translations } from '@/i18n/translations'
 
 const de = translations.de
 const en = translations.en
+
+// The desk shows every tool through the descriptors the server publishes.
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
 
 describe('toolGateHeadline (the gate names its category)', () => {
   it('distinguishes a simple search from delegated research', () => {
@@ -105,6 +111,40 @@ describe('gateActionRow (full text, never truncated)', () => {
     expect(row.text).toBe('Sonderregeln des Pilotbetriebs zu Kosten und Freigabe herausziehen')
     expect(gateActionRow({ tool: 'analyze_document', args: { objective: 'Find the terms' } }, en).label)
       .toBe('Analyse documents')
+  })
+
+  it('lists what a call reads as the server wrote it, whole and in order', () => {
+    const field = 'Freigabe durch die Leitung des Pilotbetriebs, auch in Vertretung '.repeat(12).trim()
+    const row = gateActionRow(
+      {
+        tool: 'analyze_document',
+        args: { document_ids: ['kd_a', 'kd_b'], objective: 'Regeln', fields: [field] },
+        targets: ['Betriebsanweisung Pilot', 'kd_b', field],
+      },
+      de,
+    )
+    expect(row.targets).toEqual(['Betriebsanweisung Pilot', 'kd_b', field])
+    expect(row.targets[2].length).toBeGreaterThan(600)
+  })
+
+  it('names a skill load by the skill the server titled, never by its raw id', () => {
+    const row = gateActionRow({ tool: 'load_skill', args: { skill_id: 'sk_brief' }, targets: ['Kurzbrief'] }, de)
+
+    expect(row.text).toBe('')
+    expect(row.targets).toEqual(['Kurzbrief'])
+  })
+
+  it('takes a target only where the server wrote one as text', () => {
+    expect(gateActionRow({ tool: 'read_project_document', args: { document_id: 'kd_a' } }, de).targets)
+      .toEqual([])
+    expect(
+      gateActionRow(
+        { tool: 'read_project_document', args: {}, targets: ['Vertrag', '', '  ', 7, null] },
+        de,
+      ).targets,
+    ).toEqual(['Vertrag'])
+    expect(gateActionRow({ tool: 'read_project_document', args: {}, targets: 'Vertrag' }, de).targets)
+      .toEqual([])
   })
 
   it('lists every fan-out objective in full', () => {

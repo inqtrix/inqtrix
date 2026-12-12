@@ -15,7 +15,7 @@ from typing import Any, Iterator
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from inqtrix.core.results import WebRecency
+from inqtrix.harness.contracts.evidence import WebRecency
 from inqtrix.providers._schema import strictify_json_schema
 
 

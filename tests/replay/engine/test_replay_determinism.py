@@ -16,7 +16,6 @@ Delete a cassette first to record it anew.
 from __future__ import annotations
 
 import asyncio
-import json
 import pathlib
 import re
 from collections.abc import Callable, Iterator
@@ -30,7 +29,7 @@ from vcr.cassette import Cassette
 
 from inqtrix.agent import ResearchAgent
 from inqtrix.core.context import RunContext, RuntimeContext
-from inqtrix.core.results import RunRequest
+from inqtrix.harness.contracts.results import RunResult, RunRequest
 from inqtrix.graph import run_test
 from inqtrix.knowledge import algorithm as knowledge_algorithm
 from inqtrix.knowledge.algorithm import KnowledgeAlgorithm
@@ -42,11 +41,14 @@ from inqtrix.providers.base import (
     with_untrusted_content_rule_provider,
 )
 from inqtrix.providers.perplexity import PerplexitySearch
+from inqtrix.research.web_research import WebResearchAlgorithm
+from inqtrix.result import ResearchResult
 from inqtrix.services.knowledge_service import KnowledgeService
 from inqtrix.settings import AgentSettings, Settings
 from inqtrix.strategies import create_default_strategies
 from tests.contract._app import StubSearch
 from tests.replay.engine.body_matcher import same_normalized_body
+from tests.replay.engine.exports import assert_matches_golden, masked_bytes
 from tests.test_knowledge_engine import StubEmbeddings
 
 pytestmark = pytest.mark.replay
@@ -65,7 +67,7 @@ _CASSETTES = pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "cassett
 @pytest.fixture(autouse=True)
 def fixed_date(monkeypatch: pytest.MonkeyPatch) -> None:
     """The prompts carry the date, and a cassette must not expire with the day."""
-    monkeypatch.setattr("inqtrix.nodes.today", lambda: _TODAY)
+    monkeypatch.setattr("inqtrix.state.today", lambda time_zone="": _TODAY)
 
 
 @contextmanager
@@ -116,8 +118,31 @@ def _research_export() -> dict[str, Any]:
     }
 
 
+def _research_result() -> RunResult:
+    """The same research run on the path the run service takes: the mode's own ``run``."""
+    settings = AgentSettings(testing_mode=True)
+    providers = _providers(
+        PerplexitySearch("stand-in", base_url=f"{_STAND_IN}/perplexity")
+    )
+    strategies = create_default_strategies(settings, llm=providers.llm)
+    return WebResearchAlgorithm().run_sync(
+        RunRequest(mode="research", question=_RESEARCH_QUESTION),
+        runtime=RuntimeContext(
+            settings=Settings(), providers=providers, strategies=strategies
+        ),
+        context=RunContext(
+            providers=providers, strategies=strategies, agent_settings=settings
+        ),
+    )
+
+
 def _knowledge_export() -> dict[str, Any]:
     """One knowledge run over a one-document collection in the memory store."""
+    return _knowledge_result().model_dump(mode="json")
+
+
+def _knowledge_result() -> RunResult:
+    """The knowledge run itself, as the run service receives it."""
     knowledge = KnowledgeProviderContext(
         embeddings=StubEmbeddings(), store=MemoryKnowledgeStore(), default_top_k=2
     )
@@ -136,11 +161,10 @@ def _knowledge_export() -> dict[str, Any]:
     settings = Settings()
     runtime = RuntimeContext(
         settings=settings,
-        registry=None,
         providers=_providers(StubSearch()),
         strategies=None,
     )
-    result = KnowledgeAlgorithm(knowledge=knowledge, gate_enabled=True).run(
+    return KnowledgeAlgorithm(knowledge=knowledge, gate_enabled=True).run_sync(
         RunRequest(
             mode="knowledge",
             question=_KNOWLEDGE_QUESTION,
@@ -153,40 +177,15 @@ def _knowledge_export() -> dict[str, Any]:
             agent_settings=settings.agent,
         ),
     )
-    return result.model_dump(mode="json")
-
-
-_WALL_CLOCK = re.compile(r"(_seconds|_ms|_at|elapsed)$")
-_DRAWN_IDENTIFIER = re.compile(r"\b([a-z]{2,5})_[0-9a-f]{12,}\b")
-
-
-def _masked(text: str) -> str:
-    return _DRAWN_IDENTIFIER.sub(r"\1_<id>", text)
-
-
-def _bytes(value: Any) -> str:
-    """The export without what differs by design: wall clock and drawn identifiers.
-
-    Keys are masked before they are sorted, because a key that is a drawn identifier
-    would otherwise order the entries differently each time.
-    """
-    if isinstance(value, dict):
-        entries = sorted(
-            f"{json.dumps(_masked(key))}:{_bytes(item)}"
-            for key, item in value.items()
-            if not _WALL_CLOCK.search(key)
-        )
-        return "{" + ",".join(entries) + "}"
-    if isinstance(value, list):
-        return "[" + ",".join(_bytes(item) for item in value) + "]"
-    if isinstance(value, str):
-        return json.dumps(_masked(value), ensure_ascii=False)
-    return json.dumps(value)
 
 
 _ENGINES: dict[str, Callable[[], dict[str, Any]]] = {
     "research": _research_export,
     "knowledge": _knowledge_export,
+}
+_RESULTS: dict[str, Callable[[], RunResult]] = {
+    "research": _research_result,
+    "knowledge": _knowledge_result,
 }
 
 
@@ -197,8 +196,24 @@ def test_two_replays_give_the_same_export(engine: str, vcr_config: dict) -> None
     with _complete_replay(engine, vcr_config):
         second = _ENGINES[engine]()
 
-    assert _bytes(first) == _bytes(second)
+    assert masked_bytes(first) == masked_bytes(second)
     assert first["answer"]
+
+
+def _client_export(result: RunResult) -> dict[str, Any]:
+    """What the run service publishes for *result*: every mode goes through ``ResearchResult.from_raw``
+    with the source tiering of the server's strategies."""
+    tiering = create_default_strategies(AgentSettings(testing_mode=True)).source_tiering
+    return ResearchResult.from_raw(result.raw, source_tiering=tiering).to_export_payload()
+
+
+@pytest.mark.parametrize("engine", sorted(_RESULTS))
+def test_the_export_a_client_receives_matches_its_golden(engine: str, vcr_config: dict) -> None:
+    """The export of the mode stays byte for byte while the mode becomes a declared workflow."""
+    with _complete_replay(engine, vcr_config):
+        result = _RESULTS[engine]()
+
+    assert_matches_golden(engine, _client_export(result))
 
 
 def _library_agent(monkeypatch: pytest.MonkeyPatch) -> ResearchAgent:
@@ -231,7 +246,7 @@ def test_the_library_facade_replays_the_research_run(
         awaited = asyncio.run(_library_agent(monkeypatch).aresearch(_RESEARCH_QUESTION))
 
     assert blocking.answer == engine_answer
-    assert _bytes(blocking.model_dump(mode="json")) == _bytes(awaited.model_dump(mode="json"))
+    assert masked_bytes(blocking.model_dump(mode="json")) == masked_bytes(awaited.model_dump(mode="json"))
 
 
 class _Miss(BaseException):
@@ -240,7 +255,7 @@ class _Miss(BaseException):
 
 def _change_model_input(engine: str, monkeypatch: pytest.MonkeyPatch) -> None:
     if engine == "research":
-        monkeypatch.setattr("inqtrix.nodes.today", lambda: "16. March 2031")
+        monkeypatch.setattr("inqtrix.state.today", lambda time_zone="": "16. March 2031")
         return
     real = knowledge_algorithm.build_knowledge_answer_prompt
 

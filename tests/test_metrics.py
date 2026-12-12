@@ -114,6 +114,39 @@ def test_metrics_bearer_gated_when_api_key_set():
         assert "inqtrix_run_queue_depth" in ok.text
 
 
+@pytest.mark.parametrize(
+    ("server", "headers", "status"),
+    [
+        pytest.param(ServerSettings(), {}, 404, id="off-by-default"),
+        pytest.param(ServerSettings(metrics_enabled=True), {}, 200, id="enabled"),
+        pytest.param(
+            ServerSettings(api_key="secret-token-123", metrics_enabled=True),
+            {}, 401, id="enabled-without-bearer",
+        ),
+        pytest.param(
+            ServerSettings(api_key="secret-token-123", metrics_enabled=True),
+            {"Authorization": "Bearer secret-token-123"}, 200, id="enabled-with-bearer",
+        ),
+    ],
+)
+def test_the_multi_stack_server_serves_metrics_like_the_single_one(server, headers, status):
+    """Behind the same switch and the same Bearer gate as ``create_app``."""
+    from fastapi.testclient import TestClient
+
+    from inqtrix.server.stacks import create_multi_stack_app
+    from inqtrix.settings import Settings
+    from tests.test_server_multi_stack import _bundle
+
+    app = create_multi_stack_app(
+        settings=Settings(server=server), stacks={"main": _bundle("a")}, default_stack="main"
+    )
+    with TestClient(app) as client:
+        response = client.get("/metrics", headers=headers)
+    assert response.status_code == status
+    if status == 200:
+        assert _sample_value(response.text, "inqtrix_run_queue_depth") == 0.0
+
+
 def test_queue_full_increments_admission_counter(monkeypatch):
     """A real queue-full 429 bumps the reason=queue_full counter.
 
@@ -597,7 +630,8 @@ def test_queue_wait_observed_only_by_runs_loop():
     assert IndexingWorkerLoop._observes_queue_wait is False
 
 
-def test_fenced_run_handle_records_terminal_outcome():
+@pytest.mark.asyncio
+async def test_fenced_run_handle_records_terminal_outcome():
     """The landed terminal is the honest segment outcome;
     a fenced write leaves it None so the loop skips the observation."""
     import threading
@@ -605,29 +639,26 @@ def test_fenced_run_handle_records_terminal_outcome():
     from inqtrix.worker.loop import FencedRunHandle
 
     class _Store:
-        def complete(self, run_id, result, snapshot=None, fence_attempt=None):
+        async def acomplete(self, run_id, result, snapshot=None, fence_attempt=None):
             return True
 
-        def fail(self, run_id, message, error_type="server_error", fence_attempt=None):
+        async def afail(self, run_id, message, error_type="server_error", fence_attempt=None):
             return True
 
-        def mark_cancelled(self, run_id, reason="cancelled", fence_attempt=None):
+        async def amark_cancelled(self, run_id, reason="cancelled", fence_attempt=None):
             return False
-
-        def emit(self, *args, **kwargs):
-            pass
 
     handle = FencedRunHandle(_Store(), "run_x", threading.Event(), 1)
     assert handle.terminal_outcome is None
-    handle.complete({})
+    await handle.complete({})
     assert handle.terminal_outcome == "completed"
 
     handle2 = FencedRunHandle(_Store(), "run_y", threading.Event(), 1)
-    handle2.fail("boom")
+    await handle2.fail("boom")
     assert handle2.terminal_outcome == "failed"
 
     fenced = FencedRunHandle(_Store(), "run_z", threading.Event(), 1)
-    fenced.cancel()
+    await fenced.cancel()
     assert fenced.terminal_landed is False
     assert fenced.terminal_outcome is None
 

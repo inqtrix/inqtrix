@@ -1,0 +1,13 @@
+@layer components {
+  /* The surface of every menu: a dropdown, a list of options, the menus of
+     `/` and `@`, the menu of a selection. One ground, one hairline, one
+     radius and the shadow of what floats; a menu adds only its own room
+     (padding, width, height). */
+  .inqtrix-menu-surface {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xl);
+    background: var(--popover);
+    color: var(--popover-foreground);
+    box-shadow: var(--shadow-float);
+  }
+}

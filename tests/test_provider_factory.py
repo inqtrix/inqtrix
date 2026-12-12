@@ -1,132 +1,161 @@
-"""Env-driven, mix-and-match provider selector (``create_providers``).
+"""Env-driven provider factory (``create_providers``, ``create_profile_providers``).
 
-These tests pin the two independent axes (``INQTRIX_LLM_PROVIDER`` and
-``INQTRIX_SEARCH_PROVIDER``), the backward-compatible default path, the
-fail-loud behaviour on missing credentials (no silent fallback), and the
-model-knob passthrough that feeds ``/health.models_catalog``. Explicit
-constructor args are passed so the tests are independent of any ``.env``.
+These tests pin the provider profiles as the only env path to an LLM
+(``INQTRIX_LLM_PROVIDERS``, the first the default), the shared search axis
+(``INQTRIX_SEARCH_PROVIDER``), the fail-loud behaviour on missing credentials
+(no silent fallback), and the model-knob passthrough that feeds
+``models_catalog`` in ``GET /v1/stacks``. Explicit constructor args are passed so the tests
+are independent of any ``.env``.
 """
 
 from __future__ import annotations
 
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
 from inqtrix.model_routing import resolve_model
-from inqtrix.providers import create_providers
-from inqtrix.services.health_service import provider_label
+from inqtrix.providers import NO_LLM_PROVIDER, create_profile_providers, create_providers
+from inqtrix.runtime_logging import unwrap_provider
 from inqtrix.settings import (
     AgentSettings,
-    ModelSettings,
+    AnthropicProfileSettings,
+    AzureProfileSettings,
+    BedrockProfileSettings,
     ProviderSettings,
     Settings,
 )
 
+_CREDENTIALS: dict[str, dict[str, Any]] = {
+    "azure": {"azure_openai_endpoint": "https://t.openai.azure.com/", "azure_openai_api_key": "k"},
+    "anthropic": {"anthropic_api_key": "k"},
+    "bedrock": {"aws_region": "eu-central-1"},
+}
+_PROFILES = {
+    "azure": AzureProfileSettings,
+    "anthropic": AnthropicProfileSettings,
+    "bedrock": BedrockProfileSettings,
+}
 
-def _settings(providers: ProviderSettings, *, reasoning_model: str = "R", **model_kwargs) -> Settings:
-    """Build a Settings whose provider axes and model names are fully explicit."""
-    return Settings(
-        providers=providers,
-        models=ModelSettings(reasoning_model=reasoning_model, **model_kwargs),
+
+def _settings(
+    llm: str = "azure",
+    *,
+    high: str = "H",
+    mid: str = "M",
+    fast: str = "F",
+    picker: list[str] | None = None,
+    agent: AgentSettings | None = None,
+    **providers: Any,
+) -> Settings:
+    """Settings with one listed LLM provider, its credentials and its profile, all explicit."""
+    profile = _PROFILES[llm](high_model=high, mid_model=mid, fast_model=fast, picker_models=picker or [])
+    fields: dict[str, Any] = {
+        "providers": ProviderSettings(llm_providers=[llm], **{**_CREDENTIALS[llm], **providers}),
+        f"{llm}_profile": profile,
+    }
+    if agent is not None:
+        fields["agent"] = agent
+    return Settings(**fields)
+
+
+def _label(provider: object) -> str:
+    """The class of the backend behind the provider's shells, as the health payload names it."""
+    return type(unwrap_provider(provider)).__name__
+
+
+def test_the_factory_builds_the_default_profile_with_perplexity() -> None:
+    settings = Settings(
+        providers=ProviderSettings(llm_providers=["anthropic", "azure"], **_CREDENTIALS["azure"], anthropic_api_key="k"),
+        anthropic_profile=AnthropicProfileSettings(high_model="claude-opus-4-8", mid_model="m", fast_model="f"),
+        azure_profile=AzureProfileSettings(high_model="gpt-6.1-terra", mid_model="m", fast_model="f"),
     )
 
+    ctx = create_providers(settings)
 
-def test_default_unset_selectors_build_litellm_perplexity() -> None:
-    providers = ProviderSettings(llm_provider="litellm", search_provider="perplexity")
-    ctx = create_providers(_settings(providers, reasoning_model="gpt-4o"))
-    assert provider_label(ctx.llm) == "LiteLLM"
-    assert provider_label(ctx.search) == "PerplexitySearch"
-    assert ctx.llm.models.reasoning_model == "gpt-4o"
+    assert _label(ctx.llm) == "AnthropicLLM"
+    assert _label(ctx.search) == "PerplexitySearch"
+    assert ctx.llm.models.reasoning_model == "claude-opus-4-8"
+
+
+def test_without_a_listed_provider_the_factory_names_the_form() -> None:
+    settings = Settings(providers=ProviderSettings(llm_providers=[]))
+
+    with pytest.raises(RuntimeError) as refused:
+        create_providers(settings)
+
+    assert str(refused.value) == NO_LLM_PROVIDER
 
 
 def test_provider_carries_default_model_context_window_from_card() -> None:
-    providers = ProviderSettings(llm_provider="litellm")
-    ctx = create_providers(_settings(providers, reasoning_model="claude-opus-4-8"))
-    # The provider now knows its real context window (from the model card), so
-    # the editor stops assuming a tiny default and over-truncating report context
-    # ("Bericht-Kontext gekuerzt"), and the graph capacity check sees the window.
+    ctx = create_providers(_settings("anthropic", high="claude-opus-4-8"))
+    # The provider knows its real context window (from the model card), so the
+    # editor stops assuming a tiny default and over-truncating report context,
+    # and the graph capacity check sees the window.
     assert ctx.llm.context_window_tokens == 1_000_000
 
 
 def test_provider_context_window_unset_for_uncarded_model() -> None:
-    providers = ProviderSettings(llm_provider="litellm")
-    ctx = create_providers(_settings(providers, reasoning_model="some-private-model"))
+    ctx = create_providers(_settings(high="some-private-model"))
     # An unknown model leaves the window unset (the documented unknown-window
     # path), never a guessed default.
     assert ctx.llm.context_window_tokens is None
 
 
 @pytest.mark.parametrize(
-    ("providers", "expected"),
-    [
-        (ProviderSettings(llm_provider="litellm"), "LiteLLM"),
-        (ProviderSettings(llm_provider="anthropic", anthropic_api_key="k"), "AnthropicLLM"),
-        (
-            ProviderSettings(
-                llm_provider="azure",
-                azure_openai_endpoint="https://t.openai.azure.com/",
-                azure_openai_api_key="k",
-            ),
-            "AzureOpenAILLM",
-        ),
-        (ProviderSettings(llm_provider="bedrock", aws_region="eu-central-1"), "BedrockLLM"),
-    ],
+    ("llm", "expected"),
+    [("anthropic", "AnthropicLLM"), ("azure", "AzureOpenAILLM"), ("bedrock", "BedrockLLM")],
 )
-def test_llm_axis_dispatch(providers: ProviderSettings, expected: str) -> None:
-    ctx = create_providers(_settings(providers))
-    assert provider_label(ctx.llm) == expected
+def test_each_profile_builds_its_provider(llm: str, expected: str) -> None:
+    contexts = create_profile_providers(_settings(llm))
+    assert list(contexts) == [llm]
+    assert _label(contexts[llm].llm) == expected
 
 
 @pytest.mark.parametrize(
-    ("providers", "expected"),
+    ("search", "expected"),
     [
-        (ProviderSettings(search_provider="perplexity"), "PerplexitySearch"),
+        ({"search_provider": "perplexity"}, "PerplexitySearch"),
         (
-            ProviderSettings(
-                search_provider="azure_foundry",
-                azure_ai_project_endpoint="https://p.services.ai.azure.com/api/projects/p",
-                web_search_agent_name="web-search",
-                azure_ai_project_api_key="k",
-            ),
+            {
+                "search_provider": "azure_foundry",
+                "azure_ai_project_endpoint": "https://p.services.ai.azure.com/api/projects/p",
+                "web_search_agent_name": "web-search",
+                "azure_ai_project_api_key": "k",
+            },
             "AzureFoundryWebSearch",
         ),
     ],
 )
-def test_search_axis_dispatch(providers: ProviderSettings, expected: str) -> None:
-    ctx = create_providers(_settings(providers))
-    assert provider_label(ctx.search) == expected
+def test_search_axis_dispatch(search: dict[str, Any], expected: str) -> None:
+    ctx = create_providers(_settings(**search))
+    assert _label(ctx.search) == expected
 
 
-def test_mix_and_match_axes_are_independent() -> None:
+def test_any_profile_pairs_with_any_search_provider() -> None:
     """An LLM and a search provider from different vendors compose freely."""
-    providers = ProviderSettings(
-        llm_provider="anthropic",
-        anthropic_api_key="k",
-        search_provider="azure_foundry",
-        azure_ai_project_endpoint="https://p.services.ai.azure.com/api/projects/p",
-        web_search_agent_name="web-search",
-        azure_ai_project_api_key="k",
+    ctx = create_providers(
+        _settings(
+            "anthropic",
+            search_provider="azure_foundry",
+            azure_ai_project_endpoint="https://p.services.ai.azure.com/api/projects/p",
+            web_search_agent_name="web-search",
+            azure_ai_project_api_key="k",
+        )
     )
-    ctx = create_providers(_settings(providers))
-    assert provider_label(ctx.llm) == "AnthropicLLM"
-    assert provider_label(ctx.search) == "AzureFoundryWebSearch"
+    assert _label(ctx.llm) == "AnthropicLLM"
+    assert _label(ctx.search) == "AzureFoundryWebSearch"
 
 
 def test_search_timeout_and_foundry_concurrency_reach_provider() -> None:
     """The env/settings bridge must not fall back to provider literals."""
-    providers = ProviderSettings(
+    settings = _settings(
         search_provider="azure_foundry",
-        azure_ai_project_endpoint=(
-            "https://p.services.ai.azure.com/api/projects/p"
-        ),
+        azure_ai_project_endpoint="https://p.services.ai.azure.com/api/projects/p",
         web_search_agent_name="web-search",
         azure_ai_project_api_key="k",
         azure_foundry_max_concurrency=7,
-    )
-    settings = Settings(
-        providers=providers,
-        models=ModelSettings(reasoning_model="R"),
         agent=AgentSettings(search_timeout=777),
     )
 
@@ -136,104 +165,60 @@ def test_search_timeout_and_foundry_concurrency_reach_provider() -> None:
     assert ctx.search.max_search_concurrency == 7
 
 
+def test_the_search_model_reaches_perplexity() -> None:
+    ctx = create_providers(_settings(search_model="sonar-custom"))
+    assert unwrap_provider(ctx.search).search_model == "sonar-custom"
+
+
 def test_missing_anthropic_key_fails_loud(caplog: pytest.LogCaptureFixture) -> None:
-    providers = ProviderSettings(llm_provider="anthropic", anthropic_api_key="")
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
-        create_providers(_settings(providers))
+        create_providers(_settings("anthropic", anthropic_api_key=""))
     assert any("ANTHROPIC_API_KEY" in r.message for r in caplog.records)
 
 
 def test_missing_azure_key_fails_loud() -> None:
-    providers = ProviderSettings(
-        llm_provider="azure",
-        azure_openai_endpoint="https://t.openai.azure.com/",
-        azure_openai_api_key="",
-    )
     with pytest.raises(RuntimeError, match="AZURE_OPENAI_API_KEY"):
-        create_providers(_settings(providers))
+        create_providers(_settings(azure_openai_api_key=""))
 
 
 def test_missing_foundry_key_fails_loud() -> None:
-    providers = ProviderSettings(
+    settings = _settings(
         search_provider="azure_foundry",
         azure_ai_project_endpoint="https://p.services.ai.azure.com/api/projects/p",
         web_search_agent_name="web-search",
         azure_ai_project_api_key="",
     )
     with pytest.raises(RuntimeError, match="AZURE_AI_PROJECT_API_KEY"):
-        create_providers(_settings(providers))
+        create_providers(settings)
 
 
 def test_missing_foundry_config_fails_loud() -> None:
-    providers = ProviderSettings(
-        search_provider="azure_foundry",
-        azure_ai_project_endpoint="",
-        web_search_agent_name="",
-    )
+    settings = _settings(search_provider="azure_foundry", azure_ai_project_endpoint="", web_search_agent_name="")
     with pytest.raises(RuntimeError, match="AZURE_AI_PROJECT_ENDPOINT"):
-        create_providers(_settings(providers))
+        create_providers(settings)
 
 
-def test_unknown_selector_rejected_at_settings_construction() -> None:
+def test_unknown_selectors_are_rejected_at_settings_construction() -> None:
     with pytest.raises(ValidationError):
-        ProviderSettings(llm_provider="bogus")
+        ProviderSettings(llm_providers=["bogus"])
     with pytest.raises(ValidationError):
         ProviderSettings(search_provider="brave")  # reserved, not implemented
 
 
-def test_model_knobs_reach_non_litellm_provider() -> None:
-    """Tier models + selectable models must propagate so /health stays correct."""
-    providers = ProviderSettings(
-        llm_provider="anthropic",
-        anthropic_api_key="k",
-        selectable_chat_models=["claude-opus-4-8", "claude-sonnet-4-6"],
+def test_profile_knobs_reach_the_provider() -> None:
+    """Tier models and picker models must propagate so /v1/stacks stays correct."""
+    ctx = create_providers(
+        _settings(
+            "anthropic",
+            high="claude-opus-4-8",
+            mid="claude-sonnet-4-6",
+            fast="claude-haiku-4-5",
+            picker=["claude-opus-4-8", "claude-sonnet-4-6"],
+        )
     )
-    settings = _settings(
-        providers,
-        reasoning_model="claude-opus-4-8",
-        tier_high_model="claude-opus-4-8",
-        tier_fast_model="claude-haiku-4-5",
-    )
-    ctx = create_providers(settings)
     assert resolve_model("answer", ctx.llm.models) == "claude-opus-4-8"
     assert resolve_model("classify", ctx.llm.models) == "claude-haiku-4-5"
     assert ctx.llm.selectable_models == ["claude-opus-4-8", "claude-sonnet-4-6"]
-
-
-def test_selectable_models_split_from_env_string() -> None:
-    providers = ProviderSettings(
-        llm_provider="litellm",
-        selectable_chat_models="gpt-4o, gpt-4o-mini ,,gpt-5",
-    )
-    ctx = create_providers(_settings(providers))
-    assert ctx.llm.selectable_models == ["gpt-4o", "gpt-4o-mini", "gpt-5"]
-
-
-def test_providers_none_defaults_to_litellm_perplexity() -> None:
-    """The defensive ``_sel`` fallback: a settings object without a populated
-    ``providers`` group still builds the historical LiteLLM+Perplexity stack."""
-    settings = Settings.model_construct(
-        providers=None,
-        server=Settings.model_fields["server"].annotation.model_construct(
-            litellm_base_url="http://localhost:4000/v1",
-            litellm_api_key="k",
-            perplexity_api_key="k",
-            perplexity_base_url="",
-        ),
-        models=ModelSettings(reasoning_model="gpt-4o"),
-        agent=Settings.model_fields["agent"].annotation.model_construct(
-            search_cache_maxsize=256, search_cache_ttl=3600
-        ),
-    )
-    ctx = create_providers(settings)
-    assert provider_label(ctx.llm) == "LiteLLM"
-    assert provider_label(ctx.search) == "PerplexitySearch"
-    assert ctx.llm.selectable_models == []  # empty catalogue not passed -> provider default
-
-
-def test_empty_selectable_string_is_empty_list() -> None:
-    assert ProviderSettings(selectable_chat_models="").selectable_chat_models == []
-    assert ProviderSettings().selectable_chat_models == []
 
 
 def test_blank_temperature_env_is_treated_as_unset() -> None:
@@ -245,26 +230,19 @@ def test_blank_temperature_env_is_treated_as_unset() -> None:
 def test_perplexity_empty_key_allowed_at_factory_time() -> None:
     """Perplexity stays lenient (historical first-call-failure contract):
     an empty key builds the provider without a startup error, unlike the
-    fail-loud behaviour for a selected anthropic/azure/bedrock provider."""
-    settings = Settings(
-        providers=ProviderSettings(search_provider="perplexity"),
-        models=ModelSettings(reasoning_model="R"),
-        server=Settings.model_fields["server"].annotation.model_construct(
-            litellm_base_url="http://localhost:4000/v1",
-            litellm_api_key="k",
-            perplexity_api_key="",
-            perplexity_base_url="",
-        ),
+    fail-loud behaviour for a listed anthropic/azure/bedrock provider."""
+    settings = _settings()
+    settings = settings.model_copy(
+        update={"server": settings.server.model_copy(update={"perplexity_api_key": "", "perplexity_base_url": ""})}
     )
     ctx = create_providers(settings)
-    assert provider_label(ctx.search) == "PerplexitySearch"
+    assert _label(ctx.search) == "PerplexitySearch"
 
 
-def test_inapplicable_temperature_warns_for_litellm(caplog: pytest.LogCaptureFixture) -> None:
-    providers = ProviderSettings(llm_provider="litellm", temperature=0.5)
-    ctx = create_providers(_settings(providers))
-    assert provider_label(ctx.llm) == "LiteLLM"
-    assert any("INQTRIX_TEMPERATURE" in r.message for r in caplog.records)
+def test_an_inapplicable_knob_is_named_not_dropped(caplog: pytest.LogCaptureFixture) -> None:
+    ctx = create_providers(_settings("anthropic", token_budget_parameter="max_tokens"))
+    assert _label(ctx.llm) == "AnthropicLLM"
+    assert any("INQTRIX_TOKEN_BUDGET_PARAMETER" in r.message for r in caplog.records)
 
 
 def test_absent_provider_group_falls_back_to_the_field_default() -> None:

@@ -30,9 +30,9 @@ from inqtrix.urls import sanitize_error
 if TYPE_CHECKING:
     from inqtrix.auth.permissions import AuditSink
     from inqtrix.auth.principal import Principal
-    from inqtrix.core.algorithms import AgentAlgorithm
+    from inqtrix.harness.contracts.workflows import WorkflowDefinition
     from inqtrix.core.context import RuntimeContext
-    from inqtrix.core.results import RunRequest
+    from inqtrix.harness.contracts.results import RunRequest
     from inqtrix.services.quota_service import QuotaService
     from inqtrix.server.execution import ExecutionLanes
 
@@ -152,7 +152,7 @@ async def disconnect_watch(request: Any) -> "AsyncIterator[threading.Event]":
 async def stream_response(
     question: str,
     *,
-    algorithm: "AgentAlgorithm",
+    workflow: "WorkflowDefinition",
     runtime: "RuntimeContext",
     run_request: "RunRequest",
     providers: ProviderContext,
@@ -170,7 +170,7 @@ async def stream_response(
 ) -> AsyncIterator[str]:
     """Execute the agent and yield progress updates + answer as SSE chunks.
 
-    The algorithm is dispatched through the registry (``algorithm.run`` with a
+    The workflow is dispatched through the registry (``workflow.runner.run_sync`` with a
     per-request :class:`~inqtrix.core.context.RunContext`), exactly like the
     non-streamed chat path and native ``/v1/runs`` — there is no separate
     graph binding for streaming. Graph-backed modes (research, direct_llm)
@@ -250,7 +250,7 @@ async def stream_response(
         lanes.ai,
         chat_thread_call(
             partial(
-                algorithm.run,
+                workflow.runner.run_sync,
                 run_request,
                 runtime=runtime,
                 context=run_context,
@@ -412,12 +412,11 @@ async def stream_response(
         principal,
         usage=result.get("usage") or None,
         streamed=True,
-        failed=agent_result.terminal_failure is not None,
+        failed=bool(agent_result.failure_code),
         enabled=audit_service_starts,
     )
 
-    terminal_failure = agent_result.terminal_failure
-    if terminal_failure is not None:
+    if agent_result.failure_code:
         # A returned terminal failure preserves metering/audit information but
         # is not an answer.  Stream only its safe explanation and close with an
         # explicit error reason; never emit the rejected model completion as a
@@ -425,11 +424,11 @@ async def stream_response(
         await _shutdown_watcher()
         yield make_chunk(
             chat_id,
-            terminal_failure.message,
+            agent_result.failure_message,
             inqtrix={
                 "error": {
-                    "type": terminal_failure.type,
-                    "message": terminal_failure.message,
+                    "type": agent_result.failure_code,
+                    "message": agent_result.failure_message,
                 }
             },
         )
@@ -486,7 +485,7 @@ async def guarded_stream(
     history: str,
     sem: asyncio.Semaphore,
     *,
-    algorithm: "AgentAlgorithm",
+    workflow: "WorkflowDefinition",
     runtime: "RuntimeContext",
     run_request: "RunRequest",
     providers: ProviderContext,
@@ -516,7 +515,7 @@ async def guarded_stream(
     async with sem:
         async for chunk in stream_response(
             question,
-            algorithm=algorithm,
+            workflow=workflow,
             runtime=runtime,
             run_request=run_request,
             providers=providers,

@@ -35,6 +35,9 @@ export function ResponsiveSidePanel({
   const hiddenX = side === 'left' ? -16 : 16
 
   useModalFocusTrap({
+    // A panel of the work, not a window: the app's keys work over it, as the
+    // corner with the lens stays within reach beside it.
+    holdsAppKeys: false,
     onClose: () => onOpenChange(false),
     open,
     panelRef,
@@ -45,7 +48,7 @@ export function ResponsiveSidePanel({
       {open ? (
         <motion.div
           animate={{ opacity: 1 }}
-          className="fixed bottom-0 left-[var(--header-h)] right-0 top-[var(--header-h)] z-40 bg-background/70 backdrop-blur lg:hidden"
+          className="fixed bottom-0 left-0 right-0 top-[var(--frame-top)] z-(--layer-view) inqtrix-veil lg:hidden"
           exit={{ opacity: 0 }}
           initial={{ opacity: 0 }}
           onMouseDown={(event) => {
@@ -58,7 +61,7 @@ export function ResponsiveSidePanel({
             aria-modal="true"
             animate={{ opacity: 1, x: 0 }}
             className={cn(
-              'absolute top-0 flex h-full w-full flex-col overflow-hidden border-border bg-background shadow-lg',
+              'absolute top-0 flex h-full w-full flex-col overflow-hidden border-border bg-background shadow-window',
               side === 'left'
                 ? 'left-0 max-w-[24rem] border-r'
                 : 'right-0 border-l sm:w-4/5 sm:max-w-[56rem]',
@@ -79,7 +82,7 @@ export function ResponsiveSidePanel({
                 </h2>
                 <button
                   aria-label={closeLabel}
-                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="inline-flex size-control-sm shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface hover:text-foreground inqtrix-focus"
                   onClick={() => onOpenChange(false)}
                   type="button"
                 >

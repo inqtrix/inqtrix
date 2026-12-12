@@ -172,20 +172,20 @@ export function TableControls({ editor, labels }: { editor: Editor; labels: Tabl
   }
 
   const triggerClass =
-    'pointer-events-auto grid place-items-center rounded-[4px] border border-border bg-surface text-muted-foreground shadow-[0_1px_2px_var(--shadow-hairline)] transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+    'pointer-events-auto grid place-items-center rounded-[4px] border border-border bg-surface text-muted-foreground shadow-card transition-colors hover:bg-accent hover:text-foreground inqtrix-focus'
   const lastCol = geom.cols.length - 1
   const lastRow = geom.rows.length - 1
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-40">
+    <div className="pointer-events-none fixed inset-0 z-(--layer-view)">
       {/* Column "…" triggers above each column */}
       {geom.cols.map((col) => (
         <DropdownMenu key={`col-${col.index}`}>
           <DropdownMenuTrigger asChild>
             <button
               aria-label={labels.columnOptions}
-              className={`${triggerClass} h-[14px] w-6`}
-              style={{ position: 'fixed', left: col.left + col.width / 2 - 12, top: geom.table.top - 20 }}
+              className={`${triggerClass} h-[14px] w-control-sm -translate-x-1/2`}
+              style={{ position: 'fixed', left: col.left + col.width / 2, top: geom.table.top - 20 }}
               type="button"
             >
               <MoreHorizontal className="size-3.5" />
@@ -248,8 +248,8 @@ export function TableControls({ editor, labels }: { editor: Editor; labels: Tabl
           <DropdownMenuTrigger asChild>
             <button
               aria-label={labels.rowOptions}
-              className={`${triggerClass} h-6 w-[14px]`}
-              style={{ position: 'fixed', left: geom.table.left - 20, top: row.top + row.height / 2 - 12 }}
+              className={`${triggerClass} h-control-sm w-[14px] -translate-y-1/2`}
+              style={{ position: 'fixed', left: geom.table.left - 20, top: row.top + row.height / 2 }}
               type="button"
             >
               <MoreVertical className="size-3.5" />
@@ -292,18 +292,18 @@ export function TableControls({ editor, labels }: { editor: Editor; labels: Tabl
       {/* "+" add column (right edge) / add row (bottom edge) */}
       <button
         aria-label={labels.addColumn}
-        className={`${triggerClass} h-6 w-5`}
+        className={`${triggerClass} h-control-sm w-5 -translate-y-1/2`}
         onClick={() => runCol(lastCol, insertColumnAfter)}
-        style={{ position: 'fixed', left: geom.table.right + 4, top: geom.table.top + geom.table.height / 2 - 12 }}
+        style={{ position: 'fixed', left: geom.table.right + 4, top: geom.table.top + geom.table.height / 2 }}
         type="button"
       >
         <Plus className="size-3.5" />
       </button>
       <button
         aria-label={labels.addRow}
-        className={`${triggerClass} h-5 w-6`}
+        className={`${triggerClass} h-5 w-control-sm -translate-x-1/2`}
         onClick={() => runRow(lastRow, insertRowAfter)}
-        style={{ position: 'fixed', left: geom.table.left + geom.table.width / 2 - 12, top: geom.table.bottom + 4 }}
+        style={{ position: 'fixed', left: geom.table.left + geom.table.width / 2, top: geom.table.bottom + 4 }}
         type="button"
       >
         <Plus className="size-3.5" />

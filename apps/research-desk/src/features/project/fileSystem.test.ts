@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { loadProject, resolvePinnedExplorerFromManifest, resolveVectorIndexesFromManifest } from './fileSystem'
 import { serializeEditorDocument, serializeProjectManifest } from './markdown'
-import { createEmptyProjectState } from './seedProject'
+import { createEmptyProjectState, createSeedProjectState } from './seedProject'
 import type {
   EditorCommentThreadRecord,
   EditorDocumentRecord,
   FileAssetRecord,
+  ProjectState,
 } from './types'
 
 function makeAsset(id: string): FileAssetRecord {
@@ -398,5 +399,65 @@ describe('project theme preferences', () => {
 
   it('starts a new project with Petrol', () => {
     expect(createEmptyProjectState().preferences.themePreset).toBe('petrol')
+  })
+})
+
+// The app shows the Agent Desk, the Editor and the frame's pages; a project
+// stored while it still showed Research Desk, Knowledge Desk or Chat opens on
+// the Agent Desk.
+describe('the stored view of a project', () => {
+  async function reloaded(view: ProjectState['ui']['activeView']) {
+    const state = createEmptyProjectState()
+    state.ui.activeView = view
+    const imported = await loadFromProjectDirectory(projectDirectoryHandle(serializeProjectManifest(state).contents, []))
+    return imported.ui.activeView
+  }
+
+  it.each(['agent', 'editor', 'database', 'prompt-library'] as const)(
+    'reopens on %s after export and import', async (view) => {
+      expect(await reloaded(view)).toBe(view)
+    },
+  )
+
+  it('opens a project stored on the settings, which are a view no more, on the Agent Desk', async () => {
+    expect(await reloaded('settings' as ProjectState['ui']['activeView'])).toBe('agent')
+  })
+
+  it.each(['research', 'knowledge', 'chat'] as const)(
+    'opens a stored %s view on the Agent Desk', async (view) => {
+      expect(await reloaded(view)).toBe('agent')
+    },
+  )
+
+  it('starts a new project and the demo on the Agent Desk', () => {
+    expect(createEmptyProjectState().ui.activeView).toBe('agent')
+    expect(createSeedProjectState().ui.activeView).toBe('agent')
+  })
+})
+
+// The Agent Desk and the Editor no longer have list panels of their own
+// (their lists stand in the app frame's sidebar). A project stored while
+// they existed still opens, without their remembered visibility and width.
+describe('a project stored with the former list panels', () => {
+  it('opens and leaves their remembered state behind', async () => {
+    const state = createEmptyProjectState()
+    state.editorUi.isCommentPanelVisible = false
+    const stored = state as unknown as {
+      editorUi: Record<string, unknown>
+      ui: Record<string, unknown> & { panelLayout: Record<string, unknown> }
+    }
+    stored.ui.isAgentSessionsVisible = false
+    stored.ui.panelLayout = { ...stored.ui.panelLayout, agentCanvas: 50, agentSessions: 30, editorTree: 20 }
+    stored.editorUi.isTreeVisible = false
+
+    const imported = await loadFromProjectDirectory(projectDirectoryHandle(serializeProjectManifest(state).contents, []))
+
+    expect(imported.editorUi.isCommentPanelVisible).toBe(false)
+    expect(imported.ui.panelLayout.agentCanvas).toBe(50)
+    expect(imported.ui).not.toHaveProperty('isAgentSessionsVisible')
+    expect(imported.editorUi).not.toHaveProperty('isTreeVisible')
+    expect(Object.keys(imported.ui.panelLayout).sort()).toEqual([
+      'agentCanvas', 'chatHistory', 'editorComments', 'knowledgeHistory', 'knowledgeSource', 'researchReport',
+    ])
   })
 })

@@ -15,14 +15,14 @@ from typing import TYPE_CHECKING, Any
 from inqtrix.agents.evidence_context import INTERNAL_SOURCE_SCHEME
 from inqtrix.agents.session_context import USER_CONTINUATION_PREFIX
 from inqtrix.untrusted_content import UNTRUSTED_FENCE_CLOSE, UNTRUSTED_FENCE_OPEN
-from inqtrix.agents.markdown import normalize_writer_markdown
+from inqtrix.markdown_text import normalize_writer_markdown
 from inqtrix.citation_labels import (
     AGENT_FAMILIES,
     cited_labels,
     malformed_citations,
 )
 from inqtrix.agents.phase_models import CitationRepairText
-from inqtrix.agents.patterns._structured import structured_call
+from inqtrix.providers.gateway import structured_call
 
 if TYPE_CHECKING:
     from inqtrix.providers.base import LLMProvider
@@ -222,7 +222,7 @@ report reference falls back to. The knowledge projector files a hit under
 ``reference_id="K<rank>"`` internally and the HTTP search surface returns
 that form, so a label-shaped value CAN reach an id field. Reading it as an
 internal identifier would make the substring test fire on every correctly
-cited ``[K1]`` — the same trap ``capabilities/catalog/knowledge.py`` names
+cited ``[K1]`` — the same trap ``plugins/knowledge/operations.py`` names
 where it pops that id off a citation. A label belongs in the text; this
 filter is what says so once, for every guard site.
 """

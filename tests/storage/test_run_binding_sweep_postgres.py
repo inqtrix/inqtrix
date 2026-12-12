@@ -10,7 +10,6 @@ instance admin cancels, after reading them in the operator list.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import time
 import uuid
@@ -24,6 +23,7 @@ from inqtrix.storage.db import build_engine
 from inqtrix.storage.identity_orm import audit_log, users
 from inqtrix.storage.migrate import run_migrations
 from inqtrix.storage.runs_orm import run_events, runs
+from tests._run_bodies import on_lane
 
 TEST_DATABASE_URL = os.environ.get("INQTRIX_TEST_DATABASE_URL", "")
 
@@ -48,22 +48,18 @@ class _Dispatch:
         self.enqueued.append(run_id)
 
 
-def _committed_status(run_id: str) -> str | None:
-    """The status other connections see, read on this thread's own loop."""
-
-    async def read() -> str | None:
-        engine = build_engine(TEST_DATABASE_URL, null_pool=True)
-        try:
-            async with engine.connect() as connection:
-                return (
-                    await connection.execute(
-                        select(runs.c.status).where(runs.c.run_id == run_id)
-                    )
-                ).scalar_one_or_none()
-        finally:
-            await engine.dispose()
-
-    return asyncio.run(read())
+async def _committed_status(run_id: str) -> str | None:
+    """The status other connections see, read on a connection of its own."""
+    engine = build_engine(TEST_DATABASE_URL, null_pool=True)
+    try:
+        async with engine.connect() as connection:
+            return (
+                await connection.execute(
+                    select(runs.c.status).where(runs.c.run_id == run_id)
+                )
+            ).scalar_one_or_none()
+    finally:
+        await engine.dispose()
 
 
 @pytest.fixture()
@@ -78,10 +74,10 @@ def dispatch():
 
 @pytest.fixture()
 def store(cleaned, dispatch):
-    def cleanup(run_id: str, mode: str, *, never_claimed: bool = False) -> None:
+    async def cleanup(run_id: str, mode: str, *, never_claimed: bool = False) -> None:
         # The shared test database may hand it other tests' runs as well.
         assert not never_claimed, "a parked run was claimed before it parked"
-        cleaned.append((run_id, mode, _committed_status(run_id)))
+        cleaned.append((run_id, mode, await _committed_status(run_id)))
 
     store = PostgresRunStore(
         engine=build_engine(TEST_DATABASE_URL),
@@ -108,7 +104,7 @@ def _submit(store, mode: str, contract: int, **lineage) -> str:
     return store.submit(
         question="Was gilt?",
         stack_name="default",
-        work=lambda _handle: None,
+        work=on_lane(lambda _handle: None),
         mode=mode,
         workflow_contract=contract,
         request_payload={"question": "Was gilt?", "body": {"mode": mode}},
@@ -222,30 +218,6 @@ def test_a_parked_run_bound_to_an_older_contract_ends_at_once(store, cleaned):
         },
     )
     assert _cleaned_for(cleaned, run_id) == [(run_id, "agent_kernel", "cancelled")]
-
-
-def test_the_api_process_without_a_worker_ends_a_retired_wait_at_its_start(store, cleaned):
-    """Without a queue worker nobody else ends such a run before its wait expires."""
-    from types import SimpleNamespace
-
-    from inqtrix.server.app import end_outdated_waits_in_process
-
-    run_id = _submit(store, "workspace_agent", 1)
-    _park(store, run_id, "waiting_for_approval")
-    container = SimpleNamespace(
-        settings=SimpleNamespace(
-            queue=SimpleNamespace(backend="memory"),
-            storage=SimpleNamespace(backend="postgres"),
-        ),
-        registry=SimpleNamespace(workflow_contracts=lambda: {"agent_kernel": 7}),
-        run_store=store,
-    )
-
-    store._call(end_outdated_waits_in_process(container))
-
-    assert _row(store, run_id)["status"] == "cancelled"
-    assert _last_event(store, run_id)[1]["reason"] == "workflow_retired"
-    assert _cleaned_for(cleaned, run_id) == [(run_id, "workspace_agent", "cancelled")]
 
 
 def test_a_parked_run_of_a_retired_mode_ends_at_once(store, cleaned):

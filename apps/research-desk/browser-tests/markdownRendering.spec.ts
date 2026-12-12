@@ -18,6 +18,7 @@ const RENDER_TIMEOUT = 60_000
 type Query = {
   contrast?: 'standard' | 'high'
   extra?: 'directive'
+  switch?: '1'
   theme: 'light' | 'dark'
   variant: 'chat' | 'report'
 }
@@ -168,11 +169,21 @@ test('rendering sample set draws every construct bounded, transparent and themed
     const flowchart = await readScroller('figure[data-diagram-type="flowchart"] [data-testid="mermaid-scroller"]')
     expect(Number.parseInt(flowchart.innerMinWidth, 10)).toBeGreaterThan(flowchart.clientWidth)
     expect(flowchart.scrollWidth).toBeGreaterThan(flowchart.clientWidth)
+    // It says at its end, with the shade of a wide table, that it goes on.
+    const shade = (selector: string, edge: 'start' | 'end') => page.locator(`${selector} .inqtrix-scroll-more[data-edge="${edge}"]`)
+    const wide = 'figure[data-diagram-type="flowchart"]'
+    await expect(shade(wide, 'end')).toHaveAttribute('data-shown', '')
+    await expect(shade(wide, 'start')).not.toHaveAttribute('data-shown')
+    await page.locator(`${wide} [data-testid="mermaid-scroller"]`).evaluate((node) => node.scrollTo({ left: node.scrollWidth }))
+    await expect(shade(wide, 'end')).not.toHaveAttribute('data-shown')
+    await expect(shade(wide, 'start')).toHaveAttribute('data-shown', '')
     // … while plots and the gantt are redrawn to the phone column: no scroll,
     // no scaling, labels still 13 px.
     for (const selector of ['figure[data-diagram-type="xychart-beta"][data-layout="single"]', 'figure[data-diagram-type="gantt"]']) {
       const chart = await readScroller(`${selector} [data-testid="mermaid-scroller"]`)
       expect(chart.scrollWidth, selector).toBeLessThanOrEqual(chart.clientWidth)
+      // A chart that fits says nothing.
+      await expect(shade(selector, 'end'), selector).not.toHaveAttribute('data-shown')
     }
     await expectAdaptiveChartsUnscaled(page)
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
@@ -324,3 +335,31 @@ async function captureFrame(page: Page, testInfo: TestInfo, name: string): Promi
   await page.screenshot({ fullPage: true, path })
   await testInfo.attach(name, { contentType: 'image/png', path })
 }
+
+test('a diagram is drawn again when the theme, the colour scheme or the contrast changes while it is shown', async ({ page }) => {
+  test.setTimeout(240_000)
+  await page.setViewportSize({ height: 900, width: 1_280 })
+  await openSample(page, { switch: '1', theme: 'light', variant: 'chat' })
+  const figures = page.locator('[data-testid="mermaid-figure"]')
+  // What each picture holds, as drawn. A picture drawn again differs from the
+  // one before (its colours, and the ids of every drawing); one kept from
+  // before is the same, character for character. A new element would not
+  // tell: the renderer sets the pictures anew on such a change anyway, and
+  // colours alone would not tell either, since some lines follow the
+  // stylesheet even in a picture kept from before.
+  const drawn = () => page.locator('[data-testid="mermaid-figure"] svg[role="img"]')
+    .evaluateAll((svgs) => svgs.map((svg) => svg.outerHTML))
+  for (const change of ['theme:dark', 'preset:sage', 'contrast:high']) {
+    const before = await drawn()
+    expect(before, change).toHaveLength(DIAGRAMS)
+    await page.locator(`[data-fixture-set="${change}"]`).click()
+    // Diagrams draw when a reader comes near them: walk the page like one.
+    for (const figure of await figures.all()) await figure.scrollIntoViewIfNeeded()
+    await expect.poll(async () => {
+      const after = await drawn()
+      return after.length === DIAGRAMS ? after.filter((picture, at) => picture === before[at]).length : -1
+    }, { message: `${change}: pictures still as before`, timeout: RENDER_TIMEOUT }).toBe(0)
+    await expect(page.getByText('Diagramm konnte nicht gerendert werden'), change).toHaveCount(0)
+    await page.evaluate(() => window.scrollTo(0, 0))
+  }
+})

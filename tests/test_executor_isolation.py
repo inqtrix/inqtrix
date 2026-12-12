@@ -12,6 +12,8 @@ saturate one lane and require the others to stay responsive.
 
 from __future__ import annotations
 
+from tests._workflows import workflow_of
+
 import asyncio
 import json
 import threading
@@ -174,7 +176,7 @@ async def test_chat_runs_on_the_ai_lane_not_the_shared_pool() -> None:
     """
     import threading
 
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
     from inqtrix.services.agent_context import ResolvedAgentContext
     from inqtrix.services.chat_service import ChatService
     from inqtrix.settings import AgentSettings
@@ -182,20 +184,16 @@ async def test_chat_runs_on_the_ai_lane_not_the_shared_pool() -> None:
     seen: dict[str, str] = {}
 
     class _RecordingAlgorithm:
-        def capabilities(self) -> dict:
-            return {"supports_chat_completions": True}
-
         def run(self, request, *, runtime, context):
             seen["thread"] = threading.current_thread().name
-            return AgentResult(
+            return RunResult(
                 answer="ok",
-                result_type="research_result",
                 raw={"answer": "ok", "result_state": {}, "usage": {}},
             )
 
     class _Registry:
-        def get(self, mode):
-            return _RecordingAlgorithm()
+        def workflow(self, mode):
+            return workflow_of(_RecordingAlgorithm(), mode)
 
     lanes = ExecutionLanes(ai_workers=2, stream_workers=2)
     try:

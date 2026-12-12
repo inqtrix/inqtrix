@@ -613,21 +613,20 @@ class TestResearchAgentConstruction:
         for settings_class, env_file in PRODUCT_ENV_FILES.items():
             monkeypatch.setitem(settings_class.model_config, "env_file", env_file)
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("MAX_ROUNDS", raising=False)
-        monkeypatch.delenv("REASONING_MODEL", raising=False)
-        monkeypatch.delenv("SEARCH_MODEL", raising=False)
-        monkeypatch.delenv("LITELLM_BASE_URL", raising=False)
-        monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+        dotenv = {
+            "MAX_ROUNDS": "7",
+            "INQTRIX_LLM_PROVIDERS": "azure",
+            "INQTRIX_AZURE_HIGH_MODEL": "dotenv-high",
+            "INQTRIX_AZURE_MID_MODEL": "dotenv-mid",
+            "INQTRIX_AZURE_FAST_MODEL": "dotenv-fast",
+            "AZURE_OPENAI_ENDPOINT": "https://dotenv.openai.azure.com/",
+            "AZURE_OPENAI_API_KEY": "dotenv-key",
+            "SEARCH_MODEL": "dotenv-search",
+        }
+        for name in dotenv:
+            monkeypatch.delenv(name, raising=False)
         (tmp_path / ".env").write_text(
-            "\n".join([
-                "MAX_ROUNDS=7",
-                "REASONING_MODEL=dotenv-reasoning",
-                "SEARCH_MODEL=dotenv-search",
-                "LITELLM_BASE_URL=http://dotenv/v1",
-                "LITELLM_API_KEY=dotenv-key",
-            ])
-            + "\n",
-            encoding="utf-8",
+            "".join(f"{name}={value}\n" for name, value in dotenv.items()), encoding="utf-8"
         )
 
         agent = ResearchAgent()
@@ -635,10 +634,11 @@ class TestResearchAgentConstruction:
         providers, _, settings = agent._ensure_initialised()
 
         assert settings.max_rounds == 7
-        assert providers.llm.models.reasoning_model == "dotenv-reasoning"
+        assert providers.llm.models.reasoning_model == "dotenv-high"
+        assert providers.llm.models.tier_fast_model == "dotenv-fast"
         assert providers.search._model == "dotenv-search"
-        assert providers.llm._client_kwargs["base_url"] == "http://dotenv/v1"
         assert providers.llm._client_kwargs["api_key"] == "dotenv-key"
+        assert providers.llm._client_kwargs["base_url"].startswith("https://dotenv.openai.azure.com/")
 
     def test_custom_config(self):
         cfg = AgentConfig(max_rounds=2, confidence_stop=6)
@@ -651,18 +651,34 @@ class TestResearchAgentConstruction:
         agent = ResearchAgent(cfg)
         assert agent.config is cfg
 
+    def test_an_explicit_llm_takes_only_its_search_from_the_environment(self, monkeypatch):
+        """Only the missing search provider is built from the environment; no LLM profile is needed."""
+        from inqtrix.runtime_logging import unwrap_provider
+
+        monkeypatch.delenv("INQTRIX_LLM_PROVIDERS", raising=False)
+        monkeypatch.setenv("PERPLEXITY_API_KEY", "env-perplexity-key")
+        llm = AnthropicLLM(api_key="custom-key", default_model="claude-sonnet-4-6")
+
+        providers, _, _ = ResearchAgent(AgentConfig(llm=llm))._ensure_initialised()
+
+        assert type(unwrap_provider(providers.search)).__name__ == "PerplexitySearch"
+        assert unwrap_provider(providers.llm) is llm
+
     def test_ensure_initialised_respects_explicit_config_over_env(self, monkeypatch):
-        from inqtrix.providers.litellm import LiteLLM
+        from inqtrix.providers.azure import AzureOpenAILLM
         from inqtrix.providers.perplexity import PerplexitySearch
 
         monkeypatch.setenv("MAX_ROUNDS", "99")
-        monkeypatch.setenv("REASONING_MODEL", "env-model")
-        monkeypatch.setenv("LITELLM_BASE_URL", "http://env/v1")
-        monkeypatch.setenv("LITELLM_API_KEY", "env-key")
+        monkeypatch.setenv("INQTRIX_LLM_PROVIDERS", "azure")
+        monkeypatch.setenv("INQTRIX_AZURE_HIGH_MODEL", "env-model")
+        monkeypatch.setenv("INQTRIX_AZURE_MID_MODEL", "env-model")
+        monkeypatch.setenv("INQTRIX_AZURE_FAST_MODEL", "env-model")
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://env.openai.azure.com/")
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "env-key")
 
-        llm = LiteLLM(
+        llm = AzureOpenAILLM(
             api_key="custom-key",
-            base_url="http://custom/v1",
+            base_url="http://custom/openai/v1/",
             default_model="custom-model",
         )
         search = PerplexitySearch(
@@ -683,7 +699,7 @@ class TestResearchAgentConstruction:
         assert settings.max_rounds == 2
         assert settings.answer_prompt_citations_max == 11
         assert providers.llm.models.reasoning_model == "custom-model"
-        assert providers.llm._client_kwargs["base_url"] == "http://custom/v1"
+        assert providers.llm._client_kwargs["base_url"] == "http://custom/openai/v1/"
         assert providers.llm._client_kwargs["api_key"] == "custom-key"
 
     def test_default_claim_extraction_uses_provider_interface(self):

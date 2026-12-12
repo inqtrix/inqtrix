@@ -1,6 +1,13 @@
 import type { TranslationDictionary } from '@/i18n/translations'
 import { countLabel } from '@/i18n/plural'
-import { kernelToolLabel } from './activityPresentation'
+import {
+  ANSWER_FORM_CONTEXT,
+  FANOUT_RENDERER,
+  RECENCY_CONTEXT,
+  describeOperation,
+  operationName,
+  translationAt,
+} from './presentation/operationDescriptors'
 
 /**
  * What a tool approval actually asks for, said plainly.
@@ -8,8 +15,9 @@ import { kernelToolLabel } from './activityPresentation'
  * A gate card must communicate the CATEGORY of the request (a single web
  * search is not the same decision as a fan-out of parallel sub-runs) and
  * the COMPLETE text being approved — the payload rows carry the full
- * args verbatim, so nothing here may truncate. Unknown tools stay
- * visible under their raw id (never guessed).
+ * args verbatim, so nothing here may truncate. Title, hint and the facts
+ * beside the request come from the tool's published descriptor; unknown
+ * tools stay visible under their raw id (never guessed).
  */
 
 export type GateActionRow = {
@@ -26,11 +34,26 @@ export type GateActionRow = {
   note: string
   /** Fan-out items (delegate_batch): one full objective per entry. */
   items: string[]
+  /** What the call reads, as the server wrote it into the approval: a
+   * document under the title the run knows, a field as the model sent it,
+   * every entry whole. [] = the call names none. */
+  targets: string[]
+}
+
+/** The targets of an action: the entries the server listed, in its order. */
+function gateTargets(action: Record<string, unknown>): string[] {
+  const raw = action.targets
+  if (!Array.isArray(raw)) return []
+  return raw.filter(
+    (entry): entry is string => typeof entry === 'string' && entry.trim().length > 0,
+  )
 }
 
 /** The argument that says what a call is for, in the order the server's
- * tool rows read them (`objective`: what a document analysis is for). */
-const PRIMARY_ARG_KEYS = ['query', 'question', 'assignment', 'objective', 'skill_id'] as const
+ * tool rows read them (`objective`: what a document analysis is for). A
+ * skill's raw id says nothing to the reader: a skill load names its skill
+ * among the targets, under the label the server knows. */
+const PRIMARY_ARG_KEYS = ['query', 'question', 'assignment', 'objective'] as const
 
 function primaryText(args: Record<string, unknown> | undefined): string {
   if (!args) return ''
@@ -82,8 +105,9 @@ export type SearchAnswerForm = (typeof SEARCH_ANSWER_FORMS)[number]
 /** The form of a search nobody asked a form of: choosing it asks for nothing. */
 export const DEFAULT_SEARCH_ANSWER_FORM: SearchAnswerForm = SEARCH_ANSWER_FORMS[0]
 
-/** The argument of the search tool that carries the form. */
-export const ANSWER_FORM_ARG = 'answer_form'
+/** The argument of the search tool that carries the form: the condition its
+ * descriptor names for the approval card. */
+export const ANSWER_FORM_ARG = ANSWER_FORM_CONTEXT
 
 /** The label of a form of the search answer, in the approver's words. */
 export function searchAnswerFormLabel(
@@ -123,11 +147,12 @@ function searchFormNote(value: unknown, t: TranslationDictionary): string {
   return t.agent.timeline.gateSearchFormRefused.replace('{form}', () => named)
 }
 
-/** Whether editing this action offers the form of the search answer as a choice. */
+/** Whether editing this action offers the form of the search answer as a
+ * choice: its tool's card shows the form. */
 export function choosesSearchAnswerForm(
   action: Record<string, unknown> | null,
 ): boolean {
-  return String(action?.tool ?? '') === 'web_instant'
+  return describeOperation(String(action?.tool ?? ''))?.gateContext.includes(ANSWER_FORM_CONTEXT) === true
 }
 
 function actionArgs(
@@ -196,20 +221,21 @@ export function gateActionRow(
 ): GateActionRow {
   const tool = String(action.tool ?? '')
   const args = (action.args ?? undefined) as Record<string, unknown> | undefined
+  const context = describeOperation(tool)?.gateContext ?? []
   const assignments = Array.isArray(args?.assignments)
     ? (args.assignments as Record<string, unknown>[])
     : []
   return {
-    label: kernelToolLabel(tool, t),
+    label: operationName(tool, t),
     text: primaryText(args),
-    // Each key is an argument of its one tool; on another tool it is
-    // none, and the card says nothing about it.
-    note:
-      tool === 'run_web_research'
-        ? recencyNote(args?.recency, true, t)
-        : tool === 'web_instant'
-          ? searchFormNote(args?.[ANSWER_FORM_ARG], t)
-          : '',
+    // The card shows the condition of an argument its tool's descriptor
+    // names; on another tool the argument is none, and the card says
+    // nothing about it.
+    note: context.includes(RECENCY_CONTEXT)
+      ? recencyNote(args?.[RECENCY_CONTEXT], true, t)
+      : context.includes(ANSWER_FORM_CONTEXT)
+        ? searchFormNote(args?.[ANSWER_FORM_CONTEXT], t)
+        : '',
     items: assignments.map((assignment) => {
       const objective = String(assignment.objective ?? '')
       const mode = assignment.mode ? ` (${String(assignment.mode)})` : ''
@@ -220,6 +246,7 @@ export function gateActionRow(
       )
       return `${objective}${mode}${window ? ` \u00b7 ${window}` : ''}`
     }),
+    targets: gateTargets(action),
   }
 }
 
@@ -239,36 +266,28 @@ export function toolGateHeadline(
   }
   const action = actions[0]
   const tool = String(action.tool ?? '')
-  switch (tool) {
-    case 'web_instant':
-      return t.agent.timeline.gateWebInstantTitle
-    case 'search_project_knowledge':
-      return t.agent.timeline.gateKnowledgeTitle
-    case 'run_web_research':
-      return t.agent.timeline.gateWebResearchTitle
-    case 'delegate_batch': {
-      const args = (action.args ?? {}) as Record<string, unknown>
-      const count = Array.isArray(args.assignments)
-        ? args.assignments.length
-        : 0
-      return countLabel(
-        count,
-        t.agent.timeline.gateFanoutTitleOne,
-        t.agent.timeline.gateFanoutTitle,
-      )
-    }
-    case 'load_skill':
-      return t.agent.timeline.gateSkillTitle
-    case 'propose_editor_patch':
-      return t.agent.timeline.gatePatchTitle
-    default:
-      // A tool with a name of its own is named by it (a stored run's
-      // retired delegation tool, too); an unknown one by its raw id.
-      return t.agent.timeline.gateGenericTitle.replace(
-        '{tool}',
-        () => kernelToolLabel(tool, t),
-      )
+  const descriptor = describeOperation(tool)
+  if (descriptor?.rendererId === FANOUT_RENDERER) {
+    // A call that starts several child runs counts them in its title.
+    const args = (action.args ?? {}) as Record<string, unknown>
+    const count = Array.isArray(args.assignments)
+      ? args.assignments.length
+      : 0
+    return countLabel(
+      count,
+      t.agent.timeline.gateFanoutTitleOne,
+      t.agent.timeline.gateFanoutTitle,
+    )
   }
+  const title = descriptor?.gateTitleKey
+    ? translationAt(t, descriptor.gateTitleKey)
+    : undefined
+  // A tool without a title of its own is named by its label (a stored
+  // run's retired delegation tool, too); an unknown one by its raw id.
+  return title ?? t.agent.timeline.gateGenericTitle.replace(
+    '{tool}',
+    () => operationName(tool, t),
+  )
 }
 
 /** One plain sentence on what approving actually starts; '' = no extra. */
@@ -277,20 +296,9 @@ export function toolGateExplanation(
   t: TranslationDictionary,
 ): string {
   if (actions.length !== 1) return t.agent.timeline.gateActionsHint
-  switch (String(actions[0].tool ?? '')) {
-    case 'web_instant':
-      return t.agent.timeline.gateWebInstantHint
-    case 'search_project_knowledge':
-      return t.agent.timeline.gateKnowledgeHint
-    case 'run_web_research':
-      return t.agent.timeline.gateWebResearchHint
-    case 'delegate_batch':
-      return t.agent.timeline.gateFanoutHint
-    case 'load_skill':
-      return t.agent.timeline.gateSkillHint
-    default:
-      return t.agent.timeline.toolApprovalHint
-  }
+  const descriptor = describeOperation(String(actions[0].tool ?? ''))
+  return (descriptor?.gateHintKey ? translationAt(t, descriptor.gateHintKey) : undefined)
+    ?? t.agent.timeline.toolApprovalHint
 }
 
 /**
@@ -339,8 +347,8 @@ export function fullDelegationText(
 /**
  * Whether a tool gate may offer the run-wide grant: only the
  * balanced mode honors grants (strict stays per-call by design, the
- * server ignores grants there), and the always-gated patch tool is
- * never grantable — the server would refuse with 400.
+ * server ignores grants there), and a tool whose descriptor says every
+ * call asks is never grantable — the server would refuse with 400.
  */
 export function canGrantForRun(
   autonomy: string | undefined,
@@ -349,7 +357,7 @@ export function canGrantForRun(
   if ((autonomy ?? 'balanced') !== 'balanced') return false
   if (actions.length === 0) return false
   return actions.every(
-    (action) => String(action.tool ?? '') !== 'propose_editor_patch',
+    (action) => describeOperation(String(action.tool ?? ''))?.alwaysGated !== true,
   )
 }
 

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { createContext, useContext, useId, useState } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { Search } from '@/components/icons'
 import { Button } from '@/components/ui/button'
@@ -32,7 +32,7 @@ import {
 } from './model'
 import type { ResearchRunStatus } from '@/features/researchRuns/types'
 import type { AgentTimelineActions } from './timeline/AgentTimeline'
-import { kernelToolLabel } from './activityPresentation'
+import { operationName } from './presentation/operationDescriptors'
 import {
   ANSWER_FORM_ARG,
   DEFAULT_SEARCH_ANSWER_FORM,
@@ -58,17 +58,31 @@ import {
  * events append the markers). At most one gate is pending at a time (runs
  * are sequentially gated).
  */
+/** What a gate decides with: the answers and decisions of a run's gates and
+ * of its children's. The Agent Desk hands its timeline actions; the page of a
+ * Deep Research hands the same four. */
+export type AgentGateActions = Pick<
+  AgentTimelineActions,
+  'answerChildClarification' | 'answerClarification' | 'decideApproval' | 'decideChildApproval'
+>
+
+/** The id of the title of the card the tray shows, which names the card. */
+const GateTitleId = createContext<string | undefined>(undefined)
+
 export function ComposerGateTray({
   actions,
   run,
 }: {
-  actions: AgentTimelineActions
+  actions: AgentGateActions
   run: AgentRunRecord | undefined
 }) {
   const { t } = useLocale()
   const reduceMotion = Boolean(useReducedMotion())
   const gate = run ? pendingGate(run) : null
   const canEdit = canEditAgentRun(run)
+  // The card is a group named by its title, the first words every reader
+  // meets; a screen reader announces it under that name.
+  const titleId = useId()
   return (
     <AnimatePresence initial={false}>
       {run && gate && (
@@ -80,13 +94,16 @@ export function ComposerGateTray({
           transition={appMotionSafe(reduceMotion)}
         >
           <div
+            aria-labelledby={titleId}
             className={cn(
-              'mx-auto mb-1.5 max-w-5xl rounded-xl border px-3 py-2.5 shadow-[0_1px_2px_var(--shadow-hairline)]',
+              'mx-auto mb-1.5 max-w-5xl rounded-xl border px-3 py-2.5 shadow-card',
               gate.kind === 'clarification'
                 ? 'border-warning/30 bg-warning-subtle/40'
                 : 'border-brand/25 bg-brand-subtle/40',
             )}
+            role="group"
           >
+            <GateTitleId.Provider value={titleId}>
             {gate.kind === 'clarification' && (
               <ClarificationGate
                 canEdit={canEdit}
@@ -141,6 +158,7 @@ export function ComposerGateTray({
                 t={t}
               />
             )}
+            </GateTitleId.Provider>
           </div>
         </motion.div>
       )}
@@ -308,7 +326,7 @@ function ClarificationGate({
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           {clarification.options.map((option) => (
             <Button
-              className="h-6 rounded-full border-border bg-background px-2.5 text-xs"
+              className="rounded-full border-border bg-background px-2.5 text-xs"
               disabled={!canEdit || submitting}
               key={option.id}
               onClick={() => choose(option.id)}
@@ -407,6 +425,7 @@ function ChildApprovalGate({
                       {row.note}
                     </span>
                   )}
+                  <GateTargets targets={row.targets} />
                 </span>
               </li>
             )
@@ -415,7 +434,6 @@ function ChildApprovalGate({
       )}
       <div className="mt-2 flex items-center gap-1.5">
         <Button
-          className="h-7 bg-brand px-2.5 text-xs text-brand-foreground hover:bg-brand/90"
           disabled={!canEdit || submitting}
           onClick={() => decide('approve')}
           size="sm"
@@ -424,7 +442,6 @@ function ChildApprovalGate({
           {t.agent.timeline.approve}
         </Button>
         <Button
-          className="h-7 px-2.5 text-xs"
           disabled={!canEdit || submitting}
           onClick={() => decide('reject')}
           size="sm"
@@ -489,7 +506,7 @@ export function StructuredClarificationForm({
                   // is picked (no hover on touch devices).
                   <Chip
                     active={Boolean(entry?.optionIds.includes(option.id))}
-                    className="h-auto min-h-6 max-w-full whitespace-normal break-words rounded-xl py-0.5 text-left"
+                    className="h-auto min-h-control-sm max-w-full whitespace-normal break-words rounded-xl py-0.5 text-left"
                     disabled={!canEdit || submitting}
                     key={option.id}
                     onClick={() =>
@@ -515,7 +532,7 @@ export function StructuredClarificationForm({
               </div>
               {showOther && (
                 <Input
-                  className="mt-1.5 h-8 max-w-md"
+                  className="mt-1.5 max-w-md"
                   disabled={!canEdit || submitting}
                   onChange={(event) =>
                     setDraft((prev) =>
@@ -563,7 +580,7 @@ function ToolGate({
   run,
   t,
 }: {
-  actions: AgentTimelineActions
+  actions: AgentGateActions
   approval: AgentApprovalRecord
   canEdit: boolean
   run: AgentRunRecord
@@ -671,6 +688,7 @@ function ToolGate({
                       {row.note}
                     </span>
                   )}
+                  <GateTargets targets={row.targets} />
                   {row.items.length > 0 && (
                     <span className="mt-0.5 block space-y-0.5">
                       {row.items.map((item, itemIndex) => (
@@ -693,7 +711,6 @@ function ToolGate({
         {editing ? (
           <>
             <Button
-              className="h-7 bg-brand px-2.5 text-xs text-brand-foreground hover:bg-brand/90"
               disabled={!canEdit || submitting}
               onClick={submitEdit}
               size="sm"
@@ -702,7 +719,6 @@ function ToolGate({
               {t.agent.tray.toolEditSubmit}
             </Button>
             <Button
-              className="h-7 px-2.5 text-xs"
               disabled={submitting}
               onClick={() => setEditing(false)}
               size="sm"
@@ -715,7 +731,6 @@ function ToolGate({
         ) : (
           <>
             <Button
-              className="h-7 bg-brand px-2.5 text-xs text-brand-foreground hover:bg-brand/90"
               disabled={!canEdit || submitting}
               onClick={() => decide('approve')}
               size="sm"
@@ -725,7 +740,6 @@ function ToolGate({
             </Button>
             {canGrantRun ? (
               <Button
-                className="h-7 px-2.5 text-xs"
                 disabled={!canEdit || submitting}
                 onClick={() => decide('approve', 'run')}
                 size="sm"
@@ -737,7 +751,6 @@ function ToolGate({
               </Button>
             ) : null}
             <Button
-              className="h-7 px-2.5 text-xs"
               disabled={!canEdit || submitting}
               onClick={() => decide('reject')}
               size="sm"
@@ -748,7 +761,6 @@ function ToolGate({
             </Button>
             {canEditArgs ? (
               <Button
-                className="h-7 px-2.5 text-xs"
                 disabled={submitting}
                 onClick={startEditing}
                 size="sm"
@@ -763,7 +775,6 @@ function ToolGate({
                 title={t.agent.tray.toolEditMultiActionHint}
               >
                 <Button
-                  className="h-7 px-2.5 text-xs"
                   disabled
                   size="sm"
                   type="button"
@@ -800,13 +811,13 @@ export function ToolEditFields({
   return (
     <div className="mt-1.5 space-y-1.5">
       <p className="t-meta font-medium text-foreground/85">
-        {kernelToolLabel(String(action.tool ?? ''), t)}
+        {operationName(String(action.tool ?? ''), t)}
       </p>
       {editableTextArgs(action).map((key) => (
         <label className="block" key={key}>
           <span className="t-hint text-muted-foreground">{key}</span>
           <Input
-            className="mt-0.5 h-7 text-xs"
+            className="mt-0.5 h-control-sm text-xs"
             onChange={(event) => onChange(key, event.target.value)}
             value={draft[key] ?? ''}
           />
@@ -842,6 +853,24 @@ export function ToolEditFields({
   )
 }
 
+/** What a call reads, one point per document or field, each whole: the
+ * approver consents to exactly these. */
+function GateTargets({ targets }: { targets: string[] }) {
+  if (targets.length === 0) return null
+  return (
+    <span className="mt-0.5 block space-y-0.5">
+      {targets.map((target, index) => (
+        <span
+          className="block whitespace-pre-wrap text-muted-foreground"
+          key={index}
+        >
+          {'•'} {target}
+        </span>
+      ))}
+    </span>
+  )
+}
+
 function GateTitle({
   pulse,
   title,
@@ -862,7 +891,7 @@ function GateTitle({
           pulse && !reduceMotion && 'inqtrix-running-dot',
         )}
       />
-      <span className="t-card text-foreground">{title}</span>
+      <span className="t-card text-foreground" id={useContext(GateTitleId)}>{title}</span>
     </div>
   )
 }

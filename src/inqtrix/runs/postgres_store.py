@@ -28,7 +28,7 @@ import logging
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from queue import Empty, Queue, SimpleQueue
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -55,7 +55,6 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
-from inqtrix import aio
 from inqtrix.storage.migration_contract import (
     assert_schema_head,
 )
@@ -64,7 +63,7 @@ from inqtrix.auth.permissions import SharePermission
 from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.auth.shares import ShareFacts
 from inqtrix.constants import RUN_INCOGNITO_RETENTION_SECONDS
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.execution_failures import terminate_native_run
 from inqtrix.observability.propagation import inject_traceparent
 from inqtrix.runs.durable_store import (
@@ -146,6 +145,7 @@ from inqtrix.harness.contracts.events import (
     RUN_TRACE_EVENT,
     RUN_WAITING_EVENT,
 )
+from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -307,6 +307,8 @@ class ClaimedRun:
     created_by_tenant_id: str | None = None
     execution_actor_user_id: uuid.UUID | None = None
     execution_scopes: tuple[str, ...] = ()
+    #: The execution segment this claim runs.
+    segment_id: str | None = None
 
 
 
@@ -344,12 +346,13 @@ class PostgresRunStore(DurableJobStoreBase):
             here in addition to the operator log line. The in-memory
             store deliberately logs denials only: it is sync/threaded,
             the audit sink is async.
-        recover_orphans: Whether this instance may blanket-fail
-            queued/running rows left by a previous process. ``None``
-            infers from ``queue`` (no-queue single API process sweeps,
-            queue mode never); the queue-backed WORKER passes an
-            explicit ``False`` because its ``queue=None`` is claim-mode
-            wiring and stream reclaim owns crash recovery there.
+        recover_orphans: Whether this instance runs the restart sweep,
+            which fails every open row a previous process created,
+            parked ones included. ``None`` infers from ``queue``
+            (no-queue single API process sweeps, queue mode never); the
+            queue-backed WORKER passes an explicit ``False`` because its
+            ``queue=None`` is claim-mode wiring and stream reclaim owns
+            crash recovery there.
 
     Tenancy: run rows live in the single deployment tenant
     (``default``) at the RLS layer — exactly like the in-memory store,
@@ -434,8 +437,12 @@ class PostgresRunStore(DurableJobStoreBase):
     async def astart(self) -> None:
         """Make orphans of the previous process terminal before the first client read.
 
-        A failure costs only this pass: the lost-execution fence still catches
-        the orphans, so startup gains no new hard dependency.
+        Without a queue worker every open run an earlier process created
+        ends here, a parked one's included. A failure loses nothing: the
+        flag clears only once a sweep committed, so a later cleanup pass
+        retries it, at most every ``_RESTART_SWEEP_RETRY_SECONDS``, and the
+        lost-execution fence still catches queued and running orphans
+        meanwhile; startup gains no new hard dependency.
         """
         if not self._sweep_orphans:
             return
@@ -443,8 +450,7 @@ class PostgresRunStore(DurableJobStoreBase):
             await self.asweep()
         except Exception:  # noqa: BLE001 — lazy cleanup remains
             log.warning(
-                "Startup cleanup failed; it will be retried on the next database "
-                "access.",
+                "Startup cleanup failed; a later database access retries it.",
                 exc_info=True,
             )
 
@@ -484,7 +490,7 @@ class PostgresRunStore(DurableJobStoreBase):
         """Publish a transaction's local side effects only after it commits.
 
         Swept waits release their retained closures, woken parents dispatch,
-        and child cascades (run id, its status, its subtree) signal the local
+        child cascades (run id, its status, its subtree) signal the local
         work handles of the runs they ended or asked to stop. A transaction
         that rolls back publishes nothing.
         """
@@ -493,7 +499,12 @@ class PostgresRunStore(DurableJobStoreBase):
         sync_session = session.sync_session
         pending = sync_session.info.setdefault(
             _POST_COMMIT_HANDOFF_KEY,
-            {"swept": [], "parents": [], "cascades": [], "registered": False},
+            {
+                "swept": [],
+                "parents": [],
+                "cascades": [],
+                "registered": False,
+            },
         )
         pending["swept"].extend(swept_run_ids)
         pending["parents"].extend(woken_parent_ids)
@@ -531,7 +542,8 @@ class PostgresRunStore(DurableJobStoreBase):
         re-appends the retained closure, honoring the park handshake —
         and a parent whose closure is gone (process restarted while
         parked) is logged loudly: it cannot resume in-process and ends
-        via the waiting/stuck lifecycle, never silently.
+        through the restart sweep or the lost-execution fence, never
+        silently.
         """
         self._drain_cascades()
         requeued = False
@@ -1404,6 +1416,25 @@ class PostgresRunStore(DurableJobStoreBase):
 
     trace_id = bridge_to_loop(atrace_id)
 
+    async def aattempt_markers(self, run_id: str) -> list[dict[str, Any]]:
+        """The attempt markers of the run's calls that are not idempotent, oldest first.
+
+        One targeted read where the run's events are written: every run row stands under the
+        store's default tenant (:meth:`asubmit`), whatever tenant the actor of a segment has, and
+        an event takes the tenant of its row. A resumed segment counts the markers to name the
+        attempt of each call; read under the actor's tenant they would be hidden, and a call that
+        is not idempotent would run again.
+        """
+        async with self._session(DEFAULT_TENANT) as session:
+            rows = await session.execute(
+                select(run_events.c.data)
+                .where(run_events.c.run_id == run_id, run_events.c.type == TOOL_ATTEMPT_EVENT)
+                .order_by(run_events.c.sequence)
+            )
+            return [dict(row[0] or {}) for row in rows]
+
+    attempt_markers = bridge_to_loop(aattempt_markers)
+
     async def _trace_id_db(self, run_id: str) -> str | None:
         async with self._session(DEFAULT_TENANT) as session:
             rows = await session.execute(
@@ -1859,8 +1890,7 @@ class PostgresRunStore(DurableJobStoreBase):
                 raise RunActive(run_id)
             if self._checkpoint_cleanup is not None:
                 for child in subtree:
-                    await aio.run_blocking(
-                        self._checkpoint_cleanup,
+                    await self._checkpoint_cleanup(
                         child["run_id"],
                         child["mode"],
                         never_claimed=_never_claimed(child),
@@ -2089,14 +2119,16 @@ class PostgresRunStore(DurableJobStoreBase):
         payload: dict[str, Any] | None = None,
         *,
         fence_attempt: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Append one event (plus snapshot companion) to the run.
 
         With *fence_attempt* set (worker handles), events from a
         superseded attempt are dropped with a visible log instead of
-        interleaving with the superseding attempt's stream.
+        interleaving with the superseding attempt's stream. ``False``
+        where the event was dropped, for that reason or because the run
+        is terminal.
         """
-        await self._emit_db(run_id, event_type, payload or {}, fence_attempt)
+        return await self._emit_db(run_id, event_type, payload or {}, fence_attempt)
 
     emit = bridge_to_loop(aemit)
 
@@ -2210,7 +2242,7 @@ class PostgresRunStore(DurableJobStoreBase):
         *,
         status: RunStatus | str,
         fence_attempt: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Park a RUNNING run in a waiting status (agent interrupt).
 
         The executing closure returns right after; the local job
@@ -2256,6 +2288,7 @@ class PostgresRunStore(DurableJobStoreBase):
                 if local is not None:
                     local.parked = False
                     local.park_in_flight = False
+        return parked
 
     mark_waiting = bridge_to_loop(amark_waiting)
 
@@ -2271,8 +2304,8 @@ class PostgresRunStore(DurableJobStoreBase):
 
         Queue mode re-enqueues (any worker resumes from the persisted
         payload/checkpoint); no-queue mode re-appends the retained local
-        closure — a waiting row without one (process restarted) fails
-        loudly instead of hanging.
+        closure — a waiting row without one (process restarted, until
+        the restart sweep ended it) fails loudly instead of hanging.
 
         *control_write* is the atomic control-write seam: an optional
         coroutine function ``await control_write(session)`` executed INSIDE the
@@ -2559,8 +2592,11 @@ class PostgresRunStore(DurableJobStoreBase):
 
     # -- in-process execution hooks (no-queue mode) ---------------------- #
 
-    def _make_handle(self, run_id: str, cancel_event) -> RunHandle:
-        return RunHandle(self, run_id, cancel_event)
+    def _make_claimed_handle(self, run_id: str, cancel_event, claimed: ClaimedRun) -> RunHandle:
+        """The in-process handle names the segment and the attempt of its claim."""
+        return RunHandle(
+            self, run_id, cancel_event, segment_id=claimed.segment_id, segment_attempt=claimed.attempt
+        )
 
     def _enter_execution_telemetry(
         self, stack, entity_id: str, claimed
@@ -2590,15 +2626,39 @@ class PostgresRunStore(DurableJobStoreBase):
             tenant=str(getattr(claimed, "tenant_id", "") or DEFAULT_TENANT),
         )
 
-    def _terminate_work_exception(
-        self, handle: RunHandle, entity_id: str, exc: BaseException
-    ) -> None:
-        """Preserve typed run failures in durable no-queue mode."""
-        del entity_id
-        terminate_native_run(handle, exc)
-
-    def _auto_complete(self, run_id: str) -> None:
-        self._call(self._auto_complete_db(run_id))
+    async def _run_body(
+        self, entity_id: str, work: RunWork, cancel_event, claimed: ClaimedRun
+    ) -> bool:
+        """The run body on the process loop, its terminal write retried; whether it crashed."""
+        handle = self._make_claimed_handle(entity_id, cancel_event, claimed)
+        crashed = False
+        telemetry_stack = ExitStack()
+        try:
+            try:
+                self._enter_execution_telemetry(telemetry_stack, entity_id, claimed)
+            except Exception:  # noqa: BLE001 — telemetry never blocks a run
+                log.warning("Telemetry setup for run %s failed.", entity_id, exc_info=True)
+            await work(handle)
+            # Auto-complete safety net, as on the transition lane: a body that
+            # parked its run never auto-completes.
+            if not handle.parked:
+                await self._apersist_terminal_outcome(
+                    entity_id, lambda: self._auto_complete_db(entity_id)
+                )
+        except Exception as exc:  # noqa: BLE001 — workers terminate cleanly
+            crashed = True
+            log.exception("run %s failed", entity_id)
+            # Typed run failures, as the queue worker writes them.
+            failure = exc
+            await self._apersist_terminal_outcome(
+                entity_id, lambda: terminate_native_run(handle, failure)
+            )
+        finally:
+            try:
+                telemetry_stack.close()
+            except Exception:  # noqa: BLE001 — the handoff still runs
+                log.warning("Telemetry teardown for run %s failed.", entity_id, exc_info=True)
+        return crashed
 
     async def _auto_complete_db(self, run_id: str) -> None:
         # exclude_waiting: a work closure that parked its run (agent
@@ -2860,7 +2920,9 @@ class PostgresRunStore(DurableJobStoreBase):
                 if (in_flight or 0) >= self._max_concurrent_per_user:
                     raise RunPerUserLimit("per-user in-flight run cap reached")
 
-            created_at = time.time()
+            # Never before this store's construction: the restart sweep
+            # spares every row this process created by that bound.
+            created_at = max(time.time(), self._own_rows_since)
             try:
                 run_id = await self._insert_with_unique_id(
                     session,
@@ -4327,7 +4389,7 @@ class PostgresRunStore(DurableJobStoreBase):
         event_type: str,
         payload: dict[str, Any],
         fence_attempt: int | None = None,
-    ) -> None:
+    ) -> bool:
         async with self._session(DEFAULT_TENANT) as session:
             row, _root, access = await self._lock_execution_path_db(session, run_id)
             if access is None:
@@ -4357,7 +4419,7 @@ class PostgresRunStore(DurableJobStoreBase):
                         event_type,
                         run_id,
                     )
-                    return
+                    return False
             if row["status"] in _TERMINAL_VALUES:
                 # The log's ends-terminal invariant is what stops SSE
                 # streams; post-terminal signals are dropped LOUDLY
@@ -4370,7 +4432,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     run_id,
                     row["status"],
                 )
-                return
+                return False
             new_snapshot, events = expand_run_event(
                 event_type, payload, status=row["status"]
             )
@@ -4397,6 +4459,7 @@ class PostgresRunStore(DurableJobStoreBase):
                 ),
                 attempt=int(row["attempt"] or 0) or None,
             )
+            return True
 
     async def _append_events_db(
         self,
@@ -5177,6 +5240,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     workspace_id=row["workspace_id"],
                     execution_actor_user_id=row["execution_actor_user_id"],
                     execution_scopes=tuple(row["execution_scopes"] or ()),
+                    segment_id=row["current_segment_id"],
                 )
         if ended_mode is not None:
             await self._delete_checkpoint_of_ended_run(
@@ -5475,9 +5539,7 @@ class PostgresRunStore(DurableJobStoreBase):
         from inqtrix.exceptions import RunCleanupFailed
 
         try:
-            await aio.run_blocking(
-                self._checkpoint_cleanup, run_id, mode, never_claimed=never_claimed
-            )
+            await self._checkpoint_cleanup(run_id, mode, never_claimed=never_claimed)
         except RunCleanupFailed:
             log.warning(
                 "Run %s ended for its workflow binding; its checkpoint could not "
@@ -5542,9 +5604,12 @@ class PostgresRunStore(DurableJobStoreBase):
 
     async def _cleanup_db(self, session: "AsyncSession") -> None:
         woken_parents: list[str] = []
-        if self._sweep_orphans:
-            self._sweep_orphans = False
+        if self._sweep_orphans and self._restart_sweep_due():
+            # The flag clears once THIS transaction committed: a pass that
+            # rolls back (a failed statement, a failed commit, the caller's
+            # own error) leaves the sweep to a later cleanup pass.
             woken_parents.extend(await self._recover_orphans_db(session))
+            self._retire_restart_sweep_after_commit(session)
         # Waiting TTL: a parked run is auto-cancelled with a visible
         # reason naming WHAT was awaited — a human decision
         # (``approval_timeout``) or child runs that never all ended
@@ -5848,8 +5913,7 @@ class PostgresRunStore(DurableJobStoreBase):
 
                 try:
                     for child in subtree:
-                        await aio.run_blocking(
-                            self._checkpoint_cleanup,
+                        await self._checkpoint_cleanup(
                             child["run_id"],
                             child["mode"],
                             never_claimed=_never_claimed(child),
@@ -5892,20 +5956,26 @@ class PostgresRunStore(DurableJobStoreBase):
         """Fail active rows that no process will ever execute again.
 
         Two callers share this per-candidate lock → CAS → terminal-event
-        path: the once-per-process restart sweep (``candidate_ids=None``
-        selects every queued/running row — in-process closures did not
-        survive the restart) and the pre-filtered id lists of the
-        lost-execution fence and the stuck-row failsafe. The status CAS
-        is the true guard: a candidate that finished or got claimed in
-        the meantime is skipped silently. Once every candidate failed with
-        its own error, each one's live descendants (a parked child) are
-        cancelled with ``parent_failed``.
+        path: the once-per-process restart sweep and the pre-filtered id
+        lists of the lost-execution fence, the queued TTL and the stuck-row
+        failsafe. The restart sweep (``candidate_ids=None``) selects every
+        open row created before this store was built, parked ones
+        included: without a queue worker their work lived in the earlier
+        process, so none of them can go on. A row this process created is
+        never a candidate, however late the sweep runs. The explicit
+        branch never touches a parked row. The status CAS is the true
+        guard: a candidate that finished or got claimed in the meantime is
+        skipped silently. All CAS run before any terminal write, so the
+        parents and children of an earlier process end in one pass, each
+        with its own error, and no parent is woken. Once every candidate
+        failed, what is left alive below one is cancelled with
+        ``parent_failed``.
 
-        The blanket restart selection assumes a SINGLE API process in
-        no-queue durable mode (the documented deployment shape): a
-        second process sharing the database would have its in-flight
-        runs swept here. Multi replica deployments use the queue
-        backend.
+        The restart selection assumes a SINGLE API process in no-queue
+        durable mode (the documented deployment shape): a second process
+        sharing the database would lose every open run it created before
+        this store was built, running and parked ones alike. Multi replica
+        deployments use the queue backend.
         """
         if error is None:
             error = {
@@ -5913,12 +5983,14 @@ class PostgresRunStore(DurableJobStoreBase):
                 "type": "server_restarted",
             }
         if candidate_ids is None:
-            status_filter = runs.c.status.in_(
-                (
-                    RunStatus.QUEUED.value,
-                    RunStatus.RUNNING.value,
-                )
+            # Without a queue worker the work of every open run an earlier
+            # process created, a parked one's included, lived in that
+            # process. A row this process created is never a candidate.
+            live = (
+                runs.c.status.notin_(_TERMINAL_VALUES),
+                runs.c.created_at < self._own_rows_since,
             )
+            status_filter = and_(*live)
         else:
             # Explicit candidates were pre-filtered by their caller; the
             # broader non-terminal/non-waiting predicate additionally
@@ -5927,12 +5999,12 @@ class PostgresRunStore(DurableJobStoreBase):
             # a caller whose selection can be OUTRACED (the queued-TTL: a
             # worker may claim between select and this pass) re-assert
             # its own predicate so a freshly claimed row survives.
-            status_filter = and_(
+            live = (
                 runs.c.status.notin_(_TERMINAL_VALUES),
                 runs.c.status.notin_(_WAITING_VALUES),
-                runs.c.run_id.in_(candidate_ids),
                 *([candidate_guard] if candidate_guard is not None else []),
             )
+            status_filter = and_(*live, runs.c.run_id.in_(candidate_ids))
         # One canonical, lineage-grouped ordering for BOTH branches: the
         # per-candidate path locks root before descendants, and every
         # concurrent maintenance pass must acquire cross-lineage locks in
@@ -5962,16 +6034,7 @@ class PostgresRunStore(DurableJobStoreBase):
             row = (
                 await session.execute(
                     update(runs)
-                    .where(
-                        runs.c.run_id == candidate_id,
-                        runs.c.status.notin_(_TERMINAL_VALUES),
-                        runs.c.status.notin_(_WAITING_VALUES),
-                        *(
-                            [candidate_guard]
-                            if candidate_guard is not None
-                            else []
-                        ),
-                    )
+                    .where(runs.c.run_id == candidate_id, *live)
                     .values(
                         status=RunStatus.FAILED.value,
                         finished_at=now,

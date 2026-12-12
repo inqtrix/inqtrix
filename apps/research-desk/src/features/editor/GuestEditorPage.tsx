@@ -74,6 +74,7 @@ import {
   discardGuestCollaborationLifecycle,
   useGuestCollaborationDocument,
 } from './useCollaborationDocument'
+import { translations, type TranslationDictionary } from '@/i18n/translations'
 
 type GuestEditorPageProps = {
   token: string
@@ -81,7 +82,7 @@ type GuestEditorPageProps = {
 
 export function GuestEditorPage({ token }: GuestEditorPageProps) {
   const { locale } = useLocale()
-  const labels = guestCopy[locale]
+  const labels = translations[locale].guestEditor
   const [description, setDescription] = useState<EditorGuestLinkDescription | null>(null)
   const [access, setAccess] = useState<EditorGuestAccessSession | null>(null)
   const [status, setStatus] = useState<'loading' | 'locked' | 'ready' | 'error' | 'ended'>('loading')
@@ -201,7 +202,7 @@ function GuestUnlock({
   token,
 }: {
   description: EditorGuestLinkDescription
-  labels: typeof guestCopy.de | typeof guestCopy.en
+  labels: TranslationDictionary['guestEditor']
   onUnlocked: (access: EditorGuestAccessSession) => void
   token: string
 }) {
@@ -303,7 +304,7 @@ function GuestWorkspace({
   }) => void
 }) {
   const { locale } = useLocale()
-  const labels = guestCopy[locale]
+  const labels = translations[locale].guestEditor
   const copy = editorCopy[locale]
   const collaboration = useGuestCollaborationDocument({ access, active: true })
   const accessEnd = guestAccessEnd(collaboration)
@@ -585,7 +586,7 @@ export function GuestAccessEnded({
   unsavedChanges: boolean
 }) {
   const { locale } = useLocale()
-  const labels = guestCopy[locale]
+  const labels = translations[locale].guestEditor
   return (
     <main className="grid min-h-svh place-items-center px-4">
       <section
@@ -616,7 +617,7 @@ function ConnectionChip({
   labels,
 }: {
   collaboration: ReturnType<typeof useGuestCollaborationDocument>
-  labels: typeof guestCopy.de | typeof guestCopy.en
+  labels: TranslationDictionary['guestEditor']
 }) {
   const healthy = collaboration.connectionStatus === 'connected'
     || collaboration.connectionStatus === 'read_only'
@@ -630,7 +631,7 @@ function ConnectionChip({
   return (
     <Button
       className={cn(
-        'h-7 gap-1.5 rounded-full px-2.5 t-meta-sm',
+        'gap-1.5 rounded-full px-2.5 t-meta-sm',
         healthy && !delayed && 'text-success',
         delayed && 'text-warning',
         !healthy && 'text-muted-foreground',
@@ -663,7 +664,7 @@ function permissionIcon(permission: EditorGuestAccessSession['permission']) {
 
 function permissionLabel(
   permission: EditorGuestAccessSession['permission'],
-  labels: typeof guestCopy.de | typeof guestCopy.en,
+  labels: TranslationDictionary['guestEditor'],
 ) {
   return labels.permissions[permission]
 }
@@ -688,7 +689,7 @@ function GuestLoading({ label }: { label: string }) {
  * and otherwise temporarily unavailable. */
 export function GuestLandingError({ failure }: { failure: GuestLandingFailure }) {
   const { locale } = useLocale()
-  const labels = guestCopy[locale]
+  const labels = translations[locale].guestEditor
   if (failure === 'paused') {
     return <GuestError description={labels.linkUnavailable} title={labels.linkUnavailableTitle} />
   }
@@ -725,85 +726,3 @@ function formatDate(epochSeconds: number, locale: string) {
   }).format(new Date(epochSeconds * 1_000))
 }
 
-const guestCopy = {
-  de: {
-    accessEnded: 'Der Zugriff über diesen Link ist beendet. Der Link wurde widerrufen, ist abgelaufen oder sein Passwort wurde geändert, oder das Dokument wurde gelöscht. Wenn Sie weiter mitarbeiten möchten, bitten Sie die Person, die das Dokument mit Ihnen geteilt hat, um einen neuen Link oder das neue Passwort.',
-    accessEndedTitle: 'Kein Zugriff mehr',
-    accessEndedUnsaved: 'Ihre letzten Änderungen konnten nicht mehr gespeichert werden und sind verloren.',
-    anonymous: 'Gast',
-    checkUnavailable: 'Der Link kann gerade nicht geprüft werden. Bitte versuchen Sie es später erneut.',
-    comments: 'Kommentare',
-    connected: 'Verbunden',
-    connecting: 'Verbinden …',
-    connectionError: 'Neu verbinden',
-    savingDelayed: 'Speichern verzögert',
-    displayName: 'Ihr Anzeigename',
-    displayNamePlaceholder: 'z. B. Maria',
-    expires: 'Gültig bis',
-    guestAs: 'Gast:',
-    invalid: 'Dieser Freigabelink ist ungültig, abgelaufen oder wurde widerrufen.',
-    linkUnavailable: 'Dieser Link ist derzeit nicht verfügbar. Er kann später wieder genutzt werden; versuchen Sie es später erneut.',
-    linkUnavailableTitle: 'Link derzeit nicht verfügbar',
-    loading: 'Freigabe wird geprüft …',
-    nameHint: 'Der Name erscheint bei Kommentaren und Änderungen.',
-    open: 'Dokument öffnen',
-    password: 'Link-Passwort',
-    passwordPlaceholder: 'Passwort eingeben',
-    permissions: {
-      comment: 'Kommentieren',
-      edit: 'Bearbeiten',
-      suggest: 'Vorschlagen',
-      view: 'Lesen',
-    },
-    redo: 'Wiederholen',
-    reopenLink: 'Link erneut öffnen',
-    security: 'Diese Sitzung ist ausschließlich auf dieses Dokument begrenzt.',
-    sharedDocument: 'Mit Ihnen geteiltes Dokument',
-    unavailable: 'Dokument nicht verfügbar',
-    undo: 'Rückgängig',
-    unlockFailed: 'Link oder Passwort ist ungültig. Bitte prüfen Sie beide Angaben.',
-    unlockBlocked: 'Dieser Zugang wurde abgelehnt, bevor Ihr Passwort geprüft wurde — der Link wird über eine Adresse geöffnet, die dieser Server nicht zulässt. Bitte die Adresse aus der Einladung unverändert verwenden.',
-    unlockRateLimited: 'Zu viele Versuche. Bitte warten Sie einen Moment.',
-    unlockUnavailable: 'Der Server hat nicht geantwortet. Bitte später erneut versuchen.',
-  },
-  en: {
-    accessEnded: 'Access through this link has ended. The link was revoked, has expired or its password was changed, or the document was deleted. To keep working on it, ask the person who shared the document with you for a new link or the new password.',
-    accessEndedTitle: 'You no longer have access',
-    accessEndedUnsaved: 'Your latest changes could not be saved and are lost.',
-    anonymous: 'Guest',
-    checkUnavailable: 'The link cannot be checked right now. Please try again later.',
-    comments: 'Comments',
-    connected: 'Connected',
-    connecting: 'Connecting…',
-    connectionError: 'Reconnect',
-    savingDelayed: 'Saving delayed',
-    displayName: 'Your display name',
-    displayNamePlaceholder: 'e.g. Maria',
-    expires: 'Expires',
-    guestAs: 'Guest:',
-    invalid: 'This shared link is invalid, expired, or has been revoked.',
-    linkUnavailable: 'This link is currently unavailable. It may work again later; please try again later.',
-    linkUnavailableTitle: 'Link currently unavailable',
-    loading: 'Checking shared link…',
-    nameHint: 'This name appears next to comments and changes.',
-    open: 'Open document',
-    password: 'Link password',
-    passwordPlaceholder: 'Enter password',
-    permissions: {
-      comment: 'Comment',
-      edit: 'Edit',
-      suggest: 'Suggest',
-      view: 'View',
-    },
-    redo: 'Redo',
-    reopenLink: 'Open the link again',
-    security: 'This session is strictly scoped to this document.',
-    sharedDocument: 'Document shared with you',
-    unavailable: 'Document unavailable',
-    undo: 'Undo',
-    unlockFailed: 'The link or password is invalid. Check both values.',
-    unlockBlocked: 'This access was refused before your password was checked — the link is being opened from an address this server does not allow. Use the address from the invitation unchanged.',
-    unlockRateLimited: 'Too many attempts. Please wait a moment.',
-    unlockUnavailable: 'The server did not respond. Please try again later.',
-  },
-} as const

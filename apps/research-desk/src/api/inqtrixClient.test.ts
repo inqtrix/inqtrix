@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   acceptAgentMemoryCandidate,
   clearAgentMemories,
-  createChatCompletion,
   createResearchRun,
   createEditorCollaborationSession,
   createShares,
@@ -41,7 +40,6 @@ import {
   setExpectedUserIdentity,
   setUnauthorizedReload,
   submitAgentRunFeedback,
-  streamChatCompletion,
   streamServerSentEvents,
   streamUserEvents,
   updateAgentMemory,
@@ -1658,34 +1656,6 @@ describe('incognito flag on outgoing requests', () => {
     vi.unstubAllGlobals()
   })
 
-  it('asks the server to keep an incognito turn out of traces on both transports', async () => {
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      void _input
-      const body = JSON.parse(String(init?.body)) as { stream?: boolean }
-      return body.stream
-        ? new Response('data: [DONE]\n\n', {
-            headers: { 'Content-Type': 'text/event-stream' },
-          })
-        : jsonResponse({ choices: [], created: 0, id: 'chatcmpl-1' })
-    })
-    vi.stubGlobal('fetch', fetchMock)
-    const messages = [{ content: 'Hallo', role: 'user' as const }]
-
-    await createChatCompletion({ incognito: true, messages }, { baseUrl: 'http://api.test' })
-    await streamChatCompletion(
-      { incognito: true, messages },
-      { baseUrl: 'http://api.test', onDelta: () => undefined },
-    )
-    await createChatCompletion({ messages }, { baseUrl: 'http://api.test' })
-
-    const [blocking, streamed, normal] = fetchMock.mock.calls.map(
-      (call) => JSON.parse(String(call[1]?.body)) as Record<string, unknown>,
-    )
-    expect(blocking).toMatchObject({ incognito: true, stream: false })
-    expect(streamed).toMatchObject({ incognito: true, stream: true })
-    expect(normal).not.toHaveProperty('incognito')
-  })
-
   it('asks the server to keep an incognito knowledge run private', async () => {
     const fetchMock = vi.fn(async () => jsonResponse({ run_id: 'run_x', status: 'queued' }, 202))
     vi.stubGlobal('fetch', fetchMock)
@@ -1710,7 +1680,7 @@ describe('incognito flag on outgoing requests', () => {
     expect(ordinary).not.toHaveProperty('incognito')
   })
 
-  it('sends the interface language of a knowledge ask, from the desk and from the chat', async () => {
+  it('sends the interface language of a knowledge ask', async () => {
     const fetchMock = vi.fn(async () => jsonResponse({ run_id: 'run_x', status: 'queued' }, 202))
     vi.stubGlobal('fetch', fetchMock)
 
@@ -1718,12 +1688,8 @@ describe('incognito flag on outgoing requests', () => {
       { mode: 'knowledge', question: 'Was ist AI?', uiLanguage: 'de' },
       { baseUrl: 'http://api.test' },
     )
-    await createChatCompletion(
-      { messages: [{ content: 'Was ist AI?', role: 'user' }], mode: 'knowledge', uiLanguage: 'de' },
-      { baseUrl: 'http://api.test' },
-    ).catch(() => undefined)
 
-    const [run, chat] = fetchMock.mock.calls.map(
+    const [run] = fetchMock.mock.calls.map(
       (call) =>
         JSON.parse(String((call as unknown as [string, { body?: string }])[1]?.body)) as Record<
           string,
@@ -1731,6 +1697,24 @@ describe('incognito flag on outgoing requests', () => {
         >,
     )
     expect(run).toMatchObject({ mode: 'knowledge', ui_language: 'de' })
-    expect(chat).toMatchObject({ mode: 'knowledge', ui_language: 'de' })
+  })
+
+  it('sends the time zone of a run, which dates its prompts', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ run_id: 'run_x', status: 'queued' }, 202))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await createResearchRun(
+      { mode: 'agent_kernel', question: 'Was gilt heute?', timeZone: 'Europe/Berlin' },
+      { baseUrl: 'http://api.test' },
+    )
+
+    const [run] = fetchMock.mock.calls.map(
+      (call) =>
+        JSON.parse(String((call as unknown as [string, { body?: string }])[1]?.body)) as Record<
+          string,
+          unknown
+        >,
+    )
+    expect(run).toMatchObject({ mode: 'agent_kernel', time_zone: 'Europe/Berlin' })
   })
 })

@@ -62,17 +62,8 @@ export type InqtrixHealth = {
    * `local` switches it to the credential form + owner setup; `gateway`
    * shows the state of the sign-in a gateway in front of Inqtrix made. */
   auth_mode?: 'none' | 'apikey' | 'oidc' | 'local' | 'gateway'
-  classify_model?: string
-  chat_model_options?: ChatModelOption[]
-  models_catalog?: ModelCatalogEntry[]
-  context_window_tokens?: number | null
-  evaluate_model?: string
   model_tier?: ChatModelTier | ''
   report_profile?: string
-  reasoning_model?: string
-  search_model?: string
-  summarize_model?: string
-  node_models?: Record<string, NodeModelResolution>
   testing_mode?: boolean
   high_risk_score_threshold?: number
   /** App version of the server build; absent on older servers. */
@@ -115,7 +106,7 @@ export type InqtrixStackList = {
   stacks: InqtrixStack[]
 }
 
-export type StackDiscoveryStatus = 'available' | 'unknown' | 'unsupported'
+export type StackDiscoveryStatus = 'available' | 'unknown'
 
 export type InqtrixStack = {
   name: string
@@ -123,19 +114,20 @@ export type InqtrixStack = {
   llm?: string
   search?: string
   ready: boolean
-  models?: {
-    classify_model?: string
-    evaluate_model?: string
-    reasoning_model?: string
-    search_model?: string
-    summarize_model?: string
-    node_models?: Record<string, NodeModelResolution>
-    chat_model_options?: ChatModelOption[]
-    models_catalog?: ModelCatalogEntry[]
-    context_window_tokens?: number | null
-  }
-  llm_provider?: string
-  search_provider?: string
+  models?: InqtrixStackModels
+}
+
+/** The models of one stack as `GET /v1/stacks` reports them: the one source of
+ * model names, the picker catalog and the context window. */
+export type InqtrixStackModels = {
+  classify_model?: string
+  evaluate_model?: string
+  reasoning_model?: string
+  search_model?: string
+  node_models?: Record<string, NodeModelResolution>
+  chat_model_options?: ChatModelOption[]
+  models_catalog?: ModelCatalogEntry[]
+  context_window_tokens?: number | null
 }
 
 export type ResearchRunMode =
@@ -286,20 +278,38 @@ export type EmbeddingCatalogEntry = {
 export type AlgorithmManifestEntry = {
   display_name: string
   id: string
-  produces?: string[]
-  requires?: string[]
-  streams_events?: boolean
   supports_chat_completions?: boolean
   [key: string]: unknown
 }
 
-/** One capability-registry manifest entry (`capabilities.agent.tools`). */
+/** One operation as `capabilities.agent.tools` publishes it: its facts, and
+ * how the interface shows it (the register in
+ * `features/agent/presentation/operationDescriptors.ts` reads it). Every
+ * entry names its operation; `tool` is null for an operation only the host
+ * calls. */
 export type AgentToolManifestEntry = {
   id: string
-  summary: string
-  effect: 'read' | 'write' | 'destructive'
-  read_only: boolean
-  idempotent: boolean
+  tool: string | null
+  version?: number
+  summary?: string
+  effect?: 'read' | 'write' | 'destructive'
+  read_only?: boolean
+  destructive?: boolean
+  idempotent?: boolean
+  label_key: string
+  /** One of the glyphs of `ICON_KEYS`. */
+  icon_key: string
+  group_key: string
+  gate_title_key: string
+  gate_hint_key: string
+  approval_row: string
+  renderer_id: string
+  timeline: 'row' | 'hidden'
+  gate_context: string[]
+  skill_restrictable: boolean
+  always_gated: boolean
+  /** Whether this server built the tool's plugin; absent in the snapshot. */
+  available?: boolean
 }
 
 /** What ONE permission mode gates (`capabilities.agent.permission_modes`).
@@ -442,16 +452,12 @@ export type InqtrixCapabilities = {
     limits?: AgentLimitCapabilities
     durable: boolean
     tools: AgentToolManifestEntry[]
-    /** Source controls and direct routes are optional for compatibility with
-     * servers predating the Agent Desk source dock. */
-    source_controls?: AgentSourceControl[]
+    /** The composer's source controls (web, knowledge), as the server
+     * derives them from the registries its runs dispatch through. */
+    source_controls: AgentSourceControl[]
     /** The server accepts `knowledge_filters.scope = "all"` (session
      * knowledge switch); absent on older servers. */
     knowledge_scope_all?: boolean
-    execution_directives?: Array<{
-      id: 'quick_web' | 'knowledge_only'
-      available: boolean
-    }>
     /** Per-mode gating facts for the run overview; absent on older
      * servers -> the overview hides its approvals group (never guesses). */
     permission_modes?: Record<string, AgentPermissionModeEntry>
@@ -501,9 +507,6 @@ export type KnowledgeDocumentInfo = {
   title: string
 }
 
-export const DEEP_RESEARCH_FIRST_ROUND_QUERIES = 6
-export const DEEP_RESEARCH_MAX_ROUNDS = 3
-
 export type AgentTierId = 'schnell' | 'gruendlich' | 'tief'
 
 /** One published Stufe (wire projection of the server's tier policy). */
@@ -551,9 +554,14 @@ export type CreateResearchRunRequest = {
   /** An incognito knowledge ask: no content in the server's traces, and the
    * server deletes the run shortly after it ended. Never with `sessionId`. */
   incognito?: boolean
-  /** Interface language of a `mode: 'knowledge'` ask: the answer language
-   * where the question leaves its own language open. */
+  /** Interface language of a `mode: 'agent_kernel'` run (and of a
+   * `mode: 'knowledge'` ask): the language of the answer, its checks and the
+   * server's words where the question leaves its own language open. */
   uiLanguage?: 'de' | 'en'
+  /** IANA time zone of the browser (`Europe/Berlin`): the date in the run's
+   * prompts follows it; the server takes its operator's zone for a missing
+   * or unknown one. */
+  timeZone?: string
 
   /** Target editor document for a patch assignment; the agent
    * proposes always-gated edits against it instead of only a memo. */
@@ -565,8 +573,6 @@ export type CreateResearchRunRequest = {
   /** Explicitly attached skill chips; the server
    * admits them (visibility + count cap). Agent modes only. */
   skillIds?: string[]
-  /** Whitelisted composer tool hints from the `/`-functions group. */
-  toolDirectives?: string[]
   /** Per-session availability policy for optional agent sources. */
   sourcePolicy?: import('@/features/agent/executionPolicy').AgentSourcePolicy
   /** Canvas attachment: open document + queued selection comments.
@@ -603,6 +609,9 @@ export type ResearchRunSnapshot = {
   /** Searches the provider executed (a planned query a deadline stopped
    * is none); only a run that records searches carries it. */
   executed_queries?: number
+  /** Searches of the knowledge base a knowledge run executed; only that
+   * run carries it. */
+  knowledge_queries?: number
   total_citations?: number
   total_sources?: number
   confidence?: number
@@ -627,8 +636,6 @@ export type ResearchRunSnapshot = {
   sections_total?: number
   /** Effective Agent Desk route metadata. Older runs omit this block. */
   execution?: {
-    execution_directive?: 'quick_web' | 'knowledge_only' | null
-    directive?: 'quick_web' | 'knowledge_only' | null
     effective_mode?: string
     response_form?: string
     depth?: string

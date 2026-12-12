@@ -28,7 +28,7 @@ Inqtrix has one codebase and several ways to run it. This page is the decision m
 - **Using managed PostgreSQL or S3?** Keep the runtime and migration database identities separate, and give only API/worker a workload identity for S3. The canonical contracts are [Database migrations](database-migrations.md) and [Object storage](object-storage.md).
 - **Building software on top of Inqtrix?** Library mode (in-process) or the HTTP server with the native `/v1/runs` API.
 - **Bringing your own backend or identity provider?** Inqtrix is a Baukasten — every provider, storage backend, and auth mode is swappable; see the custom-provider guide and [Auth modes](auth-modes.md).
-- **Tied to a particular LLM or search provider?** Independently of the deployment mode, the LLM and search providers are chosen via two env axes (`INQTRIX_LLM_PROVIDER` × `INQTRIX_SEARCH_PROVIDER`).
+- **Tied to a particular LLM or search provider?** Independently of the deployment mode, the LLM and search providers are chosen via two env axes (`INQTRIX_LLM_PROVIDERS` × `INQTRIX_SEARCH_PROVIDER`).
 
 ## Related docs
 

@@ -5,9 +5,9 @@ Centralises:
 * The pytest-recording ``vcr_config`` session fixture (cassette format,
   record-mode resolution from ``INQTRIX_RECORD_MODE`` env, sanitization
   hooks).
-* An ``autouse`` fixture that patches ``time.sleep`` to no-op for the
-  duration of each replay test, so retry-loops in providers do not turn
-  the suite into a 30-second wait.
+* An ``autouse`` fixture that sets the wait between provider attempts to
+  zero for the duration of each replay test, so retry loops do not turn
+  the suite into a wait.
 * An ``autouse`` env-isolation fixture that strips provider-related
   ``*_API_KEY`` / ``*_ENDPOINT`` variables before every test, preventing
   a key exported in the shell from accidentally turning a replay test
@@ -34,10 +34,10 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
-import time
 
 import pytest
 
+from inqtrix.providers import base as provider_base
 from tests.fixtures.sanitize import (
     before_record_request,
     before_record_response,
@@ -62,12 +62,6 @@ _PROVIDER_ENV_VARS: tuple[str, ...] = (
     "AZURE_AI_PROJECT_API_KEY",
     "AZURE_AI_PROJECT_ENDPOINT",
     "WEB_SEARCH_AGENT_NAME",
-    # ServerSettings fields. Not used by any current replay test, but
-    # stripped defensively so a future test cannot accidentally pull a
-    # real LITELLM_API_KEY from the shell into Settings() /
-    # ServerSettings().
-    "LITELLM_API_KEY",
-    "LITELLM_BASE_URL",
 )
 
 
@@ -127,16 +121,16 @@ def vcr_config() -> dict:
 
 @pytest.fixture(autouse=True)
 def disable_backoff_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Replace ``time.sleep`` with a no-op for the duration of each replay test.
+    """Skip the waits between attempts for the duration of each replay test.
 
-    Anthropic, Bedrock and the OpenAI SDK all back off with
-    exponential delays on transient errors. Multi-interaction cassettes
-    (``500 → 500 → 200``) would otherwise wait 1–8 seconds between
-    interactions, blowing up the suite runtime for no test value. The
-    monkeypatch is reverted automatically at the end of each test, so
-    non-replay tests remain unaffected.
+    Every provider retries in one loop that waits ``_retry_delay_seconds``
+    between attempts: exponential backoff with jitter, or a server's
+    ``Retry-After``. Multi-interaction cassettes (``500 → 500 → 200``)
+    would otherwise wait for real, for no test value. The monkeypatch is
+    reverted automatically at the end of each test, so non-replay tests
+    remain unaffected.
     """
-    monkeypatch.setattr(time, "sleep", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(provider_base, "_retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
 
 
 @pytest.fixture(autouse=True)

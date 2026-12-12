@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from inqtrix.auth.permissions import SharePermission
 from inqtrix.auth.shares import ShareFacts
+from inqtrix.content.writers import LastEditor, last_editor_kind
 
 if TYPE_CHECKING:
     from inqtrix.auth.memory_authority import MemoryAuthorityCoordinator
@@ -59,6 +60,12 @@ class PromptTemplateRecord:
         created_at: Unix timestamp of creation.
         revision: Monotonic compare-and-swap version, starting at one.
         updated_at: Unix timestamp of the last write, used for display only.
+        updated_by_user_id: Who saved the current version. The repository
+            stamps it in the write itself (the owner on create and on the
+            stock seed, the signed-in actor on update) and ignores the value
+            handed in; ``None`` means not recorded (saved before writers were
+            recorded, or the writer's account was erased) or an ownerless
+            record. Read it through :func:`last_editor`.
     """
 
     id: str
@@ -73,11 +80,26 @@ class PromptTemplateRecord:
     revision: int = 1
     created_at: float = 0.0
     updated_at: float = 0.0
+    updated_by_user_id: uuid.UUID | None = None
+
+
+def last_editor(record: PromptTemplateRecord) -> LastEditor | None:
+    """Who saved the current version of *record*, as a kind, never a person
+    (:func:`~inqtrix.content.writers.last_editor_kind`). An attached rule's
+    frame names it when it is not the owner's own version."""
+    return last_editor_kind(record.owner_user_id, record.updated_by_user_id)
 
 
 @runtime_checkable
 class PromptTemplateRepository(Protocol):
-    """Persistence port for prompt templates (memory + Postgres)."""
+    """Persistence port for prompt templates (memory + Postgres).
+
+    Each write stamps ``updated_by_user_id`` together with the content, in
+    the same write: :meth:`create` and :meth:`seed_default_templates` the
+    owner, :meth:`update` the ``actor_user_id`` it is called with. The value
+    on the record handed in is never stored. :meth:`create` and
+    :meth:`update` return the stamped record.
+    """
 
     async def create(self, record: PromptTemplateRecord) -> PromptTemplateRecord: ...
 
@@ -184,7 +206,7 @@ class MemoryPromptTemplateRepository:
         if self._authority is None:
             yield
             return
-        from inqtrix.execution_authority import AuthorizationRevoked
+        from inqtrix.harness.contracts.errors import AuthorizationRevoked
 
         try:
             with self._authority.resource_access_guard(
@@ -201,6 +223,7 @@ class MemoryPromptTemplateRepository:
             raise PromptTemplateNotFound(record.id) from exc
 
     async def create(self, record: PromptTemplateRecord) -> PromptTemplateRecord:
+        record = replace(record, updated_by_user_id=record.owner_user_id)
         with self._lock:
             guard = (
                 self._authority.creation_guard(
@@ -279,6 +302,7 @@ class MemoryPromptTemplateRepository:
                     owner_user_id=current.owner_user_id,
                     revision=current.revision + 1,
                     updated_at=time.time(),
+                    updated_by_user_id=actor_user_id,
                 )
                 self._records[record.id] = stored
                 if self._authority is not None:
@@ -313,7 +337,9 @@ class MemoryPromptTemplateRepository:
             if owns_any:
                 return False
             for record in records:
-                self._records[record.id] = record
+                self._records[record.id] = replace(
+                    record, updated_by_user_id=record.owner_user_id
+                )
             return True
 
     async def delete(

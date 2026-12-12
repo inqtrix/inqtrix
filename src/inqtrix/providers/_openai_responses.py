@@ -1,6 +1,6 @@
 """The OpenAI Responses API for the models whose card names it, at the transport seam.
 
-The Azure and LiteLLM adapters build Chat Completions requests and read Chat
+The Azure adapter builds Chat Completions requests and reads Chat
 Completions answers everywhere above their transport. For a model whose card says
 ``OpenAIRules(api="responses")`` (models that refuse function tools while they
 reason over Chat Completions, or offer no Chat Completions at all), one attempt
@@ -77,7 +77,7 @@ def send(client: Any, create_kwargs: dict[str, Any], *, provider: str) -> Any:
     Args:
         client: The adapter's ``AsyncOpenAI`` client.
         create_kwargs: The Chat Completions request of the attempt.
-        provider: The adapter's name in provider state (``azure``, ``litellm``).
+        provider: The adapter's name in provider state (``azure``).
 
     Returns:
         An awaitable resolving to a Chat Completions answer.

@@ -2632,6 +2632,16 @@ export function acquireLifecycleController(
   identity: string | null,
   create: () => CollaborationDocumentController,
 ): CollaborationDocumentController {
+  const lingering = lifecycleRegistry.get(key)
+  if (lingering && lingering.references === 0 && !controllerCanLinger(lingering.controller)) {
+    // A lifecycle can turn terminal while it lingers: a surface that leaves
+    // during a reconnect hands over a lifecycle that may linger, and only its
+    // next session request learns that the access was revoked. It must not
+    // come back on a re-entry either (controllerCanLinger), so it is released
+    // as if its linger had ended. One that holds changes the service will
+    // never confirm stays registered and is retained below, as before.
+    finalizeEntryRelease(key, lingering)
+  }
   const existing = lifecycleRegistry.get(key)
   if (existing && (existing.references > 0 || existing.identity === identity)) {
     lifecycleFailures.delete(key)

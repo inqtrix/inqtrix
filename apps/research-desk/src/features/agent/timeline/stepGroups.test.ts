@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { DEMO_OPERATION_DESCRIPTORS } from '../demoOperationDescriptors'
+import { registerOperationDescriptors } from '../presentation/operationDescriptors'
 
 import type { AgentRunRecord, AgentStepEntry } from '../model'
 import {
@@ -12,6 +14,10 @@ import {
 
 const entry = (seq: number, kind: AgentStepEntry['kind'], narrationId?: string): AgentStepEntry =>
   ({ at: seq, kind, narrationId, seq, text: narrationId } as AgentStepEntry)
+
+
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
 
 describe('groupStepEntries', () => {
   it('folds consecutive section lines of a memo pass into one disclosure row', () => {
@@ -39,11 +45,11 @@ describe('groupStepEntries', () => {
 
   it('groups only consecutive evidence invocations and retains failed reads', () => {
     const reads: AgentStepEntry[] = [
-      { ...entry(1, 'activity'), label: 'read_evidence', status: 'completed' },
-      { ...entry(2, 'activity'), activityOperation: 'evidence_read', status: 'failed', error: 'Origin unavailable' },
+      { ...entry(1, 'activity'), activityOperationCode: 'read_evidence', status: 'completed' },
+      { ...entry(2, 'activity'), activityOperationCode: 'evidence_read', status: 'failed', error: 'Origin unavailable' },
       entry(3, 'approval_decided'),
       { ...entry(4, 'activity'), activityOperationCode: 'read_evidence', status: 'running' },
-      { ...entry(5, 'activity'), label: 'run_deep_mission' },
+      { ...entry(5, 'activity'), activityOperationCode: 'run_deep_mission' },
     ]
     const grouped = groupStepEntries(reads)
     expect(grouped.map((item) => item.kind)).toEqual(['evidence', 'entry', 'evidence', 'entry'])

@@ -5,6 +5,7 @@ import {
 } from '@/api/inqtrixClient'
 import { documentRecordFromServer } from '@/features/editor/editorSync'
 import type { EditorDocumentRecord } from '@/features/project/types'
+import { translations } from '@/i18n/translations'
 
 type EditorDocumentLoader = (
   documentId: string,
@@ -24,15 +25,11 @@ export async function hydrateSharedEditorTarget(
     serverDocument.content_mode === 'collaboration'
     && typeof serverDocument.content_markdown !== 'string'
   ) {
-    throw new Error(locale === 'de'
-      ? 'Das geteilte Collaboration-Dokument enthält keine vollständige Projektion.'
-      : 'The shared collaboration document does not include a complete projection.')
+    throw new Error(translations[locale].shareDialog.theSharedCollaborationDocument)
   }
   const document = documentRecordFromServer(serverDocument)
   if (document.id !== documentId || document.access?.mode !== 'shared') {
-    throw new Error(locale === 'de'
-      ? 'Die Serverantwort enthält kein gültiges geteiltes Editor-Dokument.'
-      : 'The server response does not contain a valid shared editor document.')
+    throw new Error(translations[locale].shareDialog.theServerResponseDoes)
   }
   return document
 }

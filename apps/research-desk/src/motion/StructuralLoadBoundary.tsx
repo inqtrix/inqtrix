@@ -152,7 +152,15 @@ function isImmediatePhase(phase: StructuralLoadPhase) {
   return phase === 'refreshing' || phase === 'empty' || phase === 'error'
 }
 
-function createInitialMachine(identity: string, phase: StructuralLoadPhase): BoundaryMachine {
+/** The registry of one cycle. The same cycle always gets the same registry,
+ * however often a render computes it. */
+type RegistryForCycle = (cycle: number) => StructuralRenderRegistry
+
+function createInitialMachine(
+  identity: string,
+  phase: StructuralLoadPhase,
+  registryFor: RegistryForCycle,
+): BoundaryMachine {
   const immediate = isImmediatePhase(phase)
   const targetKey = 'structural-cycle-0'
   return {
@@ -160,7 +168,7 @@ function createInitialMachine(identity: string, phase: StructuralLoadPhase): Bou
     cycle: 0,
     fallback: 'hidden',
     observedPhase: phase,
-    registry: createStructuralRenderRegistry(),
+    registry: registryFor(0),
     requestedIdentity: identity,
     targetKey,
     targetMounted: phase !== 'pending',
@@ -173,6 +181,7 @@ function beginCycle(
   current: BoundaryMachine,
   identity: string,
   phase: StructuralLoadPhase,
+  registryFor: RegistryForCycle,
 ): BoundaryMachine {
   const cycle = current.cycle + 1
   const targetKey = `structural-cycle-${cycle}`
@@ -182,12 +191,31 @@ function beginCycle(
     cycle,
     fallback: 'hidden',
     observedPhase: phase,
-    registry: createStructuralRenderRegistry(),
+    registry: registryFor(cycle),
     requestedIdentity: identity,
     targetKey,
     targetMounted: phase !== 'pending',
     visibleIdentity: immediate ? identity : current.visibleIdentity,
     visibleKey: immediate ? targetKey : current.visibleKey,
+  }
+}
+
+/** The machine for the identity and phase the region is asked for: a new
+ * identity, or a pending phase after a settled cycle, starts a cycle; any
+ * other phase change is noted on the running one. */
+function machineFor(
+  current: BoundaryMachine,
+  identity: string,
+  phase: StructuralLoadPhase,
+  registryFor: RegistryForCycle,
+): BoundaryMachine {
+  if (identity !== current.requestedIdentity) return beginCycle(current, identity, phase, registryFor)
+  if (phase === current.observedPhase) return current
+  if (!current.active && phase === 'pending') return beginCycle(current, identity, phase, registryFor)
+  return {
+    ...current,
+    observedPhase: phase,
+    targetMounted: current.targetMounted || phase !== 'pending',
   }
 }
 
@@ -214,37 +242,69 @@ export function StructuralLoadBoundary({
   onVisibilityChange?: (change: StructuralVisibilityChange) => void
 }) {
   const reduceMotion = useReducedMotion()
-  const [machine, setMachine] = useState(() => createInitialMachine(identity, phase))
+  const registriesRef = useRef<Map<number, StructuralRenderRegistry> | null>(null)
+  registriesRef.current ??= new Map()
+  const registries = registriesRef.current
+  const registryFor = useCallback<RegistryForCycle>((cycle) => {
+    let registry = registries.get(cycle)
+    if (!registry) {
+      registry = createStructuralRenderRegistry()
+      registries.set(cycle, registry)
+    }
+    return registry
+  }, [registries])
+  const [storedMachine, setMachine] = useState(() => createInitialMachine(identity, phase, registryFor))
   const visibleContentRef = useRef<ReactNode>(isImmediatePhase(phase) ? children : null)
   const targetContentRef = useRef<ReactNode>(children)
   const clockRef = useRef<StructuralLoadClock | null>(null)
   const reportedStartCycleRef = useRef<number | null>(null)
   const reportedVisibleCycleRef = useRef<number | null>(null)
   const exitingCycleRef = useRef<number | null>(null)
+  const derivedRef = useRef<{
+    base: BoundaryMachine
+    identity: string
+    machine: BoundaryMachine
+    phase: StructuralLoadPhase
+  } | null>(null)
 
-  // React's documented render-time state adjustment pattern makes an identity
-  // switch synchronous: no old clock or fallback is allowed one extra commit.
-  if (identity !== machine.requestedIdentity) {
-    targetContentRef.current = children
-    const next = beginCycle(machine, identity, phase)
-    if (!next.active) visibleContentRef.current = children
-    setMachine(next)
-  } else if (phase !== machine.observedPhase) {
-    if (!machine.active && phase === 'pending') {
-      targetContentRef.current = children
-      setMachine(beginCycle(machine, identity, phase))
-    } else {
-      setMachine((current) => ({
-        ...current,
-        observedPhase: phase,
-        targetMounted: current.targetMounted || phase !== 'pending',
-      }))
-    }
-  } else if (machine.active) {
+  // An identity switch takes effect in the render that asks for it: no old
+  // clock or fallback is allowed one extra commit. The render derives the
+  // machine but does not set it as state: React keeps state set during render
+  // only when no update of lower priority waits in this hook (the update
+  // after paint below is a transition, the clock's timers update at default
+  // priority). Otherwise every further render started again from the older
+  // state and derived the cycle anew, with a fresh registry each time, and
+  // the effects keyed on it released the region in an endless loop (React
+  // #185). The first layout effect stores the derived machine as an ordinary
+  // update, which React keeps.
+  const derived = derivedRef.current
+  const machine = derived
+    && derived.base === storedMachine
+    && derived.identity === identity
+    && derived.phase === phase
+    ? derived.machine
+    : machineFor(storedMachine, identity, phase, registryFor)
+  derivedRef.current = { base: storedMachine, identity, machine, phase }
+  if (identity !== storedMachine.requestedIdentity) targetContentRef.current = children
+  if (machine.active) {
     targetContentRef.current = children
   } else if (machine.visibleIdentity === identity) {
     visibleContentRef.current = children
   }
+
+  useLayoutEffect(() => {
+    if (machine === storedMachine) return
+    setMachine((current) => (current === storedMachine
+      ? machine
+      : machineFor(current, identity, phase, registryFor)))
+  }, [identity, machine, phase, registryFor, storedMachine])
+
+  // Registries of cycles behind the current one are never asked for again.
+  useLayoutEffect(() => {
+    for (const cycle of registries.keys()) {
+      if (cycle < machine.cycle) registries.delete(cycle)
+    }
+  }, [machine.cycle, registries])
 
   const blockerCount = useSyncExternalStore(
     machine.registry.subscribe,

@@ -144,13 +144,13 @@ describe('a comment box is one line, and its actions are findable', () => {
     expect(surface).toContain('rows={1}')
     // Submit is the return key; the glyph states it instead of a footer bar
     // with a labelled button under a one-sentence field.
-    expect(surface).toContain('<CornerDownLeft className="size-3.5" />')
+    expect(surface).toContain('<CornerDownLeft />')
     expect(surface).not.toContain('copy.inlineCommentSubmit}\n              </Button>')
   })
 
   it('replies in one growing row too', () => {
     expect(team).not.toContain('min-h-14')
-    expect(team).toContain('<CornerDownLeft className="size-3.5" />')
+    expect(team).toContain('<CornerDownLeft />')
   })
 })
 
@@ -215,6 +215,6 @@ describe('a written comment form always has a way out', () => {
       surface.indexOf('</div>', surface.indexOf('{commentDraft.trim() ? (')),
     )
     expect(guard).toContain('onClick={cancelComment}')
-    expect(guard).toContain('<X className="size-3.5" />')
+    expect(guard).toContain('<X />')
   })
 })

@@ -43,6 +43,7 @@ from inqtrix.runs.deletion_postgres import PostgresDeletionOperationStore
 from inqtrix.runs.postgres_store import PostgresRunStore
 from inqtrix.exceptions import RunNotFound
 from inqtrix.runs.records import RunActive, RunParentInactive, RunSessionActive
+from inqtrix.runs.shared import run_segment_id
 from inqtrix.storage.db import build_engine, build_session_factory
 from inqtrix.storage.agent_sessions_orm import agent_sessions
 from inqtrix.storage.deletions_orm import deletion_operations
@@ -53,6 +54,7 @@ from inqtrix.storage.migrate import run_migrations
 from inqtrix.storage.runs_orm import run_events, runs
 from inqtrix.storage.usage_orm import llm_usage
 from inqtrix.state import build_run_snapshot
+from tests._run_bodies import on_lane
 
 TEST_DATABASE_URL = os.environ.get("INQTRIX_TEST_DATABASE_URL", "")
 
@@ -230,7 +232,7 @@ def submit_noop(store, *, work=None, **kwargs):
     return store.submit(
         question=kwargs.pop("question", "Wie ist die Haftung geregelt?"),
         stack_name="default",
-        work=work or _default_work,
+        work=work or on_lane(_default_work),
         mode=kwargs.pop("mode", "research"),
         workflow_contract=kwargs.pop("workflow_contract", 1),
         request_payload={"question": "x", "body": {"mode": "research"}},
@@ -316,6 +318,26 @@ class _RecordingDeletionQueue:
         self.enqueued.append((operation_id, tenant_id))
 
 
+def test_a_local_run_names_the_segment_and_the_attempt_of_its_claim(store) -> None:
+    """Without a queue the store runs the work itself, and its handle names what the claim began."""
+    seen: dict[str, object] = {}
+
+    def capture(handle) -> None:
+        seen["segment"] = (handle.segment_id, handle.segment_attempt, handle.publication_fence_attempt)
+        handle.complete({"answer": "fertig"})
+
+    summary = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="segment",
+        stack_name="default",
+        work=on_lane(capture),
+        request_payload={"body": {"mode": "research"}},
+    )
+    wait_for_status(store, summary["run_id"], {"completed"})
+    assert seen["segment"] == (run_segment_id(summary["run_id"], 1), 1, None)
+
+
 def test_worker_claim_store_dispatches_children_and_parent_wakes(
     store,
 ) -> None:
@@ -344,7 +366,7 @@ def test_worker_claim_store_dispatches_children_and_parent_wakes(
             workflow_contract=1,
             question="parent",
             stack_name="default",
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             workspace_id="ws-agent",
             kind="agent",
             session_id="session-dispatch",
@@ -360,13 +382,15 @@ def test_worker_claim_store_dispatches_children_and_parent_wakes(
         )
         assert parent_claim is not None
         assert parent_claim.workspace_id == "ws-agent"
+        # The claim names the segment it began.
+        assert parent_claim.segment_id == run_segment_id(parent["run_id"], 1)
         assert dispatching.dispatch_status(parent["run_id"], "default") == "running"
         child = dispatching.submit(
             mode="research",
             workflow_contract=1,
             question="child",
             stack_name="default",
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             workspace_id="ws-agent",
             kind="agent_child",
             parent_run_id=parent["run_id"],
@@ -476,7 +500,7 @@ def test_child_park_projects_its_gate_to_the_parent_stream(store) -> None:
             workflow_contract=1,
             question="parent",
             stack_name="default",
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             workspace_id="ws-agent",
             kind="agent",
             session_id="session-child-park",
@@ -494,7 +518,7 @@ def test_child_park_projects_its_gate_to_the_parent_stream(store) -> None:
             workflow_contract=1,
             question="child",
             stack_name="default",
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             workspace_id="ws-agent",
             kind="agent_child",
             parent_run_id=parent["run_id"],
@@ -562,7 +586,7 @@ async def test_migration_scrubs_active_legacy_child_token_budget(engine) -> None
         workflow_contract=1,
         question="root",
         stack_name="default",
-        work=lambda _handle: None,
+        work=on_lane(lambda _handle: None),
         kind="agent",
         request_payload={"body": {"mode": "workspace_agent"}},
     )
@@ -571,7 +595,7 @@ async def test_migration_scrubs_active_legacy_child_token_budget(engine) -> None
         workflow_contract=1,
         question="legacy child",
         stack_name="default",
-        work=lambda _handle: None,
+        work=on_lane(lambda _handle: None),
         kind="agent_child",
         parent_run_id=root["run_id"],
         request_payload={
@@ -637,7 +661,7 @@ def test_nested_children_use_canonical_root_and_cancel_recursively(
         workflow_contract=1,
         question="root",
         stack_name="default",
-        work=blocking_work,
+        work=on_lane(blocking_work),
         kind="agent",
         request_payload={"body": {"mode": "workspace_agent"}},
     )
@@ -658,7 +682,7 @@ def test_nested_children_use_canonical_root_and_cancel_recursively(
         workflow_contract=1,
         question="child",
         stack_name="default",
-        work=blocking_work,
+        work=on_lane(blocking_work),
         kind="agent_child",
         parent_run_id=root["run_id"],
         root_run_id="caller-controlled-wrong-root",
@@ -669,7 +693,7 @@ def test_nested_children_use_canonical_root_and_cancel_recursively(
         workflow_contract=1,
         question="grandchild",
         stack_name="default",
-        work=blocking_work,
+        work=on_lane(blocking_work),
         kind="agent_child",
         parent_run_id=child["run_id"],
         root_run_id=child["run_id"],
@@ -707,7 +731,7 @@ def test_origin_key_submit_or_find_is_atomic_postgres(store) -> None:
         workflow_contract=1,
         question="root",
         stack_name="default",
-        work=root_work,
+        work=on_lane(root_work),
         kind="agent",
         request_payload={"body": {"mode": "workspace_agent"}},
     )
@@ -756,7 +780,7 @@ def test_child_submit_racing_root_cancel_is_serialized_postgres(store) -> None:
         workflow_contract=1,
         question="root",
         stack_name="default",
-        work=blocking_work,
+        work=on_lane(blocking_work),
         kind="agent",
         request_payload={"body": {"mode": "workspace_agent"}},
     )
@@ -769,7 +793,7 @@ def test_child_submit_racing_root_cancel_is_serialized_postgres(store) -> None:
             workflow_contract=1,
             question="racing child",
             stack_name="default",
-            work=blocking_work,
+            work=on_lane(blocking_work),
             kind="agent_child",
             parent_run_id=root["run_id"],
             origin_key="racing-origin",
@@ -824,7 +848,7 @@ def test_cancelled_child_park_miss_projects_and_wakes_parent(store) -> None:
             workflow_contract=1,
             question="parent",
             stack_name="default",
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             kind="agent",
             session_id="session-cancelled-park",
             request_payload={"body": {"mode": "workspace_agent"}},
@@ -838,7 +862,7 @@ def test_cancelled_child_park_miss_projects_and_wakes_parent(store) -> None:
             workflow_contract=1,
             question="child",
             stack_name="default",
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             kind="agent_child",
             parent_run_id=parent["run_id"],
             root_run_id=parent["run_id"],
@@ -998,7 +1022,7 @@ def test_parallel_root_agent_session_claim_accepts_exactly_one(store):
             workflow_contract=1,
             question="Agent",
             stack_name="default",
-            work=work,
+            work=on_lane(work),
             request_payload={"question": "Agent"},
             kind="agent",
             session_id="sess-pg-exclusive",
@@ -1046,7 +1070,7 @@ def test_agent_session_tombstone_blocks_children_until_runs_are_terminal(
             workflow_contract=1,
             question="parent",
             stack_name="default",
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             kind="agent",
             session_id=session_id,
             request_payload={"body": {"mode": "workspace_agent"}},
@@ -1076,7 +1100,7 @@ def test_agent_session_tombstone_blocks_children_until_runs_are_terminal(
                 workflow_contract=1,
                 question="child",
                 stack_name="default",
-                work=lambda _handle: None,
+                work=on_lane(lambda _handle: None),
                 kind="agent_child",
                 parent_run_id=root["run_id"],
                 root_run_id=root["run_id"],
@@ -1500,7 +1524,7 @@ def test_knowledge_session_deletion_removes_only_its_owned_run_aggregate(
             tenant_id="default",
             created_by_user_id=OWNER_1,
             workspace_id=workspace_id,
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             session_context=SessionDeletionContext(
                 target_kind=DeletionTargetKind.KNOWLEDGE_SESSION,
                 session_id=session_id,
@@ -1748,7 +1772,7 @@ def test_metrics_snapshot_counts_running_rows(store):
             {"answer": "fertig"}, snapshot={"current_node": "answer", "done": True}
         )
 
-    summary = submit_noop(store, work=blocking_work)
+    summary = submit_noop(store, work=on_lane(blocking_work))
     try:
         wait_for_status(store, summary["run_id"], {"running"})
         snap = store.metrics_snapshot()
@@ -1774,7 +1798,7 @@ def test_owned_run_handle_reads_elapsed_time_without_public_visibility(store):
 
     summary = submit_noop(
         store,
-        work=work,
+        work=on_lane(work),
         created_by_user_id=OWNER_1,
         created_by_tenant_id="default",
     )
@@ -1977,7 +2001,7 @@ def test_failed_work_lands_as_sanitized_failure(store):
     def boom(handle):
         raise RuntimeError("provider exploded")
 
-    summary = submit_noop(store, work=boom)
+    summary = submit_noop(store, work=on_lane(boom))
     final = wait_for_status(store, summary["run_id"], {"failed"})
     assert final["error"] == {
         "message": "provider exploded",
@@ -2005,7 +2029,7 @@ def test_no_queue_work_preserves_typed_native_failures(
     def boom(_handle):
         raise failure
 
-    summary = submit_noop(store, work=boom)
+    summary = submit_noop(store, work=on_lane(boom))
     final = wait_for_status(store, summary["run_id"], {"failed"})
 
     assert final["error"]["type"] == error_type
@@ -2020,9 +2044,9 @@ def test_cancel_of_queued_run_is_immediate(store):
         release.wait(10)
         handle.complete({"answer": "spaet"})
 
-    first = submit_noop(store, work=slow)
-    second = submit_noop(store, work=slow)
-    queued = submit_noop(store, work=slow)
+    first = submit_noop(store, work=on_lane(slow))
+    second = submit_noop(store, work=on_lane(slow))
+    queued = submit_noop(store, work=on_lane(slow))
     try:
         cancelled = store.cancel(queued["run_id"])
         assert cancelled["status"] == "cancelled"
@@ -2054,7 +2078,7 @@ def test_cancel_pending_summary_exposes_cancel_requested(store):
         if handle.cancel_event.wait(10):
             handle.cancel("client_requested_cancel")
 
-    summary = submit_noop(store, work=cancellable)
+    summary = submit_noop(store, work=on_lane(cancellable))
     run_id = summary["run_id"]
     assert started.wait(10)
     running = wait_for_status(store, run_id, {"running"})
@@ -2108,9 +2132,9 @@ def test_claim_fencing_discards_zombie_terminal_writes(store):
     try:
         # Fill both execution slots so the third run STAYS queued and
         # the worker-claim path can be exercised directly.
-        submit_noop(store, work=slow)
-        submit_noop(store, work=slow)
-        third = submit_noop(store, work=slow)
+        submit_noop(store, work=on_lane(slow))
+        submit_noop(store, work=on_lane(slow))
+        third = submit_noop(store, work=on_lane(slow))
         run_id = third["run_id"]
         assert store.get(run_id)["status"] == "queued"
 
@@ -2147,9 +2171,9 @@ def test_orphan_sweep_fails_stale_rows_on_first_touch(store):
         handle.complete({"answer": "spaet"})
 
     try:
-        running = submit_noop(store, work=slow)
-        second = submit_noop(store, work=slow)
-        third = submit_noop(store, work=slow)
+        running = submit_noop(store, work=on_lane(slow))
+        second = submit_noop(store, work=on_lane(slow))
+        third = submit_noop(store, work=on_lane(slow))
         assert store.get(third["run_id"])["status"] == "queued"
 
         # Simulated restart: a second no-queue store over the same DB.
@@ -2193,7 +2217,7 @@ def test_worker_shape_store_never_sweeps_foreign_rows(store):
         handle.complete({"answer": "spaet"})
 
     try:
-        running = submit_noop(store, work=slow)
+        running = submit_noop(store, work=on_lane(slow))
         wait_for_status(store, running["run_id"], {"running"})
 
         worker_shaped = PostgresRunStore(
@@ -2294,7 +2318,7 @@ async def test_a_read_cancelled_midway_leaves_the_pool_working(engine, cancelled
             workflow_contract=1,
             question="Cancelled read",
             stack_name="default",
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             request_payload={"question": "Cancelled read"},
         )
         reading_entered = asyncio.Event()
@@ -2345,7 +2369,7 @@ def test_enqueue_failure_keeps_the_accepted_run(engine):
             workflow_contract=1,
             question="Broker-Test",
             stack_name="default",
-            work=lambda handle: None,
+            work=on_lane(lambda handle: None),
             request_payload={"question": "x", "body": {"mode": "research"}},
         )
         assert summary["status"] == "queued"
@@ -2407,7 +2431,7 @@ def test_an_incognito_run_ages_out_after_its_own_window(store):
             workflow_contract=1,
             question="Wie ist die Haftung geregelt?",
             stack_name="default",
-            work=done,
+            work=on_lane(done),
             mode="knowledge",
             request_payload={"question": "x", "body": body},
         )
@@ -2457,7 +2481,7 @@ def test_a_sweep_removes_an_expired_incognito_run_without_any_access(store):
             workflow_contract=1,
             question="Wie ist die Haftung geregelt?",
             stack_name="default",
-            work=done,
+            work=on_lane(done),
             mode="knowledge",
             request_payload={"question": "x", "body": body},
         )["run_id"]
@@ -2684,7 +2708,7 @@ def test_agent_tree_keys_and_children_listing(store):
 
     parent = submit_noop(
         store,
-        work=parked_parent,
+        work=on_lane(parked_parent),
         kind="agent",
         session_id="sess-pg",
     )
@@ -2736,7 +2760,7 @@ def test_waiting_lifecycle_parks_resumes_and_completes(store):
             return
         handle.complete({"answer": "fortgesetzt"})
 
-    summary = submit_noop(store, work=segmented)
+    summary = submit_noop(store, work=on_lane(segmented))
     run_id = summary["run_id"]
     wait_for_status(store, run_id, {"waiting_for_approval"})
     # The auto-complete safety net must NOT complete the parked run.
@@ -2766,14 +2790,14 @@ def test_waiting_lifecycle_parks_resumes_and_completes(store):
 def test_cancel_while_waiting_cascades_over_children(store):
     parent = submit_noop(
         store,
-        work=lambda handle: handle.wait("waiting_for_input"),
+        work=on_lane(lambda handle: handle.wait("waiting_for_input")),
         kind="agent",
     )
     wait_for_status(store, parent["run_id"], {"waiting_for_input"})
     child = submit_noop(
         store,
         question="Teilaufgabe",
-        work=lambda handle: handle.wait("waiting_for_input"),
+        work=on_lane(lambda handle: handle.wait("waiting_for_input")),
         kind="agent_child",
         parent_run_id=parent["run_id"],
         root_run_id=parent["run_id"],
@@ -2806,14 +2830,14 @@ def test_parent_failure_cascades_over_children_with_reason(store):
     """
     parent = submit_noop(
         store,
-        work=lambda handle: handle.wait("waiting_for_input"),
+        work=on_lane(lambda handle: handle.wait("waiting_for_input")),
         kind="agent",
     )
     wait_for_status(store, parent["run_id"], {"waiting_for_input"})
     child = submit_noop(
         store,
         question="Teilaufgabe",
-        work=lambda handle: handle.wait("waiting_for_input"),
+        work=on_lane(lambda handle: handle.wait("waiting_for_input")),
         kind="agent_child",
         parent_run_id=parent["run_id"],
         root_run_id=parent["run_id"],
@@ -2890,14 +2914,14 @@ def test_a_running_child_ends_with_the_reason_of_its_cancel_request(store):
     reason; the run still ends with the reason of the request it received.
     """
     parent = submit_noop(
-        store, work=lambda handle: handle.wait("waiting_for_input"), kind="agent"
+        store, work=on_lane(lambda handle: handle.wait("waiting_for_input")), kind="agent"
     )["run_id"]
     wait_for_status(store, parent, {"waiting_for_input"})
     started = threading.Event()
     child = submit_noop(
         store,
         question="Teilaufgabe",
-        work=_cancel_watching_child(started),
+        work=on_lane(_cancel_watching_child(started)),
         kind="agent_child",
         parent_run_id=parent,
         root_run_id=parent,
@@ -2913,14 +2937,14 @@ def test_a_running_child_ends_with_the_reason_of_its_cancel_request(store):
 
 def test_a_child_that_parks_with_a_pending_request_ends_with_its_reason(store):
     parent = submit_noop(
-        store, work=lambda handle: handle.wait("waiting_for_input"), kind="agent"
+        store, work=on_lane(lambda handle: handle.wait("waiting_for_input")), kind="agent"
     )["run_id"]
     wait_for_status(store, parent, {"waiting_for_input"})
     started = threading.Event()
     child = submit_noop(
         store,
         question="Teilaufgabe",
-        work=_cancel_watching_child(started, park=True),
+        work=on_lane(_cancel_watching_child(started, park=True)),
         kind="agent_child",
         parent_run_id=parent,
         root_run_id=parent,
@@ -2936,7 +2960,7 @@ def test_a_child_that_parks_with_a_pending_request_ends_with_its_reason(store):
 def test_a_cascade_leaves_the_pending_request_of_a_child_alone(store):
     """A child already asked to stop keeps that request and its reason."""
     parent = submit_noop(
-        store, work=lambda handle: handle.wait("waiting_for_input"), kind="agent"
+        store, work=on_lane(lambda handle: handle.wait("waiting_for_input")), kind="agent"
     )["run_id"]
     wait_for_status(store, parent, {"waiting_for_input"})
     started = threading.Event()
@@ -2951,7 +2975,7 @@ def test_a_cascade_leaves_the_pending_request_of_a_child_alone(store):
     child = submit_noop(
         store,
         question="Teilaufgabe",
-        work=child_work,
+        work=on_lane(child_work),
         kind="agent_child",
         parent_run_id=parent,
         root_run_id=parent,
@@ -2977,12 +3001,12 @@ def test_a_run_that_ends_itself_cancelled_takes_its_children_along(store):
         proceed.wait(10)
         handle.cancel("limit_cancelled_by_user")
 
-    parent = submit_noop(store, work=parent_work, kind="agent")["run_id"]
+    parent = submit_noop(store, work=on_lane(parent_work), kind="agent")["run_id"]
     wait_for_status(store, parent, {"running"})
     child = submit_noop(
         store,
         question="Teilaufgabe",
-        work=lambda handle: handle.wait("waiting_for_input"),
+        work=on_lane(lambda handle: handle.wait("waiting_for_input")),
         kind="agent_child",
         parent_run_id=parent,
         root_run_id=parent,
@@ -3017,7 +3041,7 @@ def test_a_timed_out_wait_cancels_the_running_children_of_the_run(engine):
     try:
         parent = submit_noop(
             impatient,
-            work=lambda handle: handle.wait("waiting_for_approval"),
+            work=on_lane(lambda handle: handle.wait("waiting_for_approval")),
             kind="agent",
         )["run_id"]
         wait_for_status(impatient, parent, {"waiting_for_approval"})
@@ -3025,7 +3049,7 @@ def test_a_timed_out_wait_cancels_the_running_children_of_the_run(engine):
         child = submit_noop(
             impatient,
             question="Teilaufgabe",
-            work=_cancel_watching_child(started),
+            work=on_lane(_cancel_watching_child(started)),
             kind="agent_child",
             parent_run_id=parent,
             root_run_id=parent,
@@ -3045,8 +3069,8 @@ def test_a_timed_out_wait_cancels_the_running_children_of_the_run(engine):
         impatient.close()
 
 
-def test_a_restart_fails_the_running_run_and_cancels_its_waiting_children(engine):
-    """The restart sweep fails what no process runs and ends the children with it."""
+def test_a_restart_fails_the_running_run_and_its_waiting_children(engine):
+    """The restart sweep fails what no process runs, parked children included, each with its own error."""
     release = threading.Event()
     before = PostgresRunStore(
         engine=build_engine(TEST_DATABASE_URL),
@@ -3059,13 +3083,13 @@ def test_a_restart_fails_the_running_run_and_cancels_its_waiting_children(engine
     )
     try:
         parent = submit_noop(
-            before, work=lambda handle: release.wait(10), kind="agent"
+            before, work=on_lane(lambda handle: release.wait(10)), kind="agent"
         )["run_id"]
         wait_for_status(before, parent, {"running"})
         child = submit_noop(
             before,
             question="Teilaufgabe",
-            work=lambda handle: handle.wait("waiting_for_input"),
+            work=on_lane(lambda handle: handle.wait("waiting_for_input")),
             kind="agent_child",
             parent_run_id=parent,
             root_run_id=parent,
@@ -3084,8 +3108,11 @@ def test_a_restart_fails_the_running_run_and_cancels_its_waiting_children(engine
         try:
             after.start()
             assert after.get(parent)["status"] == "failed"
-            assert after.get(child)["status"] == "cancelled"
-            assert _reasons(after, child, "inqtrix.run.cancelled") == ["parent_failed"]
+            ended_child = after.get(child)
+            assert (ended_child["status"], ended_child["error"]["type"]) == (
+                "failed", "server_restarted",
+            )
+            assert _reasons(after, child, "inqtrix.run.cancelled") == []
         finally:
             after.close()
     finally:
@@ -3154,7 +3181,7 @@ def test_waiting_ttl_auto_cancels_with_approval_timeout(engine):
     try:
         summary = submit_noop(
             impatient,
-            work=lambda handle: handle.wait("waiting_for_approval"),
+            work=on_lane(lambda handle: handle.wait("waiting_for_approval")),
         )
         run_id = summary["run_id"]
         wait_for_status(impatient, run_id, {"waiting_for_approval"})
@@ -3190,7 +3217,7 @@ def test_a_sweep_releases_the_closure_of_a_wait_it_timed_out(engine):
     try:
         run_id = submit_noop(
             impatient,
-            work=lambda handle: handle.wait("waiting_for_approval"),
+            work=on_lane(lambda handle: handle.wait("waiting_for_approval")),
         )["run_id"]
         wait_for_status(impatient, run_id, {"waiting_for_approval"})
         assert run_id in impatient._local
@@ -3230,7 +3257,7 @@ def test_waiting_child_ttl_projects_terminal_and_wakes_parent(store):
                 workflow_contract=1,
                 question="Kind-Recherche",
                 stack_name="default",
-                work=child_work,
+                work=on_lane(child_work),
                 kind="agent_child",
                 parent_run_id=handle.run_id,
                 root_run_id=handle.run_id,
@@ -3252,7 +3279,7 @@ def test_waiting_child_ttl_projects_terminal_and_wakes_parent(store):
             workflow_contract=1,
             question="Agent-Auftrag",
             stack_name="default",
-            work=parent_work,
+            work=on_lane(parent_work),
             kind="agent",
             request_payload={"body": {"mode": "workspace_agent"}},
         )
@@ -3314,33 +3341,54 @@ def test_waiting_child_ttl_projects_terminal_and_wakes_parent(store):
         impatient.close()
 
 
-def test_orphan_sweep_spares_waiting_rows(store):
+def test_a_restart_without_a_queue_worker_ends_a_parked_run(store):
+    """Without a queue worker a parked run cannot outlive its process; with one it waits.
+
+    The worker form of the store reads the parked run and leaves it, since a
+    worker resumes it from payload and checkpoint. The next API process
+    without a queue ends it at its start: its work lived in the process that
+    parked it. The order is load-bearing: the other way round the worker part
+    would read an already ended run.
+    """
     summary = submit_noop(
-        store, work=lambda handle: handle.wait("waiting_for_approval")
+        store, work=on_lane(lambda handle: handle.wait("waiting_for_approval"))
     )
     run_id = summary["run_id"]
     wait_for_status(store, run_id, {"waiting_for_approval"})
 
-    # A second process (fresh store instance) sweeps queued/running
-    # orphans on first touch — a parked run must survive it: in queue
-    # mode any worker can resume it later.
-    second = PostgresRunStore(
+    worker_form = PostgresRunStore(
+        engine=build_engine(TEST_DATABASE_URL),
+        app_role=APP_ROLE,
+        queue=None,
+        recover_orphans=False,
+        max_concurrent=2,
+        max_queue_size=10,
+        completed_ttl_seconds=300,
+        worker_id="pytest-worker-form",
+    )
+    try:
+        worker_form.start()
+        assert worker_form.get(run_id)["status"] == "waiting_for_approval"
+    finally:
+        worker_form.close()
+
+    restarted = PostgresRunStore(
         engine=build_engine(TEST_DATABASE_URL),
         app_role=APP_ROLE,
         queue=None,
         max_concurrent=2,
         max_queue_size=10,
         completed_ttl_seconds=300,
-        worker_id="pytest-worker-2",
+        worker_id="pytest-restarted",
     )
     try:
-        assert second.get(run_id)["status"] == "waiting_for_approval"
-        # But the closure died with the first process: resuming from
-        # the restarted no-queue store fails loudly instead of hanging.
+        restarted.start()
+        ended = restarted.get(run_id)
+        assert (ended["status"], ended["error"]["type"]) == ("failed", "server_restarted")
         with pytest.raises(RunActive):
-            second.resume_run(run_id)
+            restarted.resume_run(run_id)
     finally:
-        second.close()
+        restarted.close()
 
 
 def test_stuck_row_failsafe_spares_waiting_rows(store, engine):
@@ -3359,7 +3407,7 @@ def test_stuck_row_failsafe_spares_waiting_rows(store, engine):
             return
         handle.complete({"answer": "nach dem Sweep fortgesetzt"})
 
-    summary = submit_noop(store, work=segmented)
+    summary = submit_noop(store, work=on_lane(segmented))
     run_id = summary["run_id"]
     wait_for_status(store, run_id, {"waiting_for_approval"})
 
@@ -3409,7 +3457,7 @@ def test_waiting_ttl_sweep_does_not_deadlock_concurrent_dispatch(engine):
     try:
         parked = submit_noop(
             impatient,
-            work=lambda handle: handle.wait("waiting_for_approval"),
+            work=on_lane(lambda handle: handle.wait("waiting_for_approval")),
         )
         wait_for_status(impatient, parked["run_id"], {"waiting_for_approval"})
         time.sleep(0.5)
@@ -3479,10 +3527,10 @@ def test_fenced_park_with_pending_cancel_resolves_as_cancel(store):
         handle.complete({"answer": "spaet"})
 
     try:
-        submit_noop(store, work=slow)
-        submit_noop(store, work=slow)
-        own = submit_noop(store, work=slow)["run_id"]
-        zombie = submit_noop(store, work=slow)["run_id"]
+        submit_noop(store, work=on_lane(slow))
+        submit_noop(store, work=on_lane(slow))
+        own = submit_noop(store, work=on_lane(slow))["run_id"]
+        zombie = submit_noop(store, work=on_lane(slow))["run_id"]
 
         claim = store.claim_for_execution(own, "default", allow_takeover=False, workflow_contracts=WORKER_CONTRACTS)
         assert claim is not None and claim.attempt == 1
@@ -3576,7 +3624,7 @@ def test_child_projection_cannot_follow_parent_terminal_event(store):
             workflow_contract=1,
             question="parent",
             stack_name="default",
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             kind="agent",
             session_id="session-projection-order",
             request_payload={"body": {"mode": "workspace_agent"}},
@@ -3586,7 +3634,7 @@ def test_child_projection_cannot_follow_parent_terminal_event(store):
             workflow_contract=1,
             question="child",
             stack_name="default",
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             kind="agent_child",
             parent_run_id=parent["run_id"],
             root_run_id=parent["run_id"],
@@ -3686,7 +3734,7 @@ class _SegmentedParent:
                     workflow_contract=1,
                     question="Kind-Recherche",
                     stack_name="default",
-                    work=work,
+                    work=on_lane(work),
                     request_payload={"question": "kind"},
                     kind="agent_child",
                     parent_run_id=self.run_id,
@@ -3718,7 +3766,7 @@ def test_children_wake_resumes_parent_after_last_child(store):
         workflow_contract=1,
         question="Agent-Auftrag",
         stack_name="default",
-        work=parent,
+        work=on_lane(parent),
         request_payload={"question": "agent"},
         kind="agent",
     )["run_id"]
@@ -3755,7 +3803,7 @@ def test_cancelling_waiting_child_wakes_parent(store):
         workflow_contract=1,
         question="Agent-Auftrag",
         stack_name="default",
-        work=parent,
+        work=on_lane(parent),
         request_payload={"question": "agent"},
         kind="agent",
     )["run_id"]
@@ -3783,7 +3831,7 @@ def test_children_park_self_heals_when_child_already_terminal(store):
         workflow_contract=1,
         question="Agent-Auftrag",
         stack_name="default",
-        work=parent,
+        work=on_lane(parent),
         request_payload={"question": "agent"},
         kind="agent",
     )["run_id"]
@@ -3819,7 +3867,7 @@ def test_cancel_of_children_parked_parent_cascades(store):
         workflow_contract=1,
         question="Agent-Auftrag",
         stack_name="default",
-        work=parent,
+        work=on_lane(parent),
         request_payload={"question": "agent"},
         kind="agent",
     )["run_id"]
@@ -3867,7 +3915,7 @@ def test_per_user_cap_admission_counts_queued_and_running(engine):
             workflow_contract=1,
             question="F",
             stack_name="default",
-            work=slow,
+            work=on_lane(slow),
             request_payload={"question": "F"},
             created_by_user_id=user_id,
         )
@@ -3884,7 +3932,7 @@ def test_per_user_cap_admission_counts_queued_and_running(engine):
             workflow_contract=1,
             question="F",
             stack_name="default",
-            work=slow,
+            work=on_lane(slow),
             request_payload={"question": "F"},
         )
     finally:
@@ -3920,7 +3968,7 @@ def test_close_drains_active_local_worker_before_disposing_the_engine(engine):
         workflow_contract=1,
         question="Close drain",
         stack_name="default",
-        work=work,
+        work=on_lane(work),
         request_payload={"question": "Close drain"},
     )
     assert started.wait(timeout=5.0)
@@ -3957,7 +4005,7 @@ def test_close_drains_unclosed_event_subscription_before_disposing_engine(engine
         workflow_contract=1,
         question="Open stream",
         stack_name="default",
-        work=lambda handle: None,
+        work=on_lane(lambda handle: None),
         request_payload={"question": "Open stream"},
     )
     subscription = store.subscribe(summary["run_id"])
@@ -3991,7 +4039,7 @@ def test_subscription_start_is_atomic_with_store_close(engine, monkeypatch):
         workflow_contract=1,
         question="Race stream startup",
         stack_name="default",
-        work=lambda handle: None,
+        work=on_lane(lambda handle: None),
         request_payload={"question": "Race stream startup"},
     )
     entered_start = threading.Event()
@@ -4066,7 +4114,7 @@ def test_consumer_close_does_not_block_on_inflight_subscription_read(
         workflow_contract=1,
         question="Disconnect stream",
         stack_name="default",
-        work=lambda handle: None,
+        work=on_lane(lambda handle: None),
         request_payload={"question": "Disconnect stream"},
     )
     read_started = threading.Event()
@@ -4128,7 +4176,7 @@ def test_run_lists_read_no_result_and_match_the_single_read(store):
         workflow_contract=1,
         question="root",
         stack_name="default",
-        work=root_work,
+        work=on_lane(root_work),
         kind="agent",
         request_payload={"body": {"mode": "workspace_agent"}},
     )
@@ -4237,7 +4285,7 @@ def test_list_page_reports_true_global_queue_position_across_pages(store):
                 workflow_contract=1,
                 question=f"q{i}",
                 stack_name="default",
-                work=blocking,
+                work=on_lane(blocking),
                 request_payload={"question": "x"},
             )["run_id"]
         )
@@ -4268,7 +4316,7 @@ def test_list_page_reports_true_global_queue_position_across_pages(store):
 def test_checkpoint_cleanup_is_fenced_and_keeps_terminal_run_on_failure(store):
     from functools import partial
     from sqlalchemy import update
-    from inqtrix.agents.checkpointing import cleanup_run_checkpoint
+    from inqtrix.agents.checkpointing import acleanup_run_checkpoint
     from inqtrix.exceptions import RunCleanupFailed
 
     owner = _scoped(OWNER_1)
@@ -4282,12 +4330,12 @@ def test_checkpoint_cleanup_is_fenced_and_keeps_terminal_run_on_failure(store):
     calls = []
     class Checkpoints:
         unavailable = True
-        def delete_thread_strict(self, value):
+        async def adelete_thread_strict(self, value):
             calls.append(value)
             if self.unavailable:
                 raise ConnectionError("Unavailable")
     checkpoints = Checkpoints()
-    store.bind_checkpoint_cleanup(partial(cleanup_run_checkpoint, checkpoints))
+    store.bind_checkpoint_cleanup(partial(acleanup_run_checkpoint, checkpoints))
     with pytest.raises(RunNotFound):
         store.delete(run_id, requester_user_id=OWNER_2)
     with pytest.raises(RunNotFound):
@@ -4313,7 +4361,7 @@ def test_checkpoint_cleanup_is_fenced_and_keeps_terminal_run_on_failure(store):
 def test_retention_retries_checkpoint_cleanup_before_removing_terminal_anchor(store):
     from functools import partial
     from sqlalchemy import update
-    from inqtrix.agents.checkpointing import cleanup_run_checkpoint
+    from inqtrix.agents.checkpointing import acleanup_run_checkpoint
 
     summary = submit_noop(store, mode="agent_kernel")
     run_id = summary["run_id"]
@@ -4321,13 +4369,13 @@ def test_retention_retries_checkpoint_cleanup_before_removing_terminal_anchor(st
     class Checkpoints:
         unavailable = True
         calls = 0
-        def delete_thread_strict(self, value):
+        async def adelete_thread_strict(self, value):
             assert value == run_id
             self.calls += 1
             if self.unavailable:
                 raise ConnectionError("Unavailable")
     checkpoints = Checkpoints()
-    store.bind_checkpoint_cleanup(partial(cleanup_run_checkpoint, checkpoints))
+    store.bind_checkpoint_cleanup(partial(acleanup_run_checkpoint, checkpoints))
     async def backdate():
         async with store._session("default") as session:
             await session.execute(update(runs).where(runs.c.run_id == run_id).values(finished_at=time.time()-400))
@@ -4349,16 +4397,18 @@ def test_initial_retention_sweep_already_owns_checkpoint_cleanup(store):
             await session.execute(update(runs).where(runs.c.run_id == run_id).values(finished_at=time.time()-400))
     store._call(backdate())
     calls = []
+
+    async def cleanup(rid, mode, *, never_claimed=False):
+        calls.append((rid, mode, threading.current_thread().name))
+
     reopened = PostgresRunStore(engine=build_engine(TEST_DATABASE_URL), app_role=APP_ROLE,
         queue=None, max_concurrent=2, max_queue_size=10, completed_ttl_seconds=300,
         worker_id="retention-reopen", recover_orphans=True,
-        checkpoint_cleanup=lambda rid, mode, *, never_claimed=False: calls.append(
-            (rid, mode, threading.current_thread().name)
-        ))
+        checkpoint_cleanup=cleanup)
     try:
         reopened.start()
         assert [call[:2] for call in calls] == [(run_id, "agent_kernel")]
-        assert calls[0][2].startswith("inqtrix-blocking"), "the cleanup holds no loop"
+        assert not calls[0][2].startswith("inqtrix-"), "the store awaits the cleanup on its loop"
         with pytest.raises(RunNotFound):
             reopened.get(run_id)
     finally:
@@ -4378,9 +4428,11 @@ def test_cascading_run_delete_purges_descendant_checkpoints_under_terminal_fence
             await session.execute(pg_insert(runs).values(**row).on_conflict_do_update(index_elements=[runs.c.run_id], set_={"status": status}))
     store._call(child("running"))
     calls = []
-    store.bind_checkpoint_cleanup(
-        lambda rid, mode, *, never_claimed=False: calls.append((rid, mode, never_claimed))
-    )
+
+    async def cleanup(rid, mode, *, never_claimed=False):
+        calls.append((rid, mode, never_claimed))
+
+    store.bind_checkpoint_cleanup(cleanup)
     with pytest.raises(RunActive):
         store.delete(run_id)
     assert calls == []
@@ -4410,9 +4462,11 @@ def test_deleting_a_never_claimed_run_tells_the_cleanup_it_has_no_thread(store):
 
     store._call(never_claimed())
     calls = []
-    store.bind_checkpoint_cleanup(
-        lambda rid, mode, *, never_claimed=False: calls.append((rid, mode, never_claimed))
-    )
+
+    async def cleanup(rid, mode, *, never_claimed=False):
+        calls.append((rid, mode, never_claimed))
+
+    store.bind_checkpoint_cleanup(cleanup)
     store.delete(run_id)
 
     assert calls == [(run_id, "agent_kernel", True)]
@@ -4478,7 +4532,7 @@ def test_agent_session_deletion_names_the_thread_of_a_retired_mission_child(stor
             tenant_id="default",
             created_by_user_id=OWNER_1,
             workspace_id=workspace_id,
-            work=lambda _handle: None,
+            work=on_lane(lambda _handle: None),
             session_context=SessionDeletionContext(
                 target_kind=DeletionTargetKind.AGENT_SESSION,
                 session_id=session_id,

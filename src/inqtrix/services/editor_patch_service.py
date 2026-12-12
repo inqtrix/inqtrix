@@ -783,6 +783,12 @@ class EditorPatchService:
             return patch
         return None
 
+    async def assert_document_visible(
+        self, document_id: str, *, visible_to: "UserContext | None"
+    ) -> None:
+        """Fail with ``DocumentNotFound`` unless *visible_to* may read the document."""
+        await self._editor_persistence.get_document(document_id, visible_to=visible_to)
+
     async def _patch_document(
         self,
         patch: EditorPatchRecord,

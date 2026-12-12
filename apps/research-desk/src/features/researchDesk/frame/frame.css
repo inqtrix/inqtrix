@@ -1,0 +1,219 @@
+@layer components {
+  .inqtrix-place {
+    container: place / inline-size;
+  }
+
+  /* In the frame's corner the mark sits on the axis of the sidebar's icons:
+     corner and sidebar share an 8 px padding, a row's icon starts 4 px further
+     in, so the axis lies 12 px into the row; the start padding centres a mark of
+     1cap height there. */
+  .inqtrix-frame-brand {
+    padding-inline-start: calc(12px - 1cap * 865.1 / 812.2 / 2);
+  }
+
+  /* The frame on desktop. The corner (mark, toggle, search) lies above sidebar
+     and view and never moves, so the toggle stays under the pointer. The
+     sidebar slides out of a slot that narrows to nothing on the same motion, so
+     its edge and the view's edge travel together; hidden, it is inert. The edge
+     is the app's split handle (resizeHandleClassName) and sets --sidebar-w. */
+  .inqtrix-frame-corner {
+    position: absolute;
+    z-index: var(--layer-corner);
+    inset-block-start: 0;
+    inset-inline-start: 0;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: var(--header-h);
+    padding-inline: 8px;
+  }
+
+  .inqtrix-frame-slot {
+    flex: none;
+    width: var(--sidebar-w);
+    overflow: hidden;
+    transition: width var(--motion-panel);
+  }
+
+  .inqtrix-frame-panel {
+    display: flex;
+    flex-direction: column;
+    width: var(--sidebar-w);
+    height: 100%;
+    transition:
+      transform var(--motion-panel),
+      width var(--motion-panel),
+      box-shadow var(--motion-panel);
+  }
+
+  /* Not beside the view, the sidebar takes no room: its slot is nothing wide
+     and lets the panel show beyond it. Hidden, the panel waits before the
+     frame's start; over the view (floating) it lies above the view on the
+     page's ground, with a hairline and the shadow of what lies above the app.
+     It keeps ground and level while hidden, so it slides away as it came. */
+  [data-frame]:not([data-sidebar="open"]) .inqtrix-frame-slot {
+    width: 0;
+    overflow: visible;
+  }
+
+  [data-frame]:not([data-sidebar="open"]) .inqtrix-frame-panel {
+    position: relative;
+    /* Above what a view layers within itself (up to 40), below what lies
+       over the whole app (50); the corner stays above the panel. */
+    z-index: var(--layer-sidebar);
+  }
+
+  [data-frame]:not([data-sidebar="open"]) .inqtrix-frame-corner {
+    z-index: var(--layer-sidebar-corner);
+  }
+
+  [data-frame][data-sidebar="closed"] .inqtrix-frame-panel {
+    transform: translateX(-100%);
+  }
+
+  /* The sidebar over the view looks the same in a narrow window and on a
+     phone: the page's ground, a hairline at its edge that takes no room, and
+     the shadow of what lies above the app. */
+  [data-frame]:not([data-sidebar="open"]) .inqtrix-frame-panel,
+  .inqtrix-frame-drawer {
+    background: var(--background);
+  }
+
+  [data-frame][data-sidebar="floating"] .inqtrix-frame-panel,
+  .inqtrix-frame-drawer {
+    box-shadow: 1px 0 0 var(--border), var(--shadow-window);
+  }
+
+  /* On a phone the corner has a row of its own above the view, with the
+     view's line below it; the line takes no room, so the corner's controls
+     stand where they stand on desktop. */
+  .inqtrix-frame-bar {
+    position: relative;
+    flex: none;
+    height: var(--header-h);
+    box-shadow: inset 0 -1px 0 var(--border);
+  }
+
+  /* The phone's drawer: the sidebar over the whole app, behind it the app's
+     veil. It slides in and out as the sidebar does on desktop, and the veil
+     comes and goes with it. */
+  .inqtrix-frame-drawer-layer {
+    position: fixed;
+    z-index: var(--layer-overlay);
+    inset: 0;
+  }
+
+  .inqtrix-frame-drawer-layer[data-state="closed"] {
+    pointer-events: none;
+  }
+
+  .inqtrix-frame-drawer-veil {
+    position: absolute;
+    inset: 0;
+    animation: inqtrix-window-veil var(--motion-panel) both;
+  }
+
+  .inqtrix-frame-drawer-layer[data-state="closed"] > .inqtrix-frame-drawer-veil {
+    animation-name: inqtrix-window-leave;
+  }
+
+  .inqtrix-frame-drawer {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 0;
+    display: flex;
+    flex-direction: column;
+    width: min(var(--sidebar-w), 85vw);
+    outline: none;
+    animation: inqtrix-frame-drawer-enter var(--motion-panel) both;
+  }
+
+  .inqtrix-frame-drawer-layer[data-state="closed"] > .inqtrix-frame-drawer {
+    animation-name: inqtrix-frame-drawer-leave;
+  }
+
+  @keyframes inqtrix-frame-drawer-enter {
+    from {
+      transform: translateX(-100%);
+    }
+  }
+
+  @keyframes inqtrix-frame-drawer-leave {
+    to {
+      transform: translateX(-100%);
+    }
+  }
+
+  /* While the edge is pulled, the width follows the pointer without easing,
+     and the whole frame keeps the resize cursor and selects no text. */
+  [data-frame][data-resizing] {
+    cursor: col-resize;
+    user-select: none;
+  }
+
+  [data-frame][data-resizing] .inqtrix-frame-slot,
+  [data-frame][data-resizing] .inqtrix-frame-panel {
+    transition: none;
+  }
+
+  /* The sidebar's first row starts one spacing step (8 px) below the corner's
+     controls; they sit centred in the corner's row, which the sidebar's own top
+     row (the switch) mirrors. */
+  .inqtrix-frame-actions {
+    padding-block-start: calc(8px - (var(--header-h) - var(--size-control-sm)) / 2);
+  }
+
+  /* What the frame shows takes the focus after the search opened something in
+     it (SearchWindow.tsx, focusWhatOpened): a place, not a control, so no ring. */
+  [data-frame-content]:focus {
+    outline: none;
+  }
+
+  /* A view's first row makes room for the corner while the sidebar is hidden,
+     on the sidebar's motion. The row keeps its own start padding
+     (--frame-lead-pad, 12 px unless it says otherwise); the frame sets the
+     corner's width as --frame-corner-inset. */
+  .inqtrix-frame-lead {
+    padding-inline-start: calc(var(--frame-lead-pad, 0.75rem) + var(--frame-corner-inset, 0px));
+    transition: padding-inline-start var(--motion-panel);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-frame-slot,
+    .inqtrix-frame-panel,
+    .inqtrix-frame-lead {
+      transition: none;
+    }
+
+    /* The drawer is there at once and gone at once, as the sidebar is. */
+    .inqtrix-frame-drawer,
+    .inqtrix-frame-drawer-veil {
+      animation: none;
+    }
+
+    .inqtrix-frame-drawer-layer[data-state="closed"] {
+      display: none;
+    }
+  }
+
+  /* The account's menu lies within the sidebar. It reaches 4 px past the
+     account's row on either side, its 1 px border and 3 px padding, so its
+     entries stand where the sidebar's rows stand (icons on the icon axis, text
+     in the text column) and its corners are concentric with theirs (a row's
+     6 px plus 4). AccountMenu places it 4 px before and 4 px above the row
+     (MENU_INSET); it follows the row's width when the sidebar's edge moves. */
+  .inqtrix-account-menu {
+    width: calc(var(--radix-dropdown-menu-trigger-width) + 8px);
+  }
+
+  /* A place of the account menu where something wants a look. */
+  .inqtrix-place-dot {
+    position: absolute;
+    top: 6px;
+    right: 10px;
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-pill);
+    background: var(--brand);
+  }
+}

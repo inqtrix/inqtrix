@@ -11,6 +11,7 @@ import {
 import {
   lastAgentTierOf,
   lastResearchProfileOf,
+  modelProviderOf,
 } from '@/features/account/accountPreferencesSync'
 import type {
   LastAgentTier,
@@ -18,10 +19,18 @@ import type {
   ModelTierPreference,
 } from '@/features/researchRuns/types'
 
-export type ThemeMode = 'light' | 'dark' | 'system'
-export type ThemePreset = 'petrol' | 'standard' | 'slate' | 'graphite' | 'sage'
-export type ContrastMode = 'standard' | 'high'
-export type UserBubbleTone = 'gray' | 'mint' | 'orange' | 'sky' | 'violet' | 'ink'
+import {
+  isContrastMode,
+  isThemeMode,
+  isThemePreset,
+  isUserBubbleTone,
+  type ContrastMode,
+  type ThemeMode,
+  type ThemePreset,
+  type UserBubbleTone,
+} from './themes'
+
+export type { ContrastMode, ThemeMode, ThemePreset, UserBubbleTone }
 
 type ThemeContextValue = {
   // Long-term agent memory opt-in. NOT a visual preference, but it rides the
@@ -41,6 +50,8 @@ type ThemeContextValue = {
   // habit on any device. `''` means no pick yet.
   lastAgentTier: LastAgentTier
   lastResearchProfile: LastResearchProfile
+  // The provider stack the user chose, where the server serves several; `''` until one is picked.
+  modelProvider: string
   preset: ThemePreset
   resolvedTheme: 'light' | 'dark'
   setAgentMemoryEnabled: (enabled: boolean) => void
@@ -49,6 +60,7 @@ type ThemeContextValue = {
   setContrastMode: (mode: ContrastMode) => void
   setLastAgentTier: (tier: LastAgentTier) => void
   setLastResearchProfile: (profile: LastResearchProfile) => void
+  setModelProvider: (provider: string) => void
   setPreset: (preset: ThemePreset) => void
   setTheme: (theme: ThemeMode) => void
   setUserBubbleTone: (tone: UserBubbleTone) => void
@@ -65,6 +77,7 @@ const CHAT_MODEL_TIER_STORAGE_KEY = 'inqtrix.researchDesk.chatModelTier'
 const AGENT_MODEL_TIER_STORAGE_KEY = 'inqtrix.researchDesk.agentModelTier'
 const LAST_RESEARCH_PROFILE_STORAGE_KEY = 'inqtrix.researchDesk.lastResearchProfile'
 const LAST_AGENT_TIER_STORAGE_KEY = 'inqtrix.researchDesk.lastAgentTier'
+const MODEL_PROVIDER_STORAGE_KEY = 'inqtrix.researchDesk.modelProvider'
 const THEME_TRANSITION_SUPPRESSION_ATTR = 'data-theme-transition-suppressed'
 const ThemeContext = createContext<ThemeContextValue | null>(null)
 
@@ -76,6 +89,7 @@ export type ThemePreferenceChange =
   | { field: 'contrastMode'; value: ContrastMode }
   | { field: 'lastAgentTier'; value: LastAgentTier }
   | { field: 'lastResearchProfile'; value: LastResearchProfile }
+  | { field: 'modelProvider'; value: string }
   | { field: 'preset'; value: ThemePreset }
   | { field: 'theme'; value: ThemeMode }
   | { field: 'userBubbleTone'; value: UserBubbleTone }
@@ -108,6 +122,9 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
   const [lastAgentTier, setLastAgentTierState] = useState<LastAgentTier>(() =>
     lastAgentTierOf(readStoredValue(LAST_AGENT_TIER_STORAGE_KEY)),
   )
+  const [modelProvider, setModelProviderState] = useState<string>(() =>
+    modelProviderOf(readStoredValue(MODEL_PROVIDER_STORAGE_KEY)),
+  )
   const [systemTheme, setSystemTheme] = useState<'light' | 'dark'>(() =>
     getSystemTheme(),
   )
@@ -139,6 +156,7 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
       contrastMode: setContrastModeState,
       lastAgentTier: setLastAgentTierState,
       lastResearchProfile: setLastResearchProfileState,
+      modelProvider: setModelProviderState,
       preset: setPresetState,
       theme: setThemeState,
       userBubbleTone: setUserBubbleToneState,
@@ -178,6 +196,7 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
       contrastMode,
       lastAgentTier,
       lastResearchProfile,
+      modelProvider,
       preset,
       resolvedTheme,
       setAgentMemoryEnabled(nextEnabled) {
@@ -204,6 +223,10 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
         setLastResearchProfileState(nextProfile)
         rememberStoredValue(LAST_RESEARCH_PROFILE_STORAGE_KEY, nextProfile)
       },
+      setModelProvider(nextProvider) {
+        setModelProviderState(nextProvider)
+        rememberStoredValue(MODEL_PROVIDER_STORAGE_KEY, nextProvider)
+      },
       setPreset(nextPreset) {
         setPresetState(nextPreset)
         rememberStoredValue(THEME_PRESET_STORAGE_KEY, nextPreset)
@@ -226,6 +249,7 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
       contrastMode,
       lastAgentTier,
       lastResearchProfile,
+      modelProvider,
       preset,
       resolvedTheme,
       theme,
@@ -288,6 +312,10 @@ export function preferenceChangeFromStorage(
       const tier = lastAgentTierOf(value)
       return tier ? { field: 'lastAgentTier', value: tier } : null
     }
+    case MODEL_PROVIDER_STORAGE_KEY: {
+      const provider = modelProviderOf(value)
+      return provider ? { field: 'modelProvider', value: provider } : null
+    }
     default:
       return null
   }
@@ -312,32 +340,19 @@ function rememberStoredValue(key: string, value: string): void {
 }
 
 function themeOf(value: string | null): ThemeMode | null {
-  return value === 'light' || value === 'dark' || value === 'system' ? value : null
+  return isThemeMode(value) ? value : null
 }
 
 function presetOf(value: string | null): ThemePreset | null {
-  return value === 'petrol'
-    || value === 'standard'
-    || value === 'slate'
-    || value === 'graphite'
-    || value === 'sage'
-    ? value
-    : null
+  return isThemePreset(value) ? value : null
 }
 
 function contrastModeOf(value: string | null): ContrastMode | null {
-  return value === 'standard' || value === 'high' ? value : null
+  return isContrastMode(value) ? value : null
 }
 
 function userBubbleToneOf(value: string | null): UserBubbleTone | null {
-  return value === 'gray'
-    || value === 'mint'
-    || value === 'orange'
-    || value === 'sky'
-    || value === 'violet'
-    || value === 'ink'
-    ? value
-    : null
+  return isUserBubbleTone(value) ? value : null
 }
 
 function agentMemoryEnabledOf(value: string | null): boolean | null {

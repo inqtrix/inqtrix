@@ -19,20 +19,20 @@ from typing import Any, Callable
 import pytest
 
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.control_ports import (
+from inqtrix.harness.contracts.ports import (
+    TERMINAL_APPROVAL_SETTLE_NOTE,
     ApprovalAlreadyDecided,
     ApprovalRecord,
     ArtifactLocked,
-    ArtifactNotFound,
-    ArtifactRevisionConflict,
-    ClarificationRecord,
 )
+from inqtrix.harness.contracts.ports import ClarificationRecord
+from inqtrix.harness.contracts.ports import ArtifactNotFound, ArtifactRevisionConflict
 from inqtrix.auth.directory import MemoryUserDirectory
 from inqtrix.auth.identity_memory import MemoryIdentityStore
 from inqtrix.auth.memory_authority import MemoryAuthorityCoordinator
 from inqtrix.auth.permissions import SharePermission
 from inqtrix.auth.principal import Principal, UserContext
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.exceptions import RunNotFound
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import RunActive, RunHandle
@@ -41,6 +41,7 @@ from inqtrix.services.agent_control_service import (
     AgentControlUnavailable,
     AgentControlValidationError,
 )
+from tests._run_bodies import on_lane
 
 PRINCIPAL = Principal(
     user_id=uuid.UUID("11111111-1111-4111-8111-111111111111"),
@@ -51,12 +52,13 @@ PRINCIPAL = Principal(
 VISIBLE = UserContext(principal=PRINCIPAL)
 
 
-def _wait_until(predicate: Callable[[], bool], *, timeout: float = 2.0) -> None:
+async def _wait_until(predicate: Callable[[], bool], *, timeout: float = 2.0) -> None:
+    """Poll *predicate* while the test's loop, which runs the store's bodies, goes on."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         if predicate():
             return
-        time.sleep(0.01)
+        await asyncio.sleep(0.01)
     pytest.fail("condition was not reached before timeout")
 
 
@@ -77,13 +79,23 @@ def identity() -> MemoryIdentityStore:
 
 @pytest.fixture()
 def service(run_store: RunStore, identity: MemoryIdentityStore) -> AgentControlService:
-    return AgentControlService(
+    from inqtrix.harness import always_gated_tools
+    from tests._catalog import StandIn, catalog, declared_catalog, kernel_tools
+    from tests.test_capabilities import HOST
+
+    control = AgentControlService(
         store=MemoryAgentControlStore(),
         run_store=run_store,
         audit=identity,
         editor_persistence=None,
         durable=False,
     )
+    # The kernel's tools as the composition root binds them, the generated ones included.
+    tools = kernel_tools(catalog(host=HOST, search=StandIn("search")))
+    control.bind_kernel_tools(lambda: tools)
+    # The tools no grant frees come from the declared catalog, as the composition root binds them.
+    control.bind_always_gated_tools(lambda: always_gated_tools(declared_catalog()))
+    return control
 
 
 async def _bind_scoped_control_authority(
@@ -120,7 +132,7 @@ async def _bind_scoped_control_authority(
     return users
 
 
-def _parked_agent_run(
+async def _parked_agent_run(
     run_store: RunStore,
     *,
     resumed_release: threading.Event | None = None,
@@ -143,7 +155,7 @@ def _parked_agent_run(
         workflow_contract=1,
         question="Agentenauftrag",
         stack_name="default",
-        work=segmented,
+        work=on_lane(segmented),
         kind="agent",
         session_id="sess-1",
         created_by_user_id=PRINCIPAL.user_id,
@@ -161,7 +173,7 @@ def _parked_agent_run(
         },
     )
     run_id = summary["run_id"]
-    _wait_until(
+    await _wait_until(
         lambda: run_store.get(run_id, visible_to=VISIBLE)["status"]
         == "waiting_for_approval"
     )
@@ -277,7 +289,7 @@ async def test_disabled_actor_cannot_commit_memory_decision_or_resume(
         editor_persistence=None,
         durable=False,
     )
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     approval = await control.create_approval(_approval(run_id))
     assert await users.set_disabled(
         tenant_id="default",
@@ -308,7 +320,7 @@ async def test_approve_decision_resumes_run_and_audits(
     identity: MemoryIdentityStore,
 ) -> None:
     resumed_release = threading.Event()
-    run_id = _parked_agent_run(
+    run_id = await _parked_agent_run(
         run_store, resumed_release=resumed_release
     )
     approval = await service.store.create_approval(_approval(run_id))
@@ -329,7 +341,7 @@ async def test_approve_decision_resumes_run_and_audits(
     assert decided.decided_by_user_id == PRINCIPAL.user_id
     assert decided.note == "passt"
     assert summary["status"] in {"queued", "running", "completed"}
-    _wait_until(
+    await _wait_until(
         lambda: run_store.get(run_id, visible_to=VISIBLE)["status"]
         == "completed"
     )
@@ -366,7 +378,7 @@ async def test_approve_decision_resumes_run_and_audits(
 async def test_replay_of_same_decision_is_idempotent(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     approval = await service.store.create_approval(_approval(run_id))
     await service.decide_approval(
         run_id=run_id,
@@ -412,7 +424,7 @@ async def test_decision_on_non_waiting_run_rolls_back(
         created_by_tenant_id=PRINCIPAL.tenant_id,
     )
     run_id = summary["run_id"]
-    _wait_until(
+    await _wait_until(
         lambda: run_store.get(run_id, visible_to=VISIBLE)["status"]
         == "completed"
     )
@@ -446,7 +458,7 @@ async def test_decision_on_non_waiting_run_rolls_back(
 async def test_tool_edit_replaces_args_and_resumes(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     approval = await service.store.create_approval(_tool_approval(run_id))
 
     decided, summary, replayed = await service.decide_approval(
@@ -467,7 +479,7 @@ async def test_tool_edit_replaces_args_and_resumes(
             {"tool": "web_instant", "args": {"query": "EU AI Act 2027"}}
         ]
     }
-    _wait_until(
+    await _wait_until(
         lambda: run_store.get(run_id, visible_to=VISIBLE)["status"]
         == "completed"
     )
@@ -477,7 +489,7 @@ async def test_tool_edit_replaces_args_and_resumes(
 async def test_tool_edit_validation_matrix(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     approval = await service.store.create_approval(_tool_approval(run_id))
 
     # Tool swap is not an edit — the gate approved THIS tool.
@@ -534,7 +546,7 @@ async def test_tool_edit_validation_matrix(
 async def test_tool_edit_replay_same_actions_is_idempotent(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     approval = await service.store.create_approval(_tool_approval(run_id))
     edited = [{"tool": "web_instant", "args": {"query": "praeziser"}}]
 
@@ -546,7 +558,7 @@ async def test_tool_edit_replay_same_actions_is_idempotent(
         principal=PRINCIPAL,
         actions_body=edited,
     )
-    _wait_until(
+    await _wait_until(
         lambda: run_store.get(run_id, visible_to=VISIBLE)["status"]
         == "completed"
     )
@@ -579,7 +591,7 @@ async def test_tool_edit_replay_same_actions_is_idempotent(
 async def test_clarification_answer_resumes_and_validates_options(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     clarification = await service.store.create_clarification(
         ClarificationRecord(
             clarification_id=f"clr_{uuid.uuid4().hex[:8]}",
@@ -621,7 +633,7 @@ async def test_clarification_answer_resumes_and_validates_options(
     assert answered.status == "answered"
     assert answered.option_id == "q2"
     assert summary["status"] in {"queued", "running", "completed"}
-    _wait_until(
+    await _wait_until(
         lambda: run_store.get(run_id, visible_to=VISIBLE)["status"]
         == "completed"
     )
@@ -642,7 +654,7 @@ async def test_failed_clarification_resume_emits_no_answered_signal(
     service: AgentControlService, run_store: RunStore
 ) -> None:
     """Signals follow the composed row+resume commit, never precede it."""
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     clarification = await service.store.create_clarification(
         ClarificationRecord(
             clarification_id="clr-failed-resume",
@@ -710,14 +722,14 @@ async def test_runtime_control_write_revalidates_effective_actor_after_revoke(
         workflow_contract=1,
         question="Agentenauftrag",
         stack_name="default",
-        work=segmented,
+        work=on_lane(segmented),
         kind="agent",
         session_id="sess-revoked-runtime-write",
         created_by_user_id=PRINCIPAL.user_id,
         created_by_tenant_id="default",
     )
     run_id = summary["run_id"]
-    _wait_until(
+    await _wait_until(
         lambda: run_store.get(run_id, visible_to=VISIBLE)["status"]
         == "waiting_for_approval"
     )
@@ -760,7 +772,7 @@ async def test_runtime_control_write_revalidates_effective_actor_after_revoke(
             )
     finally:
         release.set()
-        _wait_until(
+        await _wait_until(
             lambda: run_store.get(run_id, visible_to=VISIBLE)["status"]
             == "failed"
         )
@@ -770,7 +782,7 @@ async def test_runtime_control_write_revalidates_effective_actor_after_revoke(
 async def test_sessionless_deliverables_are_not_implicit_singletons(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     first = await service.store.upsert_artifact(
         run_id=run_id,
         kind="deliverable",
@@ -810,7 +822,7 @@ async def test_sessionless_deliverables_are_not_implicit_singletons(
 async def test_artifact_upsert_versioning_and_user_edit_matrix(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     store = service.store
     first = await store.upsert_artifact(
         run_id=run_id,
@@ -904,7 +916,7 @@ async def test_artifact_upsert_versioning_and_user_edit_matrix(
 async def test_late_user_artifact_changes_preserve_audit_without_emitting_to_closed_run(
     service, run_store, identity, monkeypatch, caplog, terminal_status,
 ):
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     await service.store.upsert_artifact(
         run_id=run_id, kind="deliverable", session_id="sess-1", title="Original",
         status="ready", content_markdown="Original body", payload={}, refs=[],
@@ -947,7 +959,7 @@ async def test_late_user_artifact_changes_preserve_audit_without_emitting_to_clo
 @pytest.mark.asyncio
 async def test_live_user_artifact_updates_keep_scoped_notifications(service, run_store, monkeypatch):
     from unittest.mock import AsyncMock
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     await service.store.upsert_artifact(
         run_id=run_id, kind="deliverable", session_id="sess-1", title="Original",
         status="ready", content_markdown="Original body", payload={}, refs=[],
@@ -975,7 +987,7 @@ async def test_live_user_artifact_updates_keep_scoped_notifications(service, run
 @pytest.mark.asyncio
 async def test_notification_status_failure_does_not_undo_a_user_edit(service, run_store, identity, monkeypatch, caplog):
     from unittest.mock import AsyncMock
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     await service.store.upsert_artifact(
         run_id=run_id, kind="deliverable", session_id="sess-1", title="Original",
         status="ready", content_markdown="Original body", payload={}, refs=[],
@@ -999,7 +1011,7 @@ async def test_rename_artifact_is_metadata_only(
     """A rename changes title + updated_at and NOTHING else — no revision
     bump, no revision row, so the content history never records it and no
     change badge can appear for it."""
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     store = service.store
     await store.upsert_artifact(
         run_id=run_id,
@@ -1040,7 +1052,7 @@ async def test_rename_artifact_is_metadata_only(
 async def test_rename_is_locked_while_the_agent_writes(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     await service.store.upsert_artifact(
         run_id=run_id,
         kind="deliverable",
@@ -1068,7 +1080,7 @@ async def test_artifact_edit_and_revoke_have_one_memory_linearization_order(
     run_store: RunStore,
     identity: MemoryIdentityStore,
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     await service.store.upsert_artifact(
         run_id=run_id,
         kind="memo",
@@ -1169,7 +1181,7 @@ async def test_session_memo_lineage_read_and_agent_cas(
     succeeding from the current one.
     """
     store = service.store
-    run1 = _parked_agent_run(run_store)
+    run1 = await _parked_agent_run(run_store)
     await store.upsert_artifact(
         run_id=run1,
         kind="memo",
@@ -1194,7 +1206,7 @@ async def test_session_memo_lineage_read_and_agent_cas(
     # The follow-up run cannot see the memo run-scoped (different run)...
     run_store.cancel(run1, visible_to=VISIBLE)
     assert run_store.get(run1, visible_to=VISIBLE)["status"] == "cancelled"
-    run2 = _parked_agent_run(run_store)
+    run2 = await _parked_agent_run(run_store)
     with pytest.raises(ArtifactNotFound):
         await store.get_artifact(run2, "art_lin_memo")
     # ...but the session read reaches the LATEST user revision.
@@ -1272,7 +1284,7 @@ async def test_session_memo_lineage_read_and_agent_cas(
 async def test_artifact_listing_paginates_and_filters(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     store = service.store
     for index in range(3):
         await store.upsert_artifact(
@@ -1308,7 +1320,7 @@ async def test_artifact_listing_paginates_and_filters(
 async def test_export_without_editor_persistence_fails_loudly(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     await service.store.upsert_artifact(
         run_id=run_id,
         kind="memo",
@@ -1338,7 +1350,7 @@ async def test_concurrent_decides_yield_exactly_one_resume(
     service: AgentControlService, run_store: RunStore
 ) -> None:
     """Two racing decisions: one wins, the other replays or conflicts."""
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     approval = await service.store.create_approval(_approval(run_id))
     results: list[Any] = []
     errors: list[BaseException] = []
@@ -1370,7 +1382,7 @@ async def test_concurrent_decides_yield_exactly_one_resume(
     assert len(results) == 2
     # Exactly one actually decided; the other took the replay path.
     assert sorted(result[2] for result in results) == [False, True]
-    _wait_until(
+    await _wait_until(
         lambda: run_store.get(run_id, visible_to=VISIBLE)["status"]
         == "completed"
     )
@@ -1382,7 +1394,7 @@ async def test_terminal_run_releases_canvas_and_settles_approvals(
     run_store: RunStore,
 ) -> None:
     """A dead run leaves no locked canvas and no live-looking approval."""
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     artifact = await service.store.upsert_artifact(
         run_id=run_id,
         artifact_id="art_settle_memo",
@@ -1427,7 +1439,7 @@ async def test_terminal_run_releases_canvas_and_settles_approvals(
     assert settled.decision == "", (
         "system settlement must stay distinguishable from a user reject"
     )
-    assert "endete" in settled.note
+    assert settled.note == TERMINAL_APPROVAL_SETTLE_NOTE
     assert settled.decided_by_user_id is None
 
     rounds = await service.store.list_clarifications(run_id)
@@ -1459,7 +1471,7 @@ async def test_failed_run_settles_control_rows_too(
     run_store: RunStore,
 ) -> None:
     """The failed branch of the reconcile settles exactly like cancelled."""
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     await service.store.upsert_artifact(
         run_id=run_id,
         artifact_id="art_settle_failed",
@@ -1493,7 +1505,7 @@ async def test_approval_scope_run_rides_decision_payload_and_replays(
     """approve+run stores {"approval_scope": "run"}; the SAME retry
     replays 200, a retry with a DIFFERENT scope conflicts — the payload
     IS replay identity, exactly like edited actions."""
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     approval = await service.store.create_approval(_tool_approval(run_id))
 
     decided, _summary, replayed = await service.decide_approval(
@@ -1534,7 +1546,7 @@ async def test_approval_scope_once_stores_nothing(
 ) -> None:
     """"once" keeps the plain-approve replay identity: a later plain
     approve retry replays 200."""
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     approval = await service.store.create_approval(_tool_approval(run_id))
 
     decided, _summary, _replayed = await service.decide_approval(
@@ -1561,7 +1573,7 @@ async def test_approval_scope_once_stores_nothing(
 async def test_approval_scope_validation_matrix(
     service: AgentControlService, run_store: RunStore
 ) -> None:
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
 
     # Unknown scope value.
     tool_gate = await service.store.create_approval(_tool_approval(run_id))
@@ -1637,6 +1649,27 @@ async def test_approval_scope_validation_matrix(
 
 
 @pytest.mark.asyncio
+async def test_a_service_that_was_not_told_the_always_gated_tools_stores_no_grant_for_a_run(
+    run_store: RunStore, identity: MemoryIdentityStore
+) -> None:
+    """Without the list a grant could cover a tool that asks about every call: the service refuses any."""
+    unbound = AgentControlService(
+        store=MemoryAgentControlStore(), run_store=run_store, audit=identity, editor_persistence=None, durable=False
+    )
+    run_id = await _parked_agent_run(run_store)
+    gate = await unbound.store.create_approval(_tool_approval(run_id))
+
+    with pytest.raises(AgentControlValidationError) as refused:
+        await unbound.decide_approval(
+            run_id=run_id, approval_id=gate.approval_id, decision="approve", note="", principal=PRINCIPAL,
+            approval_scope="run",
+        )
+
+    assert "does not know the tools that take no grant" in str(refused.value)
+    assert (await unbound.store.get_approval(run_id, gate.approval_id)).status == "pending"
+
+
+@pytest.mark.asyncio
 async def test_revision_snapshots_carry_the_write_status(
     service: AgentControlService, run_store: RunStore
 ) -> None:
@@ -1645,7 +1678,7 @@ async def test_revision_snapshots_carry_the_write_status(
     snapshot records the status its write carried — ``writing`` for
     a streaming flush, ``ready`` for a finished write or a user edit — so
     the picker can skip the streaming ones."""
-    run_id = _parked_agent_run(run_store)
+    run_id = await _parked_agent_run(run_store)
     store = service.store
     common = dict(
         run_id=run_id, kind="memo", session_id="sess-rev", title="Memo",

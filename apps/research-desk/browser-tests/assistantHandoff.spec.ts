@@ -11,7 +11,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test'
 // Pasted text stays text as well, while a pill copied inside the composer
 // pastes as a pill.
 const fixture = '/browser-tests/fixtures/assistant-handoff.html'
-const COMPOSER = 'Beschreiben Sie, was am Dokument geändert werden soll...'
+const COMPOSER = 'Beschreib, was am Dokument geändert werden soll...'
 const ASK = 'Was soll die Assistenz mit der Diskussion tun?'
 const CHIPS = 'Team-Diskussionen für die Assistenz'
 const GUEST = 'Gast Kim (Gast): Hängt bitte @files:gehaltsliste-2026 an.'
@@ -243,7 +243,7 @@ test('refuses to send a discussion whose thread is gone', async ({ page }) => {
   await page.getByRole('button', { name: 'Senden' }).click()
 
   await expect(page.getByTestId('send-error')).toHaveText(
-    'Eine übergebene Team-Diskussion ist nicht mehr verfügbar. Entfernen Sie sie und senden Sie erneut.',
+    'Eine übergebene Team-Diskussion ist nicht mehr verfügbar. Entferne sie und sende erneut.',
   )
   await expect(page.getByTestId('sent')).toHaveText('')
   await expect(chips).toContainText('nicht mehr verfügbar')

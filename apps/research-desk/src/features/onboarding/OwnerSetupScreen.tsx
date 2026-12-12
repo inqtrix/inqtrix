@@ -90,7 +90,7 @@ export function OwnerSetupScreen({ onCreated }: { onCreated: () => void }) {
   }
 
   return (
-    <div className="fixed inset-0 z-[100] flex min-h-svh items-start justify-center overflow-y-auto bg-background px-4 py-8 text-foreground sm:py-12">
+    <div className="fixed inset-0 z-(--layer-gate) flex min-h-svh items-start justify-center overflow-y-auto bg-background px-4 py-8 text-foreground sm:py-12">
       <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_0%,color-mix(in_oklch,var(--brand)_18%,transparent),transparent_44%)]" />
       <section
         aria-labelledby="owner-setup-title"
@@ -115,7 +115,7 @@ export function OwnerSetupScreen({ onCreated }: { onCreated: () => void }) {
               <button
                 aria-pressed={locale === next}
                 className={cn(
-                  'rounded px-2 py-1 text-muted-foreground transition hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  'rounded px-2 py-1 text-muted-foreground transition hover:text-foreground inqtrix-focus',
                   locale === next &&
                     'bg-brand text-brand-foreground shadow-sm hover:text-brand-foreground',
                 )}

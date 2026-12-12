@@ -1,0 +1,261 @@
+@layer components {
+  /* The veil between what lies over the app (a window, a dialog, a drawer, a
+     preview) and the app behind it: one colour and one blur for all of them
+     (--veil, --veil-blur). */
+  .inqtrix-veil {
+    background: var(--veil);
+    backdrop-filter: blur(var(--veil-blur));
+  }
+
+  /* A window lies over the whole app behind the veil: the settings, the
+     administration, a file seen large and the search (components/ui/window.tsx).
+     It opens in one of its sizes below, never more than the screen less 24 px
+     on each side, and keeps that size whatever it shows. It grows into place
+     when it opens and fades when it closes; on phones it fills the screen. */
+  .inqtrix-window-layer {
+    position: fixed;
+    z-index: var(--layer-overlay);
+    inset: 0;
+    display: grid;
+    place-items: center;
+    animation: inqtrix-window-veil var(--motion-window) both;
+  }
+
+  .inqtrix-window-layer[data-state="closed"] {
+    pointer-events: none;
+    animation: inqtrix-window-leave var(--motion-control) both;
+  }
+
+  .inqtrix-window {
+    --window-w: 58.75rem;
+    --window-h: 40rem;
+    /* How far everything in a window stands from the edge of its part: the
+       heads, the bodies and a sheet alike. */
+    --window-inset: 1.5rem;
+    display: flex;
+    width: min(var(--window-w), 100% - 3rem);
+    height: min(var(--window-h), 100% - 3rem);
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-window);
+    background: var(--card);
+    color: var(--foreground);
+    outline: none;
+    /* What a part of the window lays over "the whole screen", such as a sheet
+       with the details of a row, stays within the window. */
+    contain: layout;
+    animation: inqtrix-window-enter var(--motion-window) both;
+    @apply shadow-window;
+  }
+
+  /* The size for a window with lists and tables beside its navigation: the
+     widest table of the administration fits without rolling sideways. */
+  .inqtrix-window[data-size="wide"] {
+    --window-w: 73.75rem;
+    --window-h: 47.5rem;
+  }
+
+  /* For looking at one thing, such as a file: as large as the screen allows,
+     with the window's 24 px around it. */
+  .inqtrix-window[data-size="full"] {
+    --window-w: 100%;
+    --window-h: 100%;
+  }
+
+  /* The search (features/search/SearchWindow.tsx): smaller, near the top of
+     the screen, and as high whatever it finds, so that its field never moves
+     and the window neither grows nor shrinks while one types. */
+  .inqtrix-window[data-size="search"] {
+    --window-w: 40rem;
+    --window-h: 32.5rem;
+    flex-direction: column;
+    align-self: start;
+    height: min(var(--window-h), 100% - 12vh - 1.5rem);
+    margin-block-start: 12vh;
+  }
+
+  /* A window that lists places and shows the open one: the list on the
+     sidebar's ground, the open place beside it. Each has a head of 48 px with
+     its title and the way out; what is shown below scrolls by itself. Text
+     and forms read in a column of 720 px, tables take the width. */
+  .inqtrix-window-split {
+    display: flex;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .inqtrix-window-nav {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    width: 13.5rem;
+    overflow-y: auto;
+    padding: 0 8px 10px;
+    border-inline-end: 1px solid var(--border);
+    background: var(--canvas);
+  }
+
+  .inqtrix-window-main {
+    display: flex;
+    min-width: 0;
+    flex: 1;
+    flex-direction: column;
+  }
+
+  /* Head and body of the main part stand in the place a sheet opens in, so
+     the thing a row of a list opens glides in at the window's end. */
+  .inqtrix-window-sheets {
+    min-height: 0;
+    flex: 1;
+  }
+
+  /* A sheet in a window is part of the window: it stands on the window's
+     ground and keeps the window's inset, and its head is the window's head
+     again, as high, without a line below, its cross where the window's cross
+     stands, so both titles stand on one line and what follows begins on one
+     line too. */
+  .inqtrix-window-sheets > .inqtrix-sheet {
+    --sheet-inset: var(--window-inset);
+    background: var(--card);
+  }
+
+  .inqtrix-window-sheets > .inqtrix-sheet .inqtrix-sheet-head {
+    height: 3rem;
+    padding-inline-end: 0.75rem;
+    border-block-end: 0;
+  }
+
+  .inqtrix-window-sheets > .inqtrix-sheet .inqtrix-sheet-body {
+    padding-block: 4px var(--window-inset);
+  }
+
+  /* While a sheet is open the window shows one way out, at its end: the
+     sheet's cross closes the innermost thing, as Escape does, and the
+     window's own cross stands at the same spot once the sheet is gone. */
+  .inqtrix-window-sheets:has(> .inqtrix-sheet[data-state="open"]) > .inqtrix-sheet-beside [data-window-dismiss] {
+    visibility: hidden;
+  }
+
+  .inqtrix-window-head {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    height: 3rem;
+    padding-inline: var(--window-inset) 0.75rem;
+  }
+
+  /* The list needs a head of its own only where it stands alone, on a phone. */
+  .inqtrix-window-nav > .inqtrix-window-head {
+    display: none;
+  }
+
+  /* The way back to the list shows only where list and open place take turns. */
+  .inqtrix-window-body {
+    min-height: 0;
+    flex: 1;
+    overflow-y: auto;
+    padding: 4px var(--window-inset) var(--window-inset);
+    container: place / inline-size;
+  }
+
+  .inqtrix-window-reading {
+    max-width: 45rem;
+  }
+
+  /* What a window shows fades in when it changes. */
+  .inqtrix-window-swap {
+    animation: inqtrix-window-fade var(--duration-fade) both;
+  }
+
+  @keyframes inqtrix-window-fade {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @keyframes inqtrix-window-veil {
+    from {
+      opacity: 0;
+      backdrop-filter: blur(0);
+    }
+  }
+
+  @keyframes inqtrix-window-enter {
+    from {
+      opacity: 0;
+      scale: 0.97;
+      translate: 0 12px;
+    }
+  }
+
+  @keyframes inqtrix-window-leave {
+    to {
+      opacity: 0;
+    }
+  }
+
+  @media (width < 40rem) {
+    .inqtrix-window,
+    .inqtrix-window[data-size="search"] {
+      --window-inset: 1rem;
+      width: 100%;
+      height: 100%;
+      margin-block-start: 0;
+      border: 0;
+      border-radius: 0;
+    }
+
+    /* The list and the open place take turns, each over the whole screen. */
+    .inqtrix-window-nav {
+      width: 100%;
+      border-inline-end: 0;
+    }
+
+    .inqtrix-window-split[data-pane="list"] > .inqtrix-window-main,
+    .inqtrix-window-split[data-pane="section"] > .inqtrix-window-nav {
+      display: none;
+    }
+
+    .inqtrix-window-head {
+      padding-inline-end: 0.5rem;
+    }
+
+    .inqtrix-window-nav > .inqtrix-window-head {
+      display: flex;
+      margin-inline: -8px;
+    }
+
+    /* The way back stands where a sheet's stands that takes its whole place:
+       its button 8 px before the line of the content, the title 4 px after
+       it. */
+    .inqtrix-window-head:has(> .inqtrix-window-back) {
+      padding-inline-start: calc(var(--window-inset) - 0.5rem);
+    }
+
+    .inqtrix-window-back {
+      margin-inline-end: -4px;
+    }
+
+    .inqtrix-window-sheets > .inqtrix-sheet .inqtrix-sheet-head {
+      padding-inline-end: 0.5rem;
+    }
+  }
+
+  /* With less motion a window only fades. */
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-window-layer {
+      animation-name: inqtrix-window-fade;
+      animation-duration: var(--duration-fade);
+    }
+
+    .inqtrix-window {
+      animation: none;
+    }
+  }
+
+  /* In a window the bar starts where the window's head does. */
+  .inqtrix-window .inqtrix-file-bar {
+    padding-inline: 1.5rem 0.75rem;
+  }
+}

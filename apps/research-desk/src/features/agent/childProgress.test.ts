@@ -1,9 +1,15 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import { translations } from '../../i18n/translations'
 import { childDelegationLine, childProgressLine } from './childProgress'
 
 const t = translations.de
+
+// The desk shows every tool through the descriptors the server publishes.
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
 
 describe('childProgressLine', () => {
   it('names the phase a delegated kernel run reports before its first step', () => {
@@ -45,6 +51,14 @@ describe('childProgressLine', () => {
         'de',
       ),
     ).toBe('Unterauftrag · Arbeitsschritt · 1 Schritt')
+    // A tool the timeline hides keeps its published name in the child's line.
+    expect(
+      childProgressLine(
+        { lastTool: 'ask_user', runStatus: 'running', snapshot: { phase: 'execution' }, toolCalls: 1 },
+        t,
+        'de',
+      ),
+    ).toBe(`Unterauftrag · ${t.agent.tools.askUser} · 1 Schritt`)
   })
 
   it('says why nothing moves when the child parked on a decision', () => {

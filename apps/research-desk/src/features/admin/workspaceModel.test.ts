@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { AdminUser, WorkspaceMember } from '@/api/inqtrixClient'
-import { candidateUsers, wouldOrphanLastOwner } from './workspaceModel'
+import { candidateUsers, sortMembers, wouldOrphanLastOwner } from './workspaceModel'
 
 function member(userId: string, role: WorkspaceMember['role']): WorkspaceMember {
   return { display_name: userId, email: `${userId}@example.com`, role, user_id: userId }
@@ -38,6 +38,24 @@ describe('wouldOrphanLastOwner (last-owner guard)', () => {
 
   it('never blocks a non-owner', () => {
     expect(wouldOrphanLastOwner(soleOwner, 'b', false)).toBe(false)
+  })
+})
+
+describe('sortMembers (the order of a workspace\'s members)', () => {
+  it('orders by the name a row shows: the name, else the address, else the id', () => {
+    const rows: WorkspaceMember[] = [
+      { display_name: 'Zoe', email: 'a@example.com', role: 'owner', user_id: 'u1' },
+      { display_name: null, email: 'mia@example.com', role: 'viewer', user_id: 'u2' },
+      { display_name: null, email: null, role: 'viewer', user_id: 'bob' },
+      { display_name: 'Anna', email: 'z@example.com', role: 'editor', user_id: 'u4' },
+    ]
+    expect(sortMembers(rows).map((row) => row.user_id)).toEqual(['u4', 'bob', 'u2', 'u1'])
+  })
+
+  it('keeps two members of one name in a fixed order, and leaves its input as it was', () => {
+    const rows: WorkspaceMember[] = [member('b', 'viewer'), member('a', 'viewer')].map((row) => ({ ...row, display_name: 'Sam' }))
+    expect(sortMembers(rows).map((row) => row.user_id)).toEqual(['a', 'b'])
+    expect(rows.map((row) => row.user_id)).toEqual(['b', 'a'])
   })
 })
 

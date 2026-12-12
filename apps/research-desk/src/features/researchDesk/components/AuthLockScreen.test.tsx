@@ -94,7 +94,7 @@ describe('AuthLockScreen footer', () => {
       // Acknowledgement, NOT consent: Apache-2.0 grants rights and is not
       // agreed to by signing in, and the software makes no claim about
       // terms its operator may or may not have.
-      expect(markup).toContain('bestätigen Sie, dass Sie diese Hinweise gelesen haben')
+      expect(markup).toContain('bestätigst du, dass du diese Hinweise gelesen hast')
 
       expect(markup).not.toContain('Copyright (c)')
       expect(markup).not.toContain(`href="${translations.de.authLock.licenseUrl}"`)
@@ -248,7 +248,7 @@ describe('AuthLockScreen announces a gateway state', () => {
     // On a shared computer the next person would otherwise sign in again as
     // the previous one, without a password.
     expect(gatewayMarkup({ state: 'signedOut', outcome: null })).toContain(
-      'Ihre Anmeldung am Gateway endet damit nicht; solange sie besteht, meldet „Erneut anmelden“ Sie ohne Passwort an.',
+      'Deine Anmeldung am Gateway endet damit nicht; solange sie besteht, meldet „Erneut anmelden“ dich ohne Passwort an.',
     )
     expect(gatewayMarkup({ state: 'signedOut', outcome: null }, 'en')).toContain(
       'Your sign-in at the gateway does not end with this; while it lasts, &quot;Sign in again&quot; signs you in without a password.',

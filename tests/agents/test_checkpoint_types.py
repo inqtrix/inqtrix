@@ -9,6 +9,8 @@ runs instead of going on with altered state.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import copy
 import json
 import logging
@@ -16,6 +18,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,17 +73,30 @@ def test_a_foreign_class_in_a_checkpoint_loads_as_raw_data_and_is_reported(monke
 def test_the_postgres_saver_gets_the_same_list(monkeypatch) -> None:
     captured: dict[str, object] = {}
 
-    class _Saver:
-        def __init__(self, pool: object, *, serde: object = None) -> None:
-            captured["serde"] = serde
-
-        def setup(self) -> None:
+    class _Pool:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-    monkeypatch.setattr("langgraph.checkpoint.postgres.PostgresSaver", _Saver)
-    monkeypatch.setattr("psycopg_pool.ConnectionPool", lambda *args, **kwargs: object())
+        async def open(self) -> None:
+            pass
 
-    CheckpointerHandle(database_url="postgresql+asyncpg://user@localhost/inqtrix").saver()
+    class _Saver:
+        def __init__(self, conn: object, *, serde: object = None) -> None:
+            if isinstance(conn, _Pool):
+                captured["serde"] = serde
+
+        @classmethod
+        @contextlib.asynccontextmanager
+        async def from_conn_string(cls, conninfo: str) -> AsyncIterator[_Saver]:
+            yield cls(conninfo)
+
+        async def setup(self) -> None:
+            pass
+
+    monkeypatch.setattr("langgraph.checkpoint.postgres.aio.AsyncPostgresSaver", _Saver)
+    monkeypatch.setattr("psycopg_pool.AsyncConnectionPool", _Pool)
+
+    asyncio.run(CheckpointerHandle(database_url="postgresql+asyncpg://user@localhost/inqtrix").aopen())
     serde = captured["serde"]
 
     assert not isinstance(serde.loads_typed(serde.dumps_typed(ForeignThing("x"))), ForeignThing)

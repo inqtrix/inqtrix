@@ -1,4 +1,5 @@
 import type { EditorCollaborationConnectionStatus } from '@/features/project/types'
+import { translations } from '@/i18n/translations'
 
 export type CollaborationAuthorityRequirement = 'decision' | 'read' | 'write'
 
@@ -63,9 +64,7 @@ export function beginCollaborationAuthorityGuard(
       if (current.revision !== revision) {
         throw new CollaborationAuthorityError(
           'authority_changed',
-          locale === 'de'
-            ? 'Der Kollaborationszugriff hat sich während des Vorgangs geändert. Bitte erneut versuchen.'
-            : 'Collaboration access changed during the operation. Try again.',
+          translations[locale].collaborationAuthority.collaborationAccessChangedDuring,
         )
       }
       return current
@@ -102,9 +101,7 @@ export function assertCollaborationAuthority(
   ) {
     throw new CollaborationAuthorityError(
       'document_changed',
-      locale === 'de'
-        ? 'Das aktive Kollaborationsdokument hat sich geändert. Bitte erneut versuchen.'
-        : 'The active collaboration document changed. Try again.',
+      translations[locale].collaborationAuthority.theActiveCollaborationDocument,
     )
   }
   if (authority.connectionStatus === 'access_revoked') {
@@ -137,17 +134,13 @@ export function assertCollaborationAuthority(
   if (requirement === 'decision' && authority.access !== 'edit') {
     throw new CollaborationAuthorityError(
       'access_forbidden',
-      locale === 'de'
-        ? 'Nur Personen mit Bearbeitungszugriff können geteilte Änderungen entscheiden.'
-        : 'Only editors can decide shared changes.',
+      translations[locale].collaborationAuthority.onlyEditorsCanDecide,
     )
   }
   if (requirement === 'write' && authority.access !== 'edit' && authority.access !== 'suggest') {
     throw new CollaborationAuthorityError(
       'access_forbidden',
-      locale === 'de'
-        ? 'Dieser Kollaborationszugriff ist schreibgeschützt.'
-        : 'This collaboration access is read-only.',
+      translations[locale].collaborationAuthority.thisCollaborationAccessIs,
     )
   }
   if (
@@ -169,23 +162,13 @@ function collaborationUnavailableMessage(
   connectionStatus?: EditorCollaborationConnectionStatus,
 ): string {
   if (connectionStatus === 'reconnecting' || connectionStatus === 'connecting') {
-    return locale === 'de'
-      ? 'Die Kollaboration wird neu verbunden. Schreibaktionen sind vorübergehend nicht verfügbar.'
-      : 'Collaboration is reconnecting. Editing actions are temporarily unavailable.'
+    return translations[locale].collaborationAuthority.collaborationIsReconnectingEditing
   }
   if (connectionStatus === 'origin_rejected') {
-    return locale === 'de'
-      ? 'Der Kollaborationsserver hat die Adresse dieser Seite abgelehnt. Sie stimmt '
-        + 'nicht mit der konfigurierten öffentlichen Adresse überein.'
-      : 'The collaboration server rejected this page address. It does not match the '
-        + 'configured public address of the server.'
+    return translations[locale].collaborationAuthority.theCollaborationServerRejected
   }
   if (connectionStatus === 'access_revoked') {
-    return locale === 'de'
-      ? 'Der Zugriff auf dieses Kollaborationsdokument wurde entzogen.'
-      : 'Access to this collaboration document was revoked.'
+    return translations[locale].collaborationAuthority.accessToThisCollaboration
   }
-  return locale === 'de'
-    ? 'Die Kollaboration ist derzeit nicht schreibbereit.'
-    : 'Collaboration is not currently writable.'
+  return translations[locale].collaborationAuthority.collaborationIsNotCurrently
 }

@@ -1,0 +1,14 @@
+@layer components {
+  /* Pending canvas-comment anchors stay visibly highlighted until
+     they travel with the next submission. Painted via the CSS Custom Highlight API — browsers
+     without it simply show no highlight (visual enhancement only). */
+  ::highlight(inqtrix-canvas-comment) {
+    background-color: color-mix(in srgb, var(--brand) 26%, transparent);
+  }
+
+  /* The entry currently being edited stands out from its pending
+     siblings. */
+  ::highlight(inqtrix-canvas-comment-active) {
+    background-color: color-mix(in srgb, var(--brand) 45%, transparent);
+  }
+}

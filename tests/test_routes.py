@@ -59,7 +59,6 @@ def _make_app(
     router = create_router()
 
     settings = Settings(
-        models=ModelSettings(),
         agent=agent_settings or AgentSettings(),
         server=server_settings or ServerSettings(),
     )
@@ -470,14 +469,16 @@ def test_native_runs_reject_invalid_workspace_id():
 
 
 def test_create_app_accepts_provider_injection(monkeypatch):
-    """create_app(providers=...) must reuse the injected pair."""
+    """create_app(providers=...) must reuse the injected pair and build no stack."""
+    import inqtrix.server.stacks as stacks_module
+
     provider_factory_calls: list[str] = []
 
-    def fake_create_providers(*args, **kwargs):
-        provider_factory_calls.append("create_providers")
-        raise AssertionError("create_providers must not run with injected providers")
+    def fake_stacks_from_settings(*args, **kwargs):
+        provider_factory_calls.append("stacks_from_settings")
+        raise AssertionError("stacks_from_settings must not run with injected providers")
 
-    monkeypatch.setattr(app_module, "create_providers", fake_create_providers)
+    monkeypatch.setattr(stacks_module, "stacks_from_settings", fake_stacks_from_settings)
 
     providers = ProviderContext(llm=_DummyLLM(), search=_DummySearch())
     app = create_app(settings=Settings(), providers=providers)
@@ -493,12 +494,27 @@ def test_create_app_accepts_provider_injection(monkeypatch):
     )
 
 
+def test_injected_providers_are_listed_as_one_stack():
+    """The stack list is the one source of model data, also for a server built
+    from injected providers: they are its one stack, ``default``."""
+    providers = ProviderContext(llm=_DummyLLM(), search=_DummySearch())
+    app = create_app(settings=Settings(), providers=providers)
+
+    with TestClient(app) as client:
+        response = client.get("/v1/stacks")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["default"] == "default"
+    assert [stack["name"] for stack in payload["stacks"]] == ["default"]
+    assert "models" in payload["stacks"][0]
+
+
 def test_create_app_strategies_use_provider_claim_extract_model(monkeypatch):
     """Bug A regression: strategies must read claim_extract_model from the
-    LLM provider's own ``models`` attribute, not from the global
-    ``settings.models`` block. Otherwise the LiteLLM-flavoured default
-    leaks into Anthropic / Bedrock / Azure providers and breaks claim
-    extraction with HTTP 400/404 on ``claude-opus-4.6-agent``.
+    LLM provider's own ``models`` attribute, never from a global
+    default that belongs to no provider; such a default broke claim
+    extraction with HTTP 400/404 on a model the provider did not serve.
     """
     captured: dict[str, str] = {}
 
@@ -523,228 +539,9 @@ def test_create_app_strategies_use_provider_claim_extract_model(monkeypatch):
 
     assert captured["claim_extract_model"] == "claude-haiku-4-5", (
         "Strategies-Layer must use the provider's claim_extract_model "
-        f"(claude-haiku-4-5), not the LiteLLM default; got "
+        f"(claude-haiku-4-5), not a global default; got "
         f"{captured['claim_extract_model']!r}."
     )
-
-
-def test_health_models_payload_uses_provider_models():
-    """Bug C regression: /health must show the LLM provider's actual
-    model identifiers, not the global ``settings.models`` defaults.
-    """
-    class _LLMWithProviderModel(_DummyLLM):
-        def __init__(self) -> None:
-            super().__init__(available=True)
-            self.models = ModelSettings(
-                reasoning_model="claude-opus-4-6",
-                claim_extract_model="claude-haiku-4-5",
-            )
-
-    class _SearchWithModel(_DummySearch):
-        def __init__(self) -> None:
-            super().__init__(available=True)
-            # Search providers expose their identifier via
-            # the standardized ``search_model`` property (mirrors the
-            # ``LLMProvider.models`` Constructor-First contract).
-            self.search_model = "sonar-pro"
-
-    app = FastAPI()
-    router = create_router()
-    settings = Settings(
-        models=ModelSettings(),
-        agent=AgentSettings(),
-        server=ServerSettings(),
-    )
-    providers = SimpleNamespace(
-        llm=_LLMWithProviderModel(),
-        search=_SearchWithModel(),
-    )
-    register_routes(
-        router,
-        providers=providers,
-        strategies=SimpleNamespace(),
-        settings=settings,
-        semaphore_factory=lambda: asyncio.Semaphore(1),
-    )
-    app.include_router(router)
-
-    payload = TestClient(app).get("/health").json()
-
-    assert payload["reasoning_model"] == "claude-opus-4-6"
-    assert payload["claim_extract_model"] == "claude-haiku-4-5"
-    # Roles without explicit per-role model fall back to reasoning_model
-    # via the provider's effective_* properties — never to the global
-    # LiteLLM default ``claude-opus-4.6-agent``.
-    assert payload["classify_model"] == "claude-opus-4-6"
-    assert payload["evaluate_model"] == "claude-opus-4-6"
-    assert payload["search_model"] == "sonar-pro"
-
-    # node_models exposes the per-node resolution with provenance, so an
-    # operator can see which call site uses which model and *why*: answer
-    # falls back to reasoning_model (no tier set -> the default grips, and it
-    # says so), while claim_extract is a per-node override.
-    node_models = payload["node_models"]
-    assert node_models["answer"]["model"] == "claude-opus-4-6"
-    assert node_models["answer"]["model_source"] == "reasoning_model_default"
-    assert node_models["claim_extract"]["model"] == "claude-haiku-4-5"
-    assert node_models["claim_extract"]["model_source"] == "per_node_override"
-    chat_options = payload["chat_model_options"]
-    assert [option["tier"] for option in chat_options] == ["high", "mid", "fast"]
-    assert [option["node"] for option in chat_options] == ["direct_chat"] * 3
-    assert chat_options[1]["model"] == "claude-opus-4-6"
-
-
-def test_health_models_payload_respects_model_tier():
-    class _LLMWithTierModels(_DummyLLM):
-        def __init__(self) -> None:
-            super().__init__(available=True)
-            self.models = ModelSettings(
-                reasoning_model="fallback",
-                tier_high_model="high-model",
-                tier_mid_model="mid-model",
-                tier_fast_model="fast-model",
-            )
-
-    app = FastAPI()
-    router = create_router()
-    settings = Settings(
-        models=ModelSettings(),
-        agent=AgentSettings(model_tier="fast"),
-        server=ServerSettings(),
-    )
-    providers = SimpleNamespace(llm=_LLMWithTierModels(), search=_DummySearch())
-    register_routes(
-        router,
-        providers=providers,
-        strategies=SimpleNamespace(),
-        settings=settings,
-        semaphore_factory=lambda: asyncio.Semaphore(1),
-    )
-    app.include_router(router)
-
-    payload = TestClient(app).get("/health").json()
-
-    assert payload["node_models"]["answer"]["model"] == "fast-model"
-    assert payload["node_models"]["answer"]["requested_tier"] == "fast"
-    assert payload["classify_model"] == "fast-model"
-    assert payload["claim_extract_model"] == "fast-model"
-    assert payload["evaluate_model"] == "fast-model"
-    assert [option["model"] for option in payload["chat_model_options"]] == [
-        "high-model",
-        "mid-model",
-        "fast-model",
-    ]
-    assert [option["requested_tier"] for option in payload["chat_model_options"]] == [
-        "high",
-        "mid",
-        "fast",
-    ]
-
-
-def test_health_models_payload_does_not_leak_settings_defaults_without_provider_models():
-    app = FastAPI()
-    router = create_router()
-    settings = Settings(
-        models=ModelSettings(
-            reasoning_model="settings-reasoning",
-            classify_model="settings-classify",
-            claim_extract_model="settings-claim",
-            evaluate_model="settings-evaluate",
-        ),
-        agent=AgentSettings(),
-        server=ServerSettings(),
-    )
-    providers = SimpleNamespace(llm=_DummyLLM(), search=_DummySearch())
-    register_routes(
-        router,
-        providers=providers,
-        strategies=SimpleNamespace(),
-        settings=settings,
-        semaphore_factory=lambda: asyncio.Semaphore(1),
-    )
-    app.include_router(router)
-
-    payload = TestClient(app).get("/health").json()
-
-    assert payload["reasoning_model"] == ""
-    assert payload["classify_model"] == ""
-    assert payload["claim_extract_model"] == ""
-    assert payload["evaluate_model"] == ""
-    assert payload["node_models"]["answer"]["model_source"] == "provider_models_missing"
-    assert payload["node_models"]["answer"]["effort_source"] == "provider_default_unseen"
-    assert all(option["model"] == "" for option in payload["chat_model_options"])
-    assert all(
-        option["model_source"] == "provider_models_missing"
-        for option in payload["chat_model_options"]
-    )
-
-
-def test_health_search_model_uses_provider_property_not_settings_default():
-    """When the search provider exposes a
-    ``search_model`` property it MUST surface in /health verbatim,
-    never the global ``settings.models.search_model`` default: an
-    Azure-only stack must not report another provider's search model.
-    """
-    class _AzureLikeSearch(_DummySearch):
-        def __init__(self) -> None:
-            super().__init__(available=True)
-            # No legacy attribute names (model / _model / agent_name) —
-            # simulates AzureOpenAIWebSearch pre-fix; only the new
-            # standardized property is set.
-            self.search_model = "gpt-4.1+web_search_tool"
-
-    app = FastAPI()
-    router = create_router()
-    settings = Settings(
-        models=ModelSettings(),  # leaves the LiteLLM default search_model
-        agent=AgentSettings(),
-        server=ServerSettings(),
-    )
-    providers = SimpleNamespace(llm=_DummyLLM(), search=_AzureLikeSearch())
-    register_routes(
-        router,
-        providers=providers,
-        strategies=SimpleNamespace(),
-        settings=settings,
-        semaphore_factory=lambda: asyncio.Semaphore(1),
-    )
-    app.include_router(router)
-
-    payload = TestClient(app).get("/health").json()
-    assert payload["search_model"] == "gpt-4.1+web_search_tool", (
-        "Provider-exposed search_model must win over settings.models.search_model"
-    )
-
-
-def test_health_search_model_falls_back_to_settings_when_provider_silent():
-    """When a third-party search provider lacks the ``search_model``
-    property entirely, the helper falls back to ``settings.models.search_model``.
-    This keeps backwards compatibility for code outside the inqtrix
-    repository implementation that lacks the standardized metadata.
-    """
-    class _SilentSearch(_DummySearch):
-        # Inherits no search_model attr; getattr will return "" / falsy
-        pass
-
-    app = FastAPI()
-    router = create_router()
-    settings = Settings(
-        models=ModelSettings(search_model="legacy-default-sentinel"),
-        agent=AgentSettings(),
-        server=ServerSettings(),
-    )
-    providers = SimpleNamespace(llm=_DummyLLM(), search=_SilentSearch())
-    register_routes(
-        router,
-        providers=providers,
-        strategies=SimpleNamespace(),
-        settings=settings,
-        semaphore_factory=lambda: asyncio.Semaphore(1),
-    )
-    app.include_router(router)
-
-    payload = TestClient(app).get("/health").json()
-    assert payload["search_model"] == "legacy-default-sentinel"
 
 
 def test_create_app_lifespan_logs_provider_init(caplog):
@@ -895,7 +692,7 @@ def test_a_failing_startup_leaves_no_process_loop_behind(monkeypatch):
     def fail_startup(*_args, **_kwargs):
         raise Boom
 
-    monkeypatch.setattr(app_module, "provider_label", fail_startup)
+    monkeypatch.setattr(app_module, "unwrap_provider", fail_startup)
 
     with pytest.raises(Boom):
         with TestClient(app):

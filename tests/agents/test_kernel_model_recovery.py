@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import time
 from threading import Event
 from types import SimpleNamespace
@@ -28,12 +27,12 @@ from openai.types.chat import ChatCompletion
 
 from inqtrix.agents.harness import build_kernel_agent
 from inqtrix.agents.kernel.algorithm import (
-    _DepsChatProvider,
     _checkpointed_tool_call_count,
+    _kernel_chat,
     _checkpointed_usage,
 )
 from inqtrix.agents.kernel.chat_bridge import build_tool_chat_model
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps, bound_kernel_deps, set_kernel_deps
 from inqtrix.agents.context_archive import archived_result_pointer
 from inqtrix.agents.context_sources import SOURCE_COVERAGE, SourceCoverageRecord
 from inqtrix.agents.kernel.model_recovery import KernelModelRecoveryMiddleware
@@ -48,14 +47,17 @@ from inqtrix.exceptions import (
 )
 from inqtrix.providers.base import current_provider_attempt_budget
 from inqtrix.providers.base import provider_cancel_scope
-from inqtrix.providers.litellm import LiteLLM
+from inqtrix.providers.gateway import ModelGateway
+from inqtrix.providers.azure import AzureOpenAIAPIError, AzureOpenAILLM
 from inqtrix.settings import AgentPlatformSettings
 from inqtrix.untrusted_content import (
     UNTRUSTED_FENCE_CLOSE,
     UNTRUSTED_FENCE_OPEN,
     untrusted_fence,
 )
+from tests._process_loop import AwaitedRunnable, run_on_configured_loop
 from tests._sdk_doubles import serve_sdk_calls
+from tests.agents._agent_helpers import record_events
 
 
 def wire(*calls, text="", tokens=(11, 7)):
@@ -114,16 +116,20 @@ def server_error():
 
 
 def provider(*responses):
-    result = LiteLLM(api_key="fixture-key", default_model="fixture-model")
+    result = AzureOpenAILLM(azure_endpoint="https://t.openai.azure.com/", api_key="fixture-key", default_model="fixture-model")
     serve_sdk_calls(result, MagicMock())
     result._client.chat.completions.create.side_effect = list(responses)
     return result
 
 
 def agent(llm, tools, *, saver=None, usage=None, gate=None):
-    return build_kernel_agent(
+    """The kernel graph as a run builds it: its model calls go through the bound run's gateway, here over *llm*."""
+    context = bound_kernel_deps() or deps(llm, [], [])
+    serve(context, llm)
+    set_kernel_deps(context)
+    return AwaitedRunnable(build_kernel_agent(
         build_tool_chat_model(
-            llm,
+            _kernel_chat,
             usage_hook=(lambda p, c: usage.append((p, c)))
             if usage is not None
             else None,
@@ -134,7 +140,7 @@ def agent(llm, tools, *, saver=None, usage=None, gate=None):
         interrupt_on=gate,
         max_tool_calls=10,
         context_keep_messages=2,
-    )
+    ))
 
 
 def deps(llm, archives, events):
@@ -151,13 +157,14 @@ def deps(llm, archives, events):
         model=None,
         reasoning_effort=None,
         timeout=20,
-        event_sink=lambda kind, payload: events.append((kind, payload)),
         question="Prüfe die Daten.",
     )
+    record_events(context, events)
+    serve(context, llm)
 
     stored: dict[str, str] = {}
 
-    def save(_title, text):
+    async def save(_title, text):
         # Content-addressed like the run archive: the same text, the same id.
         if text not in stored:
             archives.append(text)
@@ -166,6 +173,21 @@ def deps(llm, archives, events):
 
     context.append_context_archive_chunked = save
     return context
+
+
+def serve(context, llm):
+    """Let the run of *context* reach its model over a gateway on *llm*, with the adapter's default model."""
+    context.model_gateway = ModelGateway(llm, models=None, platform=context.platform, timeout_seconds=context.timeout)
+    context.model_route = context.model_gateway.route("agent_kernel")
+
+
+def _recovered(request, handler):
+    """The recovery hook as the graph awaits it, around a test's plain *handler*."""
+
+    async def awaited(current):
+        return handler(current)
+
+    return run_on_configured_loop(KernelModelRecoveryMiddleware().awrap_model_call(request, awaited))
 
 
 @pytest.fixture(autouse=True)
@@ -195,7 +217,7 @@ def test_a_model_turn_in_its_runs_cancel_scope_stops_its_retries(monkeypatch):
 
     llm._client.chat.completions.create.side_effect = create
     with base.provider_cancel_scope(cancel.is_set), pytest.raises(AgentCancelled):
-        _DepsChatProvider().chat([{"role": "user", "content": "Check cancellation."}])
+        run_on_configured_loop(_kernel_chat([{"role": "user", "content": "Check cancellation."}]))
     assert len(attempts) == 1
 
 
@@ -299,7 +321,8 @@ def test_transport_retries_and_argument_repair_share_three_attempts(monkeypatch)
         server_error(),
         wire(text="Must never be requested."),
     )
-    with pytest.raises(InternalServerError):
+    # The adapter reports the provider's last failure as its own error type.
+    with pytest.raises(AzureOpenAIAPIError):
         agent(llm, []).invoke({"messages": [("user", "Track the task.")]})
     assert llm._client.chat.completions.create.call_count == 3
 
@@ -338,9 +361,9 @@ def test_rejected_calls_cannot_escape_the_tool_limit_through_a_text_answer():
         ],
     )
     with pytest.raises(KernelToolBudgetExceeded):
-        KernelToolBudgetMiddleware(1).after_model(
+        run_on_configured_loop(KernelToolBudgetMiddleware(1).aafter_model(
             {"messages": [rejected, AIMessage(content="Done.")]}, None
-        )
+        ))
 
 
 def test_large_user_instruction_is_not_replaced_by_a_filesystem_pointer():
@@ -375,19 +398,19 @@ def test_shared_graph_keeps_repair_state_and_usage_isolated():
     saver = MemorySaver()
     graph = agent(llm, [], saver=saver)
 
-    def invoke(key):
+    async def invoke(key):
+        # Each segment is a task of its own on the one loop, with its own deps.
         context = deps(llm, [], [])
         context.run_id = key
         set_kernel_deps(context)
         config = {"configurable": {"thread_id": key}}
-        try:
-            result = graph.invoke({"messages": [("user", key)]}, config)
-            return result, _checkpointed_usage(graph.get_state(config))
-        finally:
-            set_kernel_deps(None)
+        result = await graph.runnable.ainvoke({"messages": [("user", key)]}, config)
+        return result, _checkpointed_usage(await graph.runnable.aget_state(config))
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        left, right = list(pool.map(invoke, ["LEFT", "RIGHT"]))
+    async def both():
+        return await asyncio.gather(invoke("LEFT"), invoke("RIGHT"))
+
+    left, right = run_on_configured_loop(both())
     assert left[0]["messages"][-1].content == "Answer for LEFT."
     assert right[0]["messages"][-1].content == "Answer for RIGHT."
     assert left[1] == {"prompt_tokens": 22, "completion_tokens": 14}
@@ -492,7 +515,10 @@ def test_proactive_summary_stops_when_the_original_cannot_be_archived():
     llm = provider(wire(text="Must not be used."))
     context = deps(llm, [], [])
     context.context_trigger_tokens = 1
-    context.append_context_archive_chunked = lambda *_: []
+    async def nothing_stored(*_):
+        return []
+
+    context.append_context_archive_chunked = nothing_stored
     set_kernel_deps(context)
     with pytest.raises(AgentContextArchiveError):
         agent(llm, []).invoke(
@@ -549,7 +575,8 @@ def test_async_model_retries_observe_the_callers_cancel_scope(monkeypatch):
 
     monkeypatch.setattr(base, "_retry_delay_seconds", lambda *args: 0)
     llm._client.chat.completions.create.side_effect = fail_then_complete
-    model = build_tool_chat_model(llm)
+    set_kernel_deps(deps(llm, [], []))
+    model = build_tool_chat_model(_kernel_chat)
     request = ModelRequest(
         model=model, messages=[HumanMessage(content="Answer.")], state={}
     )
@@ -569,20 +596,18 @@ def test_async_model_retries_observe_the_callers_cancel_scope(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("error", "expected"),
     [
-        capacity_error(code="invalid_value", param="max_completion_tokens"),
-        RuntimeError("Unknown internal failure."),
-        PermissionError("Access denied."),
+        (capacity_error(code="invalid_value", param="max_completion_tokens"), AgentModelCapacityError),
+        (RuntimeError("Unknown internal failure."), RuntimeError),
+        (PermissionError("Access denied."), PermissionError),
     ],
 )
-def test_output_configuration_access_and_unknown_failures_are_not_retried(error):
+def test_output_configuration_access_and_unknown_failures_are_not_retried(error, expected):
     llm = provider(error, wire(text="Must not run."))
-    with pytest.raises(
-        (AgentModelCapacityError, RuntimeError, PermissionError)
-    ) as raised:
+    with pytest.raises(expected) as raised:
         agent(llm, []).invoke({"messages": [("user", "Answer.")]})
-    if isinstance(raised.value, AgentModelCapacityError):
+    if expected is AgentModelCapacityError:
         assert raised.value.reason is ModelCapacityReason.OUTPUT_LIMIT
     assert llm._client.chat.completions.create.call_count == 1
 
@@ -717,7 +742,7 @@ def test_context_recovery_names_the_kept_original_without_archiving_again():
         handed_over.extend(current.messages)
         return ModelResponse(result=[AIMessage(content="Done.")])
 
-    KernelModelRecoveryMiddleware().wrap_model_call(request, handler)
+    _recovered(request, handler)
 
     assert archives == []
     assert handed_over[-1].content == (
@@ -768,9 +793,10 @@ def test_context_recovery_requires_a_readable_archive_and_live_authority(mode):
     llm = provider(*responses, failure)
     context = deps(llm, archives, events)
     if mode == "archive_failed":
-        context.append_context_archive_chunked = lambda *_: (_ for _ in ()).throw(
-            RuntimeError("Archive unavailable")
-        )
+        async def unavailable(*_):
+            raise RuntimeError("Archive unavailable")
+
+        context.append_context_archive_chunked = unavailable
     elif mode == "cancelled":
         context.cancel_token = Event()
         calls = 0
@@ -815,7 +841,7 @@ def test_input_budget_keeps_the_full_tool_result_or_clears_it_without_a_model_ca
     def handler(current):
         handed_over.extend(current.messages)
         return ModelResponse(result=[AIMessage(content="Done.")])
-    response = KernelModelRecoveryMiddleware().wrap_model_call(request, handler)
+    response = _recovered(request, handler)
     if cleared:
         assert json.loads(archives[0])["content"] == original
         assert handed_over[0].content == (
@@ -842,7 +868,7 @@ def test_an_input_that_does_not_fit_even_cleared_fails_without_a_model_call():
         tools=[_READ_CANVAS])
     handler = MagicMock()
     with pytest.raises(AgentModelCapacityError, match="original content was retained"):
-        KernelModelRecoveryMiddleware().wrap_model_call(request, handler)
+        _recovered(request, handler)
     assert json.loads(archives[0])["content"] == original
     assert handler.call_count == 0 and model.invoke.call_count == 0 and events == []
 
@@ -856,7 +882,7 @@ def test_the_users_answers_are_never_cleared_to_make_room():
         tools=[_READ_CANVAS])
     handler = MagicMock()
     with pytest.raises(AgentModelCapacityError, match="original content was retained"):
-        KernelModelRecoveryMiddleware().wrap_model_call(request, handler)
+        _recovered(request, handler)
     assert archives == [] and handler.call_count == 0 and events == []
 
 
@@ -877,7 +903,7 @@ def _handed_over(request):
         handed_over.extend(current.messages)
         return ModelResponse(result=[AIMessage(content="Done.")])
 
-    KernelModelRecoveryMiddleware().wrap_model_call(request, handler)
+    _recovered(request, handler)
     return [message for message in handed_over if isinstance(message, ToolMessage)]
 
 
@@ -978,7 +1004,7 @@ def test_a_result_no_placeholder_can_shrink_is_never_archived():
         tools=[_READ_CANVAS],
     )
     with pytest.raises(AgentModelCapacityError, match="original content was retained"):
-        KernelModelRecoveryMiddleware().wrap_model_call(request, MagicMock())
+        _recovered(request, MagicMock())
     assert archives == [] and events == []
 
 
@@ -989,12 +1015,12 @@ def test_model_response_checkpoints_source_receipts_outside_message_history():
     context = deps(None, [], [])
     context.remember_source_receipt({"owner_origin_run_ids": ["earlier_run"]})
     class Sources:
-        async def validate_receipt(self, capability_context, receipt):
+        async def validate_receipt(self, context, receipt):
             assert receipt["owner_origin_run_ids"] == ["earlier_run"]
     context.source_service = Sources()
     set_kernel_deps(context)
     request = ModelRequest(model=MagicMock(), messages=[HumanMessage(content="Current task")], state={})
-    result = KernelModelRecoveryMiddleware().wrap_model_call(request,
+    result = _recovered(request,
         lambda current: ModelResponse(result=[AIMessage(content="Answer")]))
     assert result.command.update[SOURCE_RECEIPT]["owner_origin_run_ids"] == ["earlier_run"]
     resumed = deps(None, [], [])

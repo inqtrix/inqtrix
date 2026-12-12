@@ -6,6 +6,8 @@
 
 export const STAGE_NAMES = Object.freeze(['smoke', 'l05', 'l1', 'l2'])
 export const NOT_MEASURED = 'not_measured'
+// A rule no base can judge yet: it stands as a visible warning, never as a pass.
+export const NO_BASE_MEASURE = 'no_base_measure'
 
 /** How many tabs a reload wave opens at once; anything but a positive whole number asks for none. */
 export function reloadWaveWidth(value) {
@@ -357,6 +359,8 @@ export function buildRunRequest({ collectionId, question, scenario, sessionId, w
       knowledge: withCollection ? 'available' : 'disabled',
       web: scenario.web ? 'available' : 'disabled',
     },
+    // The desk sends its interface language with every agent run, as with a knowledge ask.
+    ui_language: 'de',
     workspace_id: workspaceId,
   }
 }
@@ -1165,6 +1169,7 @@ export function createPhaseGauges() {
               : round((row.cpu_last - row.cpu_first) / 1_000_000, 2),
             service: row.service,
             threads_max: measured(row.threads.max),
+            threads_median: measured(row.threads.median()),
           }]),
         ),
         lock_samples: [...lockSamples].sort(byKey).map(([key, seen]) => {
@@ -1407,10 +1412,16 @@ export function judgeBaseline(current, baselines) {
   }
 
   for (const service of THREAD_RULE_SERVICES) {
-    const seen = numbersOf(baselines.map((base) => base.threads_per_container_max?.[service]))
-    // A base from before this measure cannot say anything about it.
-    if (seen.length === 0) continue
-    const value = current.threads_per_container_max?.[service]
+    // The plateau's median, not the peak: two runs of one state peaked at 154
+    // and 129 threads per worker, a spread no tolerance of the peak can hold.
+    const seen = numbersOf(baselines.map((base) => base.threads_per_container_plateau_median?.[service]))
+    // A base from before this measure cannot say anything about it; the rule
+    // stands as a warning that names it, so the report shows it was not judged.
+    if (seen.length === 0) {
+      rules.push({ id: `threads_per_container:${service}`, reason: NO_BASE_MEASURE, status: 'warning' })
+      continue
+    }
+    const value = current.threads_per_container_plateau_median?.[service]
     if (!Number.isFinite(value)) {
       unmeasured(`threads_per_container:${service}`)
       continue
@@ -1842,6 +1853,16 @@ function unitCosts(sections, provisioning, activeRoots) {
   }
 }
 
+/** Per service, the highest median thread count of its containers on the plateau. */
+export function plateauThreadMedians(plateau) {
+  const byService = {}
+  for (const row of Object.values(plateau?.containers ?? {})) {
+    if (!Number.isFinite(row.threads_median)) continue
+    byService[row.service] = Math.max(byService[row.service] ?? 0, row.threads_median)
+  }
+  return byService
+}
+
 function maximaOfContainers(sections) {
   const connections = {}
   const memory = {}
@@ -2028,6 +2049,7 @@ export function buildReport(input) {
   const comparison = {
     connections_per_container_max: maxima.byService,
     threads_per_container_max: maxima.threadsByService,
+    threads_per_container_plateau_median: plateauThreadMedians(sections.plateau),
     first_event_p95_ms: groupP95('first_event'),
     lists_p95_ms: groupP95('lists'),
     loop_lag_p99_ms: worstLoopLag(sections.plateau.loop_lag),

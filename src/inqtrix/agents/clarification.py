@@ -17,13 +17,13 @@ import logging
 import uuid
 from typing import Any, Callable, Sequence
 
-from inqtrix.agents.control_ports import ClarificationRecord
+from inqtrix.harness.contracts.ports import ClarificationRecord
 from inqtrix.agents.limit_contract import parse_limit_gate
 from inqtrix.agents.phase_models import (
     ClarificationQuestionModel,
 )
 from inqtrix.constants import CLARIFICATION_OPTION_LABEL_CHARS
-from inqtrix.core.results import HandoverClarification
+from inqtrix.harness.contracts.results import HandoverClarification
 
 log = logging.getLogger(__name__)
 

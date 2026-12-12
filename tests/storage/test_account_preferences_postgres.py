@@ -284,3 +284,29 @@ async def test_db_check_rejects_out_of_domain_user_bubble_tone(store) -> None:
             user_id=USER, contrast_mode="standard", locale="en", theme="system",
             theme_preset="standard", user_bubble_tone="rainbow", updated_at=1.0,
         )
+
+
+@pytest.mark.asyncio
+async def test_a_second_save_overwrites_the_chosen_model_provider(store) -> None:
+    """The choice survives the SECOND upsert too, not only the first INSERT."""
+    for updated_at, provider in ((1.0, "azure"), (2.0, "anthropic")):
+        await store.upsert_preferences(
+            user_id=USER, contrast_mode="standard", locale="en", theme="dark",
+            theme_preset="slate", user_bubble_tone="mint", updated_at=updated_at,
+            model_provider=provider,
+        )
+
+    assert (await store.get_preferences(user_id=USER)).model_provider == "anthropic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["Anthropic", "azure-1", "a" * 65])
+async def test_the_database_refuses_a_provider_choice_without_the_shape_of_a_stack_name(store, value) -> None:
+    from sqlalchemy.exc import DBAPIError, IntegrityError
+
+    with pytest.raises((IntegrityError, DBAPIError)):
+        await store.upsert_preferences(
+            user_id=USER, contrast_mode="standard", locale="en", theme="dark",
+            theme_preset="slate", user_bubble_tone="mint", updated_at=1.0,
+            model_provider=value,
+        )

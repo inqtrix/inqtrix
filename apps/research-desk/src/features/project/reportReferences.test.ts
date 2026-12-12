@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { normalizeReportReferences, partitionReportReferences, sourceRoleLabel } from './reportReferences'
+import { normalizeReportReferences } from './reportReferences'
 
 describe('report reference normalization', () => {
   it('preserves compact web and Knowledge provenance without exposing arbitrary fields', () => {
@@ -63,7 +63,10 @@ describe('report reference normalization', () => {
     expect(reference).not.toHaveProperty('ignored_provider_payload')
   })
 
-  it('keeps the cited flag and treats its absence as cited', () => {
+})
+
+describe('report reference flags and tiers', () => {
+  it('keeps the cited flag only as a boolean, and its absence means cited', () => {
     const references = normalizeReportReferences(
       [
         { label: 'W1', url: 'https://example.test/cited', cited: true },
@@ -74,15 +77,10 @@ describe('report reference normalization', () => {
       '',
       [],
     )
-
     expect(references.map((reference) => reference.cited)).toEqual([true, false, undefined, undefined])
-
-    const { cited, examined } = partitionReportReferences(references)
-    expect(cited.map((reference) => reference.label)).toEqual(['W1', 'W3', 'W4'])
-    expect(examined.map((reference) => reference.label)).toEqual(['W2'])
   })
 
-  it('keeps the tier provenance and labels the judged or proven role', () => {
+  it('keeps the tier with its reason and the role reason', () => {
     const [judged, structural, unjudged] = normalizeReportReferences(
       [
         { label: 'W1', url: 'https://www.kfw.de/x', tier: 'primary', tier_reason: 'model:official_primary', role_reason: 'Foerderbank des Bundes' },
@@ -92,10 +90,8 @@ describe('report reference normalization', () => {
       '',
       [],
     )
-    expect(judged.role_reason).toBe('Foerderbank des Bundes')
-    expect(sourceRoleLabel(judged)).toBe('primary · official_primary')
-    expect(sourceRoleLabel(structural)).toBe('primary · official_primary')
-    expect(sourceRoleLabel(unjudged)).toBe('unknown')
-    expect(sourceRoleLabel({ tier: 'mainstream' })).toBe('mainstream')
+    expect([judged.tier, judged.tier_reason, judged.role_reason]).toEqual(['primary', 'model:official_primary', 'Foerderbank des Bundes'])
+    expect([structural.tier, structural.tier_reason]).toEqual(['primary', 'structural:official_primary'])
+    expect([unjudged.tier, unjudged.tier_reason]).toEqual(['unknown', 'unjudged'])
   })
 })

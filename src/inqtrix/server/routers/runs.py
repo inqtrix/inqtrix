@@ -41,7 +41,7 @@ from inqtrix.services.report_requirement_resolver import (
     resolve_report_requirement,
 )
 
-from inqtrix.core.results import (
+from inqtrix.harness.contracts.results import (
     CANVAS_COMMENT_MAX_CHARS,
     CANVAS_CONTEXT_MAX_COMMENTS,
     CANVAS_QUOTE_CONTEXT_MAX_CHARS,
@@ -92,6 +92,7 @@ from inqtrix.services.request_parsing import (
     format_history,
     incognito_from_request,
     question_and_messages,
+    time_zone_from_request,
     ui_language_from_request,
     workspace_id_for_write,
     workspace_id_from_request,
@@ -135,7 +136,7 @@ def _parse_agent_source_policy(
     Web is the session's switch; project knowledge follows the attached
     collections (the composer derives it). Durable replay receives the
     normalized value and validates it again through
-    :class:`~inqtrix.core.results.RunRequest`.
+    :class:`~inqtrix.harness.contracts.results.RunRequest`.
 
     Raises:
         ValueError: With a user-facing validation message.
@@ -221,7 +222,9 @@ def build_router(container: "AppContainer") -> APIRouter:
             question, messages = question_and_messages(body, settings.server)
             incognito = incognito_from_request(body)
             resolved = resolver.resolve(resolution_body)
-            ui_language = ui_language_from_request(body, resolved.mode)
+            ui_language = ui_language_from_request(
+                body, resolved.mode, modes=("knowledge", "agent_kernel")
+            )
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content=exc.detail)
         except StackResolutionError as exc:
@@ -673,6 +676,7 @@ def build_router(container: "AppContainer") -> APIRouter:
                 attached_reports=attached_reports,
                 incognito=incognito,
                 ui_language=ui_language,
+                time_zone=time_zone_from_request(body),
             ))
         except RunPerUserLimit:
             # THEIR cap, not the shared queue: the caller can free

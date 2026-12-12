@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type {
   AgentLimitCapabilities,
   AgentPermissionModeEntry,
@@ -6,15 +6,26 @@ import type {
 import {
   sourceAvailabilityFromOverviewSource,
   buildAgentOverview,
-  agentDeskVisible,
   agentRunsAvailable,
   effectiveAgentAutonomy,
   effectiveAgentDepth,
   type AgentOverviewSource,
 } from './agentStatusOverview'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { registerOperationDescriptors } from './presentation/operationDescriptors'
+
+/** The published entry of one operation, as the demo's twin of the server holds it. */
+function published(id: string) {
+  const entry = DEMO_OPERATION_DESCRIPTORS.find((candidate) => candidate.id === id)
+  if (!entry) throw new Error(`no published entry ${id}`)
+  return entry
+}
+
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
 
 describe('sourceAvailabilityFromOverviewSource', () => {
-  it('reads the published controls with their reason, else the tool manifest', () => {
+  it('reads the published controls with their reason, and nothing from the tool manifest', () => {
     expect(sourceAvailabilityFromOverviewSource({
       durable: true,
       tools: [],
@@ -23,10 +34,12 @@ describe('sourceAvailabilityFromOverviewSource', () => {
         { id: 'knowledge', default: 'available', available: false, reason_code: 'store_unreachable' },
       ],
     })).toEqual({ web: true, knowledge: false, knowledgeReason: 'store_unreachable' })
+    // A published tool is no available source: the controls say whether its source works.
     expect(sourceAvailabilityFromOverviewSource({
       durable: true,
-      tools: [{ id: 'knowledge.search', effect: 'read', read_only: true, idempotent: true }] as never,
-    })).toEqual({ web: false, knowledge: true, knowledgeReason: null })
+      tools: [published('knowledge.search')],
+      source_controls: [],
+    })).toEqual({ web: false, knowledge: false, knowledgeReason: null })
     expect(sourceAvailabilityFromOverviewSource(null)).toEqual({ web: false, knowledge: false, knowledgeReason: null })
   })
 })
@@ -100,13 +113,10 @@ const LIMITS: AgentLimitCapabilities = {
 function source(overrides: Partial<AgentOverviewSource> = {}): AgentOverviewSource {
   return {
     durable: true,
-    tools: [
-      { id: 'web.search.instant', summary: '', effect: 'read', read_only: true, idempotent: true },
-      { id: 'knowledge.search', summary: '', effect: 'read', read_only: true, idempotent: true },
-      { id: 'editor.patch.propose', summary: '', effect: 'write', read_only: false, idempotent: false },
-    ],
+    tools: DEMO_OPERATION_DESCRIPTORS,
     permission_modes: { autonomous: AUTONOMOUS, balanced: BALANCED },
     limits: LIMITS,
+    source_controls: [],
     ...overrides,
   }
 }
@@ -148,6 +158,20 @@ describe('buildAgentOverview', () => {
       { id: 'research', state: 'asks' },
       { id: 'skill_activation', state: 'asks' },
       { id: 'editor_patch', state: 'always' },
+    ])
+  })
+
+  it('groups the gated tools under their published rows while the register is still empty', () => {
+    // The desk built its overview before the descriptors were registered
+    // and kept it: every gated tool stood beside its own free row.
+    registerOperationDescriptors([])
+    const kernel = buildAgentOverview({
+      agent: source(),
+      autonomy: 'balanced',
+      kernelSelectable: true,
+    })
+    expect(kernel.approvals?.map((row) => row.id)).toEqual([
+      'web_search', 'knowledge_search', 'research', 'skill_activation', 'editor_patch',
     ])
   })
 
@@ -198,11 +222,15 @@ describe('buildAgentOverview', () => {
     expect(overview.limits).toBeNull()
   })
 
-  it('reports tool availability from the manifest, missing ids as unavailable', () => {
+  it('reports source availability from the published controls, other rows from the manifest', () => {
     const overview = buildAgentOverview({
       agent: source({
         tools: [
-          { id: 'knowledge.search', summary: '', effect: 'read', read_only: true, idempotent: true },
+          published('knowledge.search'),
+        ],
+        source_controls: [
+          { id: 'web', default: 'available', available: false },
+          { id: 'knowledge', default: 'available', available: true },
         ],
       }),
       autonomy: 'balanced',
@@ -219,13 +247,6 @@ describe('buildAgentOverview', () => {
 describe('agent desk and agent runs', () => {
   const features = (extra: Record<string, boolean>) => ({
     embedding_provider: true, knowledge: true, multi_stack: false, openapi: true, ...extra,
-  })
-
-  it('shows the desk where the server set up agent runs, whatever else it reports', () => {
-    expect(agentDeskVisible(features({ agent_desk: true, workspace_agent: false }), false)).toBe(true)
-    expect(agentDeskVisible(features({ agent_desk: false, workspace_agent: true }), false)).toBe(false)
-    expect(agentDeskVisible(null, false)).toBe(false)
-    expect(agentDeskVisible(null, true)).toBe(true)
   })
 
   it('starts a run only on the registered kernel', () => {

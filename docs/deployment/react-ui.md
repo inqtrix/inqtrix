@@ -644,13 +644,12 @@ itself stays in the browser. An incognito Knowledge Desk ask sends
 content, and the server deletes the run shortly after it ended, also when the
 page is reloaded before the browser could remove it.
 
-`/v1/stacks` is optional for single-stack servers, and the app does not probe
-it to find out. It reads `features.multi_stack` from `/v1/capabilities` and
-calls `GET /v1/stacks` only when that flag is true. Otherwise stack discovery
-is marked unsupported for the page session: stack selection is hidden and the
-server default is labelled from `/health`. A 404 from `/v1/capabilities`
-itself (an older backend) is swallowed, leaving the same single-stack
-presentation.
+Every server answers `GET /v1/stacks`, the one source of model data; a server
+built from injected providers lists them as one stack, `default`. The app
+reads the models of the chosen stack there for the picker, the connection
+settings and the system panel, and shows the stack selection from two stacks
+on. A 404 from `/v1/capabilities` (an older backend) is swallowed; every
+capability-gated affordance then stays hidden.
 
 If a streaming chat request fails before any content arrives, or if the server
 answers the streaming path without `text/event-stream` (typical for a buffering

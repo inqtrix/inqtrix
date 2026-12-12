@@ -1,7 +1,7 @@
 """Direct Amazon Bedrock adapter for the LLMProvider interface.
 
 This module calls the Bedrock **Converse** API via ``boto3`` — no
-LiteLLM proxy.  The Converse API is AWS's recommended model-agnostic
+gateway in between.  The Converse API is AWS's recommended model-agnostic
 inference endpoint for Bedrock; it provides structured request/response
 formats, native reasoning (thinking) support, and consistent error
 handling across all supported models.
@@ -68,6 +68,7 @@ from inqtrix.providers._bedrock_messages import (
     with_instruction,
 )
 from inqtrix.providers._claude import (
+    sampling_temperature,
     THINKING_BINDING_BETA,
     _first_warning,
     model_supports_effort,
@@ -237,10 +238,9 @@ class BedrockLLM(
     """Call Amazon Bedrock Converse directly via boto3.
 
     Use this provider when Claude or other supported models should run on
-    Amazon Bedrock rather than on direct Anthropic or LiteLLM-backed
-    infrastructure. It is the right choice when AWS regions, named
-    profiles, or Bedrock-specific access controls are operational
-    requirements.
+    Amazon Bedrock rather than on the direct Anthropic API. It is the
+    right choice when AWS regions, named profiles, or Bedrock-specific
+    access controls are operational requirements.
 
     Attributes:
         _default_model (str): Primary Bedrock model ID for reasoning
@@ -406,7 +406,6 @@ class BedrockLLM(
         self._timeout = float(timeout)
         self._models = ModelSettings(
             reasoning_model=default_model,
-            search_model="",
             classify_model=classify_model,
             claim_extract_model=self._claim_extract_model,
             evaluate_model=evaluate_model,
@@ -937,8 +936,11 @@ class BedrockLLM(
         }
         if system:
             params["system"] = [{"text": system}]
-        if self._temperature is not None:
-            params["inferenceConfig"]["temperature"] = self._temperature
+        temperature = sampling_temperature(
+            self._temperature, thinking=thinking_cfg is not None, model=use_model, label="bedrock"
+        )
+        if temperature is not None:
+            params["inferenceConfig"]["temperature"] = temperature
         params.update(self._model_request_fields(thinking_cfg, effort_value))
 
         raw = await self._aconverse(
@@ -1050,8 +1052,11 @@ class BedrockLLM(
             params["toolConfig"] = {"tools": [to_converse_tool(tool) for tool in tools]}
             if choice is not None:
                 params["toolConfig"]["toolChoice"] = choice
-        if self._temperature is not None:
-            params["inferenceConfig"]["temperature"] = self._temperature
+        temperature = sampling_temperature(
+            self._temperature, thinking=thinking_cfg is not None, model=use_model, label="bedrock"
+        )
+        if temperature is not None:
+            params["inferenceConfig"]["temperature"] = temperature
         params.update(self._model_request_fields(
             thinking_cfg, effort_value, beta=THINKING_BINDING_BETA if bound else None
         ))
@@ -1163,8 +1168,11 @@ class BedrockLLM(
         }
         if system:
             params["system"] = [{"text": system}]
-        if self._temperature is not None:
-            params["inferenceConfig"]["temperature"] = self._temperature
+        temperature = sampling_temperature(
+            self._temperature, thinking=thinking_cfg is not None, model=use_model, label="bedrock"
+        )
+        if temperature is not None:
+            params["inferenceConfig"]["temperature"] = temperature
         params.update(self._model_request_fields(thinking_cfg, effort_value))
 
         raw = await self._aconverse(

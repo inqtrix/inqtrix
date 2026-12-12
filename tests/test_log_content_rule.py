@@ -89,10 +89,10 @@ def test_any_other_failure_detail_is_its_type_name() -> None:
 
 
 def test_a_role_result_that_does_not_validate_keeps_no_model_text() -> None:
-    from inqtrix.agents.kernel.work_profiles import WORK_RESULT_COMPLETED, settle_role_child
+    from inqtrix.agents.work_profiles import WORK_RESULT_COMPLETED, settle_role_child
 
     profile = SimpleNamespace(name="probe", result_model=_Answer)
-    child = {"status": "completed"}
+    child = {"run_id": "run_child_1", "status": "completed"}
     stored = {
         "work_result": {
             "profile": "probe",
@@ -110,10 +110,10 @@ def test_a_role_result_that_does_not_validate_keeps_no_model_text() -> None:
 
 
 def test_a_failed_role_child_is_named_by_its_error_type() -> None:
-    from inqtrix.agents.kernel.work_profiles import settle_role_child
+    from inqtrix.agents.work_profiles import settle_role_child
 
     profile = SimpleNamespace(name="probe", result_model=_Answer)
-    child = {"status": "failed", "error": {"type": "server_error", "message": f"raw {MARKER}"}}
+    child = {"run_id": "run_child_1", "status": "failed", "error": {"type": "server_error", "message": f"raw {MARKER}"}}
 
     outcome = settle_role_child(child, None, profile)
 
@@ -323,45 +323,43 @@ def test_revision_ids_the_review_did_not_locate_are_counted(
     assert "names 1 finding id(s)" in line
 
 
-def _skill() -> SimpleNamespace:
-    return SimpleNamespace(
-        id="skl_1",
+def _skill() -> Any:
+    from inqtrix.plugins.skills.ports import SkillView
+
+    return SkillView(
+        skill_id="skl_1",
         label=f"Reise {MARKER}",
-        clarification_points=[{"id": "p1", "name": "budget", "question": "Budget?"}],
+        revision=1,
+        requires_plan="never",
+        allowed_tools=(),
+        points=({"id": "p1", "key": "budget", "question": "Budget?"},),
     )
 
 
-class _PointCheckLLM:
-    """A provider whose skill point check answers with a fixed reply."""
+class _PointCheckModel:
+    """A model whose skill point check calls the check's tool with fixed arguments."""
 
-    def __init__(self, reply: dict[str, Any]) -> None:
-        self.reply = reply
+    def __init__(self, arguments: dict[str, Any]) -> None:
+        self.arguments = arguments
 
-    def supports_structured_output(self, *, model: str | None = None) -> bool:
-        return True
+    def route(self, purpose: str) -> None:
+        return None
 
-    def complete_structured(self, prompt: str, *, schema_name: str, **kwargs: Any) -> Any:
-        from inqtrix.providers.base import StructuredLLMResponse
+    async def invoke(self, request: Any) -> Any:
+        from inqtrix.harness.contracts.model import ModelToolCall
 
-        del prompt, kwargs
-        assert schema_name == "SkillPointCheck", schema_name
-        return StructuredLLMResponse(
-            parsed=dict(self.reply), content="", prompt_tokens=1, completion_tokens=1
+        del request
+        return SimpleNamespace(
+            tool_calls=(ModelToolCall(call_id="call_1", name="SkillPointCheck", arguments=dict(self.arguments)),)
         )
 
 
-def _check_points(script: Any) -> None:
-    from inqtrix.agents.skills_runtime import check_skill_points
+def _check_points(script: dict[str, Any]) -> None:
+    from inqtrix.plugins.skills.inputs import _point_check
+    from tests._process_loop import run_on_configured_loop
 
-    check_skill_points(
-        _PointCheckLLM(script),
-        skill=_skill(),
-        question="Wohin?",
-        history="",
-        model=None,
-        reasoning_effort=None,
-        timeout=5.0,
-    )
+    ctx = SimpleNamespace(model=_PointCheckModel(script), skills=SimpleNamespace(user_text=lambda: ("Wohin?", "")))
+    run_on_configured_loop(_point_check(_skill(), ctx))
 
 
 def test_a_skill_point_check_names_the_skill_by_its_id(caplog: pytest.LogCaptureFixture) -> None:

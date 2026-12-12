@@ -5,7 +5,12 @@ import { LocaleProvider, useLocale } from '@/i18n/LocaleProvider'
 import { agentRunFromSummary, type AgentRunRecord, type AgentStepEntry } from '../../model'
 import { applyAgentRunEvent } from '../../events'
 import { AgentRunTurn, type AgentTimelineActions } from '../AgentTimeline'
+import { DEMO_OPERATION_DESCRIPTORS } from '../../demoOperationDescriptors'
+import { registerOperationDescriptors } from '../../presentation/operationDescriptors'
 import '@/styles/globals.css'
+
+// The page shows its rows as the desk does: through the published descriptors.
+registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS)
 
 /** Controlled event states around the real transcript, without model or web calls. */
 function initialRun(): AgentRunRecord {
@@ -27,7 +32,7 @@ function initialRun(): AgentRunRecord {
   ]
   run.stepLog = [
     { kind: 'narration', seq: 1, at: start + 1, text: 'Ich vergleiche die Quellen und halte offene Punkte im Memo fest.' },
-    { kind: 'activity', seq: 2, at: start + 2, label: 'run_web_research', detail: 'Quellen vergleichen und Aussagen belegen', activityKey: 'tool:research', status: 'completed' },
+    { kind: 'activity', seq: 2, at: start + 2, activityOperationCode: 'run_web_research', detail: 'Quellen vergleichen und Aussagen belegen', activityKey: 'tool:research', status: 'completed' },
   ]
   run.children = {
     research: {
@@ -40,7 +45,7 @@ function initialRun(): AgentRunRecord {
 
 function readEntries(status: 'running' | 'completed'): AgentStepEntry[] {
   return ['Originaldefinition im Standard', 'Bedingungen und Ausnahmen in der Dokumentation', 'Anwendungsbeispiel des Herausgebers', 'Eine längere Quellenüberschrift, deren gesamter Inhalt auch auf schmalen Oberflächen lesbar und ohne horizontales Scrollen erreichbar bleiben muss', '{"query_id":"query_legacy"}'].map((detail, index) => ({
-    kind: 'activity', seq: index + 3, at: Date.now() / 1000, activityOperation: 'evidence_read',
+    kind: 'activity', seq: index + 3, at: Date.now() / 1000, activityOperationCode: 'read_evidence',
     activityKey: `tool:read-${index}`, detail, status, arrivedLive: true,
   }))
 }
@@ -115,7 +120,7 @@ function Fixture() {
   useEffect(() => () => clearTimeout(timer.current), [])
   function reads() {
     clearTimeout(timer.current)
-    setRun((current) => ({ ...current, status: 'running', stepLog: [...current.stepLog.slice(0, 2), ...readEntries('running')], activity: { kind: 'searching', detail: '', at: 1, operation: 'evidence_read', status: 'running' } }))
+    setRun((current) => ({ ...current, status: 'running', stepLog: [...current.stepLog.slice(0, 2), ...readEntries('running')], activity: { kind: 'searching', detail: '', at: 1, operationCode: 'read_evidence', status: 'running' } }))
   }
   function settle(status: AgentRunRecord['status']) {
     setRun((current) => ({ ...current, status, finishedAt: new Date().toISOString(), elapsedSeconds: 98 }))
@@ -131,7 +136,7 @@ function Fixture() {
       <nav aria-label="Prüfszenarien" className="flex flex-wrap gap-2 border-b border-border bg-surface p-3">
         <Button onClick={() => { clearTimeout(timer.current); setRun(initialRun()); setSecond(null) }} variant="outline">Zurücksetzen</Button>
         <Button onClick={reads} variant="outline">5 Belegabrufe starten</Button>
-        <Button onClick={() => setRun((current) => ({ ...current, stepLog: current.stepLog.map((entry) => entry.seq === 4 ? { ...entry, status: 'completed' } : entry), activity: { kind: 'searching', detail: '', at: 1, operation: 'evidence_read', status: 'completed' } }))} variant="outline">1 Abruf fertig</Button>
+        <Button onClick={() => setRun((current) => ({ ...current, stepLog: current.stepLog.map((entry) => entry.seq === 4 ? { ...entry, status: 'completed' } : entry), activity: { kind: 'searching', detail: '', at: 1, operationCode: 'read_evidence', status: 'completed' } }))} variant="outline">1 Abruf fertig</Button>
         <Button onClick={() => setRun((current) => ({ ...current, stepLog: current.stepLog.map((entry) => entry.kind === 'activity' ? { ...entry, status: 'completed' } : entry) }))} variant="outline">Alle Abrufe fertig</Button>
         <Button onClick={() => setRun((current) => ({ ...current, stepLog: current.stepLog.map((entry) => entry.seq === 4 ? { ...entry, status: 'failed', error: 'Die gespeicherte Herkunft ist nicht mehr verfügbar.' } : entry) }))} variant="outline">Abruffehler</Button>
         <Button onClick={() => setRun((current) => ({ ...current, status: 'waiting_for_approval' }))} variant="outline">Freigabe erforderlich</Button>

@@ -67,7 +67,10 @@ describe('createSeedProjectState database demo seed', () => {
 
     const pendingMembers = euLawIndex.members.filter((member) => member.state === 'pending')
     expect(pendingMembers).toEqual([{ fileId: 'file-asset-rechtsgutachten', state: 'pending' }])
-    expect(state.indexingJobs[euLawIndex.id]?.runningFileIds).toEqual(['file-asset-rechtsgutachten'])
+    // The demo starts at rest: one file waits, and nothing is being built.
+    expect(euLawIndex.status).toBe('stale')
+    expect(state.vectorIndexes['vector-index-anbieter']?.status).toBe('ready')
+    expect(state.indexingJobs).toEqual({})
   })
 })
 
@@ -128,16 +131,6 @@ describe('createSeedProjectState research demo seed', () => {
       // The report text counts the same statements by the same word.
       expect(markdown).not.toMatch(/verifizierten (Einzel)?[Aa]ussagen|verifizierten Belege|als verifiziert eingestuft/)
     }
-  })
-
-  it('words the steps of the running demo run like the server', () => {
-    const running = Object.values(createSeedProjectState().researchRuns).filter((run) => run.status === 'running')
-    expect(running).toHaveLength(1)
-    const titles = running[0].events.map((event) => event.title)
-    expect(titles.join('\n')).not.toMatch(/Pflichtaspekt|Durchsuche \d+ Anfragen/)
-    // The server's forms: classify_subquestions and search_start.
-    expect(titles.some((title) => /^Analyseziele erkannt: \d+ Teilfragen: '[^']+'(, '[^']+')*$/.test(title))).toBe(true)
-    expect(titles.some((title) => /^Durchsuche \d+ Suchanfragen \(Runde \d+\/\d+\)\.\.\.$/.test(title))).toBe(true)
   })
 
   it('shows the server-written parts of every bundled report in the reader words the server writes now', () => {

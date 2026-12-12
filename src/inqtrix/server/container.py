@@ -1,7 +1,7 @@
 """Composition root: build the service/algorithm wiring for the HTTP app.
 
 ``build_container`` is the single place where providers, strategies,
-settings, the algorithm registry, the auth provider, and the
+settings, the workflow registry, the auth provider, and the
 application services are assembled into one :class:`AppContainer`
 (Constructor-First: services never read the environment; this builder
 hands them everything). Both ``create_app`` (via ``register_routes``)
@@ -29,7 +29,8 @@ from inqtrix.auth.identity_memory import MemoryIdentityStore
 from inqtrix.auth.memory_authority import MemoryAuthorityCoordinator
 from inqtrix.auth.permissions import AuthorizationService
 from inqtrix.content.memory import MemoryFileRegistry
-from inqtrix.capabilities import build_capability_registry
+from inqtrix.harness import PluginRegistry, always_gated_tools
+from inqtrix.plugins import PluginPorts, bootstrap, declarations
 from inqtrix.services.file_service import FileService
 from inqtrix.auth.principal import (
     COOKIE_SESSION_MODES,
@@ -38,14 +39,14 @@ from inqtrix.auth.principal import (
     Principal,
     UserContext,
 )
-from inqtrix.core.algorithms import AlgorithmRegistry
+from inqtrix.harness.contracts.workflows import WorkflowRegistry
 from inqtrix.core.context import RuntimeContext
-from inqtrix.knowledge.algorithm import KnowledgeAlgorithm
+from inqtrix.knowledge.algorithm import KnowledgeAlgorithm, knowledge_workflow
 from inqtrix.knowledge.profiles import KnowledgeStageCeiling
 from inqtrix.knowledge.stores.memory import MemoryKnowledgeStore
 from inqtrix.knowledge.stores.ports import KnowledgeProviderContext
-from inqtrix.providers.embeddings import LiteLLMEmbeddings
-from inqtrix.research.web_research import DirectLlmAlgorithm, WebResearchAlgorithm
+from inqtrix.providers.embeddings import OpenAICompatibleEmbeddings
+from inqtrix.research.web_research import direct_llm_workflow, research_workflow
 from inqtrix.server.execution import ExecutionLanes
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.services.agent_context import AgentContextResolver
@@ -68,16 +69,16 @@ if TYPE_CHECKING:
     from inqtrix.strategies import StrategyContext
 
 
-def build_default_registry() -> AlgorithmRegistry:
-    """Register the built-in algorithms in their presentation order.
+def build_default_registry() -> WorkflowRegistry:
+    """Register the built-in workflows in their presentation order.
 
     Registration order is contract-relevant: the mode-validation error
     message lists ids in this order
     (``"mode muss 'research' oder 'direct_llm' sein"``).
     """
-    registry = AlgorithmRegistry()
-    registry.register(WebResearchAlgorithm())
-    registry.register(DirectLlmAlgorithm())
+    registry = WorkflowRegistry()
+    registry.register(research_workflow())
+    registry.register(direct_llm_workflow())
     return registry
 
 
@@ -242,13 +243,10 @@ def build_run_store(settings: Settings, engine: "AsyncEngine | None" = None, *, 
     """
     _require_valid_queue_storage(settings)
     if settings.storage.backend != "postgres":
-        store = RunStore.from_settings(
+        return RunStore.from_settings(
             settings.server,
             audit_service_starts=settings.observability.audit_service_starts,
         )
-        if checkpoint_cleanup is not None:
-            store.bind_checkpoint_cleanup(checkpoint_cleanup)
-        return store
 
     import os
     import socket
@@ -699,14 +697,17 @@ def _require_shareable_object_store(settings: Settings) -> None:
 
 
 def _require_shareable_vector_index(settings: Settings) -> None:
-    """Reject the in-process vector index where several processes serve knowledge.
+    """Reject the in-process vector index wherever it cannot serve knowledge.
 
     ``INQTRIX_VECTOR_BACKEND=memory`` keeps the knowledge vectors inside
     each process. Behind a Valkey queue the workers index documents the
     API process never sees, and across declared replicas each one finds
     only what it indexed itself: searches miss the rest without an error.
-    Refusing at startup mirrors :func:`_require_shareable_object_store`;
-    one process keeps the zero-infrastructure trial.
+    Beside Postgres the documents and chunks outlive the vectors, which are
+    gone after every restart, so searches miss everything indexed before it
+    until each collection is rebuilt. Refusing at startup mirrors
+    :func:`_require_shareable_object_store`; one process without Postgres
+    keeps the zero-infrastructure trial.
     """
     knowledge = settings.knowledge
     if not knowledge.enabled or knowledge.vector_backend != "memory":
@@ -714,6 +715,16 @@ def _require_shareable_vector_index(settings: Settings) -> None:
     behind_workers = settings.queue.backend == "valkey"
     replicas = settings.storage.replica_count
     if not behind_workers and replicas <= 1:
+        if settings.storage.backend == "postgres":
+            raise RuntimeError(
+                "With INQTRIX_KNOWLEDGE_ENABLED=true and INQTRIX_STORAGE_BACKEND=postgres, "
+                "INQTRIX_VECTOR_BACKEND=memory keeps the knowledge vectors in this process "
+                "while Postgres keeps the documents and chunks: after every restart the index "
+                "is empty and searches miss every document indexed before it, until each "
+                "collection is rebuilt, which embeds every chunk again. Set "
+                "INQTRIX_VECTOR_BACKEND=qdrant with INQTRIX_QDRANT_URL for a persistent index; "
+                "the in-memory index serves one process without Postgres."
+            )
         return
     if behind_workers:
         shared = (
@@ -820,11 +831,11 @@ def build_knowledge_context(
 
     Returns ``None`` when the engine is disabled — no embedding
     provider is constructed and no knowledge surface exists. The
-    embedding endpoint falls back to the LiteLLM gateway configuration
-    so a standard proxy deployment enables knowledge with a single
-    flag. The in-process vector index serves one process: it is refused
-    behind workers or replicas, and beside Postgres, where the documents
-    outlive it, it starts with a WARNING.
+    embedding endpoint is the one the ``INQTRIX_EMBEDDING_*`` settings
+    name; without it the start stops rather than sending document text
+    elsewhere. The in-process vector index serves one process without Postgres:
+    it is refused behind workers, across replicas and beside Postgres,
+    where the documents outlive it.
     """
     _require_shareable_vector_index(settings)
     if not settings.knowledge.enabled:
@@ -862,15 +873,18 @@ def build_knowledge_context(
             default_headers=embedding_headers,
         )
     else:
-        embeddings = LiteLLMEmbeddings(
-            api_key=(
-                settings.knowledge.embedding_api_key.strip()
-                or settings.server.litellm_api_key
-            ),
-            base_url=(
-                settings.knowledge.embedding_base_url.strip()
-                or settings.server.litellm_base_url
-            ),
+        for value, setting in (
+            (settings.knowledge.embedding_base_url, "INQTRIX_EMBEDDING_BASE_URL"),
+            (settings.knowledge.embedding_api_key, "INQTRIX_EMBEDDING_API_KEY"),
+        ):
+            if not value.strip():
+                raise RuntimeError(
+                    f"INQTRIX_EMBEDDING_PROVIDER=openai_compatible requires {setting} "
+                    "(the OpenAI-compatible /embeddings endpoint and its key)."
+                )
+        embeddings = OpenAICompatibleEmbeddings(
+            api_key=settings.knowledge.embedding_api_key.strip(),
+            base_url=settings.knowledge.embedding_base_url.strip(),
             default_model=settings.knowledge.embedding_model,
             selectable_models=(
                 settings.knowledge.selectable_embedding_model_list()
@@ -889,33 +903,19 @@ def build_knowledge_context(
     )
     if settings.storage.backend == "postgres":
         # Postgres-canonical tier: collections/documents/chunks live
-        # relationally (source of truth), the vectors in the vector index
-        # (Qdrant when configured, in-process otherwise). It is awaited from
-        # the HTTP loop and reached from the sync research graph and reindex
-        # worker through aio.call_from_thread.
+        # relationally (source of truth), the vectors in Qdrant; the start
+        # refused the in-process index beside Postgres
+        # (_require_shareable_vector_index). It is awaited from the HTTP loop
+        # and reached from the sync research graph and reindex worker through
+        # aio.call_from_thread.
         from inqtrix.knowledge.stores.postgres_store import PostgresKnowledgeStore
+        from inqtrix.knowledge.stores.qdrant_store import QdrantVectorIndex
 
-        if settings.knowledge.vector_backend == "qdrant":
-            from inqtrix.knowledge.stores.qdrant_store import QdrantVectorIndex
-
-            vector_index: Any = QdrantVectorIndex(
-                url=settings.knowledge.qdrant_url,
-                api_key=settings.knowledge.qdrant_api_key,
-                sparse=settings.knowledge.sparse,
-            )
-        else:
-            from inqtrix.knowledge.stores.vector_index import MemoryVectorIndex
-
-            log.warning(
-                "CONFIG: INQTRIX_VECTOR_BACKEND=memory keeps the knowledge vectors in "
-                "this process while documents and chunks live in Postgres. The index is "
-                "volatile and has no size limit, and it is empty after every restart: "
-                "searches find no document indexed before the restart until its "
-                "collection is rebuilt, which embeds every chunk again. Use it for "
-                "trials only; set INQTRIX_VECTOR_BACKEND=qdrant with INQTRIX_QDRANT_URL "
-                "for a persistent index."
-            )
-            vector_index = MemoryVectorIndex()
+        vector_index = QdrantVectorIndex(
+            url=settings.knowledge.qdrant_url,
+            api_key=settings.knowledge.qdrant_api_key,
+            sparse=settings.knowledge.sparse,
+        )
         store = PostgresKnowledgeStore(
             engine=engine,
             app_role=settings.storage.app_role,
@@ -964,7 +964,7 @@ def build_knowledge_context(
         if settings.knowledge.reranker_extra_headers.strip():
             log.warning(
                 "CONFIG: INQTRIX_RERANKER_EXTRA_HEADERS is set but the llm reranker "
-                "calls the LLM provider, which carries INQTRIX_LLM_EXTRA_HEADERS; ignoring."
+                "calls the LLM provider, which carries its profile's INQTRIX_<PROVIDER>_EXTRA_HEADERS; ignoring."
             )
         from inqtrix.model_routing import resolve_model
         from inqtrix.providers.rerankers import LLMReranker
@@ -1056,7 +1056,7 @@ class AppContainer:
         settings: Root settings of the deployment.
         providers: Default provider bundle.
         strategies: Default strategy bundle.
-        registry: Algorithm registry (built-ins plus any extensions
+        registry: Workflow registry (built-ins plus any extensions
             registered by the caller before route registration).
         runtime: App-level runtime context handed to algorithms.
         auth_provider: Active principal resolver.
@@ -1095,7 +1095,7 @@ class AppContainer:
     settings: Settings
     providers: "ProviderContext"
     strategies: "StrategyContext"
-    registry: AlgorithmRegistry
+    registry: WorkflowRegistry
     runtime: RuntimeContext
     auth_provider: AuthProvider
     principal_dependency: Callable[..., Principal]
@@ -1154,7 +1154,12 @@ class AppContainer:
     session_factory: Any | None = None
     """Canonical session factory used by DB readiness checks."""
     agent_memory_service: Any = None
-    capability_registry: Any = None
+    plugin_registry: Any = None
+    """The frozen catalog of the plugins' operations."""
+    tool_catalog: Any = None
+    """Every plugin as it declares itself, built or not: what the model's tools and their approval rules are read from."""
+    plugin_statuses: tuple[Any, ...] = ()
+    """Per plugin whether it is registered, and why not."""
     run_user_lookup: Any = None
     """Actor directory that job bodies probe. The worker reads it instead of
     building its own — one definition, and the wiring cannot drift."""
@@ -1180,7 +1185,7 @@ def build_container(
     indexing_store: Any = None,
     deletion_store: Any = None,
     upload_store: Any = None,
-    registry: AlgorithmRegistry | None = None,
+    registry: WorkflowRegistry | None = None,
     knowledge: KnowledgeProviderContext | None = None,
     permissions: AuthorizationService | None = None,
     file_service: FileService | None = None,
@@ -1261,17 +1266,16 @@ def build_container(
         )
     if active_knowledge is not None and "knowledge" not in active_registry.ids():
         active_registry.register(
-            KnowledgeAlgorithm(
+            knowledge_workflow(KnowledgeAlgorithm(
                 knowledge=active_knowledge,
                 citation_base_url=settings.server.public_base_url,
                 gate_enabled=settings.knowledge.gate == "on",
                 grounding_enabled=settings.knowledge.grounding == "on",
                 gate_max_rounds=settings.knowledge.gate_max_rounds,
-            )
+            ))
         )
     runtime = RuntimeContext(
         settings=settings,
-        registry=active_registry,
         providers=providers,
         strategies=strategies,
     )
@@ -1283,17 +1287,29 @@ def build_container(
         stacks=stacks,
         default_stack=default_stack,
     )
-    from inqtrix.agents.checkpointing import build_checkpointer_handle, cleanup_run_checkpoint
+    from inqtrix.agents.checkpointing import (
+        acleanup_run_checkpoint,
+        build_checkpointer_handle,
+        cleanup_run_checkpoint,
+    )
 
     agent_checkpointer = build_checkpointer_handle(settings)
-    def checkpoint_cleanup(run_id: str, mode: str, *, never_claimed: bool = False) -> None:
-        cleanup_run_checkpoint(agent_checkpointer, run_id, mode, never_claimed=never_claimed)
+
+    async def checkpoint_cleanup(run_id: str, mode: str, *, never_claimed: bool = False) -> None:
+        await acleanup_run_checkpoint(agent_checkpointer, run_id, mode, never_claimed=never_claimed)
+
     # The initial durable-store retention sweep needs the same callback as
     # later explicit deletions. Injected worker stores bind before use here.
     active_run_store = run_store or build_run_store(
         settings, database_engine, checkpoint_cleanup=checkpoint_cleanup
     )
-    active_run_store.bind_checkpoint_cleanup(checkpoint_cleanup)
+    # The in-process store runs sync, on the loop thread too, over a volatile
+    # saver; the durable store awaits its cleanup on the process loop.
+    active_run_store.bind_checkpoint_cleanup(
+        partial(cleanup_run_checkpoint, agent_checkpointer)
+        if isinstance(active_run_store, RunStore)
+        else checkpoint_cleanup
+    )
     # Retention windows (the incognito one above all) hold while nobody
     # reads the store: the API process sweeps it on a clock in every tier,
     # on top of the cleanup every access runs. Without the queue the API
@@ -1510,7 +1526,7 @@ def build_container(
         durable=settings.storage.backend == "postgres",
         invalidator=resource_invalidator,
     )
-    from inqtrix.services.skill_service import SkillService
+    from inqtrix.services.skill_service import SkillCatalogAdapter, SkillService
 
     if bundle is not None and bundle.skills is not None:
         skill_repository = bundle.skills
@@ -2190,24 +2206,46 @@ def build_container(
             knowledge_service=knowledge_service,
             skill_service=skill_service,
             user_lookup=run_user_lookup,
+            # Where another editor continues a run, the attached reports and
+            # the target document are rechecked for the owner.
+            run_store=active_run_store,
+            editor_service=editor_persistence_service,
         ),
     )
+    from inqtrix.agents.kernel.segment_host import KernelAnalysisSources, KernelSegmentHost
     from inqtrix.services.agent_source_service import AgentSourceService
 
+    # One host answers what a capability still asks per segment: the kernel
+    # segment that runs the call holds its subjects and its search provider.
+    segment_host = KernelSegmentHost()
     agent_source_service = AgentSourceService(
         sessions=agent_sessions_service, run_store=active_run_store,
-        control=agent_control_store, knowledge=knowledge_service, skills=skill_service,
-        editor=editor_persistence_service, prompt_templates=prompt_template_service,
+        control=agent_control_store, host=segment_host, knowledge=knowledge_service,
+        skills=skill_service, editor=editor_persistence_service,
+        prompt_templates=prompt_template_service,
     )
-    capability_registry_instance = build_capability_registry(
-        context_source_service=agent_source_service,
-        knowledge_service=knowledge_service,
-        editor_service=editor_persistence_service,
-        # Web instant uses the default stack's search provider. The
-        # registered capabilities are read-only discovery tools.
-        search_provider=getattr(providers, "search", None),
-        editor_patch_service=editor_patch_service,
+    # Web instant uses the default stack's search provider.
+    default_search_provider = getattr(providers, "search", None)
+    # The one start of the plugin catalog: API and worker share this path,
+    # and a plugin left out says so in the log.
+    plugin_registry = PluginRegistry()
+    plugin_ports = PluginPorts(
+        segment_host=segment_host,
+        context_sources=agent_source_service,
+        knowledge=knowledge_service,
+        search=default_search_provider,
+        editor_documents=editor_persistence_service,
+        editor_patches=editor_patch_service,
+        skills=SkillCatalogAdapter(skill_service, segment_host),
+        # The kernel answers the document analysis's port; its reads need the knowledge plugin.
+        analysis_sources=KernelAnalysisSources(settings.agent_platform.document_analysis_max_documents),
     )
+    plugin_statuses = bootstrap(plugin_registry, plugin_ports)
+    # A plugin left out keeps its tools and their approval rules: the model's list and the
+    # published gates stay the same in every configuration, and its calls are refused as not set up.
+    tool_catalog = declarations(plugin_ports, plugin_registry)
+    # Bound on every server: this process decides approval cards also where it runs no kernel.
+    agent_control_service.bind_always_gated_tools(lambda: always_gated_tools(tool_catalog))
     asset_deletion_service.bind_session_deletion(
         agent_sessions=agent_sessions_service,
         knowledge_sessions=knowledge_sessions_service,
@@ -2263,21 +2301,52 @@ def build_container(
                 "ok" if harness_ready else "missing",
             )
         else:
-            from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
+            from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm, kernel_workflow
+            from inqtrix.agents.kernel.tool_host import KERNEL_OPERATIONS, KernelToolHost, build_kernel_tools
+            from inqtrix.agents.prompts import HARNESS_NOTE_PREFIX
+            from inqtrix.harness.runtime import build_model_tools, build_turn_middleware
+            from inqtrix.services.child_runs import ServiceChildRunPort
+            from inqtrix.services.interaction_port import ServiceInteractionPort
+            from inqtrix.services.execution_context import SegmentOpener
 
+            # The tools generated from their operations, built once here, the one
+            # place that may import the runtime: the kernel binds them where their
+            # bodies stood, and the edit check of a tool gate reads the same list.
+            model_tools = {
+                tool.name: tool
+                for tool in build_model_tools(
+                    plugin_registry,
+                    set(KERNEL_OPERATIONS),
+                    KernelToolHost(),
+                    declared=tool_catalog,
+                )
+            }
+            agent_control_service.bind_kernel_tools(lambda: build_kernel_tools(model_tools))
             active_registry.register(
-                KernelAgentAlgorithm(
+                kernel_workflow(KernelAgentAlgorithm(
                     control_store=agent_control_service.store,
                     checkpointer=agent_checkpointer,
                     platform=settings.agent_platform,
-                    capability_registry=capability_registry_instance,
-                    permission_service=active_permissions,
+                    plugin_registry=plugin_registry,
+                    model_tools=model_tools,
+                    # The plugins' steps before every model turn, from the same declarations.
+                    turn_middleware=build_turn_middleware(
+                        tool_catalog, KernelToolHost(), note_prefix=HARNESS_NOTE_PREFIX
+                    ),
+                    tool_catalog=tool_catalog,
+                    segment_opener=SegmentOpener(
+                        control_store=agent_control_service.store,
+                        run_store=active_run_store,
+                        permissions=active_permissions,
+                    ),
                     run_service=run_service,
                     resolver=resolver,
+                    child_ports=ServiceChildRunPort,
+                    interaction_ports=ServiceInteractionPort,
                     skill_service=skill_service,
                     agent_memory_service=agent_memory_service,
                     source_service=agent_source_service,
-                )
+                ))
             )
     from inqtrix.auth.principal_generation import bind_principal_generation
 
@@ -2350,7 +2419,9 @@ def build_container(
         session_factory=(bundle.session_factory if bundle is not None else None),
         database_engine=database_engine,
         agent_memory_service=agent_memory_service,
-        capability_registry=capability_registry_instance,
+        plugin_registry=plugin_registry,
+        tool_catalog=tool_catalog,
+        plugin_statuses=plugin_statuses,
         run_user_lookup=run_user_lookup,
         object_store_backend=active_object_store_backend,
         stacks=stacks,

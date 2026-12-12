@@ -4,7 +4,7 @@ Two scopes, deliberately separated:
 
 * :class:`RuntimeContext` is built once per application (or per
   ``ResearchAgent`` instance) and carries the default providers,
-  strategies, settings, and the algorithm registry.
+  strategies and settings.
 * :class:`RunContext` is built per request by an application service
   and carries everything one execution actually uses: the RESOLVED
   provider/strategy/settings bundle (multi-stack deployments swap
@@ -22,11 +22,11 @@ from dataclasses import dataclass, field
 from queue import Queue
 from typing import Any, Callable, TYPE_CHECKING
 
-from inqtrix.core.events import EventSink
+from inqtrix.core.events import AsyncEventSink, EventSink
+from inqtrix.harness.contracts.segments import SegmentBinding
 
 if TYPE_CHECKING:
     from inqtrix.auth.principal import Principal
-    from inqtrix.core.algorithms import AlgorithmRegistry
     from inqtrix.providers.base import ProviderContext
     from inqtrix.settings import AgentSettings, Settings
     from inqtrix.strategies import StrategyContext
@@ -38,7 +38,6 @@ class RuntimeContext:
 
     Attributes:
         settings: The resolved root settings of the deployment.
-        registry: The algorithm registry holding every executable mode.
         providers: The default provider bundle (single-stack identity;
             multi-stack requests resolve their own bundle into the
             :class:`RunContext`).
@@ -47,7 +46,6 @@ class RuntimeContext:
     """
 
     settings: "Settings"
-    registry: "AlgorithmRegistry"
     providers: "ProviderContext"
     strategies: "StrategyContext"
 
@@ -85,10 +83,13 @@ class RunContext:
             tokens reach it (a graceful stop, the opt-in quota cap).
             Set only by the native-run path; request/response
             protocols leave it at ``0``.
-        park: Optional park hook (``park(status: str) -> None``) — the
+        aevent_sink: The awaited :attr:`event_sink` of a body on the process
+            loop, where the synchronous one refuses; ``None`` where
+            *event_sink* is.
+        park: Optional awaited park hook (``await park(status)``) — the
             run-store handle's ``wait`` threaded in by
             ``execute_run_request``. A segmented algorithm
-            (agent_kernel) calls it to park the run in a waiting
+            (agent_kernel) awaits it to park the run in a waiting
             status and then RETURNS a parked result; ``None`` on
             surfaces that cannot park (chat completions), where an
             algorithm that needs interrupts must fail loudly instead of
@@ -103,6 +104,7 @@ class RunContext:
     workspace_id: str | None = None
     cancel_token: threading.Event | None = None
     event_sink: EventSink | None = None
+    aevent_sink: AsyncEventSink | None = None
     progress_queue: Queue | None = field(default=None, repr=False)
     token_budget: int = 0
     park: Any = None
@@ -110,9 +112,15 @@ class RunContext:
         default=None, repr=False
     )
     """Live effective-actor check used at capability/tool safepoints."""
+    segment: SegmentBinding | None = field(default=None, repr=False)
+    """The segment this execution runs, set where a run store dispatched it;
+    ``None`` for request/response and library protocols."""
     stack_name: str = ""
     """Provider stack this execution was resolved on (``""`` = default).
 
     Agent child submissions thread it back into the resolver so a parent
     admitted on stack X never silently fans out on the default stack
     — the same inheritance rule as ``workspace_id``."""
+    child_workflows: frozenset[str] = frozenset()
+    """The workflows the running workflow declares for its children; empty
+    where no run starts a child (request/response and library protocols)."""

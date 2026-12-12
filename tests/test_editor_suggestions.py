@@ -90,7 +90,6 @@ def _make_client(
 ) -> tuple[TestClient, _CapturingLLM]:
     active_llm = llm or _CapturingLLM()
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(),
         server=server_settings or ServerSettings(),
     )
@@ -785,7 +784,7 @@ def test_route_traces_the_suggestion_as_one_request_trace_with_its_user(
 
     llm = _TraceRecordingLLM()
     app = create_app(
-        settings=Settings(models=ModelSettings(), agent=AgentSettings()),
+        settings=Settings(agent=AgentSettings()),
         providers=ProviderContext(llm=llm, search=_DummySearch()),
         auth_provider=_UserAuthProvider(),
     )

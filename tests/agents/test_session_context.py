@@ -13,7 +13,9 @@ import re
 from typing import Any
 
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.control_ports import ClarificationRecord
+from inqtrix.harness.contracts.ports import ClarificationRecord
+from inqtrix.agents.run_access import SAME_AS_ACTOR
+from inqtrix.exceptions import RunNotFound
 from inqtrix.agents.session_context import (
     ONE_LINER_QUESTION_CHARS,
     RECENT_TURNS_VERBATIM,
@@ -24,18 +26,29 @@ from inqtrix.agents.session_context import (
     _VerbatimTurn,
     _within_budget,
 )
+from tests.agents._agent_helpers import AwaitedRunReads, read_selection
+from tests._catalog import declared_tool_names
+from tests._process_loop import run_on_configured_loop
+from tests.agents._agent_helpers import awaited
 
 
-class FakeRunStore:
-    """Narrow stand-in for the run store surface the builder touches."""
+class FakeRunStore(AwaitedRunReads):
+    """Narrow stand-in for the run store surface the builder touches.
+
+    The single-run read admits the runs this store lists and refuses every
+    other run as absent, like the real store's visibility test; the
+    deliverables index asks it for the run that anchors each document.
+    """
 
     def __init__(
         self,
         summaries: list[dict[str, Any]],
         results: dict[str, dict[str, Any]] | None = None,
         full_questions: dict[str, str] | None = None,
+        broken_reads: tuple[str, ...] = (),
     ) -> None:
         self._summaries = summaries
+        self._broken_reads = set(broken_reads)
         self._results = results or {}
         # The real store clips the question on LIST rows and hands the full
         # text back only on the single-run read. A double that omits this
@@ -60,10 +73,15 @@ class FakeRunStore:
 
     def get(self, run_id: str, *, visible_to: Any = None) -> dict[str, Any]:
         self.get_calls.append(run_id)
+        if run_id in self._broken_reads:
+            raise OSError(f"run read failed: {run_id}")
+        if not any(summary.get("run_id") == run_id for summary in self._summaries):
+            raise RunNotFound(run_id)
+        row: dict[str, Any] = {"run_id": run_id}
         full = self._full_questions.get(run_id)
-        if full is None:
-            raise KeyError(run_id)
-        return {"run_id": run_id, "question_full": full}
+        if full is not None:
+            row["question_full"] = full
+        return row
 
 
 def _summary(
@@ -90,17 +108,17 @@ def _pack(
     current_run_id: str = "run_current",
     full_questions: dict[str, str] | None = None,
     store: "FakeRunStore | None" = None,
-    cite_questions: bool = False,
+    question_reader: str = "",
 ) -> SessionContextPack:
-    return build_session_context(
+    return run_on_configured_loop(build_session_context(
         "sess-1",
         run_store=store or FakeRunStore(summaries, results, full_questions),
         control=control or MemoryAgentControlStore(),
-        run_async=asyncio.run,
         visible_to=None,
+        owner_visible_to=SAME_AS_ACTOR,
         current_run_id=current_run_id,
-        cite_questions=cite_questions,
-    )
+        question_reader=question_reader,
+    ))
 
 
 def test_follow_up_history_contains_question_qa_and_answer():
@@ -207,7 +225,7 @@ def test_an_unreachable_full_question_keeps_the_visible_row_cut():
     """Degrade visibly: the row's own marker stays, nothing is invented."""
     row = _summary("run_1", "Lange Frage" + "…")
     row["question_clipped"] = True
-    store = FakeRunStore([row], {"run_1": {"answer": "Kurz."}})
+    store = FakeRunStore([row], {"run_1": {"answer": "Kurz."}}, broken_reads=("run_1",))
     pack = _pack([], store=store)
     assert "Lange Frage…" in pack.history_block
     assert store.get_calls == ["run_1"]
@@ -480,8 +498,8 @@ def test_artifact_registry_names_are_unique_in_created_order():
             )
         )
     pack = _pack(
-        [_summary("run_1", "Frage.")],
-        results={"run_1": {"answer": "A."}},
+        [_summary("run_1", "Frage."), _summary("run_2", "Weiter.")],
+        results={"run_1": {"answer": "A."}, "run_2": {"answer": "B."}},
         control=control,
     )
     names = {
@@ -569,10 +587,11 @@ def test_chat_evidence_survives_history_compaction_without_becoming_a_canvas():
             refs=[retained if run_id == "run_0" else {"url": f"https://example.test/{run_id}"}],
             updated_by="agent",
         ))
-    pack = build_session_context(
+    pack = run_on_configured_loop(build_session_context(
         "sess-1", run_store=VisibleStore(summaries, {f"run_{i}": {"answer": "Antwort ohne Zitat."} for i in range(5)}),
-        control=control, run_async=asyncio.run, visible_to=principal, current_run_id="run_current",
-    )
+        control=control, visible_to=principal, owner_visible_to=SAME_AS_ACTOR,
+        current_run_id="run_current",
+    ))
     assert 'Earlier: "Frage 0"' in pack.history_block
     assert pack.prior_references == (retained,)
     assert pack.prior_evidence_count == 1
@@ -623,7 +642,6 @@ def test_follow_up_reads_prior_chat_evidence_and_rechecks_origin_access():
     from types import SimpleNamespace
 
     from inqtrix.agents.kernel.deps import KernelDeps
-    from inqtrix.agents.kernel.evidence_read import read_registered_evidence
     from inqtrix.exceptions import RunNotFound
 
     principal = object()
@@ -655,20 +673,21 @@ def test_follow_up_reads_prior_chat_evidence_and_rechecks_origin_access():
             return {"answer": "Kurzantwort"}
 
     store = VisibleStore([_summary(source_run, "Vorige Frage")])
-    pack = build_session_context("sess-1", run_store=store, control=control,
-                                 run_async=asyncio.run, visible_to=principal, current_run_id="run_followup")
+    pack = run_on_configured_loop(build_session_context("sess-1", run_store=store, control=control,
+                                 visible_to=principal, owner_visible_to=SAME_AS_ACTOR,
+                                 current_run_id="run_followup"))
     deps = KernelDeps(run_id="run_followup", session_id="sess-1", control=control,
                       platform=None, llm=None, model=None, reasoning_effort=None, timeout=1)
     deps.run_service = SimpleNamespace(run_store=store)
-    deps.capability_context = SimpleNamespace(visible_to=principal)
-    registered = deps.register_references(list(pack.prior_references))
+    deps.visible_to = principal
+    registered = run_on_configured_loop(deps.register_references(list(pack.prior_references)))
     assert len(registered) == 1
-    index = read_registered_evidence(deps)
+    index = read_selection(deps)
     assert index["references"][0]["label"] == "W2"
-    result = read_registered_evidence(deps, reference_id=registered[0]["reference_id"])
+    result = read_selection(deps, reference_id=registered[0]["reference_id"])
     assert result["searches"]["query_1"]["provider_answer"] == "Eligible only after registration."
     store.allowed = False
-    denied = read_registered_evidence(deps, reference_id=registered[0]["reference_id"])
+    denied = read_selection(deps, reference_id=registered[0]["reference_id"])
     assert denied["searches"] == {}
     assert denied["unavailable_origins"][0]["source_run_id"] == source_run
 
@@ -688,17 +707,17 @@ def test_control_store_outage_keeps_the_run_history(caplog):
             raise RuntimeError("control down")
 
     with caplog.at_level(logging.WARNING, logger="inqtrix"):
-        pack = build_session_context(
+        pack = run_on_configured_loop(build_session_context(
             "sess-1",
             run_store=FakeRunStore(
                 [_summary("run_1", "Frage eins.")],
                 {"run_1": {"answer": "Antwort eins."}},
             ),
             control=BrokenControl(),  # type: ignore[arg-type]
-            run_async=asyncio.run,
             visible_to=None,
+            owner_visible_to=SAME_AS_ACTOR,
             current_run_id="run_x",
-        )
+        ))
     assert "User: Frage eins." in pack.history_block
     assert "Agent: Antwort eins." in pack.history_block
     assert pack.artifact_registry == ()
@@ -709,18 +728,18 @@ def test_control_store_outage_keeps_the_run_history(caplog):
 
 def test_builder_never_raises(caplog):
     class BrokenStore:
-        def list_session_runs(self, *args: Any, **kwargs: Any):
+        async def alist_session_runs(self, *args: Any, **kwargs: Any):
             raise RuntimeError("kaputt")
 
     with caplog.at_level(logging.WARNING, logger="inqtrix"):
-        pack = build_session_context(
+        pack = run_on_configured_loop(build_session_context(
             "sess-1",
             run_store=BrokenStore(),
             control=MemoryAgentControlStore(),
-            run_async=asyncio.run,
             visible_to=None,
+            owner_visible_to=SAME_AS_ACTOR,
             current_run_id="run_x",
-        )
+        ))
     assert pack == SessionContextPack()
     assert any(
         "Session context" in record.message for record in caplog.records
@@ -740,7 +759,7 @@ def test_a_shortened_older_question_names_its_original_where_the_run_can_read_it
         _summary(f"run_{i}", f"Frage {i}") for i in range(1, 5)
     ]
     results = {f"run_{i}": {"answer": f"Antwort {i}."} for i in range(5)}
-    cited = _pack(summaries, results=results, cite_questions=True).history_block
+    cited = _pack(summaries, results=results, question_reader="read_context").history_block
     plain = _pack(summaries, results=results).history_block
 
     line = next(row for row in cited.splitlines() if row.startswith('Earlier: "Vergleiche'))
@@ -757,7 +776,7 @@ def test_a_question_that_cannot_fit_names_its_original_too():
     block = _pack(
         [_summary("run_1", "X" * 9000)],
         results={"run_1": {"answer": "Antwort."}},
-        cite_questions=True,
+        question_reader="read_context",
     ).history_block
 
     assert len(block) <= TOTAL_HISTORY_CHAR_BUDGET
@@ -776,22 +795,23 @@ def test_the_kernel_cites_questions_exactly_where_it_can_read_conversation_sourc
     from inqtrix.agents import session_context
     from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
 
-    seen: list[bool] = []
+    seen: list[str] = []
 
-    def capture(session_id, **kwargs):
-        seen.append(kwargs["cite_questions"])
+    async def capture(session_id, **kwargs):
+        seen.append(kwargs["question_reader"])
         return SessionContextPack()
 
     monkeypatch.setattr(session_context, "build_session_context", capture)
     algorithm = KernelAgentAlgorithm.__new__(KernelAgentAlgorithm)
     algorithm._run_service = SimpleNamespace(run_store=None)
     algorithm._control = None
-    algorithm._recall_memory_briefing = lambda request, deps: None
+    algorithm._recall_memory_briefing = lambda request, deps: awaited(None)
     for available in (True, False):
         deps = SimpleNamespace(
-            session_id="sess-1", run_id="run_current", capability_context=None,
+            session_id="sess-1", run_id="run_current", execution=None, visible_to=None,
             artifact_registry=(), last_response_form="", prior_evidence_count=0,
-            context_sources_available=available,
+            context_sources_available=available, owner_visible_to=SAME_AS_ACTOR,
+            tool_names=declared_tool_names(),
         )
-        algorithm._hydrate_session_context(SimpleNamespace(history=""), deps)
-    assert seen == [True, False]
+        run_on_configured_loop(algorithm._hydrate_session_context(SimpleNamespace(history=""), deps))
+    assert seen == ["read_context", ""]

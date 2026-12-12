@@ -88,9 +88,11 @@ describe('the erasure confirmation counts before it asks', () => {
   })
 
   it('never offers to erase the signed-in administrator, nor an account already being erased', () => {
-    const actions = source.slice(
-      source.indexOf('aria-label={t.adminUsers.eraseButton}'),
-    )
-    expect(actions.slice(0, 400)).toContain('disabled={self || erasing}')
+    // What an open row shows: an account being erased shows its erasure
+    // alone, and the button of the own account is off.
+    const detail = source.slice(source.indexOf('export function UserDetail'))
+    expect(detail.indexOf('if (erasing) return <ErasureStatus')).toBeGreaterThan(-1)
+    expect(detail.indexOf('if (erasing) return <ErasureStatus')).toBeLessThan(detail.indexOf('onClick={onErase}'))
+    expect(detail).toContain('<Button disabled={self} onClick={onErase}')
   })
 })

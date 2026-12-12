@@ -631,11 +631,20 @@ The answer node has three distinct LLM-call fallback paths and all of them are s
 |---|---|---|
 | `timeout` | `_compose_answer_sections` raised `AgentTimeout` | Visible warning header + the rendered EvidenceLedger overview (`evidence_overview.markdown` from `render_evidence_ledger_overview()`) verbatim. When that overview is empty the header comes in its second version, which says that no material has been gathered yet instead of announcing material beneath it (`research_answer_fallback_warning_no_material`), followed by a hint what to do (`no_context_message`). |
 | `no_fallback_model` | `_compose_answer_sections` raised a provider API error outside strict algorithm mode and `_resolve_answer_fallback_model()` returned `None` — the `evaluate` node's resolved model (the `mid` tier) is either empty or identical to the primary answer model | Same as `timeout`. |
-| `fallback_model_failed` | The primary call raised, the fallback model was attempted (`emit_progress("answer_fallback_model")`), and the fallback model also raised. | Same as `timeout`, plus the original primary error class is included in `_answer_fallback_reason`. |
+| `fallback_model_failed` | The primary call raised, the fallback model was attempted (`emit_progress("answer_fallback_model")`), and the fallback model also raised. | Same as `timeout`; `_answer_fallback_reason` names both failures. |
 
 The progress step of each path ends with what the answer shows: the material
 gathered so far, or, without any, only the warning
 (`answer_fallback_outcome_material` / `answer_fallback_outcome_no_material`).
+
+A failed provider call is named to the reader as "provider error" and, when
+the call got one, its HTTP status (`provider_failure_reader`,
+`provider_failure_reader_status`); a rate limit takes the status of the SDK
+error it wraps. The same words stand in each retry step instead of the error
+code. The exception class and the HTTP status go to the operator log
+(`Final answer failed`, `TRACE answer fallback`); like every log argument, the
+provider's own message never enters it as raw text. The iteration log keeps
+the retry code.
 
 In strict algorithm mode -- `report_profile` DEEP **or**
 `observability_profile=forensic`, see `_strict_algorithm_failure_mode()` --
@@ -725,10 +734,12 @@ below lists all 25. One further routed call site, `agent_memory_reflection`, has
 no entry and therefore falls back to the default tier **mid**.
 
 Per-node model overrides exist for exactly six nodes — `classify`,
-`claim_extract`, `evaluate`, `plan`, `answer` and `direct_chat`
-(`CLASSIFY_MODEL`, `CLAIM_EXTRACT_MODEL`, `EVALUATE_MODEL`, `PLAN_MODEL`,
-`ANSWER_MODEL`, `DIRECT_CHAT_MODEL`). Every `knowledge_*` and `agent_*` node has
-no such field, so `<node>_model` resolves empty there and the tier decides.
+`claim_extract`, `evaluate`, `plan`, `answer` and `direct_chat` — as provider
+constructor arguments (`classify_model`, `claim_extract_model`,
+`evaluate_model`, `plan_model`, `answer_model`, `direct_chat_model`); a
+provider profile in server mode sets none of them. Every `knowledge_*` and
+`agent_*` node has no such argument, so `<node>_model` resolves empty there and
+the tier decides.
 
 | Call site | Default tier | Recommended effort | Rationale |
 |---|---|---|---|
@@ -757,7 +768,8 @@ sole bounded repair of an unknown citation label reuses the model its caller
 
 Default tier effort is **unset** for every tier, so out of the box tiers differ
 only by *model* and nothing gains implicit reasoning. Turn reasoning on
-deliberately, e.g. `TIER_HIGH_EFFORT=medium` for `answer`.
+deliberately, e.g. `INQTRIX_ANTHROPIC_HIGH_EFFORT=medium` in server mode or
+`tier_high_effort="medium"` on the constructor for `answer`.
 
 ---
 
@@ -772,7 +784,6 @@ sentinel difference is what keeps the change backward compatible.
 |---|---|---|
 | **Anthropic / Bedrock** | `none` → no thinking. A graded level → `thinking={"type":"adaptive"}` + `output_config.effort=<level>`. | For Opus 4.7 adaptive thinking is the on-switch and `effort` an orthogonal cap. Haiku class: adaptive only (no `effort`), with a visible warning. `minimal` is not in the Anthropic/Bedrock set; it is downgraded to `none` (reasoning off) with a visible warning. |
 | **Azure (OpenAI)** | `none`/unknown → omit `reasoning_effort` (force off, 400-safe). A graded level → top-level `reasoning_effort=<level>` and `temperature` is dropped (Azure rejects both together). | A graded level on a non-reasoning deployment surfaces loudly as an Azure HTTP 400. |
-| **LiteLLM** | Normalized graded values are forwarded as the OpenAI-compatible `reasoning_effort` field for completion, structured-output, and chat calls. Unset/empty and `none` omit the field. | A gateway/model that does not support the requested effort fails visibly; Inqtrix does not silently strip it. |
 
 Unsupported levels are downgraded to `none` with a visible warning (no silent
 fallbacks).
@@ -781,10 +792,11 @@ fallbacks).
 
 ### 4. Configuration — three layers, simple to fine-grained
 
-**Layer 1 — one model for everything** (unchanged historical default):
+**Layer 1 — one model for everything** (constructor only): without tier
+models, every node without a model of its own runs on `default_model`.
 
-```dotenv
-REASONING_MODEL=claude-sonnet-4-6
+```python
+AnthropicLLM(api_key="sk-ant-...", default_model="claude-sonnet-4-6")
 ```
 
 **Layer 2 — three tiers** (constructor; the headline feature):
@@ -818,15 +830,17 @@ AnthropicLLM(
 )
 ```
 
-**Server mode (env):**
+**Server mode (env):** each provider `INQTRIX_LLM_PROVIDERS` lists is built
+from its profile, which is exactly layer 2: the three tier models (all three
+required), their efforts, and the high model as `default_model`. Layer 1 and
+layer 3 exist only on the constructor.
 
 ```dotenv
-TIER_HIGH_MODEL=claude-opus-4-7
-TIER_HIGH_EFFORT=medium
-TIER_MID_MODEL=claude-sonnet-4-6
-TIER_FAST_MODEL=claude-haiku-4-5
-# optional per-node model override:
-ANSWER_MODEL=claude-opus-4-7
+INQTRIX_LLM_PROVIDERS=anthropic
+INQTRIX_ANTHROPIC_HIGH_MODEL=claude-opus-4-7
+INQTRIX_ANTHROPIC_HIGH_EFFORT=medium
+INQTRIX_ANTHROPIC_MID_MODEL=claude-sonnet-4-6
+INQTRIX_ANTHROPIC_FAST_MODEL=claude-haiku-4-5
 ```
 
 #### Resolution order
@@ -843,9 +857,9 @@ model chain entirely: neither `<node>_model` nor the tier model is read, and the
 effort on that path is `requested_effort` or `""` — the tier effort is not
 consulted.
 
-`requested_tier` comes from the per-run `model_tier` setting (see below). With
-nothing configured, every node uses `reasoning_model` and inherits the
-provider's default effort — byte-for-byte the historical behaviour.
+`requested_tier` comes from the per-run `model_tier` setting (see below). A
+constructor without tier models sends every node to `reasoning_model` with the
+provider's default effort; a server profile always has all three tiers.
 
 Reasoning effort is configured **per tier**, not per node. Per-node granularity
 exists for the *model* only.
@@ -859,8 +873,9 @@ exists for the *model* only.
 that tier and its effort. An explicit per-node model override still wins over the
 tier for the *model*; effort follows the effective tier unless explicitly selected.
 It does not
-win over a per-run explicit model: `model` (`MODEL_OVERRIDE`, the chat and editor
-model picker, and skill pins) short-circuits the whole tier and per-node lookup.
+win over a per-run explicit model: `model` (the request field
+`agent_overrides.model`, the chat and editor model picker, and skill pins)
+short-circuits the whole tier and per-node lookup.
 
 The HTTP override whitelist accepts `model_tier` (`"high"`/`"mid"`/`"fast"`).
 Combined with `skip_search=true`, this lets a caller pick the **model class for
@@ -896,9 +911,9 @@ picker. Discovery surfaces expose a `chat_model_options` array with the
 The UI persists the selected tier as project UI state and sends
 `agent_overrides.model_tier` on each `/v1/chat/completions` request. Specific
 model names remain operator-owned configuration; browser clients can only choose
-among the advertised tiers. Discovery is stack-scoped: on multi-stack servers
-the UI must read the selected stack's `models.chat_model_options` and must not
-silently fall back to `/health`, because `/health` describes the default stack.
+among the advertised tiers. Discovery is stack-scoped: the UI reads the selected
+stack's `models.chat_model_options` from `/v1/stacks`, the one source of model
+names; `/health` reports no models.
 
 #### Agent mode: model selection for the loop and its review
 
@@ -959,7 +974,7 @@ and writes a `node_model_resolution_warning` iteration-log marker. The latest de
 each node is also kept in `state["node_model_resolutions"]` so terminal result
 surfaces can report exactly what a run used.
 
-`/health` and `/v1/stacks` expose resolver descriptors under `node_models` and
+`/v1/stacks` exposes, per stack, resolver descriptors under `node_models` and
 the Chat picker subset under `chat_model_options`. For OpenAI-compatible direct
 chat, `/v1/chat/completions` adds `inqtrix.model_resolution` to non-streaming
 responses, and the streaming path emits a metadata chunk with the same

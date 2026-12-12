@@ -59,6 +59,7 @@ import {
   parseValkeyCommands,
   percentile,
   pickWeighted,
+  plateauThreadMedians,
   planNextRun,
   portOfUrl,
   projectContainers,
@@ -447,6 +448,8 @@ describe('requests as the surface sends them', () => {
         response_form: 'auto',
         session_id: 'session-1',
         source_policy: { knowledge: 'disabled', web: 'disabled' },
+        // The desk sends its interface language with every agent run.
+        ui_language: 'de',
         workspace_id: 'ws_1',
       },
     )
@@ -928,7 +931,7 @@ describe('containers and counters from outside', () => {
     INQTRIX_AGENT_MEMORY_PROVIDER: 'none',
     INQTRIX_EMBEDDING_AZURE_ENDPOINT: 'http://mock-providers:9300/azure-embeddings',
     INQTRIX_EMBEDDING_PROVIDER: 'azure',
-    INQTRIX_LLM_PROVIDER: 'azure',
+    INQTRIX_LLM_PROVIDERS: 'azure',
     INQTRIX_RERANKER_PROVIDER: 'none',
     INQTRIX_SEARCH_PROVIDER: 'perplexity',
     PERPLEXITY_BASE_URL: 'http://mock-providers:9300/perplexity',
@@ -949,7 +952,7 @@ describe('containers and counters from outside', () => {
       INQTRIX_AGENT_MEMORY_PROVIDER: 'mem0',
       INQTRIX_EMBEDDING_AZURE_ENDPOINT: 'https://real.services.ai.azure.com',
       INQTRIX_EMBEDDING_PROVIDER: 'litellm',
-      INQTRIX_LLM_PROVIDER: 'anthropic',
+      INQTRIX_LLM_PROVIDERS: 'azure,anthropic',
       INQTRIX_RERANKER_PROVIDER: 'cohere',
       INQTRIX_SEARCH_PROVIDER: 'azure_foundry',
       PERPLEXITY_BASE_URL: 'https://api.perplexity.ai',
@@ -1095,6 +1098,7 @@ describe('containers and counters from outside', () => {
       cpu_seconds: 2.5,
       service: 'api',
       threads_max: 40,
+      threads_median: 30,
     })
     assert.deepEqual(summary.containers['stack-qdrant-1'], {
       anon_bytes_growth: NOT_MEASURED,
@@ -1104,6 +1108,7 @@ describe('containers and counters from outside', () => {
       cpu_seconds: NOT_MEASURED,
       service: 'qdrant',
       threads_max: NOT_MEASURED,
+      threads_median: NOT_MEASURED,
     })
     assert.equal(createPhaseGauges().summary().slots.running_max, NOT_MEASURED)
   })
@@ -1287,6 +1292,21 @@ describe('stand-in coverage', () => {
   })
 })
 
+describe('the plateau median of threads per service', () => {
+  test('takes the highest container median of each service and skips what was not measured', () => {
+    const plateau = {
+      containers: {
+        'stack-api-1': { service: 'api', threads_median: 30 },
+        'stack-worker-1': { service: 'worker', threads_median: 120 },
+        'stack-worker-2': { service: 'worker', threads_median: 125 },
+        'stack-qdrant-1': { service: 'qdrant', threads_median: NOT_MEASURED },
+      },
+    }
+    assert.deepEqual(plateauThreadMedians(plateau), { api: 30, worker: 125 })
+    assert.deepEqual(plateauThreadMedians(undefined), {})
+  })
+})
+
 describe('the comparison with a base report', () => {
   const values = (overrides = {}) => ({
     connections_per_container_max: { api: 20, worker: 10 },
@@ -1296,6 +1316,7 @@ describe('the comparison with a base report', () => {
     sse_lag_p95_ms: 100,
     stage: 'l1',
     submit_p95_ms: 200,
+    threads_per_container_plateau_median: { api: 40, worker: 150 },
     tx_per_provider_call_net: 100,
     ...overrides,
   })
@@ -1308,31 +1329,52 @@ describe('the comparison with a base report', () => {
   })
 
   test('threads: up to ten percent more than the base holds, beyond it is red', () => {
-    const base = values({ threads_per_container_max: { worker: 150 } })
-    const at = (value) => judgeBaseline(values({ threads_per_container_max: { worker: value } }), [base])
+    const base = values({ threads_per_container_plateau_median: { worker: 150 } })
+    const at = (value) => judgeBaseline(values({ threads_per_container_plateau_median: { worker: value } }), [base])
     assert.equal(rule(at(165), 'threads_per_container:worker').status, 'passed')
     assert.equal(rule(at(165.1), 'threads_per_container:worker').status, 'failed')
   })
 
-  test('threads: a base from before the measure says nothing', () => {
-    const judgement = judgeBaseline(values({ threads_per_container_max: { worker: 900 } }), [values()])
-    assert.equal(rule(judgement, 'threads_per_container:worker'), undefined)
+  test('threads: a base from before the measure judges nothing and the report says so', () => {
+    const before = values({ threads_per_container_plateau_median: undefined })
+    const judgement = judgeBaseline(values({ threads_per_container_plateau_median: { worker: 900 } }), [before])
+    assert.deepEqual(rule(judgement, 'threads_per_container:worker'), {
+      id: 'threads_per_container:worker',
+      reason: 'no_base_measure',
+      status: 'warning',
+    })
+    assert.ok(judgement.warnings.includes('threads_per_container:worker'))
   })
 
   test('threads: what the base has and this run did not measure is red', () => {
-    const base = values({ threads_per_container_max: { worker: 150 } })
-    const judgement = judgeBaseline(values(), [base])
+    const base = values({ threads_per_container_plateau_median: { worker: 150 } })
+    const judgement = judgeBaseline(values({ threads_per_container_plateau_median: undefined }), [base])
     assert.equal(rule(judgement, 'threads_per_container:worker').status, 'failed')
   })
 
   test('threads: only the processes this code sizes decide', () => {
-    const base = values({ threads_per_container_max: { collaboration: 13, worker: 150 } })
+    const base = values({ threads_per_container_plateau_median: { collaboration: 13, worker: 150 } })
     const judgement = judgeBaseline(
-      values({ threads_per_container_max: { collaboration: 20, worker: 150 } }),
+      values({ threads_per_container_plateau_median: { collaboration: 20, worker: 150 } }),
       [base],
     )
     assert.equal(rule(judgement, 'threads_per_container:collaboration'), undefined)
     assert.equal(rule(judgement, 'threads_per_container:worker').status, 'passed')
+  })
+
+  test('threads: a scattering peak of the same state decides nothing', () => {
+    // Two runs of one state peaked at 154 and 129 threads while their plateaus
+    // held the same; the rule reads the plateau, the peak stays in the report.
+    const base = values({
+      threads_per_container_max: { worker: 129 },
+      threads_per_container_plateau_median: { worker: 120 },
+    })
+    const judgement = judgeBaseline(values({
+      threads_per_container_max: { worker: 154 },
+      threads_per_container_plateau_median: { worker: 121 },
+    }), [base])
+    assert.equal(rule(judgement, 'threads_per_container:worker').status, 'passed')
+    assert.equal(rule(judgement, 'threads_per_container:worker').current, 121)
   })
 
   test('transactions: up to ten percent more per provider call holds, beyond it is red', () => {

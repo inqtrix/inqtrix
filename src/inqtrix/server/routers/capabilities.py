@@ -51,39 +51,32 @@ if TYPE_CHECKING:
     from inqtrix.server.container import AppContainer
 
 
-def _permission_mode_entry(mode: str) -> dict[str, object]:
-    """What one autonomy mode gates, derived from the ENFORCING code.
+def _permission_mode_entry(mode: str, catalog: object) -> dict[str, object]:
+    """What one autonomy mode gates, derived from the ENFORCING rules (:func:`inqtrix.harness.permission_mode_entry`).
 
-    Kernel tool gates come from the compiled policy config
-    (``interrupt_config_for``), so no literal here can drift from runtime
-    behavior.
+    Raises:
+        RuntimeError: There is no catalog; without it only the kernel's own two tools would be
+            published as gated.
     """
-    from inqtrix.agents.kernel.policy import (
-        ALWAYS_GATED_TOOLS,
-        interrupt_config_for,
-    )
+    from inqtrix.harness import permission_mode_entry
 
-    config = interrupt_config_for(mode) or {}
-    return {
-        # Classification keys on ``user_conditional`` (set by the policy),
-        # NOT the mere presence of a ``when`` predicate: a child-tool gate
-        # carries an internal single-dispatch predicate but gates every
-        # real delegation, so it belongs in ``kernel_gated_tools``. Only a
-        # gate that leaves a user-triggerable path ungated (scoped
-        # knowledge search) is ``conditional``.
-        "kernel_gated_tools": sorted(
-            name
-            for name, entry in config.items()
-            if name not in ALWAYS_GATED_TOOLS
-            and not entry.get("user_conditional")
-        ),
-        "kernel_conditional_tools": sorted(
-            name
-            for name, entry in config.items()
-            if entry.get("user_conditional")
-        ),
-        "kernel_always_gated": list(ALWAYS_GATED_TOOLS),
-    }
+    if catalog is None:
+        raise RuntimeError("The published gates need the catalog that declares the model's tools.")
+    return permission_mode_entry(mode, catalog)
+
+
+def _tool_manifest(catalog: object) -> list[dict[str, object]]:
+    """Every tool and operation as the interface reads them, from the catalog the kernel binds.
+
+    Raises:
+        RuntimeError: There is no catalog; without it only the kernel's own two tools
+            would be published.
+    """
+    from inqtrix.harness import tool_manifest
+
+    if catalog is None:
+        raise RuntimeError("The published tools need the catalog that declares the model's tools.")
+    return tool_manifest(catalog)
 
 
 def source_control(
@@ -135,8 +128,8 @@ def build_router(container: "AppContainer") -> APIRouter:
         )
         files_enabled = feature_overrides.get("files", False)
         capability_ids = (
-            set(container.capability_registry.ids())
-            if container.capability_registry is not None
+            {spec.operation_id for spec in container.plugin_registry.operations()}
+            if container.plugin_registry is not None
             else set()
         )
         web_source_available = "web.search.instant" in capability_ids
@@ -272,8 +265,9 @@ def build_router(container: "AppContainer") -> APIRouter:
                     "embedding_provider", knowledge_enabled
                 ),
                 "openapi": settings.server.enable_openapi,
-                # Whether GET /v1/stacks exists. Only the multi-stack factory
-                # mounts it, so a browser that probes blindly guarantees one
+                # Whether GET /v1/stacks exists. Every host with stacks mounts
+                # it (the multi-stack factory, and the server with listed
+                # LLM providers), so a browser that probes blindly guarantees one
                 # 404 per page load in every single-stack deployment — and a
                 # console with a guaranteed error in it stops being read.
                 "multi_stack": getattr(container, "stacks", None) is not None,
@@ -315,13 +309,10 @@ def build_router(container: "AppContainer") -> APIRouter:
                     guest_links_available
                     and bool(getattr(guest_link_settings, "stats_enabled", False))
                 ),
-                # Agent capability tools are registered in the same curated
-                # registry consumed by the kernel and MCP adapters. This is on
-                # when at least one capability is wired.
-                "agent_tools": bool(
-                    container.capability_registry is not None
-                    and container.capability_registry.ids()
-                ),
+                # The agent's operation tools come from the one plugin
+                # catalog the kernel calls through. This is on when at least
+                # one operation is registered.
+                "agent_tools": bool(capability_ids),
                 # The Agent Desk: agent runs are set up on this server (a
                 # checkpoint store exists). It shows where it showed before
                 # and names why it is blocked when the kernel is missing.
@@ -495,18 +486,21 @@ def build_router(container: "AppContainer") -> APIRouter:
                     },
                 },
                 "durable": settings.storage.backend == "postgres",
-                "tools": (
-                    container.capability_registry.manifest()
-                    if container.capability_registry is not None
-                    else []
-                ),
+                # Every tool and operation the model's tools are made of, with how
+                # the interface shows each; ``available`` says whether this server
+                # built its plugin. A stored run's rows read their wording here
+                # even where the plugin is not built.
+                "tools": [
+                    {**entry, "available": entry["id"] in capability_ids}
+                    for entry in _tool_manifest(container.tool_catalog)
+                ],
                 # What each permission mode actually gates — generated
-                # from the enforcing source (the kernel policy config), so
+                # from the enforcing source (the operations' approval rules), so
                 # published == enforced and the composer's run overview
                 # cannot drift from the runtime or promise what the runtime
                 # does not do.
                 "permission_modes": {
-                    mode: _permission_mode_entry(mode)
+                    mode: _permission_mode_entry(mode, container.tool_catalog)
                     for mode in offered_autonomy_modes
                 },
                 # Only skill limits are exposed here. The skill list itself

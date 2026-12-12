@@ -28,6 +28,9 @@ REASONING_TIMEOUT = 600
 EDITOR_ASSISTANT_TIMEOUT = 600
 SEARCH_TIMEOUT = 600
 CLAIM_EXTRACT_TIMEOUT = 600
+QUERY_EMBEDDING_TIMEOUT = 20.0
+"""Deadline of one query embedding: a search waits on it, so it gets one short attempt and one retry
+instead of the client's reasoning timeout."""
 MAX_TOTAL_SECONDS = 3_600
 REQUEST_WAIT_MARGIN_SECONDS = 30
 """Grace between an inner AI deadline and its outer client wait."""

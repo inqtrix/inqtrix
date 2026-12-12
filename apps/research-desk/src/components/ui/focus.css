@@ -1,0 +1,24 @@
+@layer base {
+  /* What a person reaches with the keyboard shows the same outline even where
+     its markup names no focus of its own: a plain button, a link, a tab. A
+     control's own focus, and `outline-none`, stand above this layer. */
+  :where(button, a[href], summary, [role="button"], [role="tab"]):focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+  }
+}
+
+@layer components {
+  /* The one image of keyboard focus: an outline in the colour of the ring,
+     outside a thing, or inside a row that fills its place
+     (`inqtrix-focus-inset`), where an outline outside would be cut off. */
+  .inqtrix-focus:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+  }
+
+  .inqtrix-focus-inset:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset-inset);
+  }
+}

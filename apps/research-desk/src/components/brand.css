@@ -1,0 +1,51 @@
+@layer components {
+  /* Brand artwork follows receiving-surface brightness, never the accent preset. */
+  .inqtrix-brand-mark {
+    display: inline-block;
+    vertical-align: middle;
+    aspect-ratio: 1;
+  }
+
+  .inqtrix-brand-mark img {
+    display: none;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  .inqtrix-brand-mark .inqtrix-brand-mark-light,
+  .dark .inqtrix-brand-mark .inqtrix-brand-mark-dark {
+    display: block;
+  }
+
+  /* Mark and wordmark as one line of type: the mark (BrandGlyph) is exactly as
+     high as the wordmark's capitals (1cap, 12 px at 16.5 px) and stands on their
+     baseline, so mark, capitals and the row's icons share one height. */
+  .inqtrix-brand {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.6cap;
+    font-size: 16.5px;
+    font-weight: 600;
+    line-height: 1;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+
+  .inqtrix-brand-glyph {
+    display: block;
+    flex: none;
+    height: 1cap;
+    aspect-ratio: 865.1 / 812.2;
+  }
+
+  /* The artwork's flat colours: ink and petrol on light surfaces, paper and
+     light petrol on dark ones, one colour in high contrast. */
+  .inqtrix-brand-glyph-ink {
+    fill: var(--brand-ink);
+  }
+
+  .inqtrix-brand-glyph-thread {
+    fill: var(--brand-petrol);
+  }
+}

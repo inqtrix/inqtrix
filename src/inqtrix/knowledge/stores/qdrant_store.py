@@ -245,6 +245,17 @@ def _require_qdrant():
     return QdrantClient, models
 
 
+def _remote_client(client_class, *, url: str, api_key: str, timeout: float):
+    """The one client of a store, shared by every thread of the process.
+
+    The server computes BM25 itself (see ``_BM25_MODEL``), so the client hands each
+    ``models.Document`` to it as it is (``cloud_inference``). Without that flag the client passes
+    them through one embedder per client whose buffers every call empties, and searches from two
+    threads at once fail with ``KeyError``. The request the server gets is the same either way.
+    """
+    return client_class(url=url, api_key=api_key or None, timeout=timeout, cloud_inference=True)
+
+
 # The lexical (BM25) branch is monolingual. Its tokenizer language and the
 # ISO-639-1 code are the SAME fact in two representations (the Document
 # inference options want the English name "german"; capability manifests and
@@ -256,9 +267,10 @@ _BM25_LANGUAGE_CODE = "de"
 
 # BM25 inference runs inside the Qdrant server (compiled into the core since
 # 1.15.2; 1.15.3 is the floor qdrant-client names for forwarding
-# ``models.Document`` unchanged). The client forwards by connection MODE, not
-# by server version, so a too-old server would fail per request — the startup
-# gate below turns that into one actionable error instead.
+# ``models.Document`` unchanged). The client forwards each Document as it is
+# (``_remote_client``), whatever the server version, so a too-old server would
+# fail per request — the startup gate below turns that into one actionable
+# error instead.
 _BM25_MODEL = "Qdrant/bm25"
 _BM25_MIN_SERVER = (1, 15, 3)
 # The server keeps arbitrarily long tokens by default; the previous
@@ -543,7 +555,7 @@ class QdrantVectorIndex:
             )
         if sparse not in ("bm25_german", "off"):
             raise ValueError(f"unknown sparse mode: {sparse!r}")
-        self._client = QdrantClient(url=url, api_key=api_key or None, timeout=timeout)
+        self._client = _remote_client(QdrantClient, url=url, api_key=api_key, timeout=timeout)
         self._sparse_enabled = sparse == "bm25_german"
         self._bm25 = _Bm25()
         if self._sparse_enabled:
@@ -1153,7 +1165,7 @@ class QdrantKnowledgeStore:
             )
         if sparse not in ("bm25_german", "off"):
             raise ValueError(f"unknown sparse mode: {sparse!r}")
-        self._client = QdrantClient(url=url, api_key=api_key or None, timeout=timeout)
+        self._client = _remote_client(QdrantClient, url=url, api_key=api_key, timeout=timeout)
         self._sparse_enabled = sparse == "bm25_german"
         self._bm25 = _Bm25()
         self._registry_ready = False

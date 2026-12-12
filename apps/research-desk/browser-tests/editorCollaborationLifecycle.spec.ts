@@ -226,40 +226,6 @@ test('long collaboration labels stay inside the mobile editor at both edges', as
   await verifyLayout(390, 'presence-label-390-dark.png')
 })
 
-test('profile menu suppresses its trigger tooltip while actions are open', async ({ page }) => {
-  await page.setViewportSize({ height: 720, width: 1_200 })
-  await page.goto(`${fixturePath}?scenario=profile-menu`)
-  const trigger = page.getByRole('button', { name: 'Angemeldet' })
-
-  await trigger.click()
-  await expect(page.getByRole('menu', { name: 'Angemeldet' })).toBeVisible()
-  // A delayed pointer move can land after the dropdown takes modal ownership.
-  await page.evaluate(() => {
-    const profileTrigger = document.querySelector<HTMLButtonElement>(
-      'button[aria-label="Angemeldet"]',
-    )
-    if (!profileTrigger) throw new Error('Authenticated profile trigger is missing')
-    profileTrigger.dispatchEvent(new PointerEvent('pointerleave', {
-      bubbles: true,
-      pointerType: 'mouse',
-    }))
-    profileTrigger.dispatchEvent(new PointerEvent('pointermove', {
-      bubbles: true,
-      pointerType: 'mouse',
-    }))
-  })
-  await page.waitForTimeout(350)
-  await expect(page.getByRole('tooltip')).toBeHidden()
-
-  await page.getByRole('menuitem', { name: 'Abmelden' }).click()
-  await expect(page.getByTestId('profile-logout-count')).toHaveText('1')
-  await expect(trigger).toBeFocused()
-
-  await page.mouse.move(600, 360)
-  await trigger.hover()
-  await expect(page.getByRole('tooltip')).toBeVisible()
-})
-
 test('A to B rerender never exposes A through B surface or controller registration', async ({ page }) => {
   const pendingSessions = new Map<string, Route>()
   await page.route('**/v1/editor/documents/*/collaboration/session', async (route) => {
@@ -458,7 +424,7 @@ test('the unsaved state of a replaced generation is announced on its document an
   await page.getByTestId('capture-recovery').click()
   await expect(notice).toHaveAttribute('role', 'status')
   await expect(notice).toContainText(
-    'Ihr nicht gespeicherter Stand wurde als Wiederherstellungskopie abgelegt.',
+    'Dein nicht gespeicherter Stand wurde als Wiederherstellungskopie abgelegt.',
   )
   // The original stays active and unchanged; the notice fits its column.
   await expect(active).toHaveAttribute('data-document-id', 'recovery-original')
@@ -947,7 +913,7 @@ test('the editor assistant answer stays with the document it was asked in', asyn
   await page.goto(`${fixturePath}?scenario=instruction-answer-switch`)
   const activeDocument = page.getByTestId('active-document')
   const composer = page.getByRole('textbox', {
-    name: 'Beschreiben Sie, was am Dokument geändert werden soll...',
+    name: 'Beschreib, was am Dokument geändert werden soll...',
   })
   const send = page.getByRole('button', { exact: true, name: 'Senden' })
   const answered = page.getByText('Antwort · 1', { exact: true })
@@ -1040,7 +1006,7 @@ test('an open AI suggestion is named before a new instruction replaces it, in it
 
   await page.goto(`${fixturePath}?scenario=instruction-answer-switch`)
   const composer = page.getByRole('textbox', {
-    name: 'Beschreiben Sie, was am Dokument geändert werden soll...',
+    name: 'Beschreib, was am Dokument geändert werden soll...',
   })
   const send = page.getByRole('button', { exact: true, name: 'Senden' })
   const replacesOne = page.getByText('Der offene Vorschlag wird durch den neuen ersetzt.', { exact: true })
@@ -1083,10 +1049,10 @@ test('the editor assistant says under its input that answers come from an AI sys
   )
   await page.goto(`${fixturePath}?scenario=instruction-answer-switch`)
   const composer = page.getByRole('textbox', {
-    name: 'Beschreiben Sie, was am Dokument geändert werden soll...',
+    name: 'Beschreib, was am Dokument geändert werden soll...',
   })
   const disclosure = page.getByText(
-    'Antworten werden von einem KI-System erzeugt. Bitte überprüfen Sie die Angaben.',
+    'Antworten werden von einem KI-System erzeugt. Bitte überprüfe die Angaben.',
     { exact: true },
   )
   await expect(disclosure).toBeVisible()

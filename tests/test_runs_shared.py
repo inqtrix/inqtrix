@@ -149,6 +149,34 @@ def test_postgres_storage_selects_the_durable_store():
     assert isinstance(store, PostgresRunStore)
 
 
+@pytest.mark.parametrize(
+    ("queue", "sweeps"),
+    [
+        (QueueSettings(backend="valkey", valkey_url="redis://127.0.0.1:1/0"), False),
+        (QueueSettings(backend="memory"), True),
+    ],
+    ids=["a-queue-worker-resumes-parked-runs", "no-queue-worker"],
+)
+def test_only_an_api_process_without_a_queue_worker_runs_the_restart_sweep(queue, sweeps):
+    """The restart sweep ends parked runs too, so a process whose worker resumes them never runs it.
+
+    The Valkey client of the queue opens on its first use, so building the
+    store touches no server.
+    """
+    from inqtrix.runs.postgres_store import PostgresRunStore
+
+    settings = Settings(
+        storage=StorageSettings(
+            backend="postgres",
+            database_url="postgresql+asyncpg://x:y@127.0.0.1:1/inqtrix",
+        ),
+        queue=queue,
+    )
+    store = build_run_store(settings, build_process_engine(settings.storage))
+    assert isinstance(store, PostgresRunStore)
+    assert (store._recovers_orphans, store._sweep_orphans) == (sweeps, sweeps)
+
+
 def test_postgres_store_uses_durable_retention_not_replay_ttl():
     """The durable store must keep terminal runs for the durable retention
     window, not the in-memory store's short replay TTL; otherwise completed

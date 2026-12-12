@@ -11,6 +11,7 @@ import {
   type CollaborationProjectionController,
 } from './collaborationProjection'
 import { documentRecordFromServer } from './editorSync'
+import { translations } from '@/i18n/translations'
 
 type CollaborationDiffAnchorOptions = {
   authorityGuard: CollaborationAuthorityGuard
@@ -67,9 +68,7 @@ export async function persistCollaborationDiffAnchor({
     || !Number.isSafeInteger(saved.metadata_revision)
     || saved.metadata_revision < 1
   ) {
-    throw new Error(locale === 'de'
-      ? 'Der Server hat keine gültige Metadatenrevision bestätigt.'
-      : 'The server did not confirm a valid metadata revision.')
+    throw new Error(translations[locale].collaborationAuthority.theServerDidNot)
   }
 
   const savedDocument = documentRecordFromServer(saved)

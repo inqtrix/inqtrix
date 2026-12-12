@@ -1,7 +1,7 @@
 """Native knowledge retrieval (RAG) over user-provided documents.
 
 Documents are parsed, chunked and embedded at ingestion, and answering
-runs through the same algorithm registry as web research. Storage sits
+runs through the same workflow registry as web research. Storage sits
 behind the ``KnowledgeStore`` port, which three stores implement: the
 in-process store (exact cosine search) as the zero-infrastructure
 default, a standalone hybrid Qdrant store, and the Postgres-canonical

@@ -34,6 +34,7 @@ export function agentSessionFingerprint(
     // Without this a model change never reaches the server: the autosave
     // diffs on this key alone, so an omitted field fails silently.
     agentModelSelectionKey(session.modelSelection),
+    session.kind ?? '',
   ].join('\u0000')
 }
 
@@ -55,6 +56,7 @@ export function serverAgentSessionFingerprint(
     metadata.sourcePolicy.knowledge,
     metadata.knowledgeSwitch ?? '',
     agentModelSelectionKey(metadata.modelSelection),
+    metadata.kind ?? '',
   ].join('\u0000')
 }
 
@@ -135,6 +137,7 @@ export function serverAgentSessionPayload(session: AgentSessionRecord): {
       // save or the stored value is dropped on the next one.
       knowledge_switch: session.knowledgeSwitch ?? null,
       model_selection: session.modelSelection ?? null,
+      kind: session.kind ?? null,
     }),
     group_id: session.groupId,
     created_at: secondsFromIso(session.createdAt),
@@ -148,8 +151,10 @@ export function agentSessionMetadataFromJson(value: string | undefined): {
   sourcePolicy: AgentSourcePolicy
   modelSelection: AgentSessionModelSelection | null
   knowledgeSwitch: AgentKnowledgeSwitch | undefined
+  kind: 'deep-research' | undefined
 } {
   const empty = {
+    kind: undefined,
     knowledgeSwitch: undefined,
     modelSelection: null,
     sourcePolicy: normalizeAgentSourcePolicy(null),
@@ -161,6 +166,7 @@ export function agentSessionMetadataFromJson(value: string | undefined): {
       ? (parsed as Record<string, unknown>)
       : null
     return {
+      kind: record?.kind === 'deep-research' ? 'deep-research' as const : undefined,
       knowledgeSwitch: normalizeAgentKnowledgeSwitch(record?.knowledge_switch),
       modelSelection: normalizeAgentModelSelection(record?.model_selection),
       sourcePolicy: normalizeAgentSourcePolicy(record?.source_policy),

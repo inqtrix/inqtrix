@@ -24,8 +24,10 @@ from typing import Any
 # Umlauts and ß are an unambiguous DE signal.
 _DE_CHARS = re.compile(r"[äöüÄÖÜß]")
 
-# Frequent DE stopwords (short, lowercased tokens).
-# Bewusst nur Wörter, die im EN selten/nie vorkommen.
+# Frequent DE function words (short, lowercased tokens). A word that is a
+# frequent function word of both languages stands in both tables and cancels
+# out (was, an, in). "am" stays German only: English "am" comes with "I",
+# which counts English.
 _DE_STOPWORDS = frozenset({
     "der", "die", "das", "den", "dem", "des",
     "und", "oder", "aber", "denn", "weil", "wenn", "dass", "ob",
@@ -45,8 +47,8 @@ _DE_STOPWORDS = frozenset({
     "euer", "eure", "eurer", "eures", "eurem", "euren",
     "nicht", "noch", "schon", "auch", "nur", "mehr", "viel", "viele",
     "mit", "ohne", "bei", "von", "vom", "zum", "zur", "zu",
-    "für", "für", "über", "ueber", "unter", "vor", "nach", "auf", "an",
-    "im", "ins", "am", "ans", "beim",
+    "für", "fuer", "über", "ueber", "unter", "vor", "nach", "auf", "an",
+    "in", "im", "ins", "am", "ans", "beim",
 })
 
 # English stopword tie-breakers when no DE marker fires.
@@ -101,12 +103,18 @@ def detect_ui_language_confident(text: str, *, lead: int = _CONFIDENT_LEAD) -> s
 
     Unlike :func:`detect_ui_language` (which DEFAULTS to ``"en"`` for empty or
     ambiguous input), this reports a language only when a clear signal is
-    present: a DE-specific character, or a lead of at least two stopwords for
-    exactly one language. Ambiguous input (a short term query with no
-    stopwords like ``"DSGVO Pflichten"``, a German question around English
-    titles, a short question one word leads) returns ``None``. *lead* is how
-    many stopwords one language must lead by; a caller with nothing better
-    to fall back on may accept a lead of one.
+    present: a DE-specific character the English stopwords do not outweigh,
+    or a lead of at least *lead* stopwords for exactly one language.
+    Ambiguous input (a short term query with no stopwords like
+    ``"DSGVO Pflichten"``, a German question around English titles, a short
+    question one word leads) returns ``None``, and so does an umlaut or ß in
+    a text whose English stopwords lead by :data:`_CONFIDENT_LEAD` or more
+    ("What does the Bundesamt für Sicherheit publish?"), whatever *lead* is:
+    falling back on the stopwords alone would decide the opposite with the
+    same confidence. *lead* is how many stopwords one language must lead by;
+    a caller with nothing better to fall back on may accept a lead of one.
+    Known limit: a quoted title carrying two more English stopwords than the
+    German text around it reads English.
 
     Why a separate, stricter primitive: callers that act on a *mismatch* must
     not fire on a guess. The tokenizer-mismatch visibility for BM25 retrieval
@@ -117,13 +125,13 @@ def detect_ui_language_confident(text: str, *, lead: int = _CONFIDENT_LEAD) -> s
     """
     if not text:
         return None
-    if _DE_CHARS.search(text):
-        return "de"
     tokens = _TOKEN_RE.findall(text.lower())
-    if not tokens:
-        return None
     de_hits = sum(1 for tok in tokens if tok in _DE_STOPWORDS)
     en_hits = sum(1 for tok in tokens if tok in _EN_STOPWORDS)
+    if _DE_CHARS.search(text):
+        return None if en_hits - de_hits >= _CONFIDENT_LEAD else "de"
+    if not tokens:
+        return None
     if de_hits - en_hits >= lead:
         return "de"
     if en_hits - de_hits >= lead:
@@ -318,6 +326,26 @@ MESSAGES: dict[str, dict[str, str]] = {
             "{provider} retry {attempt}/{max_attempts} during {operation} "
             "({model}); next attempt in {delay}s after {reason}"
         ),
+    },
+    "provider_retry_unknown_model": {
+        "de": "unbekanntes Modell",
+        "en": "unknown model",
+    },
+    "provider_retry_model_count": {
+        "de": "{count} Modelle",
+        "en": "{count} models",
+    },
+    "provider_retry_unknown_provider": {
+        "de": "unbekannter Anbieter",
+        "en": "unknown provider",
+    },
+    "provider_failure_reader": {
+        "de": "Anbieterfehler",
+        "en": "provider error",
+    },
+    "provider_failure_reader_status": {
+        "de": "Anbieterfehler, HTTP {status}",
+        "en": "provider error, HTTP {status}",
     },
     "retry_operation_classify": {
         "de": "Klassifikation",
@@ -1153,6 +1181,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "de": "Lesestand dieses Laufs für ‚{title}‘",
         "en": "Reading record of this run for ‘{title}’",
     },
+    "review_diagnostic_run_tool_use": {
+        "de": "Werkzeugaufrufe dieses Laufs",
+        "en": "Tool calls of this run",
+    },
+    "review_diagnostic_run_approval": {
+        "de": "Freigabeentscheidung dieses Laufs zu ‚{title}‘",
+        "en": "Approval decision of this run on ‘{title}’",
+    },
     # What a reader sees where the review would otherwise print an id. Every
     # name is quoted, so it fits whatever case the sentence puts it in.
     "review_name_quoted": {
@@ -1198,6 +1234,12 @@ MESSAGES: dict[str, dict[str, str]] = {
               "Serverprotokoll.",
         "en": "The review delivered no verdict; the reason is in the "
               "server log.",
+    },
+    "review_unavailable_unavailable": {
+        "de": "Die Prüfung konnte nicht starten; die bestehenden Ausgaben "
+              "bleiben unverändert.",
+        "en": "The review could not start; the existing outputs stay "
+              "unchanged.",
     },
     "review_unavailable_failed": {
         "de": "Die Prüfung brach ab, bevor sie ein Urteil abgeben konnte; "
@@ -1276,6 +1318,10 @@ MESSAGES: dict[str, dict[str, str]] = {
     "review_finding_reason_provider_context_only": {
         "de": "nur am Text des Suchanbieters messbar; Stelle markiert",
         "en": "measurable only against the search provider's text; passage marked",
+    },
+    "review_finding_reason_outside_turn": {
+        "de": "nicht nachweislich Teil dessen, was dieser Auftrag am Dokument geändert hat",
+        "en": "not shown to be part of what this request changed in the document",
     },
     # The line of a finding that marked its passage: it asked for no
     # revision, so it reads as what the mark says, not as a finding the
@@ -1676,6 +1722,9 @@ MESSAGES: dict[str, dict[str, str]] = {
     "kernel_review_running": {
         "de": "Prüfung läuft.", "en": "Review in progress.",
     },
+    "kernel_review_stopped": {
+        "de": "Prüfung abgebrochen.", "en": "Review stopped.",
+    },
     "kernel_review_findings_revising_one": {
         "de": "{count} Befund — Überarbeitung läuft.",
         "en": "{count} finding — revision in progress.",
@@ -2025,3 +2074,29 @@ def t_count(state: dict[str, Any], key: str, count: int, **kwargs: Any) -> str:
     passed to the template.
     """
     return t(state, f"{key}_{plural_form(count)}", count=count, **kwargs)
+
+
+def reader_position(offset: int, language: str) -> str:
+    """A zero-based character offset as the one-based position a reader reads.
+
+    Thousands are grouped as the language groups them (``40.001`` in German,
+    ``40,001`` otherwise); the archive, the document and the citation previews
+    name positions alike.
+    """
+    position = format(offset + 1, ",")
+    return position.replace(",", ".") if language == "de" else position
+
+
+def document_window_preview(offset: object, *, comments_next: bool, language: str) -> str:
+    """The words for a read window of a document, without its identifiers.
+
+    The reader sees where the read starts, one-based like the archive preview, or
+    that the next page of comments is read; the document id, fingerprint and
+    version stay in the protected content capture.
+    """
+    words = {"language": language}
+    if type(offset) is int and offset > 0:
+        return t(words, "kernel_document_range_preview", position=reader_position(offset, language))
+    if comments_next:
+        return t(words, "kernel_document_comments_next_preview")
+    return t(words, "kernel_document_read_preview")

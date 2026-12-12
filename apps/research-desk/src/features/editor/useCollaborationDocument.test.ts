@@ -775,7 +775,7 @@ describe('collaboration document lifecycle', () => {
     // drift apart, the lookup silently falls back to the English original
     // and a German user reads English.
     expect(localizeEditorCollaborationNotice(snapshot.error!, 'de'))
-      .toMatch(/Laden Sie die Seite neu/)
+      .toMatch(/Lade die Seite neu/)
   })
 
   it('disconnects the transport before reconnecting after a rejected update', async () => {
@@ -1656,8 +1656,8 @@ describe('collaboration document lifecycle', () => {
     expect(harness.scheduledDelays()).not.toContain(2_000)
     expect(localizeEditorCollaborationNotice(stopped.error, 'de')).toBe(
       'Frühere Änderungen aus diesem Editor ließen sich nicht in der richtigen '
-      + 'Reihenfolge wiederherstellen. Ihr lokaler Stand bleibt als Sicherung '
-      + 'erhalten, bis Sie das Dokument neu laden.',
+      + 'Reihenfolge wiederherstellen. Dein lokaler Stand bleibt als Sicherung '
+      + 'erhalten, bis du das Dokument neu lädst.',
     )
   })
 
@@ -1687,8 +1687,8 @@ describe('collaboration document lifecycle', () => {
     expect(harness.scheduledDelays()).not.toContain(1_000)
     const german = localizeEditorCollaborationNotice(rejected.error, 'de')
     expect(german).toBe(
-      'Der Kollaborationsdienst hat eine Änderung aus diesem Editor abgelehnt. Ihr lokaler '
-      + 'Stand bleibt als Sicherung erhalten, bis Sie das Dokument neu laden.',
+      'Der Kollaborationsdienst hat eine Änderung aus diesem Editor abgelehnt. Dein lokaler '
+      + 'Stand bleibt als Sicherung erhalten, bis du das Dokument neu lädst.',
     )
     expect(german).not.toContain('App-Version')
   })
@@ -2242,6 +2242,52 @@ describe('collaboration document lifecycle', () => {
       // Without any timer advance the failed release must already have been
       // recorded — a linger here would hide the failure for three minutes.
       expect(consumeLifecycleFailure(key)).toContain('rejected')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('builds a new lifecycle when its access was revoked while it lingered', async () => {
+    // The owner revokes a share while the person has the document open: the
+    // service closes the socket, the document leaves the list, and its surface
+    // releases the lifecycle while it still reconnects, so it lingers. Only its
+    // next session request learns that the access is gone. When the owner
+    // shares again and the person accepts, the document returns under the same
+    // key; the revoked lifecycle must not come back with it.
+    vi.useFakeTimers()
+    try {
+      const key = 'workspace-1:linger-revoked:g2'
+      const denied = Object.assign(new Error('resource unavailable'), { status: 404 })
+      // As the service answers a revoked share: the lease refresh and the open
+      // without a lease both find no document.
+      const requestSession = vi.fn()
+        .mockResolvedValueOnce(session('initial-token'))
+        .mockRejectedValueOnce(denied)
+        .mockRejectedValueOnce(denied)
+      const harness = createHarness(requestSession)
+      const controller = acquireLifecycleController(key, null, () => harness.controller)
+      await controller.start()
+      harness.getProviderOptions()?.events.onClose(1006, 'network_lost')
+      releaseLifecycleController(key, controller)
+      expect(harness.destroy).not.toHaveBeenCalled()
+      harness.runTimer(1_000)
+      await settleMicrotasks()
+      expect(requestSession).toHaveBeenCalledTimes(3)
+      expect(controller.getSnapshot().connectionStatus).toBe('access_revoked')
+
+      const freshSession = vi.fn().mockResolvedValue(session('fresh-token'))
+      const freshHarness = createHarness(freshSession)
+      const reacquired = acquireLifecycleController(key, null, () => freshHarness.controller)
+      expect(reacquired).toBe(freshHarness.controller)
+      expect(harness.destroy).toHaveBeenCalledOnce()
+      await reacquired.start()
+      expect(freshSession).toHaveBeenCalledOnce()
+      expect(reacquired.getSnapshot()).toMatchObject({
+        canEdit: true,
+        connectionStatus: 'connected',
+      })
+      releaseLifecycleController(key, reacquired)
+      vi.advanceTimersByTime(LIFECYCLE_LINGER_MS)
     } finally {
       vi.useRealTimers()
     }
@@ -3035,7 +3081,7 @@ describe('collaboration sending: one update in flight', () => {
       )
       expect(localizeEditorCollaborationNotice(COLLABORATION_NOTICES.ack_delayed, 'de')).toBe(
         'Der Kollaborationsdienst hat die letzte Änderung seit mehr als zehn Sekunden nicht '
-        + 'bestätigt. Ihre Änderungen bleiben in diesem Editor erhalten.',
+        + 'bestätigt. Deine Änderungen bleiben in diesem Editor erhalten.',
       )
 
       await acknowledge(harness, a!)

@@ -10,6 +10,7 @@ bound probe behave exactly as before (library-mode backwards compatibility).
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 
 import pytest
@@ -84,6 +85,20 @@ def test_cancel_before_first_attempt_never_calls_provider():
             _call_with_retries(create, [])
 
     assert calls == []
+
+
+def test_a_call_the_stop_abandons_is_logged_as_no_warning(caplog):
+    """A user's stop is the ordinary end of a run; the abandoned call is an INFO line."""
+    with caplog.at_level(logging.DEBUG, logger="inqtrix.providers.base"):
+        with provider_cancel_scope(lambda: True):
+            with pytest.raises(AgentCancelled):
+                _call_with_retries(lambda: "unreachable", [])
+
+    assert [
+        (record.levelname, record.getMessage())
+        for record in caplog.records
+        if record.name == "inqtrix.providers.base"
+    ] == [("INFO", "Test call abandoned after run cancellation was requested.")]
 
 
 def test_without_probe_retries_proceed_to_success(monkeypatch):

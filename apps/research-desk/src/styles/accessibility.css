@@ -1,0 +1,113 @@
+@layer base {
+
+  /* High contrast: keyboard focus is the one outline in the text colour
+   * instead of the ring's. Important in the first layer, so no utility or
+   * component rule can thin or hide it; where it stands, outside a thing or
+   * inside a row, stays the thing's own. */
+  html[data-contrast-mode="high"] :focus-visible {
+    outline: var(--focus-width) solid var(--foreground) !important;
+    box-shadow: none !important;
+  }
+}
+
+@layer components {
+
+  /* High contrast: no blur, and the veil hides more of what is behind it. */
+  html[data-contrast-mode="high"] .inqtrix-veil {
+    background: color-mix(in oklab, var(--canvas) 88%, transparent);
+    backdrop-filter: none;
+  }
+
+  html[data-contrast-mode="high"] .inqtrix-mermaid svg :where(
+    .flowchart-link,
+    .messageLine0,
+    .messageLine1,
+    .loopLine,
+    .actor-line,
+    .transition,
+    .relation
+  ),
+  html[data-contrast-mode="high"] .inqtrix-mermaid svg marker path {
+    stroke: var(--foreground) !important;
+  }
+
+  html[data-contrast-mode="high"] .inqtrix-mermaid svg marker path {
+    fill: var(--foreground) !important;
+  }
+
+  html[data-contrast-mode="high"] .chat-markdown pre[data-theme*=" "],
+  html[data-contrast-mode="high"] .chat-markdown code[data-theme*=" "],
+  html[data-contrast-mode="high"] .chat-markdown code[data-theme*=" "] span,
+  html[data-contrast-mode="high"] .report-markdown pre[data-theme*=" "],
+  html[data-contrast-mode="high"] .report-markdown code[data-theme*=" "],
+  html[data-contrast-mode="high"] .report-markdown code[data-theme*=" "] span {
+    background-color: transparent;
+  }
+
+  html[data-contrast-mode="high"] [class*="border-border/"],
+  html[data-contrast-mode="high"] [class*="border-input/"] {
+    border-color: var(--border) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="border-brand/"] {
+    border-color: var(--brand) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="border-success/"] {
+    border-color: var(--success) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="border-warning/"] {
+    border-color: var(--warning) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="border-file/"] {
+    border-color: var(--file) !important;
+  }
+
+  html[data-contrast-mode="high"] [class^="border-destructive/"],
+  html[data-contrast-mode="high"] [class*=" border-destructive/"],
+  html[data-contrast-mode="high"] [aria-invalid="true"][class*=":border-destructive/"] {
+    border-color: var(--destructive) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="bg-background/"] {
+    background-color: var(--background) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="bg-card/"] {
+    background-color: var(--card) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="bg-muted/"] {
+    background-color: var(--muted) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="bg-surface/"] {
+    background-color: var(--surface) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="bg-brand-subtle/"] {
+    background-color: var(--brand-subtle) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="bg-success-subtle/"] {
+    background-color: var(--success-subtle) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="bg-warning-subtle/"] {
+    background-color: var(--warning-subtle) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="bg-file-subtle"] {
+    background-color: var(--file-subtle) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="bg-destructive-subtle/"] {
+    background-color: var(--destructive-subtle) !important;
+  }
+
+  html[data-contrast-mode="high"] [class*="backdrop-blur"] {
+    backdrop-filter: none !important;
+  }
+}

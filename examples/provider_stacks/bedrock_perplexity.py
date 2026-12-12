@@ -1,4 +1,4 @@
-"""Direct Amazon Bedrock + Perplexity example (no LiteLLM proxy).
+"""Direct Amazon Bedrock + Perplexity example (two direct APIs, no gateway).
 
 Architecture
 ------------
@@ -8,8 +8,8 @@ This example calls two independent APIs directly:
    ``boto3`` adapter.  Claude models are called through the Bedrock
    Runtime endpoint in your configured AWS region.
 
-2. **Perplexity Sonar API** — via ``PerplexitySearch``, using the
-   OpenAI Python SDK pointed at ``https://api.perplexity.ai``.
+2. **Perplexity Agent API** — via ``PerplexitySearch``, which runs a search
+   preset (``fast-search`` by default) through the Perplexity SDK.
 
 Authentication for Bedrock uses **AWS named profiles** configured in
 ``~/.aws/config`` and ``~/.aws/credentials``.  The profile name and
@@ -18,7 +18,6 @@ region are read from environment variables (or ``.env``).
 Use this example when:
 - you have an AWS account with Bedrock model access enabled
 - you have a direct Perplexity API key
-- you do NOT want to run a LiteLLM proxy
 - you want to use Claude models hosted on Bedrock (e.g. EU region)
 
 Required environment variables (in .env or process env):
@@ -203,22 +202,12 @@ def main() -> None:
         tier_fast_model="eu.anthropic.claude-haiku-4-5",     tier_fast_effort="none",
     )
 
-    # ── Search Provider ─────────────────────────────────────────────
-    #
-    # PerplexitySearch pointed directly at the Perplexity Sonar API.
-    # This provider is designed specifically for the Sonar API — other
-    # Perplexity products (Deep Research, Agent API) use different
-    # parameters and endpoints.
-    #
-    # base_url is "https://api.perplexity.ai" (no /v1 suffix — the
-    # OpenAI SDK appends /chat/completions internally).
-    #
-    # The provider auto-detects direct mode from the URL and formats
-    # search parameters (recency, language, domain filters, etc.) as
-    # flat top-level extra_body keys — which is what the Perplexity
-    # API expects.  Through a LiteLLM proxy these would be nested
-    # inside web_search_options instead.
-    #
+    # PerplexitySearch talks to the Perplexity Agent API through the Perplexity
+    # SDK. Without `model` it runs a search preset: `fast-search` by default,
+    # which answers with inline [n] citations; `preset="pro-search"` searches
+    # more thoroughly. An explicit `model` names an Agent model (for example
+    # "perplexity/sonar") instead of the preset; the citation format then rests
+    # on `instructions`.
     search = PerplexitySearch(
         api_key=perplexity_key,
         base_url="https://api.perplexity.ai",

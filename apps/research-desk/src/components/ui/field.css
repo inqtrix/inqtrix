@@ -1,0 +1,23 @@
+@layer components {
+  /* A field that starts with what stands before every value of it, such as
+     the sign a template is called by: the field's own frame around both. */
+  .inqtrix-prefixed-field {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 2px;
+    height: var(--size-control);
+    padding-inline: 0.625rem;
+    border: 1px solid var(--input);
+    border-radius: var(--radius-md);
+    background: var(--card);
+    transition:
+      border-color var(--motion-control),
+      box-shadow var(--motion-control);
+  }
+
+  .inqtrix-prefixed-field:focus-within {
+    border-color: var(--ring);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 25%, transparent);
+  }
+}

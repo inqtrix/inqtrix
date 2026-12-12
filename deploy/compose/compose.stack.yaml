@@ -447,6 +447,10 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.api
     command: ["inqtrix-worker"]
+    # After the stop signal the worker drains for up to 90 seconds, then
+    # flushes its last trace and usage batches; Compose would kill it after
+    # ten. The same window as terminationGracePeriodSeconds in the Helm chart.
+    stop_grace_period: 120s
     env_file:
       - path: ../../${INQTRIX_SECRETS_FILE:-deploy/.env.stack.secrets}
         required: true
@@ -495,7 +499,7 @@ services:
     # INQTRIX_KNOWLEDGE_ENABLED=true, INQTRIX_VECTOR_BACKEND=qdrant,
     # INQTRIX_QDRANT_URL=http://qdrant:6333 in deploy/.env.stack and a
     # non-placeholder INQTRIX_QDRANT_API_KEY in the paired secrets file.
-    image: docker.io/qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
+    image: docker.io/qdrant/qdrant:v1.20.2@sha256:d277592721d2e3b73f9b797b53cf05e6a5bb2134f6d13fdbda4ca51782afbcac
     profiles: ["knowledge"]
     environment:
       QDRANT__SERVICE__API_KEY: ${INQTRIX_QDRANT_API_KEY:-}

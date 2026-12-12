@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 
-# A dependency that loads a ``.env`` when it is imported (magika does) must
-# not reach the tests, wherever the checkout lies. python-dotenv honours this
-# switch in every ``load_dotenv`` call; set before anything imports one.
+# A ``load_dotenv`` call must not bring a ``.env`` into the tests, wherever the
+# checkout lies: the example scripts make one on purpose, and magika before
+# 1.0.2 made one when it was imported. python-dotenv honours this switch in
+# every ``load_dotenv`` call; set before anything imports one.
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 import asyncio
@@ -37,7 +38,13 @@ from inqtrix.strategies import (
 from tests import _built_engines as built_engines
 from tests import _connection_guard as connection_guard
 from tests import _store_guard as store_guard
-from tests._loop_guard import watch_for_blocked_loops
+from tests._loop_guard import (
+    exempt_portal_steps,
+    exempt_wakeups,
+    portal_report,
+    wakeup_report,
+    watch_for_blocked_loops,
+)
 from tests._hermetic import (
     hide_machine_aws_setup,
     restore_loggers,
@@ -267,11 +274,24 @@ def loop_guard(monkeypatch, process_loop_for_sync_code):
     del process_loop_for_sync_code
     with watch_for_blocked_loops(monkeypatch) as slow:
         yield
+    exempt_wakeups.extend(slow.wakeups)
+    exempt_portal_steps.extend(slow.portal_steps)
     if slow.messages:
         pytest.fail(
             f"{len(slow.messages)} steps blocked an event loop: " + "; ".join(slow.messages[:5]),
             pytrace=False,
         )
+
+
+def pytest_terminal_summary(terminalreporter):
+    """Name the loop wakeups and portal steps the guard counted instead of failing a test.
+
+    One line each with their number and the longest, so a rare one stays
+    information and a growing count shows in every gate report.
+    """
+    for line in (wakeup_report(exempt_wakeups), portal_report(exempt_portal_steps)):
+        if line is not None:
+            terminalreporter.write_line(f"WARNING {line}")
 
 
 class _StubLLM:

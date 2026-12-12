@@ -25,7 +25,7 @@ from typing import (
 
 from openai import OpenAIError
 
-from inqtrix.agents.markdown import normalize_agent_markdown
+from inqtrix.markdown_text import normalize_agent_markdown
 from inqtrix.constants import CONTEXT_WINDOW_SAFETY_TOKENS
 from inqtrix.domains import (
     MODEL_REASON_PREFIX,
@@ -88,6 +88,7 @@ from inqtrix.providers.base import (
     get_llm_provider_capabilities,
     get_search_provider_capabilities,
     is_model_capacity_error,
+    sdk_error_status_code,
     verbosity_kwargs,
 )
 from inqtrix.report_profiles import AnswerSectionSpec, ReportProfile, evidence_limits_section_index
@@ -131,7 +132,6 @@ from inqtrix.urls import (
     sanitize_error,
     sanitize_answer_links,
     scrub_credential_urls,
-    today,
 )
 from inqtrix.harness.contracts.events import (
     RESEARCH_QUERY_FINISHED_EVENT,
@@ -1518,8 +1518,31 @@ def _llm_complete_with_metadata(
     return normalized
 
 
+def _provider_failure_status(exc: BaseException) -> int | None:
+    """The HTTP status a failed provider call got, if any.
+
+    A rate limit carries it on the SDK error it wraps
+    (:attr:`AgentRateLimited.original`), every other provider error on itself.
+    """
+    if isinstance(exc, AgentRateLimited):
+        return sdk_error_status_code(exc.original)
+    return sdk_error_status_code(exc)
+
+
+def _provider_failure_words(s: dict[str, Any], status_code: object) -> str:
+    """What a reader learns about a failed provider call.
+
+    The words "provider error" and, when the call got one, its HTTP status.
+    The exception class and the provider's own message are internal: the
+    callers keep them in the operator log and the iteration log.
+    """
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return t(s, "provider_failure_reader_status", status=status_code)
+    return t(s, "provider_failure_reader")
+
+
 def _provider_retry_reason(notice: dict[str, Any]) -> str:
-    """Return a compact retry reason safe for progress output."""
+    """Return the compact retry code the iteration log keeps for the operator."""
     for key in ("error_code", "status_code", "error_type", "reason"):
         value = notice.get(key)
         if value not in (None, ""):
@@ -1548,7 +1571,8 @@ def _provider_retry_progress_context(
 
     def _on_retry(notice: dict[str, Any]) -> None:
         provider_label = str(notice.get("provider") or type(provider).__name__)
-        model_label = str(notice.get("model") or "").strip() or "unknown-model"
+        model_name = str(notice.get("model") or "").strip()
+        model_label = model_name or "unknown-model"
         attempt = int(notice.get("attempt", 0) or 0)
         max_attempts = int(notice.get("max_attempts", 0) or 0)
         delay = float(notice.get("delay_seconds", 0.0) or 0.0)
@@ -1562,9 +1586,9 @@ def _provider_retry_progress_context(
                 attempt=attempt,
                 max_attempts=max_attempts,
                 operation=operation_label,
-                model=model_label,
+                model=model_name or t(s, "provider_retry_unknown_model"),
                 delay=f"{delay:.1f}",
-                reason=reason,
+                reason=_provider_failure_words(s, notice.get("status_code")),
             ),
             severity="warning",
         )
@@ -2798,6 +2822,21 @@ def _effective_web_recency(s: dict[str, Any], inferred: str) -> str:
     return str(s.get("_web_recency") or inferred)
 
 
+def _retry_model_label(s: dict[str, Any], notices: list[dict[str, Any]]) -> str:
+    """The models a summary of retries names, in the reader's language: the
+    one model, their number, or that no notice named one."""
+    models = sorted({
+        str(item.get("model") or "").strip()
+        for item in notices
+        if str(item.get("model") or "").strip()
+    })
+    if len(models) == 1:
+        return models[0]
+    if not models:
+        return t(s, "provider_retry_unknown_model")
+    return t(s, "provider_retry_model_count", count=len(models))
+
+
 def _event_mode(s: dict[str, Any]) -> bool:
     """Whether the run asks about events — the classifier's own decision
     (answer form ``news_briefing`` or query type ``news``). Only then do
@@ -2913,7 +2952,7 @@ def classify(
             testing_mode=settings.testing_mode,
         ):
             d = providers.llm.complete(
-                f"{date_line(today())}\n\n"
+                f"{date_line(s['today'])}\n\n"
                 f"Analyse this question in TWO parts:\n\n"
                 f"=== PART 1: CLASSIFICATION ===\n"
                 f"1. Does it need a web search? SEARCH whenever the answer states facts that "
@@ -2961,7 +3000,7 @@ def classify(
                 f"When the question is simple enough, return it unchanged as the single sub-question.\n\n"
                 f"TEMPORAL ANCHORING:\n"
                 f"- Interpret relative time references (recently, lately, the other day) "
-                f"always relative to today's date ({today()}).\n"
+                f"always relative to today's date ({s['today']}).\n"
                 f"- 'recently' = the last 2-4 weeks before today's date.\n"
                 f"- ADD NO concrete years that you do not know from the question.\n"
                 f"- Instead of guessing '2025' or '2026', use 'recent' or the date.\n\n"
@@ -3326,12 +3365,12 @@ def plan(
             alternative_instruction = (
                 "IMPORTANT — ALTERNATIVE HYPOTHESES:\n"
                 "At least one of your queries MUST search for ALTERNATIVE events/answers.\n"
-                f"{date_line(today())} The results so far could describe an OLDER event "
+                f"{date_line(s['today'])} The results so far could describe an OLDER event "
                 "that is not the one the user means.\n"
                 "Search deliberately for the MOST RECENT matching event — "
                 "e.g. 'stock market crash AI February 2026' or 'latest AI selloff this week'.\n"
                 "When the question says 'recently/lately/the other day', at least one query must "
-                f"explicitly cover the period of the last 2-4 weeks before {today()}.\n\n"
+                f"explicitly cover the period of the last 2-4 weeks before {s['today']}.\n\n"
             )
 
         # Competing events: force targeted comparison queries
@@ -3471,7 +3510,7 @@ def plan(
             testing_mode=settings.testing_mode,
         ):
             q = providers.llm.complete(
-                f"{date_line(today())}\n\n"
+                f"{date_line(s['today'])}\n\n"
                 f"{round_zero_query_instruction} for a web search.\n"
                 f"Every query should be 5-15 words long and contain concrete context.\n"
                 f"Phrase every query as a COMPLETE QUESTION (what, which, how, when, where, why). "
@@ -3847,13 +3886,8 @@ def search(
         notices = [notice for notice in notices if not notice.get("progress_emitted")]
         if not notices:
             return
-        provider_label = str(notices[-1].get("provider") or type(providers.llm).__name__)
-        models = sorted({
-            str(item.get("model") or "").strip()
-            for item in notices
-            if str(item.get("model") or "").strip()
-        })
-        model_label = models[0] if len(models) == 1 else f"{len(models)} models"
+        provider_label = str(notices[-1].get("provider") or t(s, "provider_retry_unknown_provider"))
+        model_label = _retry_model_label(s, notices)
         emit_progress(
             s,
             t(
@@ -5599,7 +5633,7 @@ def evaluate(
     temporal_hint = (
         f"TEMPORAL CONSISTENCY:\n"
         f"- When the question contains relative time references ('recently', 'lately', 'the other day'), "
-        f"check whether the events found fit today's date ({today()}) in time.\n"
+        f"check whether the events found fit today's date ({s['today']}) in time.\n"
         f"- An event from 12+ months ago is NOT 'recent'.\n"
         f"- When the events found do not fit in time, set GAPS "
         f"to 'a more recent event was not found' and CONFIDENCE to at most 5.\n\n"
@@ -5657,7 +5691,7 @@ def evaluate(
         )
     try:
         eval_prompt = (
-            f"{date_line(today())}\n\n"
+            f"{date_line(s['today'])}\n\n"
             f"Judge whether the researched information is sufficient "
             f"to answer the question completely and correctly.\n\n"
             + temporal_hint
@@ -6293,7 +6327,7 @@ def answer(
 
     # Assemble shared prompt state for the section-wise composer.
     state_data: dict[str, Any] = {
-        "today_str": today(),
+        "today_str": s["today"],
         "answer_lang": answer_lang,
         "evidence_overview": evidence_overview_markdown,
         "evidence_label_urls": dict(evidence_overview.label_urls),
@@ -6309,8 +6343,6 @@ def answer(
         # prompt builder to trigger the EVIDENCE DEPTH block + the existing
         # TRANSPARENCY OBLIGATION block when cross-check coverage is thin.
         "evidence_depth_gap": dict(s.get("evidence_depth_gap", {}) or {}),
-        "source_tier_counts": s.get("source_tier_counts", {}),
-        "source_quality_score": s.get("source_quality_score", 0.0),
         "claim_status_counts": s.get("claim_status_counts", {}),
         "claim_quality_score": s.get("claim_quality_score", 0.0),
         "claim_needs_primary_total": s.get("claim_needs_primary_total", 0),
@@ -6554,10 +6586,11 @@ def answer(
             AzureOpenAIAPIError,
             BedrockAPIError,
         ) as e:
-            provider_error_label = f"{type(e).__name__}: {e}"[:240]
+            provider_error_label = _provider_failure_words(s, _provider_failure_status(e))
             log.error(
-                "Final answer failed (error_code=%s)",
+                "Final answer failed (error_code=%s, status=%s)",
                 type(e).__name__,
+                _provider_failure_status(e),
             )
             if strict_algorithm_mode:
                 phase = _answer_failure_phase(e)
@@ -6603,7 +6636,9 @@ def answer(
                     AzureOpenAIAPIError,
                     BedrockAPIError,
                 ) as e2:
-                    fallback_error_label = f"{type(e2).__name__}: {e2}"[:240]
+                    fallback_error_label = _provider_failure_words(
+                        s, _provider_failure_status(e2)
+                    )
                     answer_fallback_kind = "fallback_model_failed"
                     answer_fallback_reason = t(
                         s,
@@ -6613,9 +6648,10 @@ def answer(
                         fallback_error=fallback_error_label,
                     )
                     log.warning(
-                        "TRACE answer fallback (fallback_model_failed model=%s error_code=%s)",
+                        "TRACE answer fallback (fallback_model_failed model=%s error_code=%s status=%s)",
                         fallback_model,
                         type(e2).__name__,
+                        _provider_failure_status(e2),
                     )
                     emit_progress(
                         s,

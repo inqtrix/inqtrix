@@ -55,6 +55,7 @@ _CHILD_SNAPSHOT_KEYS = frozenset(
         "max_rounds",
         "total_queries",
         "executed_queries",
+        "knowledge_queries",
         "total_citations",
         "total_sources",
         "confidence",

@@ -20,6 +20,7 @@ const PREFERENCES = [
   'lastAgentTier',
   'lastResearchProfile',
   'locale',
+  'modelProvider',
   'theme',
   'themePreset',
   'userBubbleTone',

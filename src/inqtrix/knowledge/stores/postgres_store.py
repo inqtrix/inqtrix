@@ -227,7 +227,7 @@ class PostgresKnowledgeStore:
         """Delegated BM25 tokenizer language of the vector index.
 
         ``None`` when the index has no lexical branch (e.g. the in-process
-        :class:`MemoryVectorIndex`, which carries no such property). Surfaced
+        the in-memory double of the tests, which carries no such property). Surfaced
         so the canonical Postgres+Qdrant path also reports the monolingual
         sparse limitation to the capability manifest and the algorithm.
         """

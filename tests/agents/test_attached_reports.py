@@ -22,6 +22,9 @@ from inqtrix.services.attached_report_resolver import (
     resolve_attached_reports,
 )
 from tests._store_doubles import BothNames
+from tests._catalog import declared_tool_names, kernel_tooling
+from inqtrix.prompt_language import resolve_answer_language
+from tests._process_loop import run_on_configured_loop
 
 
 class _Store(BothNames):
@@ -124,9 +127,9 @@ def test_the_registry_line_names_reports_without_inlining_them():
 
     message = build_kernel_user_message(
         "Schreibe einen Sprechzettel.",
-        attached_reports=[
+        tool_names=declared_tool_names(), attached_reports=[
             {"report_id": "run_a", "title": "Batterie", "reference_count": 14}
-        ],
+        ], answer_language=resolve_answer_language("Schreibe einen Sprechzettel."),
     )
     assert "read_research_report" in message
     assert "run_a" in message
@@ -141,34 +144,39 @@ def test_an_attached_report_reaches_the_kernel_with_the_title_the_user_saw():
     pytest.importorskip("langchain")
     from types import SimpleNamespace
 
-    from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm, _report_args_preview
+    from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm, _row_preview
+    from inqtrix.harness import tool_presentations
 
     algo = KernelAgentAlgorithm(
         control_store=None,  # type: ignore[arg-type]
         checkpointer=None,  # type: ignore[arg-type]
         platform=SimpleNamespace(),  # type: ignore[arg-type]
+        **kernel_tooling(),
     )
     context = SimpleNamespace(
-        agent_settings=SimpleNamespace(), authority_check=None, cancel_token=None,
-        event_sink=lambda *_: None, principal=None, providers=SimpleNamespace(search=None),
-        run_id="run_new", token_budget=0, workspace_id="",
+        agent_settings=SimpleNamespace(time_zone=""), authority_check=None, cancel_token=None,
+        event_sink=lambda *_: None, aevent_sink=None, principal=None, providers=SimpleNamespace(search=None),
+        run_id="run_new", token_budget=0, workspace_id="", child_workflows=frozenset(),
     )
     request = SimpleNamespace(
         attached_reports=[
             {"report_id": "run_a", "title": "Batterieverordnung?", "reference_count": 1}
         ],
-        document_id="", knowledge_filters={}, messages=[],
+        document_id="", knowledge_filters={}, messages=[], handover=None, ui_language="", time_zone="",
         question="Schreibe einen Sprechzettel.",
     )
-    deps = algo._build_deps("run_new", None, context, request)
+    # No segment opens here: the deps read no subject and no context.
+    opened = SimpleNamespace(context=None, visible_to=None, owner_visible_to=None)
+    deps = run_on_configured_loop(algo._build_deps("run_new", None, context, request, opened=opened))
     assert deps.attached_report_ids == ("run_a",)
-    assert _report_args_preview({"report_id": "run_a"}, deps) == "Batterieverordnung?"
+    report_row = tool_presentations(algo._tool_catalog)["read_research_report"]
+    assert _row_preview(report_row, {"report_id": "run_a"}, deps) == "Batterieverordnung?"
 
 
 def test_no_attachment_adds_no_section():
     from inqtrix.agents.prompts import build_kernel_user_message
 
-    assert "Attached research reports" not in build_kernel_user_message("Auftrag.")
+    assert "Attached research reports" not in build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), answer_language=resolve_answer_language("Auftrag."))
 
 
 def test_a_clipped_question_is_reported_as_clipped_and_only_then():

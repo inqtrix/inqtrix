@@ -26,9 +26,21 @@ from typing import Any
 UNTRUSTED_FENCE_OPEN = "<untrusted_content"
 UNTRUSTED_FENCE_CLOSE = "</untrusted_content>"
 
-_FENCE_DELIMITER = re.compile(r"<\s*(/?)\s*untrusted_content", re.IGNORECASE)
-"""Every spelling a model may read as the fence delimiter: any letter case,
-whitespace after ``<`` and around ``/``."""
+INVISIBLE_GAP = r"[\s\u00ad\u200b-\u200d\u2060\ufeff]"
+"""What may stand in a gap of a delimiter a reader recognises: whitespace,
+the soft hyphen (U+00AD) and the invisible format characters zero-width
+space, non-joiner and joiner (U+200B to U+200D), word joiner (U+2060) and
+byte order mark (U+FEFF). A reader does not see them, so ``<`` and
+``/untrusted_content`` joined by a zero-width space look like the closing
+tag. Every neutraliser of a delimiter allows these characters in its gaps."""
+
+_FENCE_DELIMITER = re.compile(
+    rf"<{INVISIBLE_GAP}*(/?){INVISIBLE_GAP}*untrusted_content", re.IGNORECASE
+)
+"""The spellings of the fence delimiter it counts: any letter case and any
+character of :data:`INVISIBLE_GAP` after ``<`` and around ``/``. Not counted:
+other format characters such as bidirectional controls, full-width or small
+less-than signs, and invisible characters inside the tag name."""
 
 
 def neutralize_fence_delimiters(text: str) -> str:

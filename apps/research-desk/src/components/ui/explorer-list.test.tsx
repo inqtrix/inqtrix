@@ -44,21 +44,24 @@ function offsetsByLabel(markup: string): Record<string, string | null> {
   for (const button of markup.match(/<button[^>]*>/g) ?? []) {
     const label = button.match(/aria-label="([^"]*)"/)?.[1]
     if (!label) continue
-    found[label] = button.match(/right-(?:1|7|13)\b/)?.[0] ?? null
+    const classes = button.match(/class="([^"]*)"/)?.[1].split(/\s+/) ?? []
+    found[label] = classes.find((token) => token.startsWith('right-')) ?? null
   }
   return found
 }
 
 describe('ExplorerHistoryRow trailing actions', () => {
-  it('lays actions out from the right edge inward', () => {
+  it('lays actions out from the right edge inward, one icon button apart', () => {
+    const second = 'right-[calc(0.25rem_+_var(--size-control-sm))]'
+    const third = 'right-[calc(0.25rem_+_2_*_var(--size-control-sm))]'
     expect(offsetsByLabel(renderRow(['Löschen']))).toMatchObject({ 'Löschen': 'right-1' })
     expect(offsetsByLabel(renderRow(['Anheften', 'Löschen']))).toMatchObject({
-      'Anheften': 'right-7',
+      'Anheften': second,
       'Löschen': 'right-1',
     })
     expect(offsetsByLabel(renderRow(['Details', 'Anheften', 'Löschen']))).toMatchObject({
-      'Details': 'right-13',
-      'Anheften': 'right-7',
+      'Details': third,
+      'Anheften': second,
       'Löschen': 'right-1',
     })
   })
@@ -102,16 +105,4 @@ describe('reveal controls belong to folders only', () => {
       expect(editor).not.toContain(`visibleDocumentCount('${sectionId}')`)
     },
   )
-
-  it.each([
-    ['chat', 'src/features/chat/history/ChatHistoryPanel.tsx'],
-    ['knowledge', 'src/features/knowledge/KnowledgeHistoryPanel.tsx'],
-  ])('renders the %s control only for a group section', (_name, file) => {
-    const source = readFileSync(file, 'utf8')
-    // Every usage sits behind the group flag.
-    const usages = source.split('<ExplorerRevealControls').length - 1
-    const guarded = source.split('{isGroupSection && (').length - 1
-    expect(usages).toBe(1)
-    expect(guarded).toBe(1)
-  })
 })

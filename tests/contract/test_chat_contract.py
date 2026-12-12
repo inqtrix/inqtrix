@@ -200,12 +200,11 @@ def test_streamed_chat_without_search_shows_no_run_markers():
 
     from inqtrix.providers.base import ProviderContext
     from inqtrix.server.app import create_app
-    from inqtrix.settings import ModelSettings, Settings, StorageSettings
+    from inqtrix.settings import Settings, StorageSettings
     from tests._fake_providers import FakeLLM
     from tests.contract._app import StubSearch
 
     settings = Settings(
-        models=ModelSettings(),
         agent=AgentSettings(skip_search=True),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),

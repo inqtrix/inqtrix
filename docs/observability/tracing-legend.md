@@ -6,6 +6,10 @@ event catalogs. Attribute definitions live in
 handling live in [`otel.py`](../../src/inqtrix/observability/otel.py),
 [`providers/tracing.py`](../../src/inqtrix/providers/tracing.py) and
 [`content.py`](../../src/inqtrix/observability/content.py).
+FastAPI's own request telemetry, which FastAPI switches on by itself once a
+tracer provider is set, stays off in both servers (`FASTAPI_TELEMETRY` in
+[`server/app.py`](../../src/inqtrix/server/app.py)): the request spans below
+are the only ones a request leaves.
 
 ## Observation levels
 
@@ -13,14 +17,15 @@ handling live in [`otel.py`](../../src/inqtrix/observability/otel.py),
 |---|---|---|
 | Native request, such as `POST /v1/runs` | Span | Request boundary and parent trace context. |
 | Native request: name, user and executor work | Span | Named `{method} {http.route}` from the matched route template, or `{method}` alone when no route matched; the raw path never names it, because a path segment can be a bearer credential (a guest-link token) and the name becomes the trace name. `url.path` passes the shared credential sanitizer; a recorded exception keeps what an application log line keeps (type, stable code, frame locations), never its text, which can carry a guest-link token, a failed statement's parameters or a provider's answer. Carries the pseudonymous `langfuse.user.id` once the principal is resolved, the same reference as the log line's `user`. Work handed to an executor thread (editor assist, chat, text improvement, session title) runs as a child of this span, so the access log's `trace_id` leads to the whole call; under a sample rate below 1.0 that work is sampled with its request. |
-| `inqtrix.run` execution segment | Agent | Run identity, mode and execution attempt; resumes can produce multiple segments in one trace. |
-| `inqtrix.answer.publish` | Span | Publication of a finished answer: `inqtrix.answer.started`, byte-bounded `inqtrix.output_text.delta` events of at most 2 KB and `inqtrix.answer.ready`; `inqtrix.answer.bytes` is the answer's UTF-8 size. For an agent answer it includes the publisher's artifact writes. |
+| `inqtrix.run` execution segment | Agent | Run identity, mode and execution attempt; resumes can produce multiple segments in one trace. Its input is the run's question, for a child its assignment, and its output the answer a completed segment published (`langfuse.observation.input` and `.output`); the segment of the run the user started also names them as the trace's input and output (`langfuse.trace.input` and `.output`, which Langfuse 3 reads; Langfuse 4 reads the root observation's). Both are content: recorded only where the content policy captures content, never for an incognito run (see [Content and failure boundaries](#content-and-failure-boundaries)). |
+| `inqtrix.answer.publish` | Span | Publication of a finished answer: `inqtrix.answer.started`, byte-bounded `inqtrix.output_text.delta` events of at most 2 KB and `inqtrix.answer.ready`; `inqtrix.answer.bytes` is the answer's UTF-8 size. For an agent answer it includes the publisher's artifact writes. A publication the run's stop blocked carries `inqtrix.outcome` `cancelled` and no error status. |
 | `inqtrix.run.complete` | Span | The terminal write of a successful run segment: result payload and snapshot. |
+| `inqtrix.run.quota`, `inqtrix.run.open_calls`, `inqtrix.run.outcome`, `inqtrix.run.close_thread` | Span | The closing work at the end of a segment, one span per step under `inqtrix.run`. `quota` books the segment's token usage (every end). After a stop, `open_calls` ends each call the segment had started and not ended (its `tool.finished` row says `cancelled`, or `outcome_unknown` where the operation is not idempotent and may have taken effect), and `outcome` sends the run's outcome record, both before the terminal write. `close_thread` archives the transcript where the segment has not, then deletes the checkpoint; it runs only after a landed terminal write, never after a park. A failing step logs a WARNING that names it, and the next step still runs. A shutdown runs none of them: the run stays where it was for the redelivery. |
 | Research `classify`, `plan`, `search`, `evaluate`, `answer` | Span | Node/round, numeric snapshots and the decision/status attributes exported by `graph._set_node_span_attributes`. |
-| Provider `chat` or `text_completion` | Generation | Purpose, effective model/effort (the effort asked for in `inqtrix.request.reasoning_effort`, the one the request carried in `inqtrix.request.reasoning_effort.sent` where the adapter reports it, as Azure and LiteLLM do), the `verbosity` the request carried, where the adapter reports it as Azure and LiteLLM do (`inqtrix.request.verbosity.sent`; absent when the request carried none or the provider reports nothing), the forced tool choice of a role's turn (`inqtrix.request.tool_choice`, absent when the model may answer in text), usage, finish reason and the provider-call boundary. `inqtrix.provider.attempts` (also in the observation metadata as `attempts`) counts the requests the logical call sent, its retries included; a request the deadline stopped before it was sent does not count, and a provider outside the shared attempt hook reports none. `gen_ai.request.max_tokens` is the output budget actually sent, which Claude raises when thinking is on. A response the provider stopped before it was finished (finish reason `content_filter`, `length`, `max_tokens` and the like) has level WARNING and a status message naming the finish reason. A generation also has level WARNING from the third answer in a row with zero reasoning tokens at reasoning effort `medium` or higher, for a model whose card lists that effort (the provider may ignore the reasoning setting); an answer without a reasoning figure is not judged. |
+| Provider `chat <purpose>` or `text_completion <purpose>` | Generation | Named after the operation and the purpose its caller bound (`chat agent_kernel`, `text_completion classify`), so the tree shows which step a call is; the operation alone where no purpose is bound. Purpose, effective model/effort (the effort asked for in `inqtrix.request.reasoning_effort`, the one the request carried in `inqtrix.request.reasoning_effort.sent` where the adapter reports it, as Azure does), the `verbosity` the request carried, where the adapter reports it as Azure does (`inqtrix.request.verbosity.sent`; absent when the request carried none or the provider reports nothing), the forced tool choice of a role's turn (`inqtrix.request.tool_choice`, absent when the model may answer in text), the tools a chat turn offered by name in the order sent (`inqtrix.request.tools`) with a SHA-256 fingerprint of their schemas as sent (`inqtrix.request.tools.sha256`: equal schemas, equal value; the schema text itself is not recorded), the schema a structured call asked for by name (`inqtrix.request.schema_name`) with a SHA-256 fingerprint of it as the adapter took it (`inqtrix.request.schema.sha256`; the adapter's own form of the schema follows from it), usage, finish reason and the provider-call boundary. `inqtrix.provider.attempts` (also in the observation metadata as `attempts`) counts the requests the logical call sent, its retries included; a request the deadline stopped before it was sent does not count, and a provider outside the shared attempt hook reports none. `gen_ai.request.max_tokens` is the output budget actually sent, which Claude raises when thinking is on. A response the provider stopped before it was finished (finish reason `content_filter`, `length`, `max_tokens` and the like) has level WARNING and a status message naming the finish reason. A generation also has level WARNING from the third answer in a row with zero reasoning tokens at reasoning effort `medium` or higher, for a model whose card lists that effort (the provider may ignore the reasoning setting); an answer without a reasoning figure is not judged. A call the run's stop cut off, as a cancel of its task or through the cancel probe of a sync wait, carries `inqtrix.outcome` `cancelled` and no error status; it has no answer and no usage, because the provider returned none, and the usage ledger books it as `cancelled` with zero tokens. With content capture on, a call records its system instructions and input when it starts and its answer when the answer arrives, so a call the stop cut off or the provider failed still shows what it was sent. |
 | Kernel tool call `execute_tool <name>` | Tool | One per call the kernel's tool node executes, per execution segment, keyed by `gen_ai.tool.call.id` (the timeline row's `invocation_id`); outcome in `inqtrix.outcome`. See [Tool spans](#tool-spans). |
 | `inqtrix.session_title` | Span | Optional short-title work alongside a conversation. Its generation has purpose `session_title`, the dedicated Fast model and actual usage. The request records the final outcome after the title revision check and returns an optional `trace_id`. It is not a reasoning step of the answer. A timed-out HTTP waiter does not erase a provider completion or its quota booking. |
-| Grounded `web_search` | Generation | Standard input/output show the actual query and provider answer. Source metadata retains provider provenance and annotation offsets. The search engine is the model identity; provider-reported search tokens contribute to trace usage. Missing prices are not zero-cost evidence. `inqtrix.provider.attempts` (and `attempts` in the observation metadata) counts the requests the call sent, as for a provider generation. A search that degraded (an empty result after a provider failure, an answer the provider did not finish) has level WARNING and its notices as the status message. |
+| Grounded `web_search` | Generation | Standard input/output show the actual query and provider answer. Source metadata retains provider provenance and annotation offsets. The search engine is the model identity; provider-reported search tokens contribute to trace usage. Missing prices are not zero-cost evidence. `inqtrix.provider.attempts` (and `attempts` in the observation metadata) counts the requests the call sent, as for a provider generation. A search that degraded (an empty result after a provider failure, an answer the provider did not finish) has level WARNING and its notices as the status message. A search the run's stop cut off carries `inqtrix.outcome` `cancelled`, as a provider generation does. |
 | Detailed lineage such as `claim_merge` or `evidence_verification_projection` | Forensic event | Full authorized audit payload and a content-minimized span-event projection; it is not an extra provider call. |
 
 Tool requests and replies are part of the provider conversation. A tool named
@@ -41,8 +46,8 @@ readable without replacing the data used for forensic inspection.
 
 Kernel context compaction emits one `inqtrix.agent.context.compacted` event
 and its existing narration after the replacement model call succeeds. The
-kernel runs synchronously; its summary hook uses the run-bound archive and task
-state. The summary
+kernel runs awaited on the process loop; its summary hook awaits the run-bound
+archive and uses the task state. The summary
 generation runs under the purpose `agent_context_compaction` and goes through the
 provider's existing content capture and retry authority; middleware must not add
 an independent retry budget. Failure or cancellation propagates without a
@@ -147,7 +152,10 @@ Otherwise it is ONE generation with purpose `agent_deep_review` inside the
 run's own trace: the same rendered handover, with the outputs verbatim and the
 run's stored evidence behind it — every stored text once, each source with its
 `basis_id`. The revision is a second generation under the kernel's node
-(`agent_kernel`) whose input carries only the bases the findings name. When the
+(`agent_kernel`) whose input carries only the bases the findings name. It runs
+only when at least one finding is located for an edit: a review whose every
+finding marked its passage, lies outside what the run changed on a canvas
+(`outside_turn`) or could not be located has no revision generation. When the
 revision applied an edit of a model finding, one more generation re-checks
 those edits under purpose `agent_deep_review`, in the run's own trace, also
 after a review by role. There is none when every applied model edit is left
@@ -249,6 +257,14 @@ receiver cannot count reasoning twice: `input` excludes recorded cache buckets,
 details remain absent. Invalid or inconsistent details are omitted with a
 warning; they never change the provider's total.
 
+A model call of the agent kernel also carries
+`inqtrix.context.counted_input_tokens`: the kernel's own count of the call's
+input (tool schemas, system prompt and the messages the call sees), the count
+on which it compacts. It stands beside the reported
+`gen_ai.usage.input_tokens`; the difference is what the count does not see,
+such as provider state a turn carries back to the model. A call that compacts
+carries the count of its new view; the summary call carries none.
+
 Grounded-search token usage alone does not establish complete cost. A hosted
 search agent can incur separate web-tool transaction charges. An application
 search request, an internal tool call, and a billable transaction are different
@@ -299,8 +315,10 @@ projection; the ordinary content policy still controls prompt capture.
 The review's captured input includes its actual assignment, its success
 criteria (one per attached library rule), the run's clarification record and,
 as run diagnostics with a `basis_id`, the server's reading records (one per
-source version the run read and one per document analysis) and the evidence
-contract of each research run its references come from. These records let a
+source version the run read and one per document analysis), the evidence
+contract of each research run its references come from, and the run's call
+records: the user's decision on each tool approval and the tools the run
+called (successful calls per tool, also none). These records let a
 reading finding be checked against server facts instead of trusting a
 model's account. They add context to the existing generation, not another
 model call or a new source-verification score.
@@ -452,7 +470,7 @@ exceptions itself (see [Tool spans](#tool-spans)).
 An incognito chat (`"incognito": true` on `/v1/chat/completions`) or
 incognito knowledge ask (the same flag on `POST /v1/runs`) records no content
 in any of its spans, whatever the content policy, also in the threads its
-work is handed to: no prompt, answer, raw response or tool payload. Model,
+work is handed to: no prompt, question, answer, raw response or tool payload. Model,
 token usage, duration and codes are still recorded, so usage is still counted.
 Its `inqtrix.chat` or `inqtrix.run` span carries `inqtrix.incognito` and the
 filterable trace metadata `incognito`, so a trace without content says why. A
@@ -495,15 +513,17 @@ cuts them, as the JSON string of the cut rendering, with the
 `inqtrix.truncation` event naming the attribute. A tool artifact is never
 read. Without content capture the span carries identity and outcome only.
 
-`inqtrix.outcome` uses the same key on the run span and on a tool span; the
-words mean:
+`inqtrix.outcome` uses the same key on the run span and on a tool span, and
+`cancelled` also on a provider generation the run's stop cut off and on any
+other span of the run whose step the stop cut off (the publication of an
+answer, for example), without an error status; the words mean:
 
 | Value | `execute_tool <name>` | `inqtrix.run` |
 |---|---|---|
 | `completed` | The call returned; no failure signal. | The segment finished the run. |
 | `failed` | A visible failure the run survives: the reply starts with a tool failure prefix (`Tool unavailable:`, `Tool error`, `Tool blocked:`) or its ToolMessage status is `error` (an excluded built-in, an invented name, arguments that failed the tool schema, or a context tool that reported its sources unavailable). Level WARNING; `langfuse.observation.status_message` is the prefix or `error_status`, never the reply text. | Terminal, with ERROR status. |
-| `parked` | The call interrupted (a question to the user, a child run, a skill input); the resumed execution is a new span with the same call id. | The segment parked. |
-| `cancelled` | A cancellation raised during the call. | The run was cancelled. |
+| `parked` | The call interrupted (a question to the user, a child run, a skill input); the resumed execution is a new span with the same call id. | The segment parked; `inqtrix.waiting_for` names the status it waits in, and a tool approval adds `inqtrix.approval.id`. The segment that resumes from an approval names it with its decision (`inqtrix.approval.decision`: `approve`, `reject` or `edit`), the tools the card asked about, in its order (`inqtrix.approval.tools`), and when it was decided (`inqtrix.approval.decided_at`, ISO 8601 in UTC to the second). |
+| `cancelled` | A stop of the run during the call: the cancel of the run's task, or a stop the call saw itself. | The run was cancelled. |
 | `budget_exceeded` | The token budget stopped the run during the call. Level WARNING, status message `token_budget_exceeded`. | Not used; a budget stop is `failed`. |
 | `error` | Any other exception: ERROR status with the exception's descriptor, `error.type` with its class name, and one projected exception event (type, stable code, frame locations, never its text). | Not used. |
 
@@ -544,14 +564,20 @@ limit stopped before dispatch, and the `review_role` delegation row (the role
 has its own run span). Invalid provider arguments
 produce neither row nor span.
 
-Inside the tool observation, a capability call opens a plain span named
-after the capability (`inqtrix.tool.capability`; a typed failure adds
-`inqtrix.tool.failure_code`). It carries no arguments and no GenAI operation,
-so it is not a second tool observation, and an exception crossing it is
-recorded only on the tool span. The searched knowledge boundary is not
-content and always rides the `knowledge.search` capability span:
-`inqtrix.knowledge.scope` (`pinned` with `inqtrix.knowledge.collection_ids`
-and `inqtrix.knowledge.collection_count`, or `unbounded` for an unscoped
+The call path marks the tool span itself with the operation the model's
+call ran (`inqtrix.tool.capability` and `inqtrix.tool.spec_version`; a
+typed failure adds `inqtrix.tool.failure_code`). A call the host makes on
+its own, such as listing the collections for an approval card or for the
+first message, or reading a document window for an analysis, opens a plain
+span named after the operation, with `inqtrix.tool.capability` and
+`inqtrix.operation.purpose`, under the tool span or under the run's
+`inqtrix.run` outside a tool. It carries no arguments and no GenAI
+operation, so it is not a second tool observation, and it records no
+exception itself, only its failure code. The searched knowledge boundary is
+not content and always rides the span of the `knowledge.search` call, the
+tool span of `search_project_knowledge`: `inqtrix.knowledge.scope`
+(`pinned` with `inqtrix.knowledge.collection_ids` and
+`inqtrix.knowledge.collection_count`, or `unbounded` for an unscoped
 principal searching its whole tenant — no ids, no count).
 
 ## Knowledge grounding span
@@ -571,8 +597,9 @@ quote leaves the first attempt's verdict as the run's outcome.
 
 ## Document analysis spans
 
-The kernel's `analyze_document` opens one `agent.document_analysis` span under
-its `execute_tool analyze_document` observation, with one capability span per
+The `analyze_document` tool (the documents plugin's `documents.analyze`) opens
+one `agent.document_analysis` span under its `execute_tool analyze_document`
+observation, with one capability span per
 document read and citation (`knowledge.document.read`,
 `knowledge.document.cite`). Its window generations (`WindowExtraction`) nest
 under it, all under the `agent_file_analysis` node (traces of older mission

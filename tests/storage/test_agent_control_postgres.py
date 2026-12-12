@@ -25,27 +25,27 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from inqtrix import aio
 
-from inqtrix.agents.control_ports import (
+from inqtrix.harness.contracts.ports import (
+    TERMINAL_APPROVAL_SETTLE_NOTE,
     ApprovalRecord,
     ArtifactBatchRevision,
     ArtifactLocked,
-    ArtifactNotFound,
-    ArtifactRevisionConflict,
-    ClarificationRecord,
     ContextArchiveImmutable,
     PlanRecord,
     PlanTaskRecord,
 )
+from inqtrix.harness.contracts.ports import ClarificationRecord
+from inqtrix.harness.contracts.ports import ArtifactNotFound, ArtifactRevisionConflict
 from inqtrix.agents.context_archive import (
     ArchiveCursorError,
     ArchiveIntegrityError,
-    ArchiveVersionConflict,
     catalogue_page,
     prepare_archive,
 )
+from inqtrix.harness.contracts.sources import ArchiveVersionConflict
 from inqtrix.auth.permissions import SharePermission
 from inqtrix.auth.principal import Principal, UserContext
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.runs.postgres_store import PostgresRunStore
 from inqtrix.exceptions import RunNotFound
 from inqtrix.runs.records import RunActive
@@ -59,6 +59,10 @@ from inqtrix.storage.migrate import run_migrations
 from inqtrix.storage.agent_sessions_orm import agent_sessions
 
 from tests.storage._canonical_users import ensure_canonical_users
+from tests._segments import SegmentsHost
+from tests._run_bodies import on_lane
+
+HOST = SegmentsHost()
 
 TEST_DATABASE_URL = os.environ.get("INQTRIX_TEST_DATABASE_URL", "")
 
@@ -213,7 +217,7 @@ async def _parked_agent_run(
         workflow_contract=1,
         question="Agentenauftrag",
         stack_name="default",
-        work=segmented,
+        work=on_lane(segmented),
         request_payload={"question": "x", "body": {"mode": "research"}},
         kind="agent",
         session_id=session_id,
@@ -242,7 +246,7 @@ async def _completed_agent_child(
         workflow_contract=1,
         question=f"Child research attempt {attempt}",
         stack_name="default",
-        work=work,
+        work=on_lane(work),
         request_payload={
             "question": "Child research",
             "body": {
@@ -1226,7 +1230,7 @@ async def test_terminal_run_settles_control_rows_postgres(
     settled = await control_store.get_approval(run_id, approval.approval_id)
     assert settled.status == "rejected"
     assert settled.decision == ""
-    assert "endete" in settled.note
+    assert settled.note == TERMINAL_APPROVAL_SETTLE_NOTE
     assert settled.decided_at is not None
 
     assert await control_store.settle_terminal_control_rows(run_id) == (0, 0)
@@ -1238,7 +1242,7 @@ async def test_retained_evidence_reads_use_the_real_run_visibility(run_store, ma
     from types import SimpleNamespace
 
     from inqtrix.agents.kernel.deps import KernelDeps
-    from inqtrix.agents.kernel.evidence_read import read_registered_evidence
+    from tests.agents._agent_helpers import aread_selection
 
     control = PostgresAgentControlStore(
         engine=build_engine(TEST_DATABASE_URL, null_pool=True), app_role=APP_ROLE,
@@ -1263,7 +1267,7 @@ async def test_retained_evidence_reads_use_the_real_run_visibility(run_store, ma
 
     origin = (await run_store.asubmit(
         workflow_contract=1,
-        question="Retained evidence", stack_name="default", work=seed,
+        question="Retained evidence", stack_name="default", work=on_lane(seed),
         mode="research", kind="standard", created_by_user_id=OWNER_USER_ID,
         created_by_tenant_id="default",
     ))["run_id"]
@@ -1282,15 +1286,12 @@ async def test_retained_evidence_reads_use_the_real_run_visibility(run_store, ma
             run_id=reader, control=control,
             platform=None, llm=None, model=None, reasoning_effort=None, timeout=1,
             run_service=SimpleNamespace(run_store=run_store),
-            capability_context=SimpleNamespace(visible_to=principal),
+            visible_to=principal,
         )
 
-        def read():
-            ref, = deps.register_references([{"url": "https://example.org/owned", "source_run_ids": [origin]}])
-            return read_registered_evidence(deps, reference_id=ref["reference_id"])
-
-        # Kernel code runs on the transition lane, where it may reach the loop.
-        return await aio.run_legacy_segment(read)
+        # The kernel reads on the process loop, where the stores live.
+        ref, = await deps.register_references([{"url": "https://example.org/owned", "source_run_ids": [origin]}])
+        return await aread_selection(deps, reference_id=ref["reference_id"])
 
     owned = await read_as(_scoped(OWNER_USER_ID))
     assert owned["searches"]["query_owned"]["provider_answer"] == "Only the owner can read this answer."
@@ -1462,9 +1463,10 @@ async def test_sessionless_archive_and_batch_revision_cannot_cross_runs(run_stor
 
 @pytest.mark.asyncio
 async def test_private_checkpoint_originals_use_owner_reader_and_hide_product_routes(run_store, control_store):
-    from inqtrix.agents.context_archive import text_hash
-    from inqtrix.agents.context_sources import ContextReadInput, encode_source
-    from inqtrix.capabilities import CapabilityContext, CapabilityError
+    from inqtrix.harness.contracts.sources import text_hash
+    from inqtrix.agents.context_sources import encode_source
+    from inqtrix.plugins.context.ports import ContextReadInput
+    from inqtrix.harness.contracts.errors import OperationError
     from inqtrix.project.agent_sessions_postgres import PostgresAgentSessionStore
     from inqtrix.services.agent_sessions_service import AgentSessionsService
     from inqtrix.services.agent_source_service import AgentSourceService
@@ -1481,10 +1483,10 @@ async def test_private_checkpoint_originals_use_owner_reader_and_hide_product_ro
     metadata = await control_store.list_source_artifacts([run_id])
     assert len(metadata) == len(rows) and all(row.content_markdown == "" for row in metadata)
     sessions = PostgresAgentSessionStore(engine=build_engine(TEST_DATABASE_URL), app_role=APP_ROLE)
-    source = AgentSourceService(sessions=AgentSessionsService(store=sessions, run_store=run_store),
+    source = AgentSourceService(host=HOST, sessions=AgentSessionsService(store=sessions, run_store=run_store),
                                run_store=run_store, control=control_store)
     owner = _scoped(OWNER_USER_ID)
-    context = CapabilityContext(principal=owner.principal, visible_to=owner, run_id=run_id)
+    context = HOST.open(principal=owner.principal, visible_to=owner, run_id=run_id)
     metadata = await run_store.asource_run_catalogue("sess-pg", visible_to=owner)
     assert len(metadata) == 1 and set(metadata[0]) == {"run_id", "question", "kind", "mode", "status", "created_at"}
     assert await run_store.asource_run_catalogue("sess-pg", visible_to=_scoped(EDITOR_USER_ID)) == []
@@ -1494,8 +1496,8 @@ async def test_private_checkpoint_originals_use_owner_reader_and_hide_product_ro
     second = await source.read(ContextReadInput(**first.next_read), context)
     assert first.text + second.text == body
     reader = _scoped(EDITOR_USER_ID)
-    with pytest.raises(CapabilityError):
-        await source.read(ContextReadInput(source_id=ref), replace(context, principal=reader.principal, visible_to=reader))
+    with pytest.raises(OperationError):
+        await source.read(ContextReadInput(source_id=ref), HOST.reopen(context, principal=reader.principal, visible_to=reader))
 
 
 @pytest.mark.asyncio
@@ -1744,7 +1746,7 @@ async def test_the_kernel_reads_the_readings_of_an_older_mission_plan(run_store)
         ),
         platform=None, llm=None, model=None, reasoning_effort=None, timeout=1,
         run_service=SimpleNamespace(run_store=run_store),
-        capability_context=SimpleNamespace(visible_to=_scoped(OWNER_USER_ID)),
+        visible_to=_scoped(OWNER_USER_ID),
     )
 
     references = [

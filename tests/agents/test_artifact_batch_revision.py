@@ -7,11 +7,8 @@ import asyncio
 import pytest
 
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.control_ports import (
-    ArtifactBatchRevision,
-    ArtifactNotFound,
-    ArtifactRevisionConflict,
-)
+from inqtrix.harness.contracts.ports import ArtifactBatchRevision
+from inqtrix.harness.contracts.ports import ArtifactNotFound, ArtifactRevisionConflict
 
 
 def _create(

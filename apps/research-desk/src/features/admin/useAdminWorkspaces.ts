@@ -62,6 +62,7 @@ export function useAdminWorkspaces({
     workspaces: [],
   })
   const generationRef = useRef(0)
+  const demoCreatedRef = useRef(0)
 
   const reload = useCallback(async () => {
     const generation = ++generationRef.current
@@ -158,8 +159,11 @@ export function useAdminWorkspaces({
   const createWorkspace = useCallback(
     (name: string) => {
       if (demo) {
+        // Counted apart from the list, so a workspace created after another
+        // was deleted never takes the id of one that is still there.
+        demoCreatedRef.current += 1
+        const workspaceId = `ws-demo-${demoCreatedRef.current}`
         setState((current) => {
-          const workspaceId = `ws-demo-${current.workspaces.length + 1}`
           const workspace: AdminWorkspace = {
             created_by_user_id: DEMO_OWNER.userId,
             member_count: 1,
@@ -184,7 +188,7 @@ export function useAdminWorkspaces({
             ),
           }
         })
-        return Promise.resolve(undefined as string | undefined)
+        return Promise.resolve<string | undefined>(workspaceId)
       }
       setState((current) => ({ ...current, mutationError: null }))
       return createAdminWorkspace(name)

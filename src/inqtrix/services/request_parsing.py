@@ -20,6 +20,7 @@ from inqtrix.constants import REQUEST_WAIT_MARGIN_SECONDS
 from inqtrix.settings import AgentSettings, ServerSettings
 from inqtrix.agents.session_context import _owner_text
 from inqtrix.untrusted_content import untrusted_fence
+from inqtrix.urls import is_time_zone
 
 if TYPE_CHECKING:
     from inqtrix.auth.directory import UserDirectory
@@ -282,26 +283,41 @@ def incognito_from_request(body: dict[str, Any]) -> bool:
     return boolean_field(body, "incognito", False)
 
 
-def ui_language_from_request(body: dict[str, Any], mode: str) -> str:
-    """The interface language of a knowledge ask (``de``/``en``), or ``""``.
+def ui_language_from_request(
+    body: dict[str, Any], mode: str, *, modes: tuple[str, ...]
+) -> str:
+    """The interface language of an ask (``de``/``en``), or ``""``.
 
-    It answers only a knowledge ask whose question leaves its language
-    open, so it is refused anywhere else and in a language the interface
-    does not have, never ignored.
+    It answers only a question that leaves its language open, and only in
+    the *modes* of the route whose engine reads it, so it is refused in any
+    other mode and in a language the interface does not have, never
+    ignored. The message names the modes of the route.
     """
     raw = body.get("ui_language")
     if raw is None:
         return ""
     if raw not in ("de", "en"):
         message = "ui_language must be de or en."
-    elif mode != "knowledge":
-        message = "ui_language applies only to knowledge mode."
+    elif mode not in modes:
+        names = " and ".join(modes)
+        noun = "mode" if len(modes) == 1 else "modes"
+        message = f"ui_language applies only to {names} {noun}."
     else:
         return str(raw)
     raise HTTPException(
         status_code=400,
         detail={"error": {"message": message, "type": "invalid_request_error"}},
     )
+
+
+def time_zone_from_request(body: dict[str, Any]) -> str:
+    """The IANA time zone the client sent (``Europe/Berlin``), or ``""``.
+
+    An unknown name is no error: the run then dates its prompts in the
+    operator's zone (``INQTRIX_TIME_ZONE``).
+    """
+    raw = body.get("time_zone")
+    return str(raw) if is_time_zone(raw) else ""
 
 
 def enforce_payload_caps(

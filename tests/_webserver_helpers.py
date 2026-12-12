@@ -14,7 +14,7 @@ This helper hosts:
   in ``tests/conftest.py``, kept here so the helper does not
   cross-import test fixtures.
 * :func:`patch_provider_constructors` — monkeypatches the public
-  provider classes (``LiteLLM``, ``PerplexitySearch``,
+  provider classes (``PerplexitySearch``,
   ``AnthropicLLM``, ``BedrockLLM``, ``AzureOpenAILLM``, the four
   Azure search variants) so example scripts that read env-vars and
   build providers do not actually hit any SDK.
@@ -88,7 +88,6 @@ class _StubSearch:
 
 
 _LLM_TARGETS = (
-    "inqtrix.LiteLLM",
     "inqtrix.AnthropicLLM",
     "inqtrix.AzureOpenAILLM",
     "inqtrix.BedrockLLM",
@@ -120,11 +119,6 @@ def patch_provider_constructors(monkeypatch: pytest.MonkeyPatch) -> None:
 # Per-stack minimum env-var sets that satisfy each example's
 # ``_require_env`` calls. Values are placeholders; stubs ignore them.
 _MIN_ENV_BY_STACK: dict[str, dict[str, str]] = {
-    "litellm_perplexity": {
-        "LITELLM_API_KEY": "test-key",
-        "LITELLM_BASE_URL": "http://localhost:4000/v1",
-        "PERPLEXITY_API_KEY": "test-perplexity-key",
-    },
     "anthropic_perplexity": {
         "ANTHROPIC_API_KEY": "test-anthropic-key",
         "PERPLEXITY_API_KEY": "test-perplexity-key",
@@ -158,11 +152,9 @@ _MIN_ENV_BY_STACK: dict[str, dict[str, str]] = {
         "WEB_SEARCH_AGENT_NAME": "test-web-search-agent",
     },
     # The multi-stack example needs every env var that any single-stack
-    # builder consumes — we union the per-stack sets so all 5 stacks
+    # builder consumes — we union the per-stack sets so all 4 stacks
     # successfully register inside its build_stacks() call.
     "multi_stack": {
-        "LITELLM_API_KEY": "test-key",
-        "LITELLM_BASE_URL": "http://localhost:4000/v1",
         "ANTHROPIC_API_KEY": "test-anthropic-key",
         "PERPLEXITY_API_KEY": "test-perplexity-key",
         "AWS_REGION": "eu-central-1",

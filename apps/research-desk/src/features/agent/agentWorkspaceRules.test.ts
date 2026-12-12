@@ -65,8 +65,8 @@ function calls(callee: string): string[] {
 describe('the attached rules in the Agent Desk submission', () => {
   it('sends each attached rule once, to the server and to the demo', () => {
     expect(calls('ruleIdsForSubmit')).toContain('ruleIdsForSubmit(selectedRuleIds)')
-    expect(property(callArgument('submitRun'), 'reportRuleIds'))
-      .toBe('ruleIds.length > 0 ? ruleIds : undefined')
+    // agentRunRequest sends them as reportRuleIds (agentRunRequest.test.ts).
+    expect(property(callArgument('agentRunRequest'), 'ruleIds')).toBe('ruleIds')
     expect(property(callArgument('demo.submit'), 'ruleIds')).toBe('ruleIds')
   })
 
@@ -75,8 +75,8 @@ describe('the attached rules in the Agent Desk submission', () => {
     // send; `sendThenSettle` is tested for exactly that order.
     const settled = calls('sendThenSettle')
     expect(settled).toHaveLength(1)
-    expect(settled[0]).toMatch(/^sendThenSettle\( \(\) => submitRun\(\{/)
-    expect(settled[0]).toMatch(/\}\), settleSubmittedAttachments, \)$/)
+    expect(settled[0]).toMatch(/^sendThenSettle\( \(\) => submitRun\(agentRunRequest\(\{/)
+    expect(settled[0]).toMatch(/\}\)\), settleSubmittedAttachments, \)$/)
     expect(calls('settleSubmittedAttachments')).toEqual(['settleSubmittedAttachments(true)'])
     expect(calls('settleRuleIdsAfterSubmit')).toEqual(['settleRuleIdsAfterSubmit(current, accepted)'])
   })

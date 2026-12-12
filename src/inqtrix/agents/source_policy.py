@@ -12,7 +12,7 @@ import logging
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from inqtrix.core.results import SourcePolicy
+from inqtrix.harness.contracts.results import SourcePolicy
 from inqtrix.exceptions import AgentPolicyDenied
 
 log = logging.getLogger(__name__)
@@ -31,7 +31,7 @@ assignments and project knowledge through its knowledge assignments, so it
 belongs to neither list: the tool is offered while either source is
 available, and what one assignment may reach its own admission decides.
 Which sources a batch counts as used it says in the artifact of its tool
-message (``SOURCE_USES`` in ``agents.kernel.tools``); the counters read
+message (``SOURCE_USES`` in ``agents.kernel.projections.children``); the counters read
 them from there."""
 
 KNOWLEDGE_TOOL_NAMES = frozenset(
@@ -45,29 +45,11 @@ KNOWLEDGE_TOOL_NAMES = frozenset(
 """Kernel tool names that access project knowledge."""
 
 
-def batch_assignment_mode(assignment: object) -> str:
-    """The mode one assignment of a batch names, as the batch tool reads it.
-
-    One reading for the tool, for the gate that decides whether to ask
-    first and for the approval card: a gate that read the mode differently
-    from the tool would let an assignment past the question it owes.
-    """
-    if not isinstance(assignment, Mapping):
-        return ""
-    return str(assignment.get("mode") or "").strip()
-
-
-def batch_reaches_knowledge(args: object) -> bool:
-    """Whether the arguments of a batch call carry a knowledge assignment."""
-    assignments = args.get("assignments") if isinstance(args, Mapping) else None
-    return isinstance(assignments, list) and any(
-        batch_assignment_mode(assignment) == "knowledge" for assignment in assignments
-    )
-
 UNCOUNTED_SOURCE_TOOLS = frozenset({"cite_document_passages"})
 """Source tools that reach no new source: a citation labels text the run
-already read, so it spends no source budget (the live counter skips its
-capability the same way)."""
+already read, so it spends no source budget (its operation declares
+``counts_source_use=False``, and the kernel's projection of the citation records
+no use either)."""
 
 
 def effective_source_policy(policy: SourcePolicy) -> SourcePolicy:

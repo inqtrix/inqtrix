@@ -28,6 +28,7 @@ from inqtrix.providers.anthropic import AnthropicLLM
 from tests.providers import test_native_tool_calls_anthropic as anthropic_wire
 from tests.providers import test_native_tool_calls_bedrock as bedrock_wire
 from tests.providers import test_openai_responses as responses_wire
+from tests._process_loop import AwaitedRunnable
 
 QUESTION = {"messages": [{"role": "user", "content": "Was gilt für die Haftung?"}]}
 APPROVE = Command(resume={"decisions": [{"type": "approve"}]})
@@ -40,14 +41,14 @@ def lookup(q: str) -> str:
 
 
 def _agent(llm: Any, saver: InMemorySaver) -> Any:
-    return build_kernel_agent(
-        build_tool_chat_model(llm),
+    return AwaitedRunnable(build_kernel_agent(
+        build_tool_chat_model(llm.achat),
         tools=[lookup],
         system_prompt="You are the research kernel.",
         interrupt_on={"lookup": True},
         checkpointer=saver,
         max_tool_calls=2,
-    )
+    ))
 
 
 def _park_and_resume(first_llm: Any, second_llm: Any) -> list[tuple[str, str]]:

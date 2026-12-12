@@ -26,7 +26,7 @@ from typing import Any, Callable
 
 from langgraph.graph import END, StateGraph
 
-from inqtrix.core.results import WebRecency
+from inqtrix.harness.contracts.evidence import WebRecency
 from inqtrix.exceptions import (
     AgentCancelled,
     AgentRateLimited,
@@ -34,11 +34,11 @@ from inqtrix.exceptions import (
 )
 from inqtrix.i18n import t
 from inqtrix.observability import semconv
-from inqtrix.agents.markdown import normalize_agent_markdown
+from inqtrix.markdown_text import normalize_agent_markdown
 from inqtrix.prompt_language import (
     OUTPUT_FORMAT_BLOCK,
     WRITING_STYLE_BLOCK,
-    directive_for,
+    AnswerLanguage,
     resolve_answer_language,
 )
 from inqtrix.observability.context import bind_purpose
@@ -368,17 +368,18 @@ _DIRECT_CHAT_SYSTEM_PROMPT = (
 
 
 def _format_direct_chat_prompt(
-    question: str, history: str, answer_language: str | None = None
+    question: str, history: str, answer_language: AnswerLanguage
 ) -> str:
     """Build the prompt sent to the LLM in skip-search mode.
 
     The answer-language directive leads the prompt (phrased in the target
     language; the system prompt is written in one language and a model
-    drifts back to it otherwise). History is appended verbatim when
+    drifts back to it otherwise): a fixed one for a confident decision, the
+    tie-break directive for a weak one. History is appended verbatim when
     present so the provider sees the same conversational context the UI
     already passes to the server.
     """
-    directive = directive_for(answer_language)
+    directive = answer_language.directive
     if history:
         return (
             f"{directive}\n\n"
@@ -439,7 +440,7 @@ def _run_direct_chat(
         answer_language.code or "unresolved",
         answer_language.source,
     )
-    prompt = _format_direct_chat_prompt(question, history, answer_language.code)
+    prompt = _format_direct_chat_prompt(question, history, answer_language)
     from inqtrix.nodes import _resolve_node_llm
 
     direct_chat_model, direct_chat_effort = _resolve_node_llm(
@@ -577,6 +578,7 @@ def run(
     run_event_sink: Callable[[str, dict[str, Any]], None] | None = None,
     token_budget: int = 0,
     web_recency: WebRecency | None = None,
+    time_zone: str = "",
 ) -> dict[str, Any]:
     """Execute the research agent and return answer + usage + state.
 
@@ -597,6 +599,9 @@ def run(
     web_recency:
         Optional provider-neutral recency filter supplied by a delegating
         agent. When set, it overrides classifier inference.
+    time_zone:
+        IANA zone of the run's user. The run's date, built once in its
+        state, follows it; empty takes ``settings.time_zone``.
 
     Returns
     -------
@@ -620,6 +625,7 @@ def run(
             run_event_sink=run_event_sink,
             token_budget=token_budget,
             web_recency=web_recency,
+            time_zone=time_zone,
         )
 
 
@@ -636,6 +642,7 @@ def _run(
     run_event_sink: Callable[[str, dict[str, Any]], None] | None,
     token_budget: int,
     web_recency: WebRecency | None,
+    time_zone: str,
 ) -> dict[str, Any]:
     """The research run behind :func:`run`, inside the run's cancel scope."""
     if len(question) > settings.max_question_length:
@@ -682,6 +689,7 @@ def _run(
         run_event_sink=run_event_sink,
         token_budget=token_budget,
         web_recency=web_recency,
+        time_zone=time_zone or settings.time_zone,
     )
     log_run_start(
         question=question,

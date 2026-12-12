@@ -1,0 +1,52 @@
+@layer components {
+
+  /* Mermaid diagrams are document-native, not card widgets: transparent
+     ground, connectors and arrowheads as body ink at 70 % and one pixel,
+     node corners rounded like the code frame. Mermaid injects per-SVG
+     styles, so these rules use !important. The mermaid-internal classes
+     named here are pinned by MERMAID_STYLED_CLASSES (mermaidTheme.ts) and
+     the browser render probe — keep the two lists identical. */
+  .inqtrix-mermaid svg {
+    background: transparent !important;
+  }
+
+  .inqtrix-mermaid svg :where(
+    .flowchart-link,
+    .messageLine0,
+    .messageLine1,
+    .loopLine,
+    .actor-line,
+    .transition,
+    .relation
+  ) {
+    stroke: color-mix(in oklch, var(--foreground) 70%, transparent) !important;
+    stroke-width: 1px !important;
+  }
+
+  .inqtrix-mermaid svg marker path {
+    fill: color-mix(in oklch, var(--foreground) 70%, transparent) !important;
+    stroke: color-mix(in oklch, var(--foreground) 70%, transparent) !important;
+  }
+
+  .inqtrix-mermaid svg .node rect {
+    rx: 4px;
+    ry: 4px;
+  }
+
+  /* Gantt axes: d3 stamps `currentColor` on the tick group and a 10 px font
+     on the group and every tick label, which beats mermaid's own grid colour
+     and the theme's type scale. */
+  .inqtrix-mermaid svg .grid {
+    color: var(--border);
+  }
+
+  .inqtrix-mermaid svg :where(.grid, .grid text) {
+    font-size: inherit;
+  }
+
+  /* Gantt title: mermaid hardcodes 18 px; every chart title here is one
+     point above the figure type, like the plot and pie titles. */
+  .inqtrix-mermaid svg .titleText {
+    font-size: 14px !important;
+  }
+}

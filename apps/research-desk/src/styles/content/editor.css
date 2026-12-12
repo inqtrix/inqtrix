@@ -1,0 +1,1148 @@
+@layer components {
+
+  /* The same citations while a canvas is edited (citationChips.ts): the
+     reading chip's colour over the raw label, on the text line, so the caret
+     moves through a chip as through any word. */
+  .editor-prose .citation-chip {
+    border-radius: var(--radius-sm);
+    color: var(--brand);
+    background-color: color-mix(in oklab, var(--brand) 12%, transparent);
+    cursor: pointer;
+    transition: background-color var(--motion-hover);
+  }
+  .editor-prose .citation-chip:hover {
+    background-color: color-mix(in oklab, var(--brand) 22%, transparent);
+  }
+
+  /* The room around blocks, their line heights and the inset of lists and
+     quotes are the rules the editor shares with the renderer, at the end of
+     this file; here stands only what the editor sets itself. */
+  .editor-prose {
+    color: var(--foreground);
+    font-size: 0.875rem;
+    line-height: 1.75rem;
+    overflow-wrap: anywhere;
+  }
+
+  /* A heading of the document style sits in a line that holds it, without
+     much room of its own above and below: the room around it is its margin,
+     the same in renderer and editor. */
+  .editor-prose h1 {
+    font-size: 1.5rem;
+    font-weight: 600;
+    line-height: 2rem;
+  }
+
+  .editor-prose h2 {
+    font-size: 1.25rem;
+    font-weight: 600;
+    line-height: 1.75rem;
+  }
+
+  .editor-prose h3 {
+    font-size: 1rem;
+    font-weight: 600;
+    line-height: 1.5rem;
+  }
+
+  .editor-prose h4 {
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1.5rem;
+  }
+
+  .editor-prose h5 {
+    color: var(--muted-foreground);
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.5rem;
+    text-transform: uppercase;
+  }
+
+  .editor-prose h6 {
+    color: var(--muted-foreground);
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.5rem;
+  }
+
+  .editor-prose ul {
+    list-style: disc;
+  }
+
+  .editor-prose ol {
+    list-style: decimal;
+  }
+
+  .editor-prose blockquote {
+    border-left: 2px solid color-mix(in oklab, var(--brand) 35%, transparent);
+    background: color-mix(in oklab, var(--brand-subtle) 55%, transparent);
+    color: var(--foreground);
+    font-size: 0.875rem;
+  }
+
+  /* Bold, code and links are set as the renderer sets them, in both of its
+     styles: the same text reads the same whether it is shown or edited. */
+  .editor-prose strong,
+  .editor-prose b {
+    font-weight: 600;
+  }
+
+  .editor-prose code {
+    border-radius: var(--radius-sm);
+    background: var(--muted);
+    padding: 0.125rem 0.25rem;
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+  }
+
+  .editor-prose pre {
+    margin: 1rem 0;
+    overflow-x: auto;
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    padding: 1rem;
+    font-size: 0.75rem;
+  }
+
+  .editor-prose pre code {
+    border-radius: 0;
+    background: transparent;
+    padding: 0;
+    font-size: 1em;
+  }
+
+  /* Compact code-block chrome: NO permanent bar — the language pill and
+     the copy icon float in the top-right corner and appear only on
+     hover/focus. Inside, the code is set as the renderer sets a code block
+     in its document style: 12px in lines of 24px with 16px around. The
+     embedded editor takes the measures of the conversation style below. */
+  .editor-prose .editor-code-block {
+    position: relative;
+    margin: 0.75rem 0;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+  }
+
+  .editor-prose .editor-code-block pre {
+    margin: 0;
+    border-radius: 0;
+    padding: 1rem;
+    line-height: 1.5rem;
+  }
+
+  .editor-prose .editor-code-block-controls {
+    position: absolute;
+    top: 0.3rem;
+    right: 0.3rem;
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--motion-hover);
+  }
+
+  .editor-prose .editor-code-block:hover .editor-code-block-controls,
+  .editor-prose .editor-code-block:focus-within .editor-code-block-controls {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .editor-prose .editor-code-block-controls {
+      transition: none;
+    }
+  }
+
+  .editor-prose .editor-code-block-language {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--background);
+    padding: 0.06rem 0.3rem;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--muted-foreground);
+    cursor: pointer;
+  }
+
+  .editor-prose .editor-code-block-language:hover {
+    color: var(--foreground);
+  }
+
+  .editor-prose .editor-code-block-language:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+
+  .editor-prose .editor-code-block-copy {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--background);
+    padding: 0.2rem;
+    color: var(--muted-foreground);
+  }
+
+  .editor-prose .editor-code-block-copy:hover {
+    color: var(--foreground);
+  }
+
+  .editor-prose a {
+    color: var(--brand);
+    position: relative;
+    font-weight: 500;
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+
+  .editor-prose a[href]:where(:hover, :focus-visible)::after {
+    position: absolute;
+    z-index: var(--layer-overlay);
+    top: calc(100% + 0.35rem);
+    left: 50%;
+    width: max-content;
+    max-width: min(34rem, calc(100vw - 2rem));
+    transform: translateX(-50%);
+    border: 1px solid color-mix(in oklab, var(--border) 40%, transparent);
+    border-radius: var(--radius-md);
+    background: var(--foreground);
+    box-shadow: 0 8px 24px var(--shadow-soft);
+    color: var(--background);
+    content: attr(href);
+    overflow: hidden;
+    padding: 0.375rem 0.625rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    font-weight: 500;
+    line-height: 1rem;
+    pointer-events: none;
+  }
+
+  .editor-prose .tiptap-mathematics-render {
+    border-radius: var(--radius-sm);
+  }
+
+  .editor-prose .tiptap-mathematics-render[data-type="inline-math"] {
+    display: inline-flex;
+    vertical-align: baseline;
+  }
+
+  .editor-prose .tiptap-mathematics-render[data-type="block-math"] {
+    display: block;
+    margin: 0.4rem 0 0.55rem;
+    overflow-x: auto;
+    padding: 0;
+    text-align: center;
+  }
+
+  .editor-prose .tiptap-mathematics-render[data-type="block-math"] .katex-display {
+    margin: 0;
+  }
+
+  .editor-prose .tiptap-mathematics-render.inline-math-error,
+  .editor-prose .tiptap-mathematics-render.block-math-error {
+    background: var(--destructive-subtle);
+    color: var(--destructive);
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+    padding: 0.1rem 0.3rem;
+  }
+
+  .editor-prose .tableWrapper {
+    max-width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    background: var(--background);
+    scrollbar-width: thin;
+  }
+
+  .editor-prose .tableWrapper:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+  }
+
+  .editor-prose table {
+    width: 100%;
+    min-width: 560px;
+    border-collapse: collapse;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    text-align: left;
+  }
+
+  /* In its frame the table draws no edge of its own. */
+  .editor-prose .tableWrapper table {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .editor-prose tbody {
+    border-top: 1px solid var(--border);
+  }
+
+  .editor-prose tr {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .editor-prose tr:last-child {
+    border-bottom: 0;
+  }
+
+  .editor-prose tr:hover {
+    background: color-mix(in oklab, var(--surface) 60%, transparent);
+  }
+
+  .editor-prose th,
+  .editor-prose td {
+    border-right: 1px solid var(--border);
+  }
+
+  .editor-prose th:last-child,
+  .editor-prose td:last-child {
+    border-right: 0;
+  }
+
+  .editor-prose th {
+    background: var(--surface);
+    color: var(--muted-foreground);
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1rem;
+    text-transform: uppercase;
+  }
+
+  .editor-prose ul[data-type="taskList"] {
+    list-style: none;
+    padding-left: 0;
+  }
+
+  .editor-prose ul[data-type="taskList"] li {
+    display: flex;
+    gap: 0.55rem;
+  }
+
+  .editor-prose ul[data-type="taskList"] li > label {
+    flex: 0 0 auto;
+    padding-top: 0.1rem;
+  }
+
+  .editor-prose ul[data-type="taskList"] li > div {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .editor-prose .editor-comment-anchor {
+    border-radius: var(--radius-xs);
+    cursor: pointer;
+    background: color-mix(in oklab, var(--brand-subtle) 45%, transparent);
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  .editor-prose .editor-comment-anchor[data-editor-comment-kind="inline_edit"] {
+    background: color-mix(in oklab, var(--warning-subtle) 42%, transparent);
+  }
+
+  .editor-prose .editor-comment-anchor[data-editor-comment-kind="evidence_review"] {
+    background: color-mix(in oklab, var(--success-subtle) 42%, transparent);
+  }
+
+  .editor-prose .editor-comment-anchor[data-editor-comment-selected="true"] {
+    background: color-mix(in oklab, var(--brand-subtle) 76%, transparent);
+  }
+
+  .editor-prose .editor-comment-anchor[data-editor-comment-kind="inline_edit"][data-editor-comment-selected="true"] {
+    background: color-mix(in oklab, var(--warning-subtle) 74%, transparent);
+  }
+
+  .editor-prose .editor-comment-anchor[data-editor-comment-kind="evidence_review"][data-editor-comment-selected="true"] {
+    background: color-mix(in oklab, var(--success-subtle) 74%, transparent);
+  }
+
+  .editor-prose .editor-comment-anchor[data-editor-comment-status="stale"] {
+    background: color-mix(in oklab, var(--muted) 50%, transparent);
+  }
+
+  .editor-prose .editor-comment-anchor[data-editor-comment-kind="team"] {
+    border-radius: 0;
+    background: transparent;
+    box-shadow: inset 0 -0.12rem 0 color-mix(in oklab, var(--brand) 36%, transparent);
+  }
+
+  .editor-prose .editor-comment-anchor[data-editor-comment-kind="team"][data-editor-comment-selected="true"] {
+    background: color-mix(in oklab, var(--brand-subtle) 28%, transparent);
+    box-shadow: inset 0 -0.14rem 0 color-mix(in oklab, var(--brand) 72%, transparent);
+  }
+
+  .editor-prose .editor-team-comment-marker {
+    display: inline-flex;
+    width: 0.85rem;
+    min-width: 0.85rem;
+    height: 0.85rem;
+    margin-inline: 0.12rem;
+    padding-inline: 0;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid color-mix(in oklab, var(--brand) 56%, var(--border));
+    border-radius: var(--radius-pill);
+    color: var(--brand);
+    cursor: pointer;
+    font-size: 0.42rem;
+    line-height: 1;
+    vertical-align: 0.16rem;
+  }
+
+  .editor-prose .editor-team-comment-marker:not([data-editor-comment-count="1"]) {
+    width: auto;
+    min-width: 1.35rem;
+    height: 1rem;
+    padding-inline: 0.3rem;
+    background: color-mix(in oklab, var(--background) 84%, var(--brand-subtle));
+    font-size: 0.6rem;
+    font-variant-numeric: tabular-nums;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+  }
+
+  /* A single comment's dot is decoration, not information. Inside the
+   * sentence it would sit mid-word whenever the anchor ends mid-word and
+   * read like a typo, so the passage stays merely highlighted and nothing
+   * is put in the text.
+   *
+   * The BOX collapses instead of merely fading: reserving the dot's full
+   * width would leave a gap that splits the word just as visibly, and
+   * animating that width back would make the line jump under the cursor —
+   * worse than the dot it replaces. What remains is the 1px transparent
+   * border on each side, measured at 2px total; it is constant across
+   * every state, so appearing and disappearing costs no reflow at all.
+   * `overflow: visible` lets the glyph paint outside that empty box.
+   *
+   * The element never leaves the DOM: it keeps its role, name, tabIndex
+   * and handlers, so keyboard and screen-reader users keep the
+   * affordance that the eye now only gets on demand. `:focus-visible`
+   * is therefore a first-class reveal, not an afterthought. */
+  .editor-prose .editor-team-comment-marker[data-editor-comment-count="1"] {
+    width: 0;
+    min-width: 0;
+    margin-inline: 0;
+    border-color: transparent;
+    overflow: visible;
+    opacity: 0;
+    transition: opacity var(--motion-control);
+  }
+
+  /* Reading the passage, reaching the marker by keyboard, or having its
+   * thread open — each is a reason to show it. */
+  .editor-prose *:hover > .editor-team-comment-marker[data-editor-comment-count="1"],
+  .editor-prose .editor-team-comment-marker[data-editor-comment-count="1"]:focus-visible,
+  .editor-prose .editor-team-comment-marker[data-editor-comment-count="1"][data-editor-comment-selected="true"] {
+    border-color: color-mix(in oklab, var(--brand) 56%, var(--border));
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .editor-prose .editor-team-comment-marker[data-editor-comment-count="1"] {
+      transition: none;
+    }
+  }
+
+  .editor-prose .editor-team-comment-marker[data-editor-comment-selected="true"] {
+    background: var(--brand);
+    color: var(--brand-foreground);
+  }
+
+  /* Structural proposals keep the original ProseMirror node until review.
+   * The final/simple projections preview the proposed hierarchy without
+   * stacking another full-surface highlight over comments or text changes. */
+  .editor-prose .inqtrix-review-structure {
+    position: relative;
+    border-inline-start: 2px solid transparent;
+    transition:
+      border-color var(--motion-control),
+      box-shadow var(--motion-control);
+  }
+
+  .editor-prose .inqtrix-review-structure-all,
+  .editor-prose .inqtrix-review-structure-simple {
+    border-inline-start-color: color-mix(in oklab, var(--warning) 64%, transparent);
+    padding-inline-start: 0.55rem;
+  }
+
+  .editor-prose .inqtrix-review-structure-active {
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--brand) 42%, transparent);
+  }
+
+  .editor-prose .inqtrix-review-structure-final[data-review-structure-action="heading1"],
+  .editor-prose .inqtrix-review-structure-simple[data-review-structure-action="heading1"] {
+    font-size: 1.8rem;
+    font-weight: 650;
+    line-height: 1.18;
+  }
+
+  .editor-prose .inqtrix-review-structure-final[data-review-structure-action="heading2"],
+  .editor-prose .inqtrix-review-structure-simple[data-review-structure-action="heading2"] {
+    font-size: 1.45rem;
+    font-weight: 640;
+    line-height: 1.24;
+  }
+
+  .editor-prose .inqtrix-review-structure-final[data-review-structure-action="heading3"],
+  .editor-prose .inqtrix-review-structure-simple[data-review-structure-action="heading3"] {
+    font-size: 1.2rem;
+    font-weight: 630;
+    line-height: 1.3;
+  }
+
+  .editor-prose .inqtrix-review-structure-final[data-review-structure-action="blockquote"],
+  .editor-prose .inqtrix-review-structure-simple[data-review-structure-action="blockquote"] {
+    /* The edge of a quote in the document, so the proposal looks like what
+     * it proposes. */
+    border-inline-start-color: color-mix(in oklab, var(--brand) 35%, transparent);
+    color: var(--muted-foreground);
+    padding-inline-start: 0.8rem;
+  }
+
+  .editor-prose .inqtrix-review-structure-final[data-review-structure-action="bulletList"],
+  .editor-prose .inqtrix-review-structure-final[data-review-structure-action="orderedList"],
+  .editor-prose .inqtrix-review-structure-final[data-review-structure-action="taskList"],
+  .editor-prose .inqtrix-review-structure-simple[data-review-structure-action="bulletList"],
+  .editor-prose .inqtrix-review-structure-simple[data-review-structure-action="orderedList"],
+  .editor-prose .inqtrix-review-structure-simple[data-review-structure-action="taskList"] {
+    padding-inline-start: 1.4rem;
+  }
+
+  .editor-prose .inqtrix-review-structure-final[data-review-structure-action="bulletList"]::before,
+  .editor-prose .inqtrix-review-structure-simple[data-review-structure-action="bulletList"]::before {
+    position: absolute;
+    inset-inline-start: 0.45rem;
+    content: "•";
+  }
+
+  .editor-prose .inqtrix-review-structure-final[data-review-structure-action="orderedList"]::before,
+  .editor-prose .inqtrix-review-structure-simple[data-review-structure-action="orderedList"]::before {
+    position: absolute;
+    inset-inline-start: 0.25rem;
+    content: "1.";
+  }
+
+  .editor-prose .inqtrix-review-structure-final[data-review-structure-action="taskList"]::before,
+  .editor-prose .inqtrix-review-structure-simple[data-review-structure-action="taskList"]::before {
+    position: absolute;
+    inset-inline-start: 0.25rem;
+    content: "☐";
+  }
+
+  /* Revealed markdown markers: the syntax characters of the formatted span
+     that holds the caret stay visible (click to remove formatting). A
+     separate decoration class leaves the .editor-prose reading styles
+     untouched, like the comment/suggestion decorations. */
+  /* The marker takes no room of its own in the line: a block is as high
+     with the cursor in it as without. */
+  .editor-prose .editor-syntax-marker {
+    display: inline;
+    font-family: var(--font-mono);
+    line-height: 1;
+    font-weight: 400;
+    font-style: normal;
+    text-decoration: none;
+    color: var(--muted-foreground);
+    background: color-mix(in oklab, var(--muted) 70%, transparent);
+    border-radius: var(--radius-xs);
+    padding: 0 0.1rem;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    transition: background var(--motion-hover), color var(--motion-hover);
+  }
+
+  .editor-prose .editor-syntax-marker:hover {
+    background: color-mix(in oklab, var(--muted) 100%, transparent);
+    color: var(--foreground);
+  }
+
+  /* Placeholder hint on the current empty line (Tiptap Placeholder extension adds
+     the `is-empty` class + `data-placeholder` attr; muted, non-interactive). */
+  .editor-prose .is-empty::before {
+    content: attr(data-placeholder);
+    color: var(--muted-foreground);
+    opacity: 0.5;
+    float: left;
+    height: 0;
+    pointer-events: none;
+  }
+
+  .editor-prose .suggestion-insert {
+    border-radius: var(--radius-sm);
+    padding: 0 0.12rem;
+    background: color-mix(in oklab, var(--success-subtle) 78%, transparent);
+    color: var(--success);
+    box-shadow: 0 0 0 1px color-mix(in oklab, var(--success) 28%, transparent);
+  }
+
+  .editor-prose .suggestion-delete {
+    border-radius: var(--radius-sm);
+    background: color-mix(in oklab, var(--destructive-subtle) 70%, transparent);
+    color: var(--destructive);
+    text-decoration: line-through;
+    text-decoration-thickness: 1px;
+  }
+
+  .editor-prose .suggestion-block-original {
+    border-radius: var(--radius-xs);
+    background: color-mix(in oklab, var(--warning-subtle) 30%, transparent);
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  .editor-prose .suggestion-block-original-active {
+    background: color-mix(in oklab, var(--warning-subtle) 48%, transparent);
+  }
+
+  .editor-prose .suggestion-block-card {
+    display: grid;
+    gap: 0.35rem;
+    margin: 0.42rem 0 0.95rem;
+    border: 1px solid color-mix(in oklab, var(--success) 22%, var(--border));
+    border-left: 2px solid color-mix(in oklab, var(--success) 58%, var(--border));
+    border-radius: var(--radius-lg);
+    background: var(--background);
+    padding: 0.55rem 0.65rem;
+    box-shadow:
+      0 1px 2px var(--shadow-hairline),
+      0 8px 24px color-mix(in oklab, var(--success-subtle) 28%, transparent);
+  }
+
+  .editor-prose .suggestion-block-card-active {
+    border-color: color-mix(in oklab, var(--success) 44%, var(--border));
+    border-left-color: color-mix(in oklab, var(--success) 72%, var(--border));
+    box-shadow:
+      0 1px 2px var(--shadow-hairline),
+      0 0 0 2px color-mix(in oklab, var(--success-subtle) 56%, transparent);
+  }
+
+  .editor-prose .suggestion-block-header {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .editor-prose .suggestion-block-title {
+    display: inline-flex;
+    min-width: 0;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .editor-prose .suggestion-block-label {
+    color: var(--success);
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    line-height: 1;
+    text-transform: uppercase;
+  }
+
+  .editor-prose .suggestion-block-revision {
+    border-radius: var(--radius-pill);
+    background: color-mix(in oklab, var(--success-subtle) 62%, transparent);
+    padding: 0.08rem 0.38rem;
+    color: var(--success);
+    font-size: 0.66rem;
+    font-weight: 700;
+    line-height: 1.1;
+  }
+
+  .editor-prose .suggestion-block-proposed {
+    color: var(--foreground);
+    font-size: 0.875rem;
+    line-height: 1.45rem;
+  }
+
+  .editor-prose .suggestion-markdown {
+    min-width: 0;
+  }
+
+  .editor-prose .suggestion-markdown > *:first-child {
+    margin-top: 0;
+  }
+
+  .editor-prose .suggestion-markdown > *:last-child {
+    margin-bottom: 0;
+  }
+
+  .editor-prose .suggestion-markdown-paragraph {
+    margin: 0.45rem 0;
+    line-height: 1.48rem;
+    overflow-wrap: anywhere;
+  }
+
+  .editor-prose .suggestion-markdown-heading {
+    margin: 0.75rem 0 0.35rem;
+    color: var(--foreground);
+    font-weight: 700;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+  }
+
+  .editor-prose .suggestion-markdown-heading-1 {
+    font-size: 1.05rem;
+  }
+
+  .editor-prose .suggestion-markdown-heading-2 {
+    font-size: 1rem;
+  }
+
+  .editor-prose .suggestion-markdown-heading-3,
+  .editor-prose .suggestion-markdown-heading-4 {
+    font-size: 0.95rem;
+  }
+
+  .editor-prose .suggestion-markdown-list {
+    margin: 0.45rem 0;
+    padding-left: 1.2rem;
+  }
+
+  .editor-prose .suggestion-markdown-list-unordered {
+    list-style: disc;
+  }
+
+  .editor-prose .suggestion-markdown-list-ordered {
+    list-style: decimal;
+  }
+
+  .editor-prose .suggestion-markdown-list-item {
+    margin: 0.15rem 0;
+    padding-left: 0.15rem;
+    line-height: 1.48rem;
+  }
+
+  .editor-prose .suggestion-markdown-strong {
+    color: var(--foreground);
+    font-weight: 700;
+  }
+
+  .editor-prose .suggestion-markdown-link {
+    color: var(--brand);
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
+    overflow-wrap: anywhere;
+  }
+
+  .editor-prose .suggestion-markdown-code {
+    border-radius: var(--radius-sm);
+    background: var(--muted);
+    padding: 0.05rem 0.25rem;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace);
+    font-size: 0.85em;
+  }
+
+  .editor-prose .suggestion-markdown-pre {
+    margin: 0.55rem 0;
+    overflow-x: auto;
+    border-radius: var(--radius-md);
+    background: var(--muted);
+    padding: 0.65rem;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace);
+    font-size: 0.8rem;
+    line-height: 1.35rem;
+    scrollbar-width: thin;
+  }
+
+  .editor-prose .suggestion-markdown-pre .suggestion-markdown-code {
+    background: transparent;
+    padding: 0;
+  }
+
+  .editor-prose .suggestion-markdown-blockquote {
+    margin: 0.6rem 0;
+    border-left: 2px solid color-mix(in oklab, var(--brand) 35%, transparent);
+    background: color-mix(in oklab, var(--brand-subtle) 45%, transparent);
+    padding: 0.45rem 0.7rem;
+  }
+
+  .editor-prose .suggestion-markdown-table-wrap {
+    margin: 0.6rem 0;
+    max-width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    scrollbar-width: thin;
+  }
+
+  .editor-prose .suggestion-markdown-table {
+    width: 100%;
+    min-width: 28rem;
+    border-collapse: collapse;
+    text-align: left;
+    font-size: 0.8rem;
+    line-height: 1.35rem;
+  }
+
+  .editor-prose .suggestion-markdown-cell {
+    border-right: 1px solid var(--border);
+    padding: 0.4rem 0.6rem;
+    vertical-align: top;
+  }
+
+  .editor-prose .suggestion-markdown-cell:last-child {
+    border-right: 0;
+  }
+
+  .editor-prose .suggestion-markdown-header-cell {
+    background: var(--surface);
+    color: var(--muted-foreground);
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+  }
+
+  .editor-prose .suggestion-block-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.2rem;
+  }
+
+  .editor-prose .suggestion-block-button {
+    display: inline-flex;
+    width: 1.7rem;
+    height: 1.7rem;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background: transparent;
+    padding: 0;
+    color: var(--muted-foreground);
+    cursor: pointer;
+    transition:
+      background-color var(--motion-hover),
+      color var(--motion-hover),
+      border-color var(--motion-hover);
+  }
+
+  .editor-prose .suggestion-block-button:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
+
+  .editor-prose .suggestion-block-button:hover {
+    background: var(--background);
+    color: var(--foreground);
+  }
+
+  .editor-prose .suggestion-block-button-accept {
+    background: var(--brand);
+    border-color: color-mix(in oklab, var(--brand) 75%, transparent);
+    color: white;
+  }
+
+  .editor-prose .suggestion-block-button-accept:hover {
+    background: color-mix(in oklab, var(--brand) 88%, black);
+    color: white;
+  }
+
+  .editor-prose .suggestion-block-icon {
+    width: 0.95rem;
+    height: 0.95rem;
+    flex-shrink: 0;
+  }
+
+  .editor-prose .suggestion-block-editor,
+  .editor-prose .suggestion-block-refine {
+    display: grid;
+    gap: 0.4rem;
+  }
+
+  .editor-prose .suggestion-block-refine {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    border-top: 1px solid color-mix(in oklab, var(--border) 72%, transparent);
+    padding-top: 0.35rem;
+  }
+
+  .editor-prose .suggestion-block-input,
+  .editor-prose .suggestion-block-textarea {
+    width: 100%;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--background);
+    color: var(--foreground);
+    font: inherit;
+    outline: none;
+  }
+
+  .editor-prose .suggestion-block-input {
+    height: 2rem;
+    padding: 0 0.55rem;
+    font-size: 0.8rem;
+  }
+
+  .editor-prose .suggestion-block-textarea {
+    min-height: 8rem;
+    resize: vertical;
+    padding: 0.55rem 0.65rem;
+    font-family: var(--font-sans, ui-sans-serif, system-ui, sans-serif);
+    font-size: 0.84rem;
+    line-height: 1.45rem;
+  }
+
+  .editor-prose .suggestion-block-input:focus,
+  .editor-prose .suggestion-block-textarea:focus {
+    border-color: color-mix(in oklab, var(--brand) 52%, var(--border));
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--brand-subtle) 70%, transparent);
+  }
+
+  .editor-prose .suggestion-block-inline-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.35rem;
+  }
+
+  .editor-prose .suggestion-block-text-button {
+    height: 1.8rem;
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background: transparent;
+    padding: 0 0.55rem;
+    color: var(--muted-foreground);
+    cursor: pointer;
+    font-size: 0.75rem;
+    font-weight: 700;
+  }
+
+  .editor-prose .suggestion-block-text-button:hover {
+    background: var(--surface);
+    color: var(--foreground);
+  }
+
+  .editor-prose .suggestion-block-text-button-primary {
+    background: var(--brand);
+    color: white;
+  }
+
+  .editor-prose .suggestion-block-status,
+  .editor-prose .suggestion-block-error {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    border-radius: var(--radius-md);
+    padding: 0.35rem 0.5rem;
+    font-size: 0.76rem;
+    font-weight: 650;
+    line-height: 1.1;
+  }
+
+  .editor-prose .suggestion-block-status {
+    display: flex;
+    justify-content: space-between;
+    width: 100%;
+    background: color-mix(in oklab, var(--brand-subtle) 64%, transparent);
+    color: var(--brand);
+  }
+
+  .editor-prose .suggestion-block-status-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    min-width: 0;
+  }
+
+  .editor-prose .suggestion-block-error {
+    background: color-mix(in oklab, var(--destructive-subtle) 58%, transparent);
+    color: var(--destructive);
+  }
+
+  .editor-prose .suggestion-block-spinner {
+    animation: spin var(--duration-spin) linear infinite;
+  }
+
+  .suggestion-scroll-pulse {
+    animation: suggestion-scroll-pulse var(--duration-pulse) ease-out;
+  }
+
+  @keyframes suggestion-scroll-pulse {
+    0% {
+      box-shadow: 0 0 0 0 color-mix(in oklab, var(--brand) 34%, transparent);
+    }
+
+    45% {
+      box-shadow: 0 0 0 4px color-mix(in oklab, var(--brand) 18%, transparent);
+    }
+
+    100% {
+      box-shadow: 0 0 0 0 transparent;
+    }
+  }
+
+  .editor-prose .ProseMirror-selectednode {
+    outline: 2px solid var(--ring);
+  }
+
+  /* Keep markdown rhythm shared across Tiptap and rendered markdown surfaces. */
+  :where(.editor-prose, .report-markdown, .chat-markdown) > *:first-child {
+    margin-top: 0;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) > *:last-child {
+    margin-bottom: 0;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) h1,
+  :where(.editor-prose, .report-markdown, .chat-markdown) h2 {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) h1 {
+    margin: 1.5rem 0 0.75rem;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) h2 {
+    margin: 1.35rem 0 0.65rem;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) h3 {
+    margin: 1.1rem 0 0.5rem;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) h4 {
+    margin: 1rem 0 0.4rem;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) h5,
+  :where(.editor-prose, .report-markdown, .chat-markdown) h6 {
+    margin: 0.85rem 0 0.35rem;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) hr {
+    margin: 1.1rem 0;
+    border: 0;
+    border-top: 1px solid var(--border);
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) hr + :where(h1, h2, h3, h4, h5, h6) {
+    margin-top: 1rem;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) p {
+    margin: 0.75rem 0;
+  }
+
+  :where(.editor-prose, .report-markdown) p {
+    line-height: 1.6;
+  }
+
+  /* Chat, Agent Canvas and its embedded editor share one reading scale.
+     The standalone editor and Research reports retain their document scale. */
+  .editor-prose.chat-markdown { @apply text-sm leading-snug; }
+  .editor-prose.chat-markdown th { color: var(--foreground); line-height: inherit; text-transform: none; letter-spacing: normal; }
+  .editor-prose.chat-markdown .editor-code-block pre { padding: 0.75rem; line-height: 1.45; }
+
+  .editor-math-content { display: inline-flex; flex-direction: column; max-width: 100%; }
+  .editor-math-content-block { display: flex; width: 100%; }
+  .editor-math-preview { cursor: pointer; text-align: inherit; }
+  .editor-math-preview:disabled { cursor: default; }
+  .editor-math-preview:focus-visible { outline: var(--focus-outline); outline-offset: var(--focus-offset); }
+  .editor-math-source {
+    @apply flex min-w-0 items-start gap-1;
+  }
+  .editor-math-source textarea { flex: 1; min-width: 0; }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) ul,
+  :where(.editor-prose, .report-markdown, .chat-markdown) ol {
+    margin: 0.75rem 0;
+    padding-left: 1.15rem;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) li {
+    margin: 0.15rem 0;
+    padding-left: 0.15rem;
+    line-height: 1.6;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) li p {
+    margin: 0;
+    line-height: inherit;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) li p + p {
+    margin-top: 0.35rem;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) li > :where(ul, ol) {
+    margin: 0.35rem 0;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) blockquote {
+    margin: 1rem 0;
+    padding: 0.6rem 1rem;
+    line-height: 1.6;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) blockquote > *:first-child {
+    margin-top: 0;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) blockquote > *:last-child {
+    margin-bottom: 0;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) blockquote :where(p, ul, ol) {
+    margin: 0.35rem 0;
+    line-height: inherit;
+  }
+
+  :where(.editor-prose) :where(.tableWrapper, div:has(> table)),
+  :where(.report-markdown, .chat-markdown) .inqtrix-markdown-table {
+    margin: 1rem 0;
+    border-radius: var(--radius-lg);
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) table {
+    margin: 1rem 0;
+    line-height: 1.4;
+  }
+
+  :where(.editor-prose) :where(.tableWrapper, div:has(> table)) > table,
+  :where(.report-markdown, .chat-markdown) .inqtrix-markdown-table table {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) :where(th, td) {
+    padding: 0.45rem 0.75rem;
+    vertical-align: top;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) :where(th, td) p {
+    margin: 0;
+    line-height: 1.4;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) :where(th, td) p + p {
+    margin-top: 0.45rem;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) :where(th, td) :where(ul, ol) {
+    margin: 0.25rem 0;
+    padding-left: 1rem;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) :where(th, td) li {
+    margin: 0.1rem 0;
+    line-height: 1.4;
+  }
+}

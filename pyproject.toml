@@ -22,11 +22,15 @@ dependencies = [
     # Cancellation-safe database finalization uses AnyIO's shield semantics
     # because Starlette applies level cancellation to disconnected requests.
     "anyio>=4.14.2,<5.0",
-    "fastapi>=0.135,<1.0",
+    # 0.163.2 fixes GHSA-f56c-v883-vx8r: many query, header or form
+    # parameters cost quadratic time and block the event loop. The servers
+    # switch FastAPI's own telemetry off through `fastapi.telemetry` and
+    # the `telemetry=` argument of every app, both as of 0.165.
+    "fastapi>=0.165,<1.0",
     "starlette>=1.3.1,<2.0",
     "uvicorn[standard]>=0.42,<1.0",
-    "openai>=2.0,<3.0",
-    "langgraph>=1.2.14,<2.0",
+    "openai>=3.59,<4.0",
+    "langgraph>=1.2.24,<2.0",
     "cachetools>=5.5,<6.0",
     "pydantic-settings>=2.14.2,<3.0",
     "python-dotenv>=1.2,<2.0",
@@ -50,8 +54,9 @@ dependencies = [
     # Multipart form parsing for the file-upload surface (FastAPI
     # requires it for UploadFile).
     "python-multipart>=0.0.18,<1.0",
-    # Direct HTTP for the rerank API adapter (already a transitive
-    # dependency of the openai SDK; declared for honesty).
+    # Direct HTTP of Inqtrix's own clients, the Anthropic and rerank adapters
+    # among them. The openai SDK runs on httpx2 since 3.x and no longer brings
+    # httpx along.
     "httpx>=0.28,<1.0",
     # Trust store of httpx, requests and boto3. Older bundles still trust the
     # compromised emSign ECC Root CA - G3 (GHSA-6q48-6c7w-9gw2).
@@ -72,7 +77,14 @@ dependencies = [
     # Default document parser: pure-Python file-to-markdown conversion,
     # no ML models, always available. Azure Document Intelligence and
     # Docling are optional tiers behind the same port.
-    "markitdown[pdf,docx,pptx,xlsx]>=0.1.1,<1.0",
+    # 0.1.9 is the first release that accepts magika 1.x, which the magika
+    # floor below requires; an older one cannot resolve beside it.
+    "markitdown[pdf,docx,pptx,xlsx]>=0.1.9,<1.0",
+    # markitdown accepts magika 0.6, and every magika before 1.0.2 depends on
+    # python-dotenv and loads the first .env it finds into the process
+    # environment when the document conversion is imported. The floor keeps
+    # an install from the package past that; markitdown sets the upper bound.
+    "magika>=1.0.2",
     "tldextract>=5.3,<6",
     # YAML logging configurations (INQTRIX_LOG_CONFIG) and skill front
     # matter; declared directly instead of relying on uvicorn[standard].
@@ -115,10 +127,10 @@ observability = [
 # and the Postgres checkpointer keeps interrupted runs resumable across
 # workers.
 agent = [
-    "langchain>=1.3.11,<2.0",
-    "langchain-core>=1.6.3,<2.0",
-    "langgraph-checkpoint-postgres>=3.1.0,<4",
-    "psycopg[binary,pool]>=3.2",
+    "langchain>=1.5.2,<2.0",
+    "langchain-core>=1.8.5,<2.0",
+    "langgraph-checkpoint-postgres>=3.2.1,<4",
+    "psycopg[binary,pool]>=3.3.9",
 ]
 dev = [
     "ruff>=0.14.5",
@@ -131,6 +143,12 @@ dev = [
     "prometheus-client>=0.20,<1.0",
     "opentelemetry-sdk>=1.45.1,<2.0",
     "opentelemetry-exporter-otlp-proto-http>=1.45.1,<2.0",
+    # The transport tests build the OpenAI SDK's clients on httpx2 directly;
+    # otherwise the tests would depend on a package the project never names.
+    "httpx2>=2.16,<3",
+    # The dependency contract tests read version specifiers with it; it
+    # came into the project only through the test runner.
+    "packaging>=24.0",
 ]
 
 [project.scripts]
@@ -149,7 +167,11 @@ packages = ["src/inqtrix", "src/inqtrix_web_gateway"]
 
 [dependency-groups]
 web-gateway = [
-    "fastapi>=0.135,<1.0",
+    # 0.163.2 fixes GHSA-f56c-v883-vx8r: many query, header or form
+    # parameters cost quadratic time and block the event loop. The servers
+    # switch FastAPI's own telemetry off through `fastapi.telemetry` and
+    # the `telemetry=` argument of every app, both as of 0.165.
+    "fastapi>=0.165,<1.0",
     "httpx>=0.28,<1.0",
     "starlette>=1.3.1,<2.0",
     "uvicorn>=0.42,<1.0",
@@ -182,4 +204,10 @@ markers = [
     "blocks_the_loop_on_purpose: tests of what reports a blocked loop, exempt from the loop guard",
     "refuses_the_bridge_on_purpose: tests of what a refused bridge does, exempt from failing on one",
     "two_connections_on_purpose: tests that hold a transaction open while another one runs, exempt from the connection guard",
+]
+# Tests point Qdrant clients at unreachable addresses on purpose. The client's
+# own version check then warns from a thread of its own, at whichever test
+# runs at that moment, so the count of a run's warnings would vary.
+filterwarnings = [
+    "ignore:Failed to obtain server version:UserWarning",
 ]

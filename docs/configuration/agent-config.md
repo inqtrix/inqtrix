@@ -17,10 +17,10 @@ answered in [Library API](../architecture/library-api.md) and
 ## Minimal usage
 
 ```python
-from inqtrix import AgentConfig, LiteLLM, ReportProfile
+from inqtrix import AgentConfig, AnthropicLLM, ReportProfile
 
 AgentConfig(
-    llm=LiteLLM(api_key="...", default_model="gpt-4o"),
+    llm=AnthropicLLM(api_key="...", default_model="claude-sonnet-4-6"),
     report_profile=ReportProfile.DEEP,
     max_rounds=3,
     confidence_stop=7,
@@ -127,7 +127,7 @@ agent = ResearchAgent()  # env-based, compact profile
 
 ```python
 agent = ResearchAgent(AgentConfig(
-    llm=LiteLLM(api_key="sk-...", default_model="gpt-4o-mini"),
+    llm=AnthropicLLM(api_key="sk-ant-...", default_model="claude-haiku-4-5"),
     search=PerplexitySearch(api_key="..."),
     max_rounds=2,
     confidence_stop=7,

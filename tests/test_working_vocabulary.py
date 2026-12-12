@@ -130,7 +130,6 @@ def _prompt(**state_extra) -> str:
         "evidence_overview": "RESEARCH RESULT R1\n[E1] A News\n  Standing: "
         + STANDING_TEXT["provider-attributed"],
         "allowed_citations": ["https://www.a-news.de/x"],
-        "source_tier_counts": {},
         "claim_status_counts": {"verified": 0, "attributed": 5, "contested": 0, "unverified": 1},
     }
     state.update(state_extra)

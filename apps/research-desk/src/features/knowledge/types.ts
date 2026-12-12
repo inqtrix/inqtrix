@@ -36,10 +36,9 @@ export type DocumentViewerTarget = {
 }
 
 /**
- * Data access used by the knowledge workspace, injected by the shell:
- * the live implementation calls the Inqtrix API, the demo
- * implementation answers from the seeded corpus. Components never
- * branch on demo mode themselves.
+ * Data access to the knowledge, injected by the shell: the live
+ * implementation calls the Inqtrix API, the demo implementation answers
+ * from the seeded corpus. Components never branch on demo mode themselves.
  */
 export type KnowledgeDataSource = {
   search: (query: string, collectionIds: string[], topK: number) => Promise<KnowledgeSearchResponse>

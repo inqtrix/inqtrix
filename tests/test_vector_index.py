@@ -11,10 +11,10 @@ import pytest
 
 from inqtrix.knowledge.stores.vector_index import (
     ChunkVector,
-    MemoryVectorIndex,
     VectorHit,
     VectorSearchScope,
 )
+from tests._memory_vector_index import MemoryVectorIndex
 
 
 def _cv(chunk_id: str, dense: list[float]) -> ChunkVector:

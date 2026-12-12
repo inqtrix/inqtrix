@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from inqtrix.harness.contracts.ports import ArtifactRecord
+
 # Run lifecycle
 RUN_QUEUED_EVENT = "inqtrix.run.queued"
 RUN_STARTED_EVENT = "inqtrix.run.started"
@@ -46,6 +51,10 @@ TOOL_FINISHED_EVENT = "inqtrix.agent.tool.finished"
 ``invocation_id``. A delegation row uses the child's origin key as that id. The
 finished one is the one tool event that carries the server's call counter (its
 snapshot) and the call's own position."""
+TOOL_ATTEMPT_EVENT = "inqtrix.agent.tool.attempt"
+"""The durable marker of one attempt of a call that is not idempotent, written right
+before its handler. It names the call by its ``invocation_id``; no timeline row shows
+it, and readers that do not know it skip it."""
 TOOL_LIMIT_REACHED_EVENT = "inqtrix.agent.tool_limit.reached"
 SKILL_LOADED_EVENT = "inqtrix.agent.skill.loaded"
 
@@ -68,6 +77,30 @@ cannot guarantee.
 # Artifacts
 ARTIFACT_CREATED_EVENT = "inqtrix.agent.artifact.created"
 ARTIFACT_UPDATED_EVENT = "inqtrix.agent.artifact.updated"
+
+
+def artifact_event_payload(record: ArtifactRecord) -> dict[str, Any]:
+    """The payload of ``artifact.created`` and ``artifact.updated`` for an agent write.
+
+    ONE builder for every agent-side writer (the canvas operation, the deep-revision
+    batch, the answer publisher), so that the durable payloads never drift apart: they
+    all carry title and ``updated_by``, plus the write's line delta when the store
+    counted it; absent fields mean "honestly not counted", never zero. The user's own
+    save keeps its deliberately kind-less payload (it must not chip).
+    """
+    payload: dict[str, Any] = {
+        "artifact_id": record.artifact_id,
+        "kind": record.kind,
+        "revision": record.revision,
+        "title": record.title,
+        "status": record.status,
+        "updated_by": record.updated_by,
+        "from_revision": record.revision - 1,
+    }
+    if record.lines_added is not None and record.lines_removed is not None:
+        payload["lines_added"] = record.lines_added
+        payload["lines_removed"] = record.lines_removed
+    return payload
 
 # Context
 CANVAS_CONTEXT_ATTACHED_EVENT = "inqtrix.agent.canvas_context.attached"

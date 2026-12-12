@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from inqtrix.harness.contracts.context import ExecutionContext
+
 import asyncio
+import dataclasses
 import threading
 import time
 from collections.abc import Iterator
@@ -17,8 +20,13 @@ from pydantic import BaseModel
 
 from inqtrix import aio
 from inqtrix.agents.kernel.deps import run_coro
-from inqtrix.capabilities.contracts import CapabilityContext, CapabilityDefinition, Effect
-from inqtrix.capabilities.registry import CapabilityRegistry
+from inqtrix.harness import PluginRegistry
+from inqtrix.harness.contracts.operations import OperationResult
+from tests import _catalog
+from tests._segments import SegmentsHost, as_probe
+from tests.harness.dispatch_probe import catalog as probe_catalog, completed, spec
+
+HOST = SegmentsHost()
 
 _HANG_SECONDS = 10.0
 _SUBJECT: ContextVar[str] = ContextVar("test_no_loop_per_call_subject", default="unset")
@@ -45,20 +53,15 @@ def on_loop_thread() -> Iterator[Any]:
     yield lambda: threading.get_ident() == ident
 
 
-def _registry(handler: Any) -> CapabilityRegistry:
-    registry = CapabilityRegistry()
-    registry.register(
-        CapabilityDefinition(
-            id="test.capability",
-            summary="A test capability.",
-            input_model=_Input,
-            output_model=_Output,
-            effect=Effect.READ,
-            idempotent=True,
-            handler=handler,
-        )
+def _registry(handler: Any) -> PluginRegistry:
+    """A probe catalog with one read that answers through *handler(payload, context)*."""
+
+    async def run(payload: BaseModel, call: Any) -> OperationResult:
+        return completed(await handler(payload, call.ctx))
+
+    return probe_catalog(
+        dataclasses.replace(spec("probe.capability", run), input_model=_Input, output_model=_Output)
     )
-    return registry
 
 
 class TestRunCoro:
@@ -118,23 +121,31 @@ class TestRunCoro:
 
 
 class TestCoroutinesOnTheSharedLoop:
-    def test_a_capability_checks_its_authority_off_the_loop(self, on_loop_thread: Any) -> None:
-        """The check reads the database synchronously; on the loop it would hold every run."""
-        seen: list[bool] = []
+    def test_a_capability_awaits_its_authority_probe_on_the_loop_around_the_call(
+        self, on_loop_thread: Any
+    ) -> None:
+        """The probe awaits the stores on the shared loop, before and after the handler.
 
-        async def handler(payload: _Input, context: CapabilityContext) -> _Output:
+        No thread hop is in between: a probe handed to a thread would come back
+        as a coroutine nobody awaits, and the call would run unchecked.
+        """
+        seen: list[str] = []
+
+        async def handler(payload: _Input, context: ExecutionContext) -> _Output:
             del context
+            seen.append("handler")
             return _Output(value=payload.value)
 
-        registry = _registry(handler)
-        context = CapabilityContext(
-            principal=None, authority_check=lambda: seen.append(on_loop_thread())
-        )
+        async def probe() -> None:
+            seen.append("probe on the loop" if on_loop_thread() else "probe off the loop")
 
-        result = run_coro(registry.invoke("test.capability", {"value": "x"}, context))
+        registry = _registry(handler)
+        context = HOST.open(principal=None, authority_check=probe)
+
+        result = run_coro(_catalog.call(registry, "probe.capability", {"value": "x"}, context))
 
         assert result.value == "x"
-        assert seen == [False, False]
+        assert seen == ["probe on the loop", "handler", "probe on the loop"]
 
     def test_a_refused_authority_still_stops_the_capability(self) -> None:
         class Revoked(RuntimeError):
@@ -142,7 +153,7 @@ class TestCoroutinesOnTheSharedLoop:
 
         ran: list[bool] = []
 
-        async def handler(payload: _Input, context: CapabilityContext) -> _Output:
+        async def handler(payload: _Input, context: ExecutionContext) -> _Output:
             del payload, context
             ran.append(True)
             return _Output()
@@ -152,8 +163,11 @@ class TestCoroutinesOnTheSharedLoop:
 
         with pytest.raises(Revoked):
             run_coro(
-                _registry(handler).invoke(
-                    "test.capability", {}, CapabilityContext(principal=None, authority_check=refuse)
+                _catalog.call(
+                    _registry(handler),
+                    "probe.capability",
+                    {},
+                    HOST.open(principal=None, authority_check=as_probe(refuse)),
                 )
             )
         assert ran == []
@@ -168,23 +182,20 @@ class TestCoroutinesOnTheSharedLoop:
                 seen.append(on_loop_thread())
                 return {"run_id": run_id, "access": {"mode": "owner"}, "session_id": ""}
 
-        service = AgentSourceService(sessions=SimpleNamespace(), run_store=Runs(), control=None)
-        context = CapabilityContext(
-            principal=None,
-            run_id="run_1",
-            workspace_id="desk",
-            authority_check=lambda: seen.append(on_loop_thread()),
-        )
+        async def probe() -> None:
+            seen.append(on_loop_thread())
+
+        service = AgentSourceService(host=HOST, sessions=SimpleNamespace(), run_store=Runs(), control=None)
+        context = HOST.open(principal=None, run_id="run_1", workspace_id="desk", authority_check=probe)
 
         run_coro(service.assert_scope(context))
 
-        assert seen == [False, True], "the sync check runs off the loop, the store on it"
+        assert seen == [True, True], "the probe and the store are both awaited on the loop"
 
 
 class TestProviderCallsOnTheSharedLoop:
     def test_thirty_long_searches_leave_short_work_fast(self) -> None:
         """A search can take minutes; the store calls of claim and cancel must not queue behind it."""
-        from inqtrix.capabilities.catalog.web import build_web_capabilities
         from inqtrix.search_result import GroundedSearchResult
 
         release = threading.Event()
@@ -194,17 +205,16 @@ class TestProviderCallsOnTheSharedLoop:
                 release.wait(60.0)
                 return GroundedSearchResult()
 
-        registry = CapabilityRegistry()
-        for definition in build_web_capabilities(search_provider=SlowSearch()):
-            registry.register(definition)
+        registry = _catalog.catalog(host=HOST, search=SlowSearch())
 
         async def scenario() -> list[float]:
             searches = [
                 asyncio.ensure_future(
-                    registry.invoke(
+                    _catalog.call(
+                        registry,
                         "web.search.instant",
                         {"query": f"frage {number}"},
-                        CapabilityContext(principal=None),
+                        HOST.open(principal=None),
                     )
                 )
                 for number in range(30)

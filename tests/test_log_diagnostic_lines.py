@@ -87,9 +87,9 @@ def test_a_chat_turn_that_raises_ends_by_its_class(
 def test_a_chat_turn_that_returns_a_stop_ends_by_its_class(
     caplog: pytest.LogCaptureFixture, result_state: dict[str, Any], expected: str
 ) -> None:
-    from inqtrix.core.results import AgentResult
+    from inqtrix.harness.contracts.results import RunResult
 
-    result = AgentResult(answer="", raw={"answer": "", "usage": {}, "result_state": result_state})
+    result = RunResult(answer="", raw={"answer": "", "usage": {}, "result_state": result_state})
     with caplog.at_level(logging.INFO, logger="inqtrix"):
         _chat(lambda: result)()
 

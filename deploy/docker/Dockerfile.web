@@ -94,8 +94,8 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     INQTRIX_DIST_DIR=/app/apps/research-desk/dist
 
 # The base image still ships the operating system's trust store with the
-# compromised emSign ECC Root CA - G3, and the Anthropic and LangSmith clients
-# trust that store rather than certifi. Take Debian's fixed package until the
+# compromised emSign ECC Root CA - G3; whatever in the image reads that store
+# would trust it. Take Debian's fixed package until the
 # base image carries it; the last line fails the build if the root is still in.
 RUN apt-get update \
     && apt-get install -y --only-upgrade --no-install-recommends ca-certificates \

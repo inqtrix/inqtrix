@@ -7,20 +7,24 @@ import json
 import re
 from dataclasses import asdict, replace
 
-from inqtrix import aio
 from inqtrix.agents.context_archive import (
-    ARCHIVE_READ_WINDOW_CHARS, TRANSCRIPT_PAYLOAD_KEY, ArchiveVersionConflict,
-    ArchiveWindow, is_private_archive, part_info, text_hash, window_bounds,
+    TRANSCRIPT_PAYLOAD_KEY,
+    is_private_archive,
+    part_info,
 )
+from inqtrix.harness.contracts.sources import ARCHIVE_READ_WINDOW_CHARS, ArchiveWindow
 from inqtrix.agents.context_sources import (
     SOURCE_MAX_MATCHES, SOURCE_PAGE_SIZE, SOURCE_SCAN_CHARS, SOURCE_UNSCANNED_LISTED,
-    ContextReadInput, ContextSearchInput, ContextSearchOutput, ContextSource,
-    ContextWindow, decode_source, encode_source, has_external_input, merge_materials, merge_source_receipts,
+    decode_source, encode_source, has_external_input, merge_materials, merge_source_receipts,
 )
-from inqtrix.agents.control_ports import (
-    ArtifactNotFound, ApprovalNotFound, ClarificationNotFound, public_decision_payload,
+from inqtrix.harness.contracts.sources import ArchiveVersionConflict, text_hash, window_bounds
+from inqtrix.plugins.context.ports import (
+    ContextReadInput, ContextSearchInput, ContextSearchOutput, ContextSource, ContextWindow,
 )
-from inqtrix.capabilities import CapabilityError
+from inqtrix.harness.contracts.ports import ApprovalNotFound, public_decision_payload
+from inqtrix.harness.contracts.ports import ClarificationNotFound
+from inqtrix.harness.contracts.ports import ArtifactNotFound
+from inqtrix.harness.contracts.errors import OperationError
 from inqtrix.project.agent_sessions_ports import AgentSessionNotFound
 from inqtrix.exceptions import RunNotFound
 from inqtrix.services.report_requirement_resolver import ReportRequirementError, resolve_report_rules
@@ -28,8 +32,8 @@ from inqtrix.services.workspace_guard import deny_cross_workspace
 from inqtrix.urls import scrub_credential_urls
 
 
-def _unavailable() -> CapabilityError:
-    return CapabilityError("context.not_found", "Source is unavailable in this conversation.", http_status=404)
+def _unavailable() -> OperationError:
+    return OperationError.domain("context.not_found", "Source is unavailable in this conversation.", http_status=404)
 
 
 SOURCE_TURN_LABEL_CHARS = 80
@@ -52,8 +56,8 @@ def _with_turn(title: str, label: str) -> str:
     return f"{title} · {label}" if label else title
 
 
-def _material_unavailable() -> CapabilityError:
-    return CapabilityError(
+def _material_unavailable() -> OperationError:
+    return OperationError.domain(
         "context.material_unavailable",
         "A document this source depends on is no longer available to you.",
         http_status=404,
@@ -61,11 +65,16 @@ def _material_unavailable() -> CapabilityError:
 
 
 class AgentSourceService:
-    """One read-only facade; identity and conversation never come from model input."""
+    """One read-only facade; identity and conversation never come from model input.
 
-    def __init__(self, *, sessions, run_store, control, knowledge=None, skills=None, editor=None,
+    Every read takes the segment's frozen context; the actor's principal and
+    visibility come from *host*, which resolved them when the segment started.
+    """
+
+    def __init__(self, *, sessions, run_store, control, host, knowledge=None, skills=None, editor=None,
                  prompt_templates=None):
         self.sessions, self.runs, self.control = sessions, run_store, control
+        self._host = host
         self.knowledge, self.skills, self.editor = knowledge, skills, editor
         self.prompt_templates = prompt_templates
 
@@ -117,22 +126,20 @@ class AgentSourceService:
         await self._scope(context)
 
     async def _scope(self, context):
-        # The check is sync code that reaches back to this loop.
-        if context.authority_check is not None:
-            await aio.run_legacy_segment(context.authority_check)
-        if not context.run_id or (context.principal is not None and context.principal.user_id is not None and context.visible_to is None):
+        await context.authority_check()
+        if not context.run_id or (context.actor_user_id is not None and self._host.visible_to(context) is None):
             raise _unavailable()
         try:
             current = await self.runs.aget(
-                context.run_id, visible_to=context.visible_to, workspace_id=context.workspace_id,
+                context.run_id, visible_to=self._host.visible_to(context), workspace_id=context.pins.workspace_id,
             )
             if (current.get("access") or {}).get("mode") not in {"owner", "unscoped"}:
                 raise _unavailable()
             session_id = current.get("session_id") or ""
             if session_id:
-                session = await self.sessions.get_session(session_id, visible_to=context.visible_to)
+                session = await self.sessions.get_session(session_id, visible_to=self._host.visible_to(context))
                 deny_cross_workspace(resource_workspace_id=session.workspace_id,
-                                     request_workspace_id=context.workspace_id,
+                                     request_workspace_id=context.pins.workspace_id,
                                      not_found=lambda: AgentSessionNotFound(session_id))
                 if session.lifecycle_status != "active":
                     raise _unavailable()
@@ -153,7 +160,7 @@ class AgentSourceService:
         current, session_id = await self._scope(context)
         try:
             origin = await self.runs.aget(
-                origin_id, visible_to=context.visible_to, workspace_id=context.workspace_id,
+                origin_id, visible_to=self._host.visible_to(context), workspace_id=context.pins.workspace_id,
             )
         except RunNotFound as exc:
             raise _unavailable() from exc
@@ -173,12 +180,12 @@ class AgentSourceService:
             # adapters. Missing adapters never turn into an implicit grant.
             raise _unavailable()
         ids = set(descriptor.get("collection_ids") or ())
-        boundary = context.knowledge_collection_ids
+        boundary = context.pins.knowledge_collection_ids
         if ids and (boundary is None or not ids.issubset(boundary) or self.knowledge is None):
             raise _unavailable()
         if ids:
             try:
-                await self.knowledge.assert_collections_visible(sorted(ids), visible_to=context.visible_to)
+                await self.knowledge.assert_collections_visible(sorted(ids), visible_to=self._host.visible_to(context))
             except Exception as exc:
                 raise _unavailable() from exc
         for skill_id, revision in (descriptor.get("skill_revisions") or {}).items():
@@ -186,8 +193,8 @@ class AgentSourceService:
                 raise _unavailable()
             try:
                 skill, _ = await self.skills.get_visible(
-                    skill_id, tenant_id=context.principal.tenant_id if context.principal else "default",
-                    visible_to=context.visible_to,
+                    skill_id, tenant_id=context.tenant_id,
+                    visible_to=self._host.visible_to(context),
                 )
             except Exception as exc:
                 raise _unavailable() from exc
@@ -196,7 +203,7 @@ class AgentSourceService:
         await self._authorize_rules(descriptor.get("rule_revisions") or {}, context, current_origin=current_origin)
         for field, owner_only in (("origin_run_ids", False), ("owner_origin_run_ids", True)):
             if not await self.runs.asource_origins_visible(
-                list(descriptor.get(field) or ()), visible_to=context.visible_to, owner_only=owner_only,
+                list(descriptor.get(field) or ()), visible_to=self._host.visible_to(context), owner_only=owner_only,
             ):
                 raise _unavailable()
         await self._authorize_materials(merge_materials([descriptor.get("materials")]), context)
@@ -216,8 +223,8 @@ class AgentSourceService:
         bound = {str(template_id): int(revision) for template_id, revision in rule_revisions.items()}
         if bound and current_origin:
             body = await self.runs.asource_request_body(
-                context.run_id, visible_to=context.visible_to,
-                workspace_id=context.workspace_id,
+                context.run_id, visible_to=self._host.visible_to(context),
+                workspace_id=context.pins.workspace_id,
             )
             own = {(str(part.get("template_id") or ""), int(part.get("revision") or 0))
                    for part in body.get("report_rules") or () if isinstance(part, dict)}
@@ -227,7 +234,7 @@ class AgentSourceService:
             return
         try:
             resolved = await resolve_report_rules(sorted(bound), prompt_templates=self.prompt_templates,
-                                                  visible_to=context.visible_to)
+                                                  visible_to=self._host.visible_to(context))
         except ReportRequirementError as exc:
             raise _unavailable() from exc
         current = {rule.template_id: rule.revision for rule in resolved}
@@ -248,7 +255,7 @@ class AgentSourceService:
                 raise _material_unavailable()
             for row in materials["knowledge_documents"]:
                 try:
-                    await self.knowledge.get_document(row["document_id"], visible_to=context.visible_to)
+                    await self.knowledge.get_document(row["document_id"], visible_to=self._host.visible_to(context))
                 except Exception as exc:
                     raise _material_unavailable() from exc
         if materials["editor_documents"]:
@@ -257,7 +264,7 @@ class AgentSourceService:
             for row in materials["editor_documents"]:
                 try:
                     await self.editor.assert_comments_visible(
-                        row["document_id"], list(row["comment_ids"]), visible_to=context.visible_to,
+                        row["document_id"], list(row["comment_ids"]), visible_to=self._host.visible_to(context),
                     )
                 except Exception as exc:
                     raise _material_unavailable() from exc
@@ -267,8 +274,8 @@ class AgentSourceService:
         if descriptor is None and row.run_id == context.run_id:
             # Current-run text already lies inside the executing run boundary.
             body = await self.runs.asource_request_body(
-                row.run_id, visible_to=context.visible_to,
-                workspace_id=context.workspace_id,
+                row.run_id, visible_to=self._host.visible_to(context),
+                workspace_id=context.pins.workspace_id,
             )
             descriptor = {
                 "schema": 1,
@@ -288,7 +295,7 @@ class AgentSourceService:
     async def _catalogue(self, context):
         current, session_id = await self._scope(context)
         runs = await self.runs.asource_run_catalogue(
-            session_id, visible_to=context.visible_to, workspace_id=context.workspace_id,
+            session_id, visible_to=self._host.visible_to(context), workspace_id=context.pins.workspace_id,
         ) if session_id else [current]
         by_id = {row["run_id"]: row for row in runs}
         rows = await self.control.list_source_artifacts(list(by_id))
@@ -327,9 +334,9 @@ class AgentSourceService:
                 try:
                     await self._archive_scope(row, rows, context)
                     available, reason = True, ""
-                except CapabilityError as exc:
+                except OperationError as exc:
                     available = False
-                    reason = "material_unavailable" if exc.code == "context.material_unavailable" else "origin_scope_unavailable"
+                    reason = "material_unavailable" if exc.detail_code == "context.material_unavailable" else "origin_scope_unavailable"
                 add(kind, row.run_id, row.artifact_id, version,
                     _with_turn("Kernel transcript" if kind == "transcript" else (info.title if info else row.title), label),
                     available=available, reason=reason)
@@ -358,7 +365,7 @@ class AgentSourceService:
                 if local_id or version != "result":
                     raise _unavailable()
                 result = await self.runs.aresult(
-                    origin_id, visible_to=context.visible_to, workspace_id=context.workspace_id,
+                    origin_id, visible_to=self._host.visible_to(context), workspace_id=context.pins.workspace_id,
                 )
                 text, title = result.get("answer"), "Published answer"
                 if not isinstance(text, str):
@@ -417,7 +424,7 @@ class AgentSourceService:
             # Preserve the original; do not silently change its coordinates or
             # bypass the intake's credential-URL protection through retrieval.
             if scrub_credential_urls(text) != text:
-                raise CapabilityError("context.protected_content", "This source needs a credential-safe projection.")
+                raise OperationError.domain("context.protected_content", "This source needs a credential-safe projection.")
             digest = text_hash(text)
             if payload.offset and not payload.content_hash:
                 raise ValueError("A continuation requires the source fingerprint.")
@@ -428,9 +435,9 @@ class AgentSourceService:
         except (ArtifactNotFound, ApprovalNotFound, ClarificationNotFound, RunNotFound, AgentSessionNotFound) as exc:
             raise _unavailable() from exc
         except ArchiveVersionConflict as exc:
-            raise CapabilityError("context.version_changed", str(exc), http_status=409) from exc
+            raise OperationError.domain("context.version_changed", str(exc), http_status=409) from exc
         except ValueError as exc:
-            raise CapabilityError("context.invalid_read", str(exc)) from exc
+            raise OperationError.domain("context.invalid_read", str(exc)) from exc
 
     @staticmethod
     def _window(payload, kind, origin_id, version, title, text, start, end, total, digest, representation, receipt):
@@ -474,7 +481,7 @@ class AgentSourceService:
                     raise ValueError()
                 _, index, offset, fingerprint = value
             except (ValueError, UnicodeError) as exc:
-                raise CapabilityError("context.cursor_changed", "Source set changed or cursor is invalid; restart the search.") from exc
+                raise OperationError.domain("context.cursor_changed", "Source set changed or cursor is invalid; restart the search.") from exc
         if not payload.query:
             selected = entries[index:index + SOURCE_PAGE_SIZE]
             end = index + len(selected)
@@ -502,12 +509,12 @@ class AgentSourceService:
                     source_id=entry.source_id, offset=start, content_hash=fingerprint,
                     max_chars=min(ARCHIVE_READ_WINDOW_CHARS, remaining + lookback),
                 ), context)
-            except CapabilityError as exc:
-                if exc.code == "context.version_changed":
+            except OperationError as exc:
+                if exc.detail_code == "context.version_changed":
                     raise
-                if exc.code not in {"context.not_found", "context.protected_content", "context.material_unavailable"}:
+                if exc.detail_code not in {"context.not_found", "context.protected_content", "context.material_unavailable"}:
                     raise
-                unavailable.append(entry.model_copy(update={"available": False, "unavailable_reason": exc.code}))
+                unavailable.append(entry.model_copy(update={"available": False, "unavailable_reason": exc.detail_code}))
                 index, offset, fingerprint = index + 1, 0, ""
                 continue
             receipts.append(window._authorization_receipt)
@@ -537,7 +544,7 @@ class AgentSourceService:
             if stop >= window.total_chars:
                 index, offset, fingerprint = index + 1, 0, ""
             elif stop <= before:
-                raise CapabilityError("context.scan_stalled", "The source scan made no progress.")
+                raise OperationError.domain("context.scan_stalled", "The source scan made no progress.")
         complete = index >= len(entries)
         cursor = None if complete else self._cursor(digest, index, offset, fingerprint)
         # A limited result names where the remainder lives: the sources this

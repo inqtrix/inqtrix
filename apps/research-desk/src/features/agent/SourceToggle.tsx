@@ -46,9 +46,9 @@ export function SourceToggle({
       aria-label={label}
       aria-pressed={switchedOn}
       className={cn(
-        'agent-source-toggle relative inline-flex h-6 min-w-6 items-center justify-center gap-1 overflow-hidden rounded px-1.5 text-xs font-medium',
+        'agent-source-toggle relative inline-flex h-control-sm min-w-control-sm items-center justify-center gap-1 overflow-hidden rounded-md px-1.5 text-xs font-medium inqtrix-focus',
         isOn
-          ? 'agent-source-toggle-on bg-brand-subtle text-brand shadow-[0_1px_2px_var(--shadow-hairline)]'
+          ? 'agent-source-toggle-on bg-brand-subtle text-brand'
           : 'text-muted-foreground/60',
         state === 'unavailable' && 'opacity-50',
         !interactive && 'cursor-not-allowed',

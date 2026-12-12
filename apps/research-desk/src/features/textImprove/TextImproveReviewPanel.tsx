@@ -98,7 +98,7 @@ export function TextImproveReviewPanel({
         <div className="flex shrink-0 items-center gap-1">
           <Button
             aria-label={labels.reject}
-            className="size-7 text-muted-foreground hover:text-destructive"
+            className="text-muted-foreground hover:text-destructive"
             disabled={isAccepting}
             onClick={onReject}
             size="icon"
@@ -114,7 +114,7 @@ export function TextImproveReviewPanel({
           >
             <Button
               aria-label={labels.accept}
-              className="size-7 bg-brand text-brand-foreground shadow-sm hover:bg-brand/90 hover:text-brand-foreground"
+              className="bg-brand text-brand-foreground shadow-sm hover:bg-brand/90 hover:text-brand-foreground"
               disabled={isAccepting}
               onClick={acceptProposal}
               size="icon"

@@ -18,6 +18,7 @@ from inqtrix.exceptions import AgentToolArgumentsError
 from inqtrix.providers import _anthropic_messages, _bedrock_messages
 from inqtrix.providers import base as provider_base
 from inqtrix.providers.base import PROVIDER_STATE_FIELD, without_provider_state
+from tests.providers._sdk_transport import sdk_async_client
 
 USAGE: dict[str, Any] = {"model": "claude-opus-5-5", "prompt_tokens": 1, "completion_tokens": 1, "cache": {}}
 
@@ -168,20 +169,20 @@ def test_a_call_the_output_limit_cut_gets_the_hint_to_write_less(calls_of, limit
 
 def test_each_pair_of_providers_is_said_once(fresh_drop_count: None, caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING, logger="inqtrix.providers.base"):
-        for foreign in ("bedrock", "litellm", "bedrock"):
+        for foreign in ("bedrock", "azure", "bedrock"):
             _anthropic_messages.to_anthropic(_conversation(foreign))
 
     said = [record.getMessage() for record in caplog.records]
     assert len(said) == 2
-    assert [message.split(" to ")[0].rsplit(" ", 1)[1] for message in said] == ["bedrock", "litellm"]
+    assert [message.split(" to ")[0].rsplit(" ", 1)[1] for message in said] == ["bedrock", "azure"]
 
 
-def test_the_litellm_adapter_sends_no_state_and_says_so(
+def test_the_openai_adapter_sends_no_state_and_says_so(
     fresh_drop_count: None, caplog: pytest.LogCaptureFixture
 ) -> None:
     import httpx
 
-    from inqtrix.providers.litellm import LiteLLM
+    from inqtrix.providers.azure import AzureOpenAILLM
 
     sent: list[dict[str, Any]] = []
 
@@ -193,8 +194,8 @@ def test_the_litellm_adapter_sends_no_state_and_says_so(
             "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
         })
 
-    llm = LiteLLM(api_key="k", base_url="http://gateway.test/v1", default_model="m")
-    llm._client_kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(gateway))
+    llm = AzureOpenAILLM(api_key="k", base_url="http://gateway.test/openai/v1/", default_model="m")
+    llm._client_kwargs["http_client"] = sdk_async_client(gateway)
 
     with caplog.at_level(logging.WARNING, logger="inqtrix.providers.base"):
         llm.chat(_conversation("anthropic"))
@@ -203,5 +204,5 @@ def test_the_litellm_adapter_sends_no_state_and_says_so(
     assert all(PROVIDER_STATE_FIELD not in message for message in body["messages"])
     assert "geheim" not in json.dumps(body)
     (warning,) = caplog.records
-    assert warning.getMessage().startswith("Did not send the provider state of anthropic to litellm")
+    assert warning.getMessage().startswith("Did not send the provider state of anthropic to azure")
 

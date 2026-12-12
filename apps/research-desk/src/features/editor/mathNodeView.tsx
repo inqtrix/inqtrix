@@ -5,9 +5,9 @@ import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import type { NodeView } from '@tiptap/pm/view'
 import { ReactRenderer } from '@tiptap/react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import katex from 'katex'
 
 import { Check } from '@/components/icons'
+import { renderMathHtml } from '@/components/markdown/katexPlugin'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
@@ -60,9 +60,7 @@ function MathContent({
   const [editing, setEditing] = useState(false)
   const input = useRef<HTMLTextAreaElement>(null)
   const preview = useRef<HTMLButtonElement>(null)
-  const html = useMemo(() => katex.renderToString(latex, {
-    displayMode: block, throwOnError: false, trust: false,
-  }), [block, latex])
+  const html = useMemo(() => renderMathHtml(latex, block), [block, latex])
   useEffect(() => { if (!editable) setEditing(false) }, [editable])
   useLayoutEffect(() => {
     if (editing) {
@@ -107,7 +105,7 @@ function MathContent({
         <span className="editor-math-source">
           <Textarea
             aria-label={labels.source}
-            className="min-h-8 resize-none font-mono text-xs"
+            className="min-h-control resize-none font-mono text-xs"
             onChange={(event) => onChange(event.target.value)}
             onKeyDown={(event) => {
               event.stopPropagation()

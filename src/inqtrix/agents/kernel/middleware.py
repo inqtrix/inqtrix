@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import logging
+from collections.abc import Mapping
+from functools import partial
 from typing import Annotated, Any, NotRequired
 
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, HumanInTheLoopMiddleware
 from langchain.agents.middleware.types import AgentState, ExtendedModelResponse, PrivateStateAttr
 from langchain_core.messages import AIMessage, HumanMessage
 
+from inqtrix import aio
 from inqtrix.agents.prompts import HARNESS_NOTE_PREFIX
 from inqtrix.agents.kernel.chat_bridge import (
     KERNEL_USAGE_STATE,
@@ -18,241 +23,17 @@ from inqtrix.agents.kernel.chat_bridge import (
 )
 from inqtrix.agents.narration import emit_narration
 from inqtrix.i18n import t
-from inqtrix.prompt_language import resolve_answer_language
 from inqtrix.untrusted_content import untrusted_fence
+from inqtrix.harness import PluginRegistry, interrupt_config, requires_gate, tool_of, tool_rules
+from inqtrix.harness.contracts.operations import ApprovalRule, GateState, ToolCallView
 from inqtrix.harness.contracts.events import (
     ACTIVITY_EVENT,
     CHILD_BATCH_GUARDED_EVENT,
-    CLARIFICATION_REQUESTED_EVENT,
     SUFFICIENCY_JUDGED_EVENT,
     TOOL_LIMIT_REACHED_EVENT,
 )
 
 log = logging.getLogger(__name__)
-
-SKILL_INPUTS_RESOLVED_MARKER = "[skill_inputs_resolved]"
-
-
-def _decision_answer(
-    question: dict[str, Any], decision: dict[str, Any]
-) -> str:
-    entry = (decision.get("answers") or {}).get(question.get("id", "")) or {}
-    labels = {
-        option["id"]: option["label"]
-        for option in question.get("options", [])
-    }
-    parts = [
-        labels[item]
-        for item in entry.get("option_ids", [])
-        if item in labels
-    ]
-    text = str(entry.get("text") or "").strip()
-    if text:
-        parts.append(text)
-    if parts:
-        return ", ".join(parts)
-    return str(decision.get("answer") or "").strip()
-
-
-def resolve_kernel_skill_inputs(
-    skill: Any,
-    *,
-    clarification_scope: str,
-) -> dict[str, str]:
-    """Resolve required skill points before activating its instructions.
-
-    The same resolver serves attached skills and dynamic ``load_skill``.
-    Missing points become deterministic clarification rows and LangGraph
-    interrupts; the skill remains inactive until every batch is answered.
-    """
-    from langgraph.types import interrupt
-
-    from inqtrix.agents.clarification import (
-        build_clarification,
-        guarded_questions,
-        sanitize_questions,
-    )
-    from inqtrix.agents.control_ports import ClarificationNotFound
-    from inqtrix.agents.kernel.deps import kernel_deps, run_coro
-    from inqtrix.agents.phase_models import (
-        ClarificationOptionModel,
-        ClarificationQuestionModel,
-    )
-    from inqtrix.agents.skills_runtime import (
-        check_skill_points,
-        skill_point_key,
-        unanswered_required_points,
-    )
-    from inqtrix.model_routing import (
-        describe_resolution,
-        describe_unresolved_resolution,
-    )
-
-    deps = kernel_deps()
-    provider_models = getattr(deps.llm, "models", None)
-    resolution = (
-        describe_unresolved_resolution("agent_skill_point_check", "")
-        if provider_models is None
-        else describe_resolution(
-            "agent_skill_point_check",
-            provider_models,
-            "",
-            requested_model="",
-            requested_effort="",
-        )
-    )
-    deps.emit("inqtrix.node.model_resolution", resolution)
-    answers, usage = check_skill_points(
-        deps.llm,
-        skill=skill,
-        question=deps.question,
-        history=deps.session_history,
-        model=resolution.get("model") or None,
-        reasoning_effort=resolution.get("effort") or None,
-        timeout=deps.timeout,
-    )
-    deps.book_usage(
-        usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
-    )
-    missing = unanswered_required_points(skill, answers)
-    for batch_index in range(0, len(missing), 3):
-        points = missing[batch_index : batch_index + 3]
-        questions = sanitize_questions(
-            [
-                ClarificationQuestionModel(
-                    prompt=str(point.get("question") or ""),
-                    options=[
-                        ClarificationOptionModel(
-                            label=str(option.get("label") or ""),
-                            description=str(option.get("description") or ""),
-                        )
-                        for option in point.get("options", [])
-                    ],
-                    multi_select=bool(point.get("multi_select")),
-                )
-                for point in points
-            ]
-        )
-        for question, point in zip(questions, points, strict=True):
-            question["skill_key"] = skill_point_key(point)
-        scope_hash = hashlib.sha1(
-            clarification_scope.encode("utf-8")
-        ).hexdigest()[:10]
-        clarification_id = (
-            f"clr_{deps.run_id[-12:]}_skill_{scope_hash}_{batch_index // 3}"
-        )
-        try:
-            record = run_coro(
-                deps.control.get_clarification(deps.run_id, clarification_id)
-            )
-        except ClarificationNotFound:
-            record = run_coro(
-                deps.control.create_clarification(
-                    build_clarification(
-                        deps.run_id,
-                        questions=guarded_questions(
-                            questions, deps.guard_reader_text
-                        ),
-                        clarification_id=clarification_id,
-                    )
-                )
-            )
-            deps.emit(
-                CLARIFICATION_REQUESTED_EVENT,
-                {
-                    "clarification_id": record.clarification_id,
-                    "question": record.question,
-                    "options": [dict(item) for item in record.options],
-                    "question_count": len(record.questions),
-                },
-            )
-        if record.status == "answered":
-            decision = {
-                "answer": record.answer,
-                "option_id": record.option_id,
-                "answers": dict(record.answers),
-            }
-        else:
-            decision = interrupt(
-                {"kind": "clarification", "id": clarification_id}
-            )
-        for question in record.questions:
-            value = _decision_answer(dict(question), dict(decision or {}))
-            if value:
-                answers[str(question.get("skill_key") or "")] = value
-    return answers
-
-
-SKILL_INPUTS_RESOLVED_FLAG = "inqtrix_skill_inputs_resolved"
-"""``additional_kwargs`` key marking the middleware-authored skill block.
-
-The TRUST anchor: user input reaches the transcript only as plain
-content strings, so a user question containing the literal marker text
-can neither suppress skill resolution nor smuggle a block past the deep
-verifier — both key on this server-set message attribute, never on a
-content substring."""
-
-
-class KernelSkillInputMiddleware(AgentMiddleware):
-    """Gate attached skills and inject only fully resolved skill blocks."""
-
-    def before_model(
-        self, state: dict[str, Any], runtime: Any
-    ) -> dict[str, Any] | None:
-        del runtime
-        messages = state.get("messages") or []
-        # Idempotence anchors are SERVER-SET metadata only: the
-        # middleware's own flagged HumanMessage, or a load_skill
-        # ToolMessage (dynamic activation resolves inputs inside the
-        # tool — re-resolving here would re-ask under the attached
-        # scope). User content containing the marker text is inert.
-        if any(
-            (getattr(message, "additional_kwargs", None) or {}).get(
-                SKILL_INPUTS_RESOLVED_FLAG
-            )
-            or (
-                type(message).__name__ == "ToolMessage"
-                and getattr(message, "name", "") == "load_skill"
-            )
-            for message in messages
-        ):
-            return None
-        from inqtrix.agents.kernel.deps import kernel_deps
-        from inqtrix.agents.skills_runtime import build_skills_block
-
-        try:
-            deps = kernel_deps()
-        except RuntimeError:
-            # Low-level harness contract tests intentionally assemble a
-            # throwaway graph without per-run deps.
-            return None
-        if not deps.skills:
-            return None
-        resolved: dict[str, dict[str, str]] = {}
-        for skill in deps.skills:
-            resolved[skill.id] = resolve_kernel_skill_inputs(
-                skill,
-                clarification_scope=f"attached:{skill.id}",
-            )
-        deps.skill_answers.update(resolved)
-        block = build_skills_block(
-            deps.skills,
-            resolved,
-            viewer_user_id=getattr(deps.principal, "user_id", None),
-        )
-        return {
-            "messages": [
-                HumanMessage(
-                    # The marker stays as human-readable prose; the FLAG
-                    # is the machine-trust anchor (checkpointed with the
-                    # message, unforgeable through user content). The
-                    # harness-note prefix names the provenance for the
-                    # model: runtime, not user.
-                    content=f"{HARNESS_NOTE_PREFIX.rstrip()}\n{SKILL_INPUTS_RESOLVED_MARKER}\n{block}",
-                    additional_kwargs={SKILL_INPUTS_RESOLVED_FLAG: True},
-                )
-            ]
-        }
 
 
 SUFFICIENCY_NUDGE_FLAG = "inqtrix_sufficiency_nudge"
@@ -277,9 +58,13 @@ class KernelSufficiencyMiddleware(AgentMiddleware):
     become the final answer (``_final_answer`` accepts only AI
     messages) and runs ``before_model``, so it never breaks a pending
     tool call. Simple runs below the threshold NEVER pay a judge call.
+    The judge is a synchronous model call and runs on the transition lane.
     """
 
-    def before_model(
+    name = "KernelSufficiencyMiddleware"
+    """The name of its node, which checkpoints and the workflow contract carry."""
+
+    async def abefore_model(
         self, state: dict[str, Any], runtime: Any
     ) -> dict[str, Any] | None:
         del runtime
@@ -330,7 +115,7 @@ class KernelSufficiencyMiddleware(AgentMiddleware):
             with operation_span(
                 "kernel.judge", {semconv.INQTRIX_STEP: "sufficiency_judge"}
             ) as judge_span:
-                outcome = judge_kernel_sufficiency(deps)
+                outcome = await aio.run_legacy_segment(partial(judge_kernel_sufficiency, deps))
                 if judge_span is not None:
                     judge_span.set_attribute(
                         semconv.INQTRIX_JUDGE_MARKER,
@@ -346,7 +131,7 @@ class KernelSufficiencyMiddleware(AgentMiddleware):
                 "its advice.",
                 type(exc).__name__,
             )
-            deps.emit(
+            await deps.aemit(
                 SUFFICIENCY_JUDGED_EVENT,
                 {"marker": "error", "nudge": False, "tool_uses": uses},
             )
@@ -356,7 +141,7 @@ class KernelSufficiencyMiddleware(AgentMiddleware):
             # No-silent-fallback: the failed judgement stays visible in
             # the event stream; the loop continues UNADVISED (budget and
             # recursion remain the hard stops).
-            deps.emit(
+            await deps.aemit(
                 SUFFICIENCY_JUDGED_EVENT,
                 {"marker": outcome.marker, "nudge": False, "tool_uses": uses},
             )
@@ -376,7 +161,7 @@ class KernelSufficiencyMiddleware(AgentMiddleware):
         analysed = also_read(deps.document_analyses)
         open_sources = deps.source_coverage.open_entries(also_read=analysed)
         remainders = deps.source_coverage.remainder_summary(also_read=analysed)
-        deps.emit(
+        await deps.aemit(
             SUFFICIENCY_JUDGED_EVENT,
             {
                 "marker": outcome.marker,
@@ -477,6 +262,9 @@ class KernelToolBudgetMiddleware(AgentMiddleware):
             no budget (a role's typed result).
     """
 
+    name = "KernelToolBudgetMiddleware"
+    """The name of its node, which checkpoints and the workflow contract carry."""
+
     def __init__(
         self, max_tool_calls: int, *, uncounted_tools: frozenset[str] = frozenset()
     ) -> None:
@@ -485,7 +273,7 @@ class KernelToolBudgetMiddleware(AgentMiddleware):
         self.max_tool_calls = max_tool_calls
         self.uncounted_tools = frozenset(uncounted_tools)
 
-    def after_model(
+    async def aafter_model(
         self, state: dict[str, Any], runtime: Any
     ) -> dict[str, Any] | None:
         """Validate the latest model batch at the pre-dispatch boundary."""
@@ -523,7 +311,7 @@ class KernelToolBudgetMiddleware(AgentMiddleware):
         except RuntimeError:
             deps = None
         if deps is not None:
-            deps.emit(TOOL_LIMIT_REACHED_EVENT, payload)
+            await deps.aemit(TOOL_LIMIT_REACHED_EVENT, payload)
         raise KernelToolBudgetExceeded(
             attempted=attempted,
             limit=self.max_tool_calls,
@@ -543,7 +331,7 @@ class KernelModelTurnMiddleware(AgentMiddleware):
     """Make the model boundary visible as ONE upserting activity row.
 
     The kernel's longest silent stretches are model turns (deep reasoning
-    can run minutes without any event). ``wrap_model_call`` runs INSIDE
+    can run minutes without any event). ``awrap_model_call`` runs INSIDE
     the model node — it adds no graph node, so the pinned superstep price
     (``test_supersteps_per_tool_turn_is_pinned``) stays untouched; a
     ``before_model``/``after_model`` hook would each cost a superstep.
@@ -553,18 +341,19 @@ class KernelModelTurnMiddleware(AgentMiddleware):
 
     state_schema = KernelModelTurnState
 
-    def wrap_model_call(self, request: Any, handler: Any) -> Any:
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         from inqtrix.agents.kernel.deps import kernel_deps
+        from inqtrix.exceptions import AgentCancelled
 
         try:
             deps = kernel_deps()
         except RuntimeError:
             deps = None
 
-        def emit(status: str) -> None:
+        async def emit(status: str) -> None:
             if deps is None:
                 return
-            deps.emit(
+            await deps.aemit(
                 ACTIVITY_EVENT,
                 {
                     "activity_id": MODEL_TURN_ACTIVITY_ID,
@@ -576,7 +365,7 @@ class KernelModelTurnMiddleware(AgentMiddleware):
                 },
             )
 
-        emit("started")
+        await emit("started")
         from inqtrix.agents.kernel.chat_bridge import THREAD_CALL_IDS, used_call_ids
 
         # The bridge sees the model's view, which a compaction narrows; the
@@ -589,7 +378,7 @@ class KernelModelTurnMiddleware(AgentMiddleware):
         )
         try:
             with collect_model_usage() as generated:
-                response = handler(request)
+                response = await handler(request)
             from inqtrix.agents.kernel.algorithm import _checkpointed_usage
             from types import SimpleNamespace
             from langgraph.types import Command
@@ -615,17 +404,16 @@ class KernelModelTurnMiddleware(AgentMiddleware):
                 command=Command(update={KERNEL_USAGE_STATE: usage}),
             )
 
-        except Exception:
-            emit("failed")
+        except (asyncio.CancelledError, AgentCancelled):
+            # A stopped turn did not fail. The row's end never replaces the stop.
+            with contextlib.suppress(Exception):
+                await emit("cancelled")
             raise
-        emit("completed")
+        except Exception:
+            await emit("failed")
+            raise
+        await emit("completed")
         return result
-
-    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
-        raise RuntimeError(
-            ("KernelModelTurnMiddleware is sync-only; the kernel runs in a synchronous "
-            "worker segment.")
-        )
 
 
 _tool_span_warned: set[str] = set()
@@ -726,7 +514,7 @@ def _executed_tool_message(result: Any, call_id: Any) -> Any:
 
 def _tool_span_result(span: Any, result: Any, call_id: Any, policy: Any) -> None:
     """Classify an executed call's result and record its output."""
-    from inqtrix.agents.kernel.tools import SOURCE_TOOL_FAILURE_PREFIXES
+    from inqtrix.harness.contracts.errors import SOURCE_TOOL_FAILURE_PREFIXES
     from inqtrix.observability import content, semconv
 
     message = _executed_tool_message(result, call_id)
@@ -770,7 +558,7 @@ class KernelToolSpanMiddleware(AgentMiddleware):
     tool) carrying the call id, so its timeline row finds it. The span is
     the first kernel middleware and so wraps every layer that can change a
     result; HITL edits happen before dispatch, so it records the executed
-    call. Only ``wrap_tool_call`` is overridden: a ``before_*``/``after_*``
+    call. Only ``awrap_tool_call`` is overridden: a ``before_*``/``after_*``
     hook would add a graph node and re-price the pinned supersteps.
 
     The span never changes the call: the result object and any exception
@@ -781,14 +569,14 @@ class KernelToolSpanMiddleware(AgentMiddleware):
     projected (type, stable code, frame locations), never with its text.
 
     Outcomes: ``completed``; ``failed`` at WARNING for a visible failure (a
-    :data:`~inqtrix.agents.kernel.tools.SOURCE_TOOL_FAILURE_PREFIXES` text
+    :data:`~inqtrix.harness.contracts.errors.SOURCE_TOOL_FAILURE_PREFIXES` text
     or an error-status ToolMessage); ``parked`` for an interrupt (the
     resumed execution is a second span with the same call id);
     ``cancelled``; ``budget_exceeded`` at WARNING; ``error`` with ERROR
     status for any other exception.
     """
 
-    def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         from langgraph.errors import GraphBubbleUp, GraphInterrupt
 
         from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
@@ -815,7 +603,7 @@ class KernelToolSpanMiddleware(AgentMiddleware):
             record_exceptions=False,
         ) as span:
             if span is None or not span.is_recording():
-                return handler(request)
+                return await handler(request)
             policy = _tool_span_safely(_tool_span_capture_policy)
             if policy is not None:
                 _tool_span_safely(
@@ -828,7 +616,7 @@ class KernelToolSpanMiddleware(AgentMiddleware):
                     policy,
                 )
             try:
-                result = handler(request)
+                result = await handler(request)
             except GraphInterrupt:
                 _tool_span_safely(_tool_span_outcome, span, semconv.OUTCOME_PARKED)
                 raise
@@ -843,7 +631,7 @@ class KernelToolSpanMiddleware(AgentMiddleware):
                     semconv.STATUS_MESSAGE_TOKEN_BUDGET_EXCEEDED,
                 )
                 raise
-            except AgentCancelled:
+            except (asyncio.CancelledError, AgentCancelled):
                 _tool_span_safely(_tool_span_outcome, span, semconv.OUTCOME_CANCELLED)
                 raise
             except Exception as exc:
@@ -851,12 +639,6 @@ class KernelToolSpanMiddleware(AgentMiddleware):
                 raise
             _tool_span_safely(_tool_span_result, span, result, call_id, policy)
             return result
-
-    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
-        raise RuntimeError(
-            "KernelToolSpanMiddleware is sync-only; the kernel runs in a synchronous "
-            "worker segment."
-        )
 
 
 KERNEL_SUMMARY_PROMPT = (
@@ -929,24 +711,53 @@ def message_text(message: Any) -> str:
     return str(content or "")
 
 
-CHILD_TOOL_NAMES = frozenset({"run_web_research", "delegate_batch"})
-"""Kernel tools that submit child runs and interrupt inside their body."""
+def halting_tools(kind: Any) -> frozenset[str]:
+    """The tools whose call halts the segment for *kind* (``InterruptKind``), as the catalog declares them.
 
+    Child tools submit child runs and wait for them; a tool that asks the user parks for input.
+    At most one call that halts may dispatch per model turn: a child submission next to a
+    question to the user would trip the multi-interrupt backstop AFTER the submission, an
+    orphaned child burning quota behind a crashed parent. Without a bound segment only the kernel's
+    own manifest stands for the catalog, so a plugin's tool that halts, such as ``load_skill``, is
+    not among them; the graph always runs bound.
+    """
+    from inqtrix import harness
+    from inqtrix.agents.kernel.deps import kernel_deps
 
-INTERRUPTING_TOOL_NAMES: frozenset[str] = frozenset({"ask_user"})
-"""Non-child tools whose BODY interrupts the segment (ask_user parks
-``waiting_for_input``). At most one interrupt source may dispatch per
-model turn: a child submission next to an ask_user call would trip the
-multi-interrupt backstop AFTER the submission — an orphaned child
-burning quota behind a crashed parent."""
-
-
-def turn_has_interrupting_call(last_ai: Any) -> bool:
-    """Whether the turn carries an ``ask_user``-class interrupting call."""
-    return any(
-        call.get("name") in INTERRUPTING_TOOL_NAMES
-        for call in (getattr(last_ai, "tool_calls", None) or [])
+    try:
+        registry = getattr(kernel_deps(), "plugin_registry", None)
+    except RuntimeError:
+        registry = None
+    specs = registry.operations() if registry is not None and registry.frozen else harness.builtins_manifest().operations
+    return frozenset(
+        spec.model_tool.name for spec in specs if spec.model_tool is not None and spec.model_tool.interrupts is kind
     )
+
+
+def held_calls(last_ai: Any) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """The calls of a turn that halt the segment but do not run, in call order, and the one that runs.
+
+    At most one call that halts runs per turn. A call that waits for the user wins over a call
+    that starts children, and of several such calls the first one runs. One child call alone
+    runs; several child calls without a call that waits for the user all stay held, because the
+    batch tool starts several children at once. The batch guard answers the held calls, and the
+    approval rules ask nothing about them: one authority per call.
+    """
+    from inqtrix.harness.contracts.operations import InterruptKind
+
+    calls = list(getattr(last_ai, "tool_calls", None) or [])
+    asking = halting_tools(InterruptKind.INPUT)
+    children = halting_tools(InterruptKind.CHILDREN)
+    inputs = [call for call in calls if call.get("name") in asking]
+    child_calls = [call for call in calls if call.get("name") in children]
+    if inputs:
+        kept: dict[str, Any] | None = inputs[0]
+    elif len(child_calls) == 1:
+        kept = child_calls[0]
+    else:
+        kept = None
+    held = [call for call in calls if (call in inputs or call in child_calls) and call is not kept]
+    return held, kept
 
 
 def last_turn_child_calls(
@@ -956,10 +767,11 @@ def last_turn_child_calls(
 
     THE shared reading of "how many child dispatches does this turn
     carry" — the batch guard voids multi-child turns with it, and the
-    gate policy's ``when`` predicate skips HITL for exactly those turns
-    (one authority per call: gating a doomed batch would park an
-    approval whose actions never execute, and a reject would answer the
-    calls twice — once by HITL, once by the guard).
+    approval rules ask nothing about the calls it holds
+    (:func:`held_calls`, ``ToolCallView.runs``; one authority per call:
+    gating a doomed batch would park an approval whose actions never
+    execute, and a reject would answer the calls twice — once by HITL,
+    once by the guard).
     """
     last_ai = next(
         (
@@ -971,48 +783,317 @@ def last_turn_child_calls(
     )
     if last_ai is None:
         return None, []
+    from inqtrix.harness.contracts.operations import InterruptKind
+
+    children = halting_tools(InterruptKind.CHILDREN)
     return last_ai, [
         call
         for call in (last_ai.tool_calls or [])
-        if call["name"] in CHILD_TOOL_NAMES
+        if call["name"] in children
     ]
 
 
-class KernelChildBatchGuardMiddleware(AgentMiddleware):
-    """More than one child-tool call per model turn never reaches dispatch.
+def _held_text(
+    call: dict[str, Any], kept: dict[str, Any] | None, ask_turn: bool, child_calls: list[dict[str, Any]]
+) -> str:
+    """Why a held call did not run, in words the model reads."""
+    from inqtrix.agents.kernel.deps import named_tools
 
-    Each child tool interrupts individually inside its body; two of them
-    dispatched in one segment would trip the multi-interrupt guard AFTER
-    both submissions — orphaned children burning quota behind a crashed
-    parent. This guard answers every child call of the offending batch
-    with an artificial ToolMessage pointing at ``delegate_batch`` and
-    strips them from the AIMessage (the HITL middleware's own rewrite
-    mechanics) — PRE-dispatch, so nothing was submitted. The algorithm's
+    if not ask_turn:
+        return named_tools(
+            "Several subtask tools in ONE turn are not allowed. Use "
+            "{tool:agent.delegate} with up to 3 assignments for parallel "
+            "subtasks — or call the single tools one after another."
+        )
+    assert kept is not None
+    if call in child_calls:
+        return (
+            "A clarifying question and a subtask do not fit into ONE "
+            f"turn: {kept['name']} runs now; start the subtask only in the "
+            "next turn, once the answer is available."
+        )
+    return (
+        "Only one call that waits for the user fits into ONE turn: "
+        f"{kept['name']} runs now; call {call['name']} again in the next "
+        "turn if it is still needed."
+    )
+
+
+# -- the kernel's side of the approval gates --------------------------------- #
+
+KNOWLEDGE_SEARCH = "knowledge.search"
+"""The operation whose grant for the run a batch over the knowledge boundary reads as consent."""
+
+
+def gate_state(knowledge_search_tool: str) -> GateState:
+    """What the bound segment knows that a rule reads.
+
+    Without a segment the state is empty: nothing counts as granted, picked or read, so the
+    state frees no call.
+    """
+    from inqtrix.agents.kernel.deps import collaboration_documents, kernel_deps
+
+    try:
+        deps = kernel_deps()
+    except RuntimeError:
+        return GateState()
+    grants = frozenset(getattr(deps, "tool_grants", None) or ())
+    return GateState(
+        granted_tools=grants,
+        knowledge_scope_picked=bool(getattr(deps, "knowledge_scope_explicit", False)),
+        knowledge_search_granted=bool(knowledge_search_tool) and knowledge_search_tool in grants,
+        knowledge_batch_granted=bool(getattr(deps, "knowledge_batch_granted", False)),
+        collaboration_documents=collaboration_documents(deps),
+    )
+
+
+def call_view(tool_name: str, request: Any) -> ToolCallView:
+    """The call the approval middleware asks about, as a rule reads it.
+
+    The name is the table entry's: the middleware asks the entry of the tool the model called.
+    Whether the call runs is read from the last model turn of the state the middleware hands
+    over, as the batch guard reads it: one authority per call.
+    """
+    call = getattr(request, "tool_call", None) or {}
+    args = call.get("args")
+    state = getattr(request, "state", None) or {}
+    last_ai, _child_calls = last_turn_child_calls(state.get("messages") or [])
+    held, _kept = held_calls(last_ai)
+    return ToolCallView(
+        name=tool_name,
+        args=args if isinstance(args, Mapping) else {},
+        runs=str(call.get("id")) not in {str(item.get("id")) for item in held},
+    )
+
+
+def _asks(tool_name: str, rule: ApprovalRule, autonomy: str, knowledge_search_tool: str) -> Any:
+    """The predicate the approval middleware asks for the calls of one tool.
+
+    The state is per segment and must not enter the compiled table (the graph cache keys on the
+    mode): it is folded when the predicate is asked, from the segment bound to the context.
+    """
+
+    def _when(request: Any) -> bool:
+        return requires_gate(rule, call_view(tool_name, request), gate_state(knowledge_search_tool), autonomy)
+
+    return _when
+
+
+APPROVAL_NOT_ASKED = (
+    "A call of the parked turn needs an approval its card did not ask for; "
+    "the run cannot resume on this decision."
+)
+"""Why a resume fails when the rule gates a call of the parked turn that its card did not show, and
+the segment cannot hold that call back (it has no place for calls nobody was asked about)."""
+
+APPROVAL_RULES_CHANGED = "The approval rules changed while the run waited for this decision; start the run again."
+"""Why a resume fails when its card was asked under other rules than the ones in force, or carries no stamp of them."""
+
+
+def _as_shown(when: Any) -> Any:
+    """Gate predicate wrapper: the decision of a resumed turn meets the calls its card showed.
+
+    The approval middleware asks the rule again when a parked turn resumes and expects one
+    decision per call it then gates, in the order of the calls. The rule can answer
+    differently by then: the resuming segment folds its own actor's run-wide grants. Asked
+    again, a rejected call ran when the new fold freed it, and a decision met another call
+    when the fold gated a different one.
+
+    A call the card showed stays gated, whatever the rule says by now. A call of that turn
+    the card did not show stays free while the rule frees it. Where the rule gates it by now,
+    nobody was asked about it and the card holds no decision for it: the middleware does not
+    count it, the segment holds it back (``KernelDeps.not_asked``), and the call is answered
+    without running in the same update as the decision
+    (:class:`~inqtrix.agents.kernel.middleware.KernelApprovalMiddleware`), so the model calls
+    the tool again and that call asks. Every other call is judged by *when*, or always gated
+    without one.
+    """
+
+    def _rule(request: Any) -> bool:
+        return True if when is None else bool(when(request))
+
+    def _when(request: Any) -> bool:
+        from inqtrix.agents.kernel.deps import kernel_deps
+
+        try:
+            deps = kernel_deps()
+        except RuntimeError:
+            deps = None
+        shown = getattr(deps, "shown_gate", None)
+        # Ids in the form :func:`shown_gate` keeps them.
+        call_id = str((getattr(request, "tool_call", None) or {}).get("id"))
+        if shown is None or call_id not in shown[0]:
+            return _rule(request)
+        if call_id in shown[1]:
+            return True
+        if _rule(request):
+            held_back = getattr(deps, "not_asked", None)
+            if held_back is None:
+                raise RuntimeError(APPROVAL_NOT_ASKED)
+            held_back.add(call_id)
+        return False
+
+    return _when
+
+
+def decided_as_shown(config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The gate table as the graph asks it: each entry's predicate behind :func:`_as_shown`.
+
+    :func:`interrupt_config_for` stays the published table of one mode; this is the form the
+    approval middleware receives.
+    """
+    if config is None:
+        return None
+    return {name: {**entry, "when": _as_shown(entry.get("when"))} for name, entry in config.items()}
+
+
+def shown_gate(messages: Any, action_requests: Any) -> tuple[frozenset[str], frozenset[str]]:
+    """The calls of the parked turn and those its card showed, as tool-call ids.
+
+    The card lists its actions in the order of the turn's calls, so each action is the next
+    call with its name and arguments.
+
+    Raises:
+        RuntimeError: The parked turn does not hold the calls the card showed; resuming
+            would decide calls nobody saw.
+    """
+    calls = next(
+        (list(getattr(message, "tool_calls", None) or []) for message in reversed(list(messages or []))
+         if getattr(message, "type", "") == "ai"),
+        [],
+    )
+    shown = list(action_requests or [])
+    gated: set[str] = set()
+    for call in calls:
+        index = len(gated)
+        if index < len(shown) and shown[index].get("name") == call.get("name") and shown[index].get("args") == call.get("args"):
+            gated.add(str(call.get("id")))
+    if len(gated) != len(shown):
+        raise RuntimeError("The parked turn does not hold the calls its approval card showed; the run cannot resume.")
+    return frozenset(str(call.get("id")) for call in calls), frozenset(gated)
+
+
+def interrupt_config_for(autonomy: str, catalog: PluginRegistry | None) -> dict[str, Any] | None:
+    """The approval middleware's table of the mode *autonomy*: :func:`inqtrix.harness.interrupt_config` with the kernel's condition on every entry.
+
+    Every entry carries the predicate: a call the turn's batch guard holds asks nothing, in every
+    mode, and the rule decides the others. ``None`` gates nothing.
+
+    Raises:
+        ValueError: *autonomy* is no mode.
+    """
+    table = interrupt_config(autonomy, catalog)
+    if table is None:
+        return None
+    rules = tool_rules(catalog)
+    knowledge_search_tool = tool_of(catalog, KNOWLEDGE_SEARCH)
+    return {
+        tool_name: {**entry, "when": _asks(tool_name, rules[tool_name], autonomy, knowledge_search_tool)}
+        for tool_name, entry in table.items()
+    }
+
+
+class KernelApprovalMiddleware(HumanInTheLoopMiddleware):
+    """The approval middleware that answers, in its own update, the calls a resumed turn holds back.
+
+    When a decision resumes a parked turn, the gate predicate holds back a call of that turn
+    that the card did not show and that the rule gates by now
+    (:func:`decided_as_shown`, ``KernelDeps.not_asked``). The
+    segment knows that call; a later segment does not. So the answer to it goes into the same
+    state update as the decision, and the checkpoint carries it: when the run parks again
+    before its tools run (tool limit, step limit) or the process ends there, the tool node of
+    a later segment finds the call answered and never runs it. The calls stay on the
+    ``AIMessage``, as the library's own reject answers them.
+
+    The node keeps the library's name: the graph's pinned topology and the checkpoints of runs
+    parked before this class existed name it so. Only the awaited hook is the class's own: the
+    library's synchronous one decides, and the kernel graph never runs it alone.
+    """
+
+    name = HumanInTheLoopMiddleware.__name__
+    """The name of its node, which checkpoints and the workflow contract carry."""
+
+    async def aafter_model(
+        self, state: dict[str, Any], runtime: Any
+    ) -> dict[str, Any] | None:
+        update = super().after_model(state, runtime)
+        from inqtrix.agents.kernel.deps import kernel_deps
+
+        try:
+            held_back = kernel_deps().not_asked
+        except RuntimeError:
+            return update
+        if not held_back:
+            return update
+        written = list((update or {}).get("messages") or [])
+        last_ai = next(
+            (message for message in reversed([*(state.get("messages") or []), *written]) if isinstance(message, AIMessage)),
+            None,
+        )
+        if last_ai is None:
+            return update
+        from langchain_core.messages import ToolMessage
+
+        from inqtrix.agents.kernel.deps import NOT_ASKED_TEXT
+
+        answered = {str(message.tool_call_id) for message in written if isinstance(message, ToolMessage)}
+        answers = [
+            ToolMessage(content=NOT_ASKED_TEXT, name=call["name"], tool_call_id=call["id"], status="error")
+            for call in last_ai.tool_calls or []
+            if str(call.get("id")) in held_back and str(call.get("id")) not in answered
+        ]
+        if not answers:
+            return update
+        log.info(
+            "The resumed turn holds %d call(s) nobody was asked about (%s); answered without running.",
+            len(answers),
+            ", ".join(sorted({str(answer.name) for answer in answers})),
+        )
+        return {**(update or {}), "messages": [*written, *answers]}
+
+
+class KernelChildBatchGuardMiddleware(AgentMiddleware):
+    """At most one call per model turn that halts the segment reaches dispatch.
+
+    Each child tool and each call that waits for the user interrupts inside
+    its body; two of them dispatched in one segment would trip the
+    multi-interrupt guard AFTER both ran — orphaned children burning quota
+    behind a crashed parent. :func:`held_calls` keeps at most one of them;
+    this guard answers every other one PRE-dispatch with an error
+    ToolMessage (pointing at ``delegate_batch`` for a batch of children,
+    and at the call that runs now where one waits for the user), so none
+    of them ran. The calls stay on the AIMessage: the tool node skips answered
+    calls, the HITL middleware's own reject mechanics. The algorithm's
     multi-interrupt RuntimeError stays as the loud backstop for unknown
     future interrupt sources.
 
-    The gate policy's ``when`` predicate keeps HITL away from these
-    turns (see :func:`last_turn_child_calls`), so the guard is the ONE
+    The approval rules ask nothing about the calls this guard holds
+    (:func:`held_calls`, ``ToolCallView.runs``), so the guard is the ONE
     answering authority; the already-answered skip below stays as the
     structural double-answer backstop should middleware ordering ever
     change (a second ToolMessage per call id corrupts the transcript
     and providers reject the next model call).
     """
 
-    def after_model(
+    name = "KernelChildBatchGuardMiddleware"
+    """The name of its node, which checkpoints and the workflow contract carry."""
+
+    async def aafter_model(
         self, state: dict[str, Any], runtime: Any
     ) -> dict[str, Any] | None:
         del runtime
         messages = state.get("messages") or []
         last_ai, child_calls = last_turn_child_calls(messages)
-        if last_ai is None or not child_calls:
+        if last_ai is None:
             return None
         # ask_user + child in ONE turn is the same orphan trap as two
         # children: the child submits, then BOTH bodies interrupt. The
-        # clarification wins; the child is voided pre-dispatch.
-        ask_turn = turn_has_interrupting_call(last_ai)
-        if len(child_calls) <= 1 and not ask_turn:
+        # clarification wins; the child is voided pre-dispatch. So does a
+        # second call that waits for the user: both would interrupt.
+        held, kept = held_calls(last_ai)
+        if not held:
             return None
+        ask_turn = kept is not None and kept not in child_calls
         answered: set[str] = set()
         for message in reversed(messages):
             if message is last_ai:
@@ -1022,7 +1103,7 @@ class KernelChildBatchGuardMiddleware(AgentMiddleware):
                     str(getattr(message, "tool_call_id", "") or "")
                 )
         open_calls = [
-            call for call in child_calls if call["id"] not in answered
+            call for call in held if call["id"] not in answered
         ]
         if not open_calls:
             return None
@@ -1032,37 +1113,26 @@ class KernelChildBatchGuardMiddleware(AgentMiddleware):
         # call answers them (the tool node skips answered calls), exactly
         # the HITL middleware's reject mechanics. Removing them would
         # leave orphan ToolMessages the next model call rejects.
-        corrective_text = (
-            (
-                "A clarifying question and a subtask do not fit into ONE "
-                "turn: ask_user runs now; start the subtask only in the "
-                "next turn, once the answer is available."
-            )
-            if ask_turn
-            else (
-                "Several subtask tools in ONE turn are not allowed. Use "
-                "delegate_batch with up to 3 assignments for parallel "
-                "subtasks — or call the single tools one after another."
-            )
-        )
         corrective = [
             ToolMessage(
-                content=corrective_text,
+                content=_held_text(call, kept, ask_turn, child_calls),
                 name=call["name"],
                 tool_call_id=call["id"],
                 status="error",
             )
             for call in open_calls
         ]
+        subject = child_calls or held
         payload = {
-            "batch_size": len(child_calls),
-            "tools": sorted({call["name"] for call in child_calls}),
+            "batch_size": len(subject),
+            "tools": sorted({call["name"] for call in subject}),
         }
         log.warning(
-            "Kernel child batch guard intercepted %d parallel child tools in one turn "
-            "(%s); nothing was submitted.",
-            payload["batch_size"],
-            ", ".join(payload["tools"]),
+            "Kernel child batch guard answered %d halting call(s) of one turn without running "
+            "them (%s); kept: %s.",
+            len(open_calls),
+            ", ".join(sorted(call["name"] for call in open_calls)),
+            kept["name"] if kept is not None else "none",
         )
         from inqtrix.agents.kernel.deps import kernel_deps
 
@@ -1071,7 +1141,7 @@ class KernelChildBatchGuardMiddleware(AgentMiddleware):
         except RuntimeError:
             deps = None
         if deps is not None:
-            deps.emit(CHILD_BATCH_GUARDED_EVENT, payload)
+            await deps.aemit(CHILD_BATCH_GUARDED_EVENT, payload)
             # Visible interception (No Silent Fallbacks): a guarded batch
             # flows through the same narration channel as compaction, so
             # the user sees WHY nothing was dispatched. Content-hash id
@@ -1081,16 +1151,12 @@ class KernelChildBatchGuardMiddleware(AgentMiddleware):
                     "utf-8"
                 )
             ).hexdigest()[:8]
-            emit_narration(
-                deps.emit,
+            await emit_narration(
+                deps.aemit,
                 narration_id=f"batchguard_{digest}",
                 kind="status",
                 text=t(
-                    {
-                        "language": resolve_answer_language(
-                            deps.question
-                        ).code
-                    },
+                    {"language": deps.answer_language.code},
                     "kernel_batchguard_ask_first"
                     if ask_turn
                     else "kernel_batchguard_bundled",

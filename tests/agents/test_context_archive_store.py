@@ -13,16 +13,14 @@ import pytest
 from inqtrix.agents.context_archive import (
     ArchiveCursorError,
     ArchiveIntegrityError,
-    ArchiveVersionConflict,
     catalogue_page,
     prepare_archive,
 )
+from inqtrix.harness.contracts.sources import ArchiveVersionConflict
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.control_ports import (
-    ArtifactBatchRevision,
-    ArtifactNotFound,
-    ContextArchiveImmutable,
-)
+from inqtrix.harness.contracts.ports import ArtifactBatchRevision, ContextArchiveImmutable
+from inqtrix.harness.contracts.ports import ArtifactNotFound
+from tests._catalog import declared_tool_names
 
 
 async def _authorize(write):
@@ -303,11 +301,26 @@ async def test_legacy_rendering_stays_readable_but_never_claims_original_fidelit
         )
 
 
-def _read_tool():
-    pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.tools import build_kernel_tools
+class _Reader:
+    """The generated read tool of the bound kernel segment, read as the text the model gets."""
 
-    return next(tool for tool in build_kernel_tools() if tool.name == "read_canvas")
+    def __init__(self, tool):
+        self._tool = tool
+        self._calls = 0
+
+    def invoke(self, arguments):
+        self._calls += 1
+        return self._tool.invoke({
+            "type": "tool_call", "name": "read_canvas", "id": f"call_read_{self._calls}", "args": arguments,
+        }).content
+
+
+def _read_tool(deps):
+    pytest.importorskip("langchain")
+    from tests._catalog import bound_kernel_tools, kernel_segment
+
+    kernel_segment(deps)
+    return _Reader(next(tool for tool in bound_kernel_tools() if tool.name == "read_canvas"))
 
 
 def _data(reply):
@@ -333,10 +346,11 @@ def test_read_canvas_returns_exact_decoded_text_and_versioned_continuation():
         model=None,
         reasoning_effort=None,
         timeout=1,
+        tool_names=declared_tool_names(),
     )
     set_kernel_deps(deps)
     try:
-        tool = _read_tool()
+        tool = _read_tool(deps)
         reply = tool.invoke({"artifact_id": row.artifact_id})
         assert reply.count("</untrusted_content>") == 1
         data = _data(reply)
@@ -365,6 +379,7 @@ def test_read_canvas_catalogue_provides_executable_next_page_arguments():
         model=None,
         reasoning_effort=None,
         timeout=1,
+        tool_names=declared_tool_names(),
     )
     for title in ("Erste", "Zweite", "Dritte"):
         asyncio.run(
@@ -372,7 +387,7 @@ def test_read_canvas_catalogue_provides_executable_next_page_arguments():
         )
     set_kernel_deps(deps)
     try:
-        tool = _read_tool()
+        tool = _read_tool(deps)
         reply = tool.invoke({"artifact_id": deps.context_archive_prefix, "limit": 2})
         first = _data(reply)
         arguments = json.loads(reply.split("these arguments: ", 1)[1])

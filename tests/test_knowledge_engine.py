@@ -1080,7 +1080,8 @@ async def test_memory_vector_index_scrolls_distinct_groups_scoped_to_model():
     """scroll_chunk_groups returns the distinct (collection, document) groups
     for one model — the reverse-reconcile input. Chunks of one doc collapse to
     a single group; other models are excluded."""
-    from inqtrix.knowledge.stores.vector_index import ChunkVector, MemoryVectorIndex
+    from inqtrix.knowledge.stores.vector_index import ChunkVector
+    from tests._memory_vector_index import MemoryVectorIndex
 
     index = MemoryVectorIndex()
     await index.upsert(

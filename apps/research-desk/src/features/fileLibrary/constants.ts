@@ -20,7 +20,8 @@ export type ViewMode = 'list' | 'grid'
  * file-library folders and local pre-build index setup records. */
 export type ActiveTarget =
   | { kind: 'all' }
-  | { kind: 'collection'; sectionId: string }
+  /** A collection, or with `groupId` one of its groups. */
+  | { kind: 'collection'; groupId?: string | null; sectionId: string }
   | { kind: 'index'; indexId: string }
   /** `fromIndexId` marks a collection opened deliberately from the index that
    * it backs (the index's server-side storage view). Without it, a collection

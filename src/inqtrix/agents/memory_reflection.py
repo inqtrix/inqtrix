@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from inqtrix.agents.patterns._structured import StructuredOutcome, structured_call
+from inqtrix.harness.contracts.model import StructuredOutcome
+from inqtrix.providers.gateway import structured_call
 from inqtrix.agents.phase_models import MemoryReflection
 from inqtrix.agents.prompts import (
     agent_memory_system_prompt,
@@ -12,6 +13,7 @@ from inqtrix.agents.prompts import (
 )
 
 if TYPE_CHECKING:
+    from inqtrix.prompt_language import AnswerLanguage
     from inqtrix.providers.base import LLMProvider
 
 
@@ -23,15 +25,16 @@ def run_memory_reflection(
     model: str | None,
     reasoning_effort: str | None,
     timeout: float,
-    language: str | None = None,
+    answer_language: "AnswerLanguage",
 ) -> StructuredOutcome:
-    """Extract safe, user-reviewable long-term memory candidates."""
+    """Extract safe, user-reviewable long-term memory candidates, under the
+    run's answer-language decision."""
     return structured_call(
         llm,
         prompt=build_agent_memory_reflection_prompt(
             question=question,
             memo_markdown=memo_markdown,
-            language=language,
+            answer_language=answer_language,
         ),
         model_cls=MemoryReflection,
         node="agent_memory_reflection",

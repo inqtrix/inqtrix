@@ -19,6 +19,7 @@ import {
   type QuotaMeterThreshold,
 } from './model'
 import { useQuotaMeterGate, useQuotaUsageData } from './QuotaMeterContext'
+import { intlLocale } from '@/lib/time'
 
 type QuotaMeterProps = {
   disabled?: boolean
@@ -58,7 +59,7 @@ export function QuotaMeter({ disabled = false }: QuotaMeterProps) {
         <Button
           aria-label={t.quota.meterTitle}
           className={cn(
-            'h-7 min-w-0 shrink-0 gap-1 rounded-md px-1.5 text-xs font-semibold hover:bg-accent/70 hover:text-foreground focus-visible:ring-1',
+            'min-w-0 shrink-0 gap-1 px-1.5 text-xs font-semibold hover:bg-accent/70 hover:text-foreground',
             'data-[state=open]:bg-accent data-[state=open]:text-foreground',
             // The shared Button forces svg to size-4 (16px); the footer
             // idiom and the neighbouring context-token ring are 14px, so
@@ -68,6 +69,7 @@ export function QuotaMeter({ disabled = false }: QuotaMeterProps) {
             colour,
           )}
           disabled={disabled}
+          size="sm"
           type="button"
           variant="ghost"
         >
@@ -79,7 +81,7 @@ export function QuotaMeter({ disabled = false }: QuotaMeterProps) {
       </DropdownMenuTrigger>
       <DropdownMenuContent
         align="end"
-        className="w-72 max-w-[calc(100vw-2rem)] rounded-xl p-0 shadow-lg"
+        className="w-72 max-w-[calc(100vw-2rem)] p-0"
         side="top"
         sideOffset={8}
       >
@@ -120,7 +122,7 @@ export function QuotaMeter({ disabled = false }: QuotaMeterProps) {
                 {footer.kind === 'reset'
                   ? `${t.quota.resetsAt} ${new Date(
                       footer.resetAt * 1000,
-                    ).toLocaleDateString(locale, {
+                    ).toLocaleDateString(intlLocale(locale), {
                       day: 'numeric',
                       month: 'short',
                       timeZone: 'UTC',

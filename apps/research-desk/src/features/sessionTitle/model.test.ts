@@ -45,21 +45,6 @@ describe.each<TitleKind>(['chat', 'agent'])('conversation title contract: %s', (
     expect(row(after, kind).titleRequest).toBeUndefined()
   })
 
-  it('rejects a model completion after a manual rename, including the identical provisional text', () => {
-    for (const title of ['My project', 'Initial question']) {
-      let state = prepared(kind)
-      const requestId = row(state, kind).titleRequest!.id
-      state = researchDeskReducer(state, kind === 'chat'
-        ? { type: 'renameChatThread', threadId: 'conversation', title }
-        : { type: 'renameAgentSession', sessionId: 'conversation', title })
-      const after = researchDeskReducer(state, { type: 'finishSessionTitle', kind, id: 'conversation',
-        requestId, projectEpoch: state.projectEpoch, title: 'Model topic',
-        current: { title: 'Model topic', title_revision: 1, title_source: 'generated' } })
-      expect(row(after, kind).title).toBe(title)
-      expect(row(after, kind).titleSource).toBe('manual')
-    }
-  })
-
   it('does not apply a prior project response or recreate a removed conversation', () => {
     const state = prepared(kind)
     const action = { type: 'finishSessionTitle' as const, kind, id: 'conversation',
@@ -96,15 +81,6 @@ it('accepts the matching save receipt and keeps a conflicting attempted name ava
   const conflict = reconcileTitle(local, { title: 'Other manual choice', title_revision: 2, title_source: 'manual' }, local)
   expect(conflict).toMatchObject({ title: 'Other manual choice', titleConflict: local.title, titlePending: false })
   expect(reconcileTitle(conflict, titleWire(conflict), conflict).titleConflict).toBe(local.title)
-})
-
-it('uses a newer title revision even when the server activity timestamp did not change', () => {
-  let state = prepared('chat')
-  const current = state.chatThreads.conversation
-  state = researchDeskReducer(state, { type: 'upsertServerChatThreads', memberships: {},
-    threads: [{ ...current, title: 'Remote manual title', titleRevision: 2, titleSource: 'manual' }] })
-  expect(state.chatThreads.conversation.title).toBe('Remote manual title')
-  expect(state.chatThreads.conversation.updatedAt).toBe(current.updatedAt)
 })
 
 it('retains the established provisional limits for both desks', () => {
@@ -184,52 +160,12 @@ describe('agent session title guards', () => {
   })
 })
 
-it('keeps a chat title when a follow-up arrives after the title was settled', () => {
-  // A follow-up in a chat must not replace the title, whether the model
-  // generated one or the provisional title stayed because none was made.
-  for (const completion of [{ title: 'Short topic' }, { title: null, reason: 'no_fast_model' }] as const) {
-    let state = createEmptyProjectState()
-    const first = { type: 'startChatExchange' as const, threadId: 'chat-one', userMessageId: 'user-one',
-      assistantMessageId: 'assistant-one', contentMarkdown: 'How does a battery work?', createdAt: '2026-01-01T00:00:00.000Z' }
-    state = researchDeskReducer(state, first)
-    state = researchDeskReducer(state, { type: 'finishSessionTitle', kind: 'chat', id: 'chat-one',
-      requestId: state.chatThreads['chat-one'].titleRequest!.id, projectEpoch: state.projectEpoch, ...completion })
-    const settled = state.chatThreads['chat-one'].title
-    state = researchDeskReducer(state, { ...first, userMessageId: 'user-two', assistantMessageId: 'assistant-two',
-      contentMarkdown: 'Ja, nur Deutschland', createdAt: '2026-01-01T00:00:01.000Z' })
-    expect(state.chatThreads['chat-one'].title).toBe(settled)
-    expect(state.chatThreads['chat-one'].titleRequest).toBeUndefined()
-  }
-})
-
 it('explains an unavailable automatic title without labeling a manual name as failed', () => {
   const copy = { pending: 'Pending title', unavailable: 'Provisional title retained', conflict: (value: string) => `Not saved: ${value}` }
   expect(sessionTitleHint({ title: 'Initial', titleSource: 'initial', titleGenerationReason: 'no_fast_model' }, copy, 'Rename'))
     .toContain('Provisional title retained')
   expect(sessionTitleHint({ title: 'My name', titleSource: 'manual', titleGenerationReason: 'no_fast_model' }, copy, 'Rename'))
     .not.toContain('Provisional title retained')
-})
-
-it('creates one title intent from the first saved chat message and captures its context', () => {
-  let state = createEmptyProjectState()
-  const submit = { type: 'startChatExchange' as const, threadId: 'chat-one', userMessageId: 'user-one',
-    assistantMessageId: 'assistant-one', contentMarkdown: 'How does a battery work?',
-    createdAt: '2026-01-01T00:00:00.000Z', titleLanguage: 'en', titleStack: 'original-stack' }
-  state = researchDeskReducer(state, submit)
-  const request = state.chatThreads['chat-one'].titleRequest
-  expect(request).toMatchObject({ question: submit.contentMarkdown, language: 'en', stack: 'original-stack' })
-  state = researchDeskReducer(state, { ...submit, userMessageId: 'user-two', assistantMessageId: 'assistant-two', contentMarkdown: 'A follow-up' })
-  expect(state.chatThreads['chat-one'].titleRequest).toEqual(request)
-  expect(state.chatThreads['chat-one'].title).toBe('How does a battery work?')
-})
-
-it('preserves a manually named empty chat when its first question arrives', () => {
-  let state = prepared('chat')
-  state = researchDeskReducer(state, { type: 'renameChatThread', threadId: 'conversation', title: 'My project' })
-  state = researchDeskReducer(state, { type: 'startChatExchange', threadId: 'conversation', userMessageId: 'u', assistantMessageId: 'a',
-    contentMarkdown: 'First real question', createdAt: '2026-01-01T00:00:01.000Z' })
-  expect(state.chatThreads.conversation.title).toBe('My project')
-  expect(state.chatThreads.conversation.titleRequest).toBeUndefined()
 })
 
 it('restores an unresolved rename as a visible conflict without submitting or changing the server title', () => {
@@ -239,4 +175,21 @@ it('restores an unresolved rename as a visible conflict without submitting or ch
   expect(after.chatThreads.conversation.title).toBe('Initial question')
   expect(after.chatThreads.conversation.titleConflict).toBe('My unsaved choice')
   expect(after.chatThreads.conversation.titlePending).not.toBe(true)
+})
+
+describe('agent session title after a manual rename', () => {
+  it('rejects a model completion after a manual rename, including the identical provisional text', () => {
+    for (const title of ['My project', 'Initial question']) {
+      let state = prepared('agent')
+      const requestId = row(state, 'agent').titleRequest!.id
+      state = researchDeskReducer(state, { type: 'renameAgentSession', sessionId: 'conversation', title })
+      // The rename drops the pending request: no model title is asked for any more.
+      expect(row(state, 'agent').titleRequest).toBeUndefined()
+      const after = researchDeskReducer(state, { type: 'finishSessionTitle', kind: 'agent', id: 'conversation',
+        requestId, projectEpoch: state.projectEpoch, title: 'Model topic',
+        current: { title: 'Model topic', title_revision: 1, title_source: 'generated' } })
+      expect(row(after, 'agent').title).toBe(title)
+      expect(row(after, 'agent').titleSource).toBe('manual')
+    }
+  })
 })

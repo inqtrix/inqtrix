@@ -1,0 +1,11 @@
+@layer components {
+  /* The text of a template, in the type of what a person sends to a model:
+     room for a paragraph, taller on demand (`Textarea kind="prompt"`). */
+  .inqtrix-textarea-prompt {
+    min-height: 9.5rem;
+    resize: vertical;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+}

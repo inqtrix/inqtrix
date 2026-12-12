@@ -10,13 +10,23 @@ helper directly, and end-to-end through a FastAPI route that raises.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
-from inqtrix.server.app import db_integrity_response
+from inqtrix.providers.base import ProviderContext
+from inqtrix.search_result import GroundedSearchResult
+from inqtrix.server.app import (
+    create_app,
+    db_integrity_response,
+    install_db_integrity_handler,
+)
+from inqtrix.server.stacks import StackBundle, create_multi_stack_app
+from inqtrix.settings import Settings
 
 
 class _FakeOrig(Exception):
@@ -60,10 +70,7 @@ def test_other_sqlstate_is_reraised_not_masked() -> None:
 
 def test_end_to_end_route_raising_unique_violation_returns_409() -> None:
     app = FastAPI()
-
-    @app.exception_handler(IntegrityError)
-    async def _handler(request: Request, exc: IntegrityError):
-        return db_integrity_response(request, exc)
+    install_db_integrity_handler(app)
 
     @app.post("/boom")
     async def boom():
@@ -73,3 +80,63 @@ def test_end_to_end_route_raising_unique_violation_returns_409() -> None:
         response = client.post("/boom")
     assert response.status_code == 409
     assert response.json()["error"]["type"] == "conflict"
+
+
+class _LLM:
+    def complete(self, *args: Any, **kwargs: Any) -> str:
+        return "ok"
+
+    def is_available(self) -> bool:
+        return True
+
+
+class _Search:
+    def search(self, *args: Any, **kwargs: Any) -> GroundedSearchResult:
+        return GroundedSearchResult()
+
+    def is_available(self) -> bool:
+        return True
+
+
+def _single_stack_app() -> FastAPI:
+    return create_app(
+        settings=Settings(), providers=ProviderContext(llm=_LLM(), search=_Search())
+    )
+
+
+def _multi_stack_app() -> FastAPI:
+    return create_multi_stack_app(
+        settings=Settings(),
+        stacks={"main": StackBundle(providers=ProviderContext(llm=_LLM(), search=_Search()))},
+        default_stack="main",
+    )
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(_single_stack_app, id="create_app"),
+        pytest.param(_multi_stack_app, id="create_multi_stack_app"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("sqlstate", "status", "error_type"),
+    [
+        pytest.param("23505", 409, "conflict", id="unique"),
+        pytest.param("23503", 400, "invalid_request_error", id="foreign_key"),
+    ],
+)
+def test_every_app_factory_maps_a_constraint_violation(
+    factory: Callable[[], FastAPI], sqlstate: str, status: int, error_type: str
+) -> None:
+    """Both servers answer a write race on a unique or foreign key with the typed 4xx, not 500."""
+    app = factory()
+
+    async def boom():
+        raise _integrity(sqlstate)
+
+    app.add_api_route("/boom", boom, methods=["POST"])
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/boom")
+    assert response.status_code == status
+    assert response.json()["error"]["type"] == error_type

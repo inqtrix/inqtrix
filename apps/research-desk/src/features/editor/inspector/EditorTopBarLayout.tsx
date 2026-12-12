@@ -15,7 +15,7 @@ export function EditorTopBarLayout({
     // The frame is the size container: the bar cannot query its own width.
     <div className="min-w-0" data-editor-topbar-frame>
       <header
-        className="inqtrix-editor-topbar grid min-w-0 inqtrix-panel-header items-center gap-2 overflow-hidden border-b border-border bg-background px-3"
+        className="inqtrix-frame-lead inqtrix-editor-topbar grid min-w-0 inqtrix-panel-header items-center gap-2 overflow-hidden border-b border-border bg-background pe-3"
         data-editor-topbar
       >
         <div className="flex min-w-0 items-center gap-2" data-editor-topbar-leading>

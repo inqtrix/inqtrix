@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type Dispatch,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
   type ReactNode,
@@ -32,12 +33,15 @@ import {
   BookOpen,
   Check,
   Code2,
+  Crosshair,
   Eye,
   FileDown,
+  FilePlus,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
+  FoldVertical,
   Info,
   LoaderCircle,
   LockKeyhole,
@@ -59,6 +63,7 @@ import {
   SquarePen,
   Trash2,
   Undo2,
+  UnfoldVertical,
   Users,
   X,
 } from '@/components/icons'
@@ -67,8 +72,11 @@ import { AnimatedPanelBody, AnimatedResizableHandle } from '@/components/ui/anim
 import { useAnimatedResizablePanelCollapse } from '@/components/ui/animated-panel-motion'
 import { ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable'
 import { PanelToggle } from '@/components/ui/panel-toggle'
+import { useFrameNewAction } from '@/features/researchDesk/frame/frameSidebarSlot'
+import { useEditorListBridge } from './editorListBridge'
+import { EditorOutlineSection } from './EditorOutlineSection'
 import { ResponsiveSidePanel } from '@/components/ui/responsive-side-panel'
-import { WelcomeState } from '@/components/ui/welcome-state'
+import { EmptyState } from '@/components/ui/empty-state'
 import { ComposerDisclosureHint } from '@/features/composer/ComposerDisclosureHint'
 import { ComposerIconButton } from '@/features/composer/ComposerIconButton'
 import {
@@ -76,17 +84,23 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuShortcut,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import {
   EXPLORER_SECTION_REVEAL_STEP,
+  ExplorerBranch,
   ExplorerFolderRow,
   ExplorerFolderToggle,
   ExplorerHistoryRow,
   ExplorerHistoryTitleInput,
   ExplorerRevealControls,
+  ExplorerRowIcon,
   ExplorerRunningIndicator,
-  ExplorerSearchField,
+  ExplorerListHead,
   ExplorerSectionLabel,
   isExplorerActionTarget,
   isPastExplorerDragThreshold,
@@ -102,12 +116,9 @@ import {
   chatContextRefKey,
   chatRuleOptions,
   dedupeChatContextRefs,
-  displayRelativeAge,
   editorCommentsForDocument,
   fileGroupMentionOptions,
   fileMentionOptions,
-  projectEditorDocuments,
-  projectEditorFolders,
   projectFileAssets,
   selectedEditorDocument,
   type ChatAttachmentChipModel,
@@ -126,7 +137,6 @@ import type {
 import { ModelTierPicker } from '@/features/researchRuns/ModelTierPicker'
 import { ContextTokenMeter } from '@/features/composer/ContextTokenMeter'
 import { QuotaMeter } from '@/features/quota/QuotaMeter'
-import { QuotaUsageFooter } from '@/features/quota/QuotaUsageFooter'
 import {
   buildContextTokenModel,
   estimateTokensFromText,
@@ -148,10 +158,13 @@ import type { ResearchDeskAction } from '@/features/researchDesk/state'
 import { sharePermissionLabel } from '@/features/sharing/shareModel'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { countLabel } from '@/i18n/plural'
-import { ExplorerSortMenu } from '@/components/ui/explorer-sort-menu'
+import { ExplorerSortMenu } from '@/features/project/ExplorerSortMenu'
+import { Dialog } from '@/components/ui/dialog'
+import { menuPlaceBelow, PointerMenu, type MenuPlace } from '@/components/ui/pointer-menu'
 import { orderPinnedExplorerItems, sortExplorerFolders, sortExplorerItems } from '@/features/project/explorerSort'
 import type { ExplorerSortMode } from '@/features/project/explorerSort'
 import { useMediaQuery } from '@/features/researchDesk/hooks/useMediaQuery'
+import { fromWidth } from '@/styles/breakpoints'
 import { cn } from '@/lib/utils'
 import {
   MarkdownEditorSurface,
@@ -279,6 +292,7 @@ import {
   editorDocumentRowKind,
   isOwnedEditorDocument,
   partitionEditorDocumentsByAccess,
+  surfaceDocumentId,
   type EditorChangesView,
   type EditorCollaborationStatusModel,
   type EditorInspectorTab,
@@ -306,7 +320,10 @@ import type {
   EditorDocumentPushOutcome,
 } from './useEditorHistoryApi'
 import { readerError } from '@/api/requestErrorText'
-import { formatTimeOfDay } from '@/lib/time'
+import { formatTimeOfDay, intlLocale } from '@/lib/time'
+import { fill } from '@/i18n/fill'
+import { translations } from '@/i18n/translations'
+import { requestNewDocumentFocus, takeNewDocumentFocus } from './newDocumentFocus'
 
 type EditorWorkspaceProps = {
   apiKey?: string
@@ -481,13 +498,11 @@ type EditorDocumentDropTarget = {
   targetIndex: number
 }
 
-const EDITOR_TREE_PANEL_ID = 'editor-file-tree-panel'
 const EDITOR_COMMENTS_PANEL_ID = 'editor-comments-panel'
 // The center column and the center+comments subtree of the nested resizable
 // groups. The tree collapses in the OUTER group, the comments panel in the
-// INNER group -- mirroring the Knowledge Desk so the two side panels never
-// share one percentage space and fight during independent collapse.
-const EDITOR_CENTER_PANEL_ID = 'editor-center-panel'
+// INNER group, so the two side panels never share one percentage space and
+// fight during independent collapse.
 const EDITOR_CENTER_COMMENTS_PANEL_ID = 'editor-center-comments-panel'
 
 export default function EditorWorkspace({
@@ -525,9 +540,7 @@ export default function EditorWorkspace({
   const copy = editorCopy[locale]
   // The conflict copy that shows its comparison with the original, if any.
   const [comparingCopyId, setComparingCopyId] = useState<string | null>(null)
-  const isDesktop = useMediaQuery('(min-width: 1024px)')
-  const folders = useMemo(() => projectEditorFolders(state), [state.editorFolderOrder, state.editorFolders])
-  const documents = useMemo(() => projectEditorDocuments(state), [state.editorDocumentOrder, state.editorDocuments])
+  const isDesktop = useMediaQuery(fromWidth('lg'))
   const activeDocument = selectedEditorDocument(state)
   // The original the open conflict copy is compared with; the comparison
   // ends when another document opens.
@@ -560,6 +573,13 @@ export default function EditorWorkspace({
   )
   const [editorRegistration, setEditorRegistration] = useState<EditorSurfaceRegistration | null>(null)
   const activeEditor = editorForSurfaceIdentity(editorRegistration, activeSurfaceIdentity)
+  // A document a person just created takes the cursor as soon as its editor
+  // stands, whichever place created it (newDocumentFocus.ts).
+  useEffect(() => {
+    if (!activeEditor || activeEditor.isDestroyed || !activeDocument || !activeEditor.isEditable) return
+    if (!takeNewDocumentFocus(activeDocument)) return
+    activeEditor.commands.focus('start')
+  }, [activeDocument, activeEditor])
   const handleEditorReady = useCallback((editor: Editor | null) => {
     if (!activeSurfaceIdentity) return
     setEditorRegistration((current) => updateEditorSurfaceRegistration(
@@ -810,7 +830,6 @@ export default function EditorWorkspace({
       collaborationSourceViewOpen,
     ],
   )
-  const [isMobileTreeOpen, setIsMobileTreeOpen] = useState(false)
 
   useEffect(() => {
     setSelectedTeamCommentId(null)
@@ -1028,15 +1047,11 @@ export default function EditorWorkspace({
     patchIds: string[],
   ): Promise<void> => {
     if (!activeDocument || patchIds.length === 0) {
-      throw new Error(locale === 'de'
-        ? 'Für diese Änderung ist keine gültige Entscheidung verfügbar.'
-        : 'No valid decision is available for this change.')
+      throw new Error(translations[locale].editorWorkspace.noValidDecisionIs)
     }
     const documentId = activeDocument.id
     if (decisionInFlightRef.current) {
-      throw new Error(locale === 'de'
-        ? 'Eine Änderungsentscheidung wird bereits verarbeitet.'
-        : 'A change decision is already in progress.')
+      throw new Error(translations[locale].editorWorkspace.aChangeDecisionIs)
     }
     let authorityGuard
     try {
@@ -1071,9 +1086,7 @@ export default function EditorWorkspace({
     } catch (error) {
       const decisionError = error instanceof Error
         ? error
-        : new Error(locale === 'de'
-          ? 'Die Änderung konnte nicht entschieden werden.'
-          : 'The change could not be decided.')
+        : new Error(translations[locale].editorWorkspace.theChangeCouldNot)
       setDecisionState({
         documentId,
         error: decisionError.message,
@@ -1106,9 +1119,7 @@ export default function EditorWorkspace({
     const userId = collaboration.user?.id
     const patch = collaborationSnapshot.changes.find((change) => change.id === patchId)
     if (!userId || !patch || patch.author.id !== userId) {
-      throw new Error(locale === 'de'
-        ? 'Die letzte eigene Änderung ist nicht mehr als offener Vorschlag verfügbar.'
-        : 'The latest local change is no longer available as an open suggestion.')
+      throw new Error(translations[locale].editorWorkspace.theLatestLocalChange)
     }
     await runCollaborationDecision('reject', [patchId])
   }, [
@@ -1335,9 +1346,7 @@ export default function EditorWorkspace({
     if (!isOwnedEditorDocument(activeDocument) || activeDocument.metadataRevision === undefined) {
       setDiffAnchorOperation({
         documentId,
-        error: locale === 'de'
-          ? 'Nur die Eigentümerin oder der Eigentümer kann den Vergleichsstand ändern.'
-          : 'Only the owner can change the comparison anchor.',
+        error: translations[locale].editorWorkspace.onlyTheOwnerCan,
         pending: false,
       })
       return
@@ -1412,9 +1421,7 @@ export default function EditorWorkspace({
     if (!activeEditor || !collaboration.document) {
       setCollaborationAnchorError({
         documentId: comment.documentId,
-        message: locale === 'de'
-          ? 'Der Kommentar konnte nicht stabil verankert werden.'
-          : 'The comment could not be anchored safely.',
+        message: translations[locale].editorWorkspace.theCommentCouldNot,
       })
       return
     }
@@ -1430,9 +1437,7 @@ export default function EditorWorkspace({
       console.error('Inqtrix collaboration comment anchor failed.', error)
       setCollaborationAnchorError({
         documentId: comment.documentId,
-        message: locale === 'de'
-          ? 'Der Kommentar konnte nicht stabil verankert werden.'
-          : 'The comment could not be anchored safely.',
+        message: translations[locale].editorWorkspace.theCommentCouldNot,
       })
     }
   }, [activeEditor, collaboration.document, collaborationActive, dispatch, locale])
@@ -1474,18 +1479,14 @@ export default function EditorWorkspace({
           documentId: activeDocument.id,
           message: error instanceof Error
             ? error.message
-            : locale === 'de'
-              ? 'Der Team-Kommentar konnte nicht gespeichert werden.'
-              : 'The team comment could not be saved.',
+            : translations[locale].editorWorkspace.theTeamCommentCould,
         })
       })
     } catch (error) {
       console.error('Inqtrix team comment anchor failed.', error)
       setCollaborationAnchorError({
         documentId: activeDocument.id,
-        message: locale === 'de'
-          ? 'Der Team-Kommentar konnte nicht stabil verankert werden.'
-          : 'The team comment could not be anchored safely.',
+        message: translations[locale].editorWorkspace.theTeamCommentCould2,
       })
     }
   }, [
@@ -1792,41 +1793,28 @@ export default function EditorWorkspace({
     isDesktop,
   ])
 
-  // Both side panels drag-resize + persist their width (like Knowledge/Chat),
-  // while the existing `isTreeVisible`/`isCommentPanelVisible` booleans keep
-  // driving collapse/expand (already persisted). Nested groups: the tree lives
-  // in the outer group, the comments panel in the inner group.
+  // The comments panel drag-resizes and persists its width, while
+  // `isCommentPanelVisible` drives collapse and expand. The document list is
+  // the shell's, in the app frame's sidebar; "+ New document" sits there too.
   const reduceMotion = useReducedMotion()
-  const treeVisible = state.editorUi.isTreeVisible
-  const commentsVisible = state.editorUi.isCommentPanelVisible
-  const treeSize = state.ui.panelLayout.editorTree
+  const createDocument = useCallback(() => {
+    requestNewDocumentFocus()
+    dispatch({ type: 'createEditorDocument' })
+  }, [dispatch])
+  useFrameNewAction({ pending: false, run: createDocument })
+  // Without a document the inspector has nothing to show: it stays shut, and
+  // the remembered choice comes back with the next document.
+  const commentsVisible = Boolean(activeDocument) && state.editorUi.isCommentPanelVisible
   const commentsSize = state.ui.panelLayout.editorComments
-  const treePanelMotion = useAnimatedResizablePanelCollapse({
-    expanded: treeVisible,
-    expandedSize: treeSize,
-    reduceMotion,
-  })
   const commentsPanelMotion = useAnimatedResizablePanelCollapse({
     expanded: commentsVisible,
     expandedSize: commentsSize,
     reduceMotion,
   })
-  const treeLayout = {
-    [EDITOR_CENTER_PANEL_ID]: treeVisible ? 100 - treeSize : 100,
-    [EDITOR_TREE_PANEL_ID]: treeVisible ? treeSize : 0,
-  }
   const commentsLayout = {
     [EDITOR_CENTER_COMMENTS_PANEL_ID]: commentsVisible ? 100 - commentsSize : 100,
     [EDITOR_COMMENTS_PANEL_ID]: commentsVisible ? commentsSize : 0,
   }
-
-  const handleTreeVisibleChange = useCallback((isVisible: boolean) => {
-    if (isDesktop) {
-      dispatch({ isVisible, type: 'setEditorTreeVisible' })
-      return
-    }
-    setIsMobileTreeOpen(isVisible)
-  }, [dispatch, isDesktop])
 
   const handleCommentsVisibleChange = useCallback((isVisible: boolean) => {
     if (isDesktop) {
@@ -1836,29 +1824,19 @@ export default function EditorWorkspace({
     setIsMobileCommentsOpen(isVisible)
   }, [dispatch, isDesktop])
 
-  const fileTreePanel = (
-    <EditorFileTree
-      activeDocumentId={activeDocument?.id ?? null}
-      copy={copy}
-      dispatch={dispatch}
-      documents={documents}
-      folders={folders}
-      onDocumentDetails={(document) => handleShareDocument(document, 'details')}
-      onPrefetchDocument={prefetchDocumentBody
-        ? (documentId) => {
-            void prefetchDocumentBody(documentId)
-          }
-        : undefined}
-      pinnedDocumentIds={state.ui.pinnedExplorer.editorDocumentIds}
-      reportOptions={reportOptions}
-      sortMode={state.ui.explorerSort.editor}
-      runningDocumentId={
-        (isGlobalRunning || runningCommentIds.length > 0 || runningSuggestionIds.length > 0)
-          ? activeDocument?.id ?? null
-          : null
-      }
-    />
+  // The shell's document list learns from the open Editor which document an
+  // AI step is working on and how to show a document's details.
+  const showDocumentDetails = useCallback(
+    (document: EditorDocumentRecord) => handleShareDocument(document, 'details'),
+    [handleShareDocument],
   )
+  useEditorListBridge({
+    details: showDocumentDetails,
+    outlineOf: state.editorUi.viewMode === 'live' ? activeEditor : null,
+    runningDocumentId: (isGlobalRunning || runningCommentIds.length > 0 || runningSuggestionIds.length > 0)
+      ? activeDocument?.id ?? null
+      : null,
+  })
 
   const assistantPanel = (
     <EditorCommentsPanel
@@ -1866,9 +1844,7 @@ export default function EditorWorkspace({
       anchorError={collaborationAnchorError?.documentId === activeDocument?.id
         ? collaborationAnchorError?.message ?? null
         : surfaceCommentAnchors.degraded
-          ? locale === 'de'
-            ? 'Mindestens ein Kommentarziel wurde gelöscht oder verschoben. Die Textsuche wird als Ersatz verwendet.'
-            : 'At least one comment target was deleted or moved. Quote matching is being used as a fallback.'
+          ? translations[locale].editorWorkspace.atLeastOneComment
           : null}
       comments={comments}
       copy={copy}
@@ -1905,9 +1881,7 @@ export default function EditorWorkspace({
     : null
   const collaborationConnectionError = collaborationActive
     && !collaborationFeatureAvailable
-    ? locale === 'de'
-      ? 'Live-Kollaboration wurde von der Administration deaktiviert. Angezeigt wird der letzte bestätigte Stand.'
-      : 'Live collaboration was disabled by an administrator. The last confirmed version is shown.'
+    ? translations[locale].editorWorkspace.liveCollaborationWasDisabled
     : localizeEditorCollaborationNotice(
         collaboration.blockingFailure
           ?? collaboration.error
@@ -1919,6 +1893,7 @@ export default function EditorWorkspace({
     active: collaborationActive,
     canEdit: collaboration.canEdit,
     connectionStatus: collaboration.connectionStatus,
+    documentId: collaboration.documentId,
     durabilityDelayed: collaboration.durabilityDelayed,
     durabilityStatus: collaboration.durabilityStatus,
     hasUnconfirmedLocalChanges: collaboration.hasUnconfirmedLocalChanges,
@@ -2020,7 +1995,6 @@ export default function EditorWorkspace({
         isDiffVisible={state.editorUi.isDiffVisible}
         isDirty={state.dirty}
         canFlushForShare={onFlushDocumentForShare !== undefined}
-        isTreeVisible={isDesktop ? state.editorUi.isTreeVisible : isMobileTreeOpen}
         diffAnchorError={diffAnchorOperation?.documentId === activeDocument.id
           ? diffAnchorOperation.error
           : null}
@@ -2034,7 +2008,6 @@ export default function EditorWorkspace({
         onShareDocument={(document, returnFocusTarget) => {
           handleShareDocument(document, 'share', returnFocusTarget)
         }}
-        onTreeVisibleChange={handleTreeVisibleChange}
         onWriteModeChange={handleWriteModeChange}
         onCollaborationLogin={handleCollaborationLogin}
         onCollaborationReconnect={collaboration.retryConnection}
@@ -2124,7 +2097,14 @@ export default function EditorWorkspace({
               ) : activeDocumentLoadPhase === 'pending' ? (
                 <div aria-hidden className="min-h-0 flex-1" />
               ) : (
-                <div className="relative min-h-0 flex-1">
+                <div
+                  className="relative min-h-0 flex-1"
+                  data-editor-open-document-id={surfaceDocumentId({
+                    activeDocumentId: activeDocument.id,
+                    collaborationActive,
+                    collaborationDocumentId: collaboration.documentId,
+                  }) ?? undefined}
+                >
                   <div
                     aria-hidden={collaborationActive && state.editorUi.viewMode === 'source'}
                     className={cn(
@@ -2220,7 +2200,7 @@ export default function EditorWorkspace({
               instructionFeedback={instructionFeedback}
               isRunning={isGlobalRunning}
               isVisible={state.editorUi.isAssistantVisible}
-              isWideCanvas={isDesktop ? !state.editorUi.isTreeVisible && !state.editorUi.isCommentPanelVisible : true}
+              isWideCanvas={isDesktop ? !state.editorUi.isCommentPanelVisible : true}
               onAttachFiles={(files) => void handleAttachEditorFiles(files)}
               onAttachRule={(ruleId) => addExtraRef({ kind: 'chat-rule', ruleId })}
               onRefsChange={setPillRefs}
@@ -2268,24 +2248,7 @@ export default function EditorWorkspace({
         </>
       ) : (
         <div className="relative flex min-h-0 flex-1 bg-background">
-          <header className="absolute inset-x-0 top-0 z-10 grid inqtrix-panel-header grid-cols-[auto_1fr_auto] items-center gap-2 border-b border-border bg-background px-3">
-            <EditorPanelToggle
-              copy={copy}
-              dispatch={dispatch}
-              onToggle={handleTreeVisibleChange}
-              side="left"
-              visible={isDesktop ? state.editorUi.isTreeVisible : isMobileTreeOpen}
-            />
-            <span aria-hidden />
-            <EditorPanelToggle
-              copy={copy}
-              dispatch={dispatch}
-              onToggle={handleCommentsVisibleChange}
-              side="right"
-              visible={isDesktop ? state.editorUi.isCommentPanelVisible : isMobileCommentsOpen}
-            />
-          </header>
-          <EditorEmptyState copy={copy} dispatch={dispatch} reportOptions={reportOptions} />
+          <EditorEmptyState copy={copy} dispatch={dispatch} />
         </div>
       )}
     </main>
@@ -2295,123 +2258,64 @@ export default function EditorWorkspace({
     <div className="relative flex h-full min-h-0 min-w-0 overflow-hidden bg-canvas text-foreground">
       <ResizablePanelGroup
         className="min-h-0 min-w-0 flex-1 overflow-hidden"
-        defaultLayout={treeLayout}
-        elementRef={treePanelMotion.groupRef}
+        defaultLayout={commentsLayout}
+        elementRef={commentsPanelMotion.groupRef}
         onLayoutChanged={(layout) => {
-          const size = layout[EDITOR_TREE_PANEL_ID]
+          const size = layout[EDITOR_COMMENTS_PANEL_ID]
           if (
-            treeVisible
-            && !treePanelMotion.isProgrammaticLayoutChange()
+            commentsVisible
+            && !commentsPanelMotion.isProgrammaticLayoutChange()
             && Number.isFinite(size)
             && size > 0
           ) {
-            dispatch({ key: 'editorTree', size, type: 'setPanelLayoutSize' })
+            dispatch({ key: 'editorComments', size, type: 'setPanelLayoutSize' })
           }
         }}
         orientation="horizontal"
       >
+        <ResizablePanel
+          className="min-h-0 min-w-0 overflow-hidden"
+          defaultSize={commentsLayout[EDITOR_CENTER_COMMENTS_PANEL_ID]}
+          id={EDITOR_CENTER_COMMENTS_PANEL_ID}
+          // Identity anchor — must stay unconditional so the TipTap editor
+          // (instance, selection, undo history) survives the desktop/mobile flip.
+          key={EDITOR_CENTER_COMMENTS_PANEL_ID}
+          minSize="50%"
+        >
+          {editorContent}
+        </ResizablePanel>
         {isDesktop && (
           <>
+            <AnimatedResizableHandle aria-label={copy.resizeComments} expanded={commentsVisible} />
             <ResizablePanel
               className="min-h-0 min-w-0 overflow-hidden"
               collapsedSize="0%"
               collapsible
-              defaultSize={treeLayout[EDITOR_TREE_PANEL_ID]}
-              id={EDITOR_TREE_PANEL_ID}
-              maxSize="34%"
-              minSize={treeVisible ? '16%' : '0%'}
-              panelRef={treePanelMotion.panelRef}
+              defaultSize={commentsLayout[EDITOR_COMMENTS_PANEL_ID]}
+              id={EDITOR_COMMENTS_PANEL_ID}
+              maxSize="38%"
+              minSize={commentsVisible ? '20%' : '0%'}
+              panelRef={commentsPanelMotion.panelRef}
             >
-              <AnimatedPanelBody expanded={treeVisible} side="left">
-                {fileTreePanel}
+              <AnimatedPanelBody expanded={commentsVisible} side="right">
+                {commentsPanel}
               </AnimatedPanelBody>
             </ResizablePanel>
-            <AnimatedResizableHandle aria-label={copy.resizeTree} expanded={treeVisible} />
           </>
         )}
-        <ResizablePanel
-          className="min-h-0 min-w-0 overflow-hidden"
-          defaultSize={treeLayout[EDITOR_CENTER_PANEL_ID]}
-          id={EDITOR_CENTER_PANEL_ID}
-          // Identity anchor — must stay unconditional so the TipTap editor
-          // (instance, selection, undo history) survives the desktop/mobile flip.
-          key={EDITOR_CENTER_PANEL_ID}
-          minSize="40%"
-        >
-          <ResizablePanelGroup
-            className="min-h-0 w-full overflow-hidden"
-            defaultLayout={commentsLayout}
-            elementRef={commentsPanelMotion.groupRef}
-            onLayoutChanged={(layout) => {
-              const size = layout[EDITOR_COMMENTS_PANEL_ID]
-              if (
-                commentsVisible
-                && !commentsPanelMotion.isProgrammaticLayoutChange()
-                && Number.isFinite(size)
-                && size > 0
-              ) {
-                dispatch({ key: 'editorComments', size, type: 'setPanelLayoutSize' })
-              }
-            }}
-            orientation="horizontal"
-          >
-            <ResizablePanel
-              className="min-h-0 min-w-0 overflow-hidden"
-              defaultSize={commentsLayout[EDITOR_CENTER_COMMENTS_PANEL_ID]}
-              id={EDITOR_CENTER_COMMENTS_PANEL_ID}
-              // Identity anchor — must stay unconditional (see above).
-              key={EDITOR_CENTER_COMMENTS_PANEL_ID}
-              minSize="50%"
-            >
-              {editorContent}
-            </ResizablePanel>
-            {isDesktop && (
-              <>
-                <AnimatedResizableHandle aria-label={copy.resizeComments} expanded={commentsVisible} />
-                <ResizablePanel
-                  className="min-h-0 min-w-0 overflow-hidden"
-                  collapsedSize="0%"
-                  collapsible
-                  defaultSize={commentsLayout[EDITOR_COMMENTS_PANEL_ID]}
-                  id={EDITOR_COMMENTS_PANEL_ID}
-                  maxSize="38%"
-                  minSize={commentsVisible ? '20%' : '0%'}
-                  panelRef={commentsPanelMotion.panelRef}
-                >
-                  <AnimatedPanelBody expanded={commentsVisible} side="right">
-                    {commentsPanel}
-                  </AnimatedPanelBody>
-                </ResizablePanel>
-              </>
-            )}
-          </ResizablePanelGroup>
-        </ResizablePanel>
       </ResizablePanelGroup>
       {!isDesktop && (
-        <>
-          <ResponsiveSidePanel
-            closeLabel={copy.hideTree}
-            controlsId={EDITOR_TREE_PANEL_ID}
-            onOpenChange={setIsMobileTreeOpen}
-            open={isMobileTreeOpen}
-            showHeader={false}
-            side="left"
-            title={copy.documents}
-          >
-            {fileTreePanel}
-          </ResponsiveSidePanel>
-          <ResponsiveSidePanel
-            closeLabel={copy.hideAssistant}
-            controlsId={EDITOR_COMMENTS_PANEL_ID}
-            onOpenChange={setIsMobileCommentsOpen}
-            open={isMobileCommentsOpen}
-            showHeader={false}
-            side="right"
-            title={copy.assistant}
-          >
-            {commentsPanel}
-          </ResponsiveSidePanel>
-        </>
+        <ResponsiveSidePanel
+          closeLabel={copy.hideAssistant}
+          controlsId={EDITOR_COMMENTS_PANEL_ID}
+          onOpenChange={setIsMobileCommentsOpen}
+          open={Boolean(activeDocument) && isMobileCommentsOpen}
+          showHeader={false}
+          side="right"
+          title={copy.assistant}
+        >
+          {commentsPanel}
+        </ResponsiveSidePanel>
       )}
       <CollaborationActivationDialog
         error={collaborationActivation?.error ?? null}
@@ -2428,12 +2332,43 @@ export default function EditorWorkspace({
   )
 }
 
-function EditorFileTree({
+/**
+ * The Editor's documents as the shell draws them in the sidebar, on every
+ * page and in the phone's drawer. Opening a document or creating one in a
+ * folder opens the Editor (the reducer does) and reports back through
+ * `onChoose`, so the shell closes the drawer. Details exist only while the
+ * Editor is open.
+ */
+const COLLAPSED_EDITOR_FOLDERS_KEY = 'inqtrix.researchDesk.editorCollapsedFolders'
+
+/** What the keyboard walks in the file tree: a document's row and a folder's toggle. */
+const TREE_ROW_SELECTOR = '[data-explorer-cells], [data-explorer-folder-toggle]'
+
+/** The folders the person closed in the file area, as the browser kept them. */
+function readCollapsedEditorFolders(): ReadonlySet<string> {
+  try {
+    const stored: unknown = JSON.parse(window.localStorage.getItem(COLLAPSED_EDITOR_FOLDERS_KEY) ?? '[]')
+    return new Set(Array.isArray(stored) ? stored.filter((id): id is string => typeof id === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+
+function storeCollapsedEditorFolders(folderIds: ReadonlySet<string>) {
+  try {
+    window.localStorage.setItem(COLLAPSED_EDITOR_FOLDERS_KEY, JSON.stringify([...folderIds]))
+  } catch {
+    // Without storage every folder is open again on the next visit.
+  }
+}
+
+export function EditorFileTree({
   activeDocumentId,
   copy,
   dispatch,
   documents,
   folders,
+  onChoose,
   onDocumentDetails,
   onPrefetchDocument,
   pinnedDocumentIds,
@@ -2446,7 +2381,10 @@ function EditorFileTree({
   dispatch: Dispatch<ResearchDeskAction>
   documents: EditorDocumentRecord[]
   folders: EditorFolderRecord[]
-  onDocumentDetails: (document: EditorDocumentRecord) => void
+  /** After a document was opened or created from the list. */
+  onChoose?: () => void
+  /** The open Editor's details; absent on a page, where the action hides. */
+  onDocumentDetails?: (document: EditorDocumentRecord) => void
   onPrefetchDocument?: (documentId: string) => void
   pinnedDocumentIds: readonly string[]
   reportOptions: CompletedReportOption[]
@@ -2454,7 +2392,32 @@ function EditorFileTree({
   sortMode: ExplorerSortMode
 }) {
   const { locale, t } = useLocale()
-  const [expandedFolderIds, setExpandedFolderIds] = useState<ReadonlySet<string>>(() => new Set(folders.map((folder) => folder.id)))
+  // A folder is open unless the person closed it; the browser keeps which
+  // ones they closed, so a change of the folder list reopens none of them.
+  const [collapsedFolderIds, setCollapsedFolderIds] = useState<ReadonlySet<string>>(readCollapsedEditorFolders)
+  const allFoldersCollapsed = folders.length > 0 && folders.every((folder) => collapsedFolderIds.has(folder.id))
+  const changeCollapsedFolders = (change: (current: ReadonlySet<string>) => ReadonlySet<string>) => {
+    setCollapsedFolderIds((current) => {
+      const next = change(current)
+      storeCollapsedEditorFolders(next)
+      return next
+    })
+  }
+  // One menu for the whole tree: at the pointer after a right click, at the
+  // row from the keyboard or from a folder's own button.
+  const [treeMenu, setTreeMenu] = useState<
+    | { at: MenuPlace; documentId: string; kind: 'document' }
+    | { at: MenuPlace; folderId: string; kind: 'folder' }
+    | null
+  >(null)
+  const treeMenuReturnRef = useRef<HTMLElement | null>(null)
+  // Deleting asks first: a document is gone for good, and a folder sets its
+  // documents loose.
+  const [pendingDelete, setPendingDelete] = useState<
+    | { document: EditorDocumentRecord; kind: 'document' }
+    | { folder: EditorFolderRecord; kind: 'folder' }
+    | null
+  >(null)
   const [visibleDocumentCounts, setVisibleDocumentCounts] = useState<Record<string, number>>({})
   const [draggedDocumentId, setDraggedDocumentId] = useState<string | null>(null)
   const [draggedFolderId, setDraggedFolderId] = useState<string | null>(null)
@@ -2495,35 +2458,20 @@ function EditorFileTree({
       folderIds: orderedFolders.map((folder) => folder.id),
       itemIds: [
         ...pinnedDocuments.map((document) => document.id),
-        // Shared section renders between Pinned and the folders — adopt
-        // its sorted order too, or it reshuffles at the manual switch.
-        ...sharedDocuments.map((document) => document.id),
         ...orderedFolders.flatMap((folder) =>
           treeDocuments.filter((document) => document.folderId === folder.id).map((document) => document.id)),
         ...ungroupedDocuments.map((document) => document.id),
+        // The shared section stands below the tree; adopt its sorted order
+        // too, or it reshuffles at the manual switch.
+        ...sharedDocuments.map((document) => document.id),
       ],
       type: 'adoptExplorerOrder',
     })
   }
   const adoptVisibleOrderRef = useRef(adoptVisibleOrderIfAutomatic)
   adoptVisibleOrderRef.current = adoptVisibleOrderIfAutomatic
-  const [searchQuery, setSearchQuery] = useState('')
-  const trimmedQuery = searchQuery.trim().toLowerCase()
-  const isSearching = trimmedQuery.length > 0
-  // Title search runs over the already-loaded documents (the tree hydrates all
-  // document metadata up front; only bodies are lazy), so it is a client-side
-  // filter across every folder — no server round-trip. Matches keep the
-  // document order so the result list reads top-to-bottom like the tree.
-  const searchResults = useMemo(
-    () => (isSearching
-      ? documents.filter((document) => document.title.toLowerCase().includes(trimmedQuery))
-      : []),
-    [documents, isSearching, trimmedQuery],
-  )
-
-  useEffect(() => {
-    setExpandedFolderIds((current) => new Set([...current, ...folders.map((folder) => folder.id)]))
-  }, [folders])
+  // The file area has no search of its own: the corner's lens opens the
+  // app's search window, which finds documents by their titles.
 
   function visibleDocumentCount(sectionId: string) {
     return visibleDocumentCounts[sectionId] ?? EXPLORER_SECTION_REVEAL_STEP
@@ -2560,7 +2508,7 @@ function EditorFileTree({
       suppressFolderToggleClickRef.current = false
       return
     }
-    setExpandedFolderIds((current) => {
+    changeCollapsedFolders((current) => {
       const next = new Set(current)
       if (next.has(folderId)) {
         next.delete(folderId)
@@ -2571,12 +2519,158 @@ function EditorFileTree({
     })
   }
 
+  function toggleAllFolders() {
+    changeCollapsedFolders(() => (allFoldersCollapsed ? new Set() : new Set(folders.map((folder) => folder.id))))
+  }
+
+  /** A new document lands in the folder of the open one, or loose without one. */
+  function createDocumentBesideOpenOne() {
+    const openDocument = documents.find((document) => document.id === activeDocumentId)
+    const folderId = openDocument?.folderId && folders.some((folder) => folder.id === openDocument.folderId)
+      ? openDocument.folderId
+      : null
+    if (folderId) changeCollapsedFolders((current) => new Set([...current].filter((id) => id !== folderId)))
+    requestNewDocumentFocus()
+    dispatch({ folderId, type: 'createEditorDocument' })
+    onChoose?.()
+  }
+
+  /** Opens the folder of the open document, shows it past a folder's cap and
+   * brings its row into view. */
+  function revealOpenDocument() {
+    const openDocument = documents.find((document) => document.id === activeDocumentId)
+    if (!openDocument) return
+    const folderId = openDocument.folderId
+    if (folderId) {
+      changeCollapsedFolders((current) => new Set([...current].filter((id) => id !== folderId)))
+      const position = treeDocuments.filter((document) => document.folderId === folderId).findIndex((document) => document.id === openDocument.id)
+      setVisibleDocumentCounts((current) => ({ ...current, [folderId]: Math.max(current[folderId] ?? EXPLORER_SECTION_REVEAL_STEP, position + 1) }))
+    }
+    window.requestAnimationFrame(() => {
+      const rows = listRef.current?.querySelectorAll<HTMLElement>('[data-editor-document-id]') ?? []
+      const row = [...rows].find((candidate) => candidate.dataset.editorDocumentId === openDocument.id)
+      row?.scrollIntoView({ block: 'nearest' })
+      row?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true })
+    })
+  }
+
+  function openDocumentMenu(documentId: string, at: MenuPlace, from: HTMLElement | null) {
+    treeMenuReturnRef.current = from
+    setTreeMenu({ at, documentId, kind: 'document' })
+  }
+
+  function openFolderMenu(folderId: string, at: MenuPlace, from: HTMLElement | null) {
+    treeMenuReturnRef.current = from
+    setTreeMenu({ at, folderId, kind: 'folder' })
+  }
+
+  /** Moves a document to the end of a folder, or out of every folder. */
+  function moveDocumentTo(documentId: string, folderId: string | null) {
+    const siblings = folderId
+      ? treeDocuments.filter((document) => document.folderId === folderId)
+      : ungroupedDocuments
+    if (folderId) changeCollapsedFolders((current) => new Set([...current].filter((id) => id !== folderId)))
+    dispatch({
+      documentId,
+      folderId,
+      targetIndex: siblings.filter((document) => document.id !== documentId).length,
+      type: 'moveEditorDocumentToFolder',
+    })
+  }
+
+  function confirmPendingDelete() {
+    if (pendingDelete?.kind === 'document') dispatch({ documentId: pendingDelete.document.id, type: 'deleteEditorDocument' })
+    if (pendingDelete?.kind === 'folder') dispatch({ folderId: pendingDelete.folder.id, type: 'deleteEditorFolder' })
+    setPendingDelete(null)
+  }
+
+  /**
+   * The keyboard in the tree. Up and down walk the visible rows, Home and End
+   * reach the first and the last. Right opens a folder or steps into it, left
+   * closes it or steps from a document to its folder. F2 renames, Delete asks
+   * to delete, and the menu key (or Shift+F10) opens the row's menu at the row.
+   * Enter and Space are the row's own click.
+   */
+  function handleTreeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (!(event.target instanceof HTMLElement) || event.altKey || event.ctrlKey || event.metaKey) return
+    const row = event.target.closest<HTMLElement>(TREE_ROW_SELECTOR)
+    if (!row || row !== event.target) return
+    const rows = [...(listRef.current?.querySelectorAll<HTMLElement>(TREE_ROW_SELECTOR) ?? [])]
+    const index = rows.indexOf(row)
+    const documentId = row.closest<HTMLElement>('[data-editor-document-id]')?.dataset.editorDocumentId
+    const treeDocument = documentId ? documents.find((candidate) => candidate.id === documentId) : undefined
+    const folderId = row.closest<HTMLElement>('[data-editor-folder-id]')?.dataset.editorFolderId
+    const folder = !treeDocument && folderId ? folders.find((candidate) => candidate.id === folderId) : undefined
+    const go = (next: HTMLElement | null | undefined) => {
+      if (!next) return
+      event.preventDefault()
+      next.focus()
+    }
+    const menuKey = event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')
+    if (menuKey) {
+      event.preventDefault()
+      if (treeDocument) openDocumentMenu(treeDocument.id, menuPlaceBelow(row), row)
+      else if (folder) openFolderMenu(folder.id, menuPlaceBelow(row), row)
+      return
+    }
+    if (event.shiftKey) return
+    switch (event.key) {
+      case 'ArrowDown':
+        go(rows[index + 1])
+        break
+      case 'ArrowUp':
+        go(rows[index - 1])
+        break
+      case 'Home':
+        go(rows[0])
+        break
+      case 'End':
+        go(rows[rows.length - 1])
+        break
+      case 'ArrowRight':
+        if (!folder) break
+        event.preventDefault()
+        if (collapsedFolderIds.has(folder.id)) toggleFolder(folder.id)
+        else if (rows[index + 1]?.closest('[data-editor-folder-id]') === row.closest('[data-editor-folder-id]')) rows[index + 1].focus()
+        break
+      case 'ArrowLeft':
+        if (folder) {
+          if (collapsedFolderIds.has(folder.id)) break
+          event.preventDefault()
+          toggleFolder(folder.id)
+        } else {
+          go(row.closest('[data-editor-folder-id]')?.querySelector<HTMLElement>('[data-explorer-folder-toggle]'))
+        }
+        break
+      case 'F2':
+        if (treeDocument && editorDocumentRailCapabilities(treeDocument).canRename) {
+          event.preventDefault()
+          startDocumentTitleEdit(treeDocument)
+        } else if (folder) {
+          event.preventDefault()
+          startFolderTitleEdit(folder)
+        }
+        break
+      case 'Delete':
+        if (treeDocument && editorDocumentRailCapabilities(treeDocument).canDelete) {
+          event.preventDefault()
+          setPendingDelete({ document: treeDocument, kind: 'document' })
+        } else if (folder) {
+          event.preventDefault()
+          setPendingDelete({ folder, kind: 'folder' })
+        }
+        break
+      default:
+    }
+  }
+
   function openDocumentFromTree(documentId: string) {
     if (suppressDocumentOpenClickRef.current) {
       suppressDocumentOpenClickRef.current = false
       return
     }
     dispatch({ documentId, type: 'openEditorDocument' })
+    onChoose?.()
   }
 
   function startDocumentTitleEdit(document: EditorDocumentRecord) {
@@ -2765,78 +2859,80 @@ function EditorFileTree({
     document.addEventListener('pointercancel', cleanupPointerDrag)
   }
 
+  // A new document starts from the sidebar's "+ New document" (the frame), so
+  // the list only carries what fills and orders it: a report import, sorting
+  // and new folders.
+  const menuDocument = treeMenu?.kind === 'document' ? documents.find((document) => document.id === treeMenu.documentId) : undefined
+  const menuFolder = treeMenu?.kind === 'folder' ? folders.find((folder) => folder.id === treeMenu.folderId) : undefined
+  const menuCapabilities = menuDocument ? editorDocumentRailCapabilities(menuDocument) : null
+  const menuDocumentPinned = menuDocument ? pinnedDocumentIdSet.has(menuDocument.id) : false
+
   return (
-    <aside className="inqtrix-contained-panel flex h-full w-full min-w-0 flex-col bg-surface">
-      <div className="flex inqtrix-panel-header items-center justify-between border-b border-border px-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <h2 className="t-section truncate">{copy.documents}</h2>
-        </div>
-        <div className="flex items-center gap-1">
-          <ImportReportMenu copy={copy} dispatch={dispatch} reportOptions={reportOptions} />
-          <ExplorerSortMenu
-            mode={sortMode}
-            onChangeMode={(mode) => dispatch({ desk: 'editor', mode, type: 'setExplorerSortMode' })}
-          />
-          <TooltipButton
-            label={copy.createFolder}
-            onClick={() => dispatch({ title: copy.createFolder, type: 'createEditorFolder' })}
-          >
-            <FolderPlus className="size-4" />
-          </TooltipButton>
-          <TooltipButton
-            label={copy.createDocument}
-            onClick={() => dispatch({ type: 'createEditorDocument' })}
-          >
-            <SquarePen className="size-4" />
-          </TooltipButton>
-        </div>
-      </div>
-      <ExplorerSearchField
-        clearLabel={copy.searchClear}
-        label={copy.searchDocuments}
-        onChange={setSearchQuery}
-        onClear={() => setSearchQuery('')}
-        placeholder={copy.searchDocuments}
-        value={searchQuery}
-      />
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="inqtrix-explorer-list space-y-1 p-2" ref={listRef}>
-          {isSearching ? (
-            searchResults.length > 0 ? (
-              <div className="space-y-0.5">
-                {searchResults.map((document) => (
-                  <EditorDocumentTreeItem
-                    beginDocumentDrag={beginDocumentDrag}
-                    cancelTitleEdit={cancelDocumentTitleEdit}
-                    commitTitleEdit={commitDocumentTitleEdit}
-                    copy={copy}
-                    document={document}
-                    isActive={activeDocumentId === document.id}
-                    isDragging={false}
-                    isEditing={editingDocumentId === document.id}
-                    isNested={false}
-                    isPinned={pinnedDocumentIdSet.has(document.id)}
-                    isRunning={runningDocumentId === document.id}
-                    key={document.id}
-                    onDelete={() => dispatch({ documentId: document.id, type: 'deleteEditorDocument' })}
-                    onDetails={() => onDocumentDetails(document)}
-                    onDraftChange={setDocumentTitleDraft}
-                    onOpen={() => openDocumentFromTree(document.id)}
-                    onPrefetch={() => onPrefetchDocument?.(document.id)}
-                    onTogglePinned={() => dispatch({ documentId: document.id, type: 'togglePinnedEditorDocument' })}
-                    showAfterIndicator={false}
-                    showBeforeIndicator={false}
-                    startTitleEdit={startDocumentTitleEdit}
-                    titleDraft={documentTitleDraft}
-                    titleInputRef={documentTitleInputRef}
-                  />
-                ))}
-              </div>
-            ) : (
-              <p className="px-2 py-6 text-center t-meta-sm text-muted-foreground">{copy.searchNoResults}</p>
-            )
-          ) : (
+    <aside aria-label={copy.documents} className="inqtrix-contained-panel flex h-full w-full min-w-0 flex-col">
+      {/* The file area's own row of tools: what it holds, and what one does
+          to all of it. Creating a document lives here, not in the frame. */}
+      <ExplorerListHead
+        data-editor-tree-toolbar
+        actions={(
           <>
+            <TooltipButton label={t.frame.newDocument} onClick={createDocumentBesideOpenOne}>
+              <FilePlus className="icon-md" />
+            </TooltipButton>
+            <TooltipButton label={copy.createFolder} onClick={() => dispatch({ title: copy.createFolder, type: 'createEditorFolder' })}>
+              <FolderPlus className="icon-md" />
+            </TooltipButton>
+            <ExplorerSortMenu
+              mode={sortMode}
+              onChangeMode={(mode) => dispatch({ desk: 'editor', mode, type: 'setExplorerSortMode' })}
+            />
+            <TooltipButton
+              disabled={!hasFolders}
+              label={allFoldersCollapsed ? copy.expandAllFolders : copy.collapseAllFolders}
+              onClick={toggleAllFolders}
+            >
+              {allFoldersCollapsed ? <UnfoldVertical className="icon-md" /> : <FoldVertical className="icon-md" />}
+            </TooltipButton>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button aria-label={copy.treeMore} className="shrink-0" size="icon" type="button" variant="ghost">
+                  <MoreHorizontal className="icon-md" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-max max-w-72">
+                <DropdownMenuItem disabled={!activeDocumentId} onSelect={revealOpenDocument}>
+                  <Crosshair className="text-muted-foreground" />
+                  {copy.revealOpenDocument}
+                </DropdownMenuItem>
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger>
+                    <BookOpen className="text-muted-foreground" />
+                    {copy.importReport}
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent className="max-h-80 w-64 overflow-y-auto">
+                    {reportOptions.length === 0 ? (
+                      <p className="px-2 py-1.5 t-meta text-muted-foreground">{copy.noReports}</p>
+                    ) : reportOptions.map((report) => (
+                      <DropdownMenuItem
+                        key={report.runId}
+                        onSelect={() => dispatch({ runId: report.runId, type: 'importResearchReportToEditor' })}
+                      >
+                        <span className="min-w-0">
+                          <span className="block truncate">@research:{report.label}</span>
+                          <span className="block truncate t-meta-sm text-muted-foreground">{report.title}</span>
+                        </span>
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </>
+        )}
+      >
+        {copy.documents}
+      </ExplorerListHead>
+      <ScrollArea className="min-h-0 flex-1">
+        <div className="inqtrix-explorer-list space-y-0.5 px-2 pb-2" onKeyDown={handleTreeKeyDown} ref={listRef}>
           {pinnedDocuments.length > 0 ? (
             <section className="space-y-0.5">
               <ExplorerSectionLabel className="pt-0">{copy.pinned}</ExplorerSectionLabel>
@@ -2854,9 +2950,10 @@ function EditorFileTree({
                   isPinned
                   isRunning={runningDocumentId === document.id}
                   key={document.id}
-                  onDelete={() => dispatch({ documentId: document.id, type: 'deleteEditorDocument' })}
-                  onDetails={() => onDocumentDetails(document)}
+                  onDelete={() => setPendingDelete({ document, kind: 'document' })}
+                  onDetails={onDocumentDetails ? () => onDocumentDetails(document) : undefined}
                   onDraftChange={setDocumentTitleDraft}
+                  onMenu={(at, from) => openDocumentMenu(document.id, at, from)}
                   onOpen={() => openDocumentFromTree(document.id)}
                   onPrefetch={() => onPrefetchDocument?.(document.id)}
                   onTogglePinned={() => dispatch({ documentId: document.id, type: 'togglePinnedEditorDocument' })}
@@ -2869,61 +2966,16 @@ function EditorFileTree({
               ))}
             </section>
           ) : null}
-          {sharedDocuments.length > 0 ? (
-            <section className="space-y-0.5" data-editor-shared-documents>
-              <ExplorerSectionLabel className="flex items-center justify-between">
-                <span>{t.sharing.sharedWithMe}</span>
-                <span
-                  className="t-hint tabular-nums text-muted-foreground"
-                >
-                  <span aria-hidden="true">{sharedDocuments.length}</span>
-                  <span className="sr-only">
-                    {sharedDocuments.length} {t.sharing.sharedBadge}
-                  </span>
-                </span>
+          <div className="space-y-0.5" data-editor-owned-documents>
+            {/* The toolbar names the file area; the tree needs a title of its
+                own only below another section. */}
+            {pinnedDocuments.length > 0 ? (
+              <ExplorerSectionLabel>
+                {translations[locale].editorWorkspace.myDocuments}
               </ExplorerSectionLabel>
-              {/* No cap: shared documents are their own list, not a folder. */}
-              {sharedDocuments.map((document) => (
-                  <EditorDocumentTreeItem
-                    beginDocumentDrag={beginDocumentDrag}
-                    cancelTitleEdit={cancelDocumentTitleEdit}
-                    commitTitleEdit={commitDocumentTitleEdit}
-                    copy={copy}
-                    document={document}
-                    isActive={activeDocumentId === document.id}
-                    isDragging={false}
-                    isEditing={false}
-                    isNested={false}
-                    isPinned={false}
-                    isRunning={runningDocumentId === document.id}
-                    key={document.id}
-                    onDelete={() => undefined}
-                    onDetails={() => onDocumentDetails(document)}
-                    onDraftChange={setDocumentTitleDraft}
-                    onOpen={() => openDocumentFromTree(document.id)}
-                    onPrefetch={() => onPrefetchDocument?.(document.id)}
-                    onTogglePinned={() => undefined}
-                    showAfterIndicator={false}
-                    showBeforeIndicator={false}
-                    startTitleEdit={startDocumentTitleEdit}
-                    titleDraft={documentTitleDraft}
-                    titleInputRef={documentTitleInputRef}
-                  />
-                ))}
-            </section>
-          ) : null}
-          <div
-            className={cn(
-              'space-y-1',
-              sharedDocuments.length > 0 && 'mt-2 border-t border-border pt-1',
-            )}
-            data-editor-owned-documents
-          >
-            <ExplorerSectionLabel>
-              {locale === 'de' ? 'Meine Dokumente' : 'My documents'}
-            </ExplorerSectionLabel>
+            ) : null}
           {orderedFolders.map((folder, folderIndex) => {
-            const isExpanded = expandedFolderIds.has(folder.id)
+            const isExpanded = !collapsedFolderIds.has(folder.id)
             const isDraggingFolder = draggedFolderId === folder.id
             const showFolderBeforeIndicator = folderDropTargetIndex === folderIndex
             const showFolderAfterIndicator = folderDropTargetIndex === folders.length && folderIndex === folders.length - 1
@@ -2935,7 +2987,7 @@ function EditorFileTree({
                 className={cn(
                   'relative transition-colors',
                   showDropFrame && 'bg-brand-subtle/45',
-                  isDraggingFolder && 'scale-[0.995] opacity-80 shadow-[0_8px_20px_var(--shadow-soft)] ring-1 ring-ring/40',
+                  isDraggingFolder && 'scale-[0.995] opacity-80 shadow-float ring-1 ring-ring/40',
                 )}
                 data-editor-document-section
                 data-editor-draggable-folder-id={folder.id}
@@ -2947,47 +2999,25 @@ function EditorFileTree({
                 <ExplorerFolderRow
                   onPointerDown={(event) => beginFolderDrag(event, folder.id)}
                   actions={(
-                    <>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            aria-label={copy.options}
-                            className="size-6 shrink-0 text-foreground/55 hover:text-foreground"
-                            size="icon"
-                            type="button"
-                            variant="ghost"
-                          >
-                            <MoreHorizontal className="icon-sm" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="w-56">
-                          <DropdownMenuItem onSelect={() => startFolderTitleEdit(folder)}>
-                            <PencilLine className="icon-sm" />
-                            {copy.renameFolder}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            className="text-destructive focus:text-destructive"
-                            onSelect={() => dispatch({ folderId: folder.id, type: 'deleteEditorFolder' })}
-                          >
-                            <Trash2 className="icon-sm" />
-                            {copy.deleteFolder}
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                      <button
-                        aria-label={copy.createDocument}
-                        className="grid size-6 shrink-0 place-items-center rounded-sm text-foreground/50 transition hover:bg-surface hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        onClick={() => dispatch({ folderId: folder.id, type: 'createEditorDocument' })}
-                        type="button"
-                      >
-                        <SquarePen className="icon-sm" />
-                      </button>
-                    </>
+                    <Button
+                      aria-label={`${copy.options}: ${folder.title}`}
+                      className="shrink-0"
+                      onClick={(event) => openFolderMenu(folder.id, menuPlaceBelow(event.currentTarget), event.currentTarget)}
+                      size="icon"
+                      type="button"
+                      variant="ghost"
+                    >
+                      <MoreHorizontal className="icon-sm" />
+                    </Button>
                   )}
+                  onContextMenu={(event) => {
+                    event.preventDefault()
+                    openFolderMenu(folder.id, { x: event.clientX, y: event.clientY }, event.currentTarget.querySelector<HTMLElement>('[data-explorer-folder-toggle]'))
+                  }}
                 >
                   {editingFolderId === folder.id ? (
-                    <span className="flex min-h-8 min-w-0 items-center gap-1.5" data-explorer-action>
-                      <FolderOpen className="icon-sm shrink-0 text-muted-foreground" />
+                    <span className="flex min-w-0 items-center gap-2" data-explorer-action>
+                      <ExplorerRowIcon><FolderOpen className="icon-sm" /></ExplorerRowIcon>
                       <input
                         aria-label={copy.renameFolder}
                         className="min-w-0 flex-1 rounded-sm border-0 bg-background/85 px-1.5 py-0.5 t-list text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -3009,7 +3039,6 @@ function EditorFileTree({
                     </span>
                   ) : (
                     <ExplorerFolderToggle
-                      count={folderDocuments.length}
                       expanded={isExpanded}
                       icon={isExpanded ? <FolderOpen className="icon-sm shrink-0" /> : <Folder className="icon-sm shrink-0" />}
                       label={`${isExpanded ? copy.hideTree : copy.showTree}: ${folder.title}`}
@@ -3023,7 +3052,7 @@ function EditorFileTree({
                   )}
                 </ExplorerFolderRow>
                 {isExpanded ? (
-                  <div className="space-y-0.5">
+                  <ExplorerBranch level={1}>
                     {folderDocuments.slice(0, visibleCount).map((document, index) => (
                       <EditorDocumentTreeItem
                         beginDocumentDrag={beginDocumentDrag}
@@ -3038,9 +3067,10 @@ function EditorFileTree({
                         isPinned={false}
                         isRunning={runningDocumentId === document.id}
                         key={document.id}
-                        onDelete={() => dispatch({ documentId: document.id, type: 'deleteEditorDocument' })}
-                        onDetails={() => onDocumentDetails(document)}
+                        onDelete={() => setPendingDelete({ document, kind: 'document' })}
+                        onDetails={onDocumentDetails ? () => onDocumentDetails(document) : undefined}
                         onDraftChange={setDocumentTitleDraft}
+                        onMenu={(at, from) => openDocumentMenu(document.id, at, from)}
                         onOpen={() => openDocumentFromTree(document.id)}
                         onPrefetch={() => onPrefetchDocument?.(document.id)}
                         onTogglePinned={() => dispatch({ documentId: document.id, type: 'togglePinnedEditorDocument' })}
@@ -3059,10 +3089,17 @@ function EditorFileTree({
                       total={folderDocuments.length}
                       visibleCount={visibleCount}
                     />
+                    {/* An empty folder says so under its name, and while a
+                        document is carried, what dropping it here does. */}
                     {folderDocuments.length === 0 ? (
-                      <p className="rounded-md px-2 py-1.5 t-meta-sm font-medium text-muted-foreground">{copy.dropIntoFolder}</p>
+                      <p
+                        className="flex min-h-control-sm items-center pl-15 t-meta text-muted-foreground"
+                        data-editor-folder-empty
+                      >
+                        {draggedDocumentId ? copy.dropIntoFolder : copy.emptyFolder}
+                      </p>
                     ) : null}
-                  </div>
+                  </ExplorerBranch>
                 ) : null}
               </section>
             )
@@ -3088,9 +3125,10 @@ function EditorFileTree({
                   isPinned={false}
                   isRunning={runningDocumentId === document.id}
                   key={document.id}
-                  onDelete={() => dispatch({ documentId: document.id, type: 'deleteEditorDocument' })}
-                  onDetails={() => onDocumentDetails(document)}
+                  onDelete={() => setPendingDelete({ document, kind: 'document' })}
+                  onDetails={onDocumentDetails ? () => onDocumentDetails(document) : undefined}
                   onDraftChange={setDocumentTitleDraft}
+                  onMenu={(at, from) => openDocumentMenu(document.id, at, from)}
                   onOpen={() => openDocumentFromTree(document.id)}
                   onPrefetch={() => onPrefetchDocument?.(document.id)}
                   onTogglePinned={() => dispatch({ documentId: document.id, type: 'togglePinnedEditorDocument' })}
@@ -3107,11 +3145,177 @@ function EditorFileTree({
             </section>
           ) : null}
           </div>
-          </>
-          )}
+          {sharedDocuments.length > 0 ? (
+            <section className="space-y-0.5" data-editor-shared-documents>
+              <ExplorerSectionLabel
+                actions={(
+                  <span className="t-hint tabular-nums text-muted-foreground">
+                    <span aria-hidden="true">{sharedDocuments.length}</span>
+                    <span className="sr-only">
+                      {sharedDocuments.length} {t.sharing.sharedBadge}
+                    </span>
+                  </span>
+                )}
+              >
+                {t.sharing.sharedWithMe}
+              </ExplorerSectionLabel>
+              {/* No cap: shared documents are their own list, not a folder. */}
+              {sharedDocuments.map((document) => (
+                  <EditorDocumentTreeItem
+                    beginDocumentDrag={beginDocumentDrag}
+                    cancelTitleEdit={cancelDocumentTitleEdit}
+                    commitTitleEdit={commitDocumentTitleEdit}
+                    copy={copy}
+                    document={document}
+                    isActive={activeDocumentId === document.id}
+                    isDragging={false}
+                    isEditing={false}
+                    isNested={false}
+                    isPinned={false}
+                    isRunning={runningDocumentId === document.id}
+                    key={document.id}
+                    onDelete={() => undefined}
+                    onDetails={onDocumentDetails ? () => onDocumentDetails(document) : undefined}
+                    onDraftChange={setDocumentTitleDraft}
+                    onMenu={(at, from) => openDocumentMenu(document.id, at, from)}
+                    onOpen={() => openDocumentFromTree(document.id)}
+                    onPrefetch={() => onPrefetchDocument?.(document.id)}
+                    onTogglePinned={() => undefined}
+                    showAfterIndicator={false}
+                    showBeforeIndicator={false}
+                    startTitleEdit={startDocumentTitleEdit}
+                    titleDraft={documentTitleDraft}
+                    titleInputRef={documentTitleInputRef}
+                  />
+                ))}
+            </section>
+          ) : null}
         </div>
       </ScrollArea>
-      <QuotaUsageFooter dimensions={['llm_tokens']} />
+      <EditorOutlineSection copy={copy} onJump={onChoose} />
+      <PointerMenu
+        at={treeMenu?.at ?? null}
+        className="w-max min-w-48 max-w-72"
+        label={menuDocument?.title ?? menuFolder?.title ?? copy.documents}
+        onClose={() => setTreeMenu(null)}
+        returnFocus={() => treeMenuReturnRef.current}
+      >
+        {menuDocument && menuCapabilities ? (
+          <>
+            <DropdownMenuItem onSelect={() => openDocumentFromTree(menuDocument.id)}>
+              <FileText className="text-muted-foreground" />
+              {copy.openDocument}
+            </DropdownMenuItem>
+            {menuCapabilities.canRename ? (
+              <DropdownMenuItem onSelect={() => startDocumentTitleEdit(menuDocument)}>
+                <PencilLine className="text-muted-foreground" />
+                {copy.renameDocument}
+                <DropdownMenuShortcut>F2</DropdownMenuShortcut>
+              </DropdownMenuItem>
+            ) : null}
+            {menuCapabilities.canDelete ? (
+              <DropdownMenuItem onSelect={() => dispatch({ documentId: menuDocument.id, type: 'togglePinnedEditorDocument' })}>
+                {menuDocumentPinned ? <PinOff className="text-muted-foreground" /> : <Pin className="text-muted-foreground" />}
+                {menuDocumentPinned ? copy.unpinDocument : copy.pinDocument}
+              </DropdownMenuItem>
+            ) : null}
+            {menuCapabilities.canDrag && hasFolders ? (
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger>
+                  <FolderOpen className="text-muted-foreground" />
+                  {copy.moveDocument}
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="max-h-80 w-max min-w-40 max-w-64 overflow-y-auto">
+                  {orderedFolders.map((folder) => (
+                    <DropdownMenuItem
+                      disabled={menuDocument.folderId === folder.id}
+                      key={folder.id}
+                      onSelect={() => moveDocumentTo(menuDocument.id, folder.id)}
+                    >
+                      <Folder className="text-muted-foreground" />
+                      <span className="min-w-0 truncate">{folder.title}</span>
+                    </DropdownMenuItem>
+                  ))}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    disabled={!menuDocument.folderId || !folders.some((folder) => folder.id === menuDocument.folderId)}
+                    onSelect={() => moveDocumentTo(menuDocument.id, null)}
+                  >
+                    {copy.moveOutOfFolders}
+                  </DropdownMenuItem>
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+            ) : null}
+            {menuCapabilities.canOpenDetails && onDocumentDetails ? (
+              <DropdownMenuItem onSelect={() => onDocumentDetails(menuDocument)}>
+                <Info className="text-muted-foreground" />
+                {translations[locale].editorWorkspace.documentDetails}
+              </DropdownMenuItem>
+            ) : null}
+            {menuCapabilities.canDelete ? (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  className="text-destructive focus:text-destructive"
+                  onSelect={() => setPendingDelete({ document: menuDocument, kind: 'document' })}
+                >
+                  <Trash2 />
+                  {copy.deleteDocument}
+                  <DropdownMenuShortcut>{copy.deleteKey}</DropdownMenuShortcut>
+                </DropdownMenuItem>
+              </>
+            ) : null}
+          </>
+        ) : menuFolder ? (
+          <>
+            <DropdownMenuItem
+              onSelect={() => {
+                changeCollapsedFolders((current) => new Set([...current].filter((id) => id !== menuFolder.id)))
+                requestNewDocumentFocus()
+                dispatch({ folderId: menuFolder.id, type: 'createEditorDocument' })
+                onChoose?.()
+              }}
+            >
+              <FilePlus className="text-muted-foreground" />
+              {t.frame.newDocument}
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => startFolderTitleEdit(menuFolder)}>
+              <PencilLine className="text-muted-foreground" />
+              {copy.renameFolder}
+              <DropdownMenuShortcut>F2</DropdownMenuShortcut>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              className="text-destructive focus:text-destructive"
+              onSelect={() => setPendingDelete({ folder: menuFolder, kind: 'folder' })}
+            >
+              <Trash2 />
+              {copy.deleteFolder}
+              <DropdownMenuShortcut>{copy.deleteKey}</DropdownMenuShortcut>
+            </DropdownMenuItem>
+          </>
+        ) : null}
+      </PointerMenu>
+      <Dialog
+        closeLabel={t.common.close}
+        footer={(
+          <>
+            <Button onClick={() => setPendingDelete(null)} type="button" variant="outline">{copy.cancel}</Button>
+            <Button data-editor-confirm-delete onClick={confirmPendingDelete} type="button" variant="destructive">{copy.deleteConfirm}</Button>
+          </>
+        )}
+        onClose={() => setPendingDelete(null)}
+        open={pendingDelete !== null}
+        title={pendingDelete?.kind === 'folder' ? copy.deleteFolderQuestion : copy.deleteDocumentQuestion}
+      >
+        <p className="t-body text-foreground">
+          {pendingDelete?.kind === 'folder'
+            ? fill(copy.deleteFolderConsequence, { title: pendingDelete.folder.title })
+            : pendingDelete
+              ? fill(copy.deleteDocumentConsequence, { title: pendingDelete.document.title })
+              : null}
+        </p>
+      </Dialog>
     </aside>
   )
 }
@@ -3131,6 +3335,7 @@ function EditorDocumentTreeItem({
   onDelete,
   onDetails,
   onDraftChange,
+  onMenu,
   onOpen,
   onPrefetch,
   onTogglePinned,
@@ -3152,8 +3357,10 @@ function EditorDocumentTreeItem({
   isPinned: boolean
   isRunning: boolean
   onDelete: () => void
-  onDetails: () => void
+  onDetails?: () => void
   onDraftChange: (value: string) => void
+  /** Opens the tree's menu for this document at a place of the window. */
+  onMenu: (at: MenuPlace, from: HTMLElement | null) => void
   onOpen: () => void
   onPrefetch?: () => void
   onTogglePinned: () => void
@@ -3164,37 +3371,27 @@ function EditorDocumentTreeItem({
   titleInputRef: RefObject<HTMLInputElement | null>
 }) {
   const { locale, t } = useLocale()
-  const timeLabel = displayRelativeAge(document.updatedAt, locale)
   const permission = sharePermissionLabel(document.access?.permission ?? 'view', locale, {
     edit: t.sharing.permissionEdit,
     view: t.sharing.permissionView,
   })
   const ownerName = document.access?.owner?.name
-    ?? (locale === 'de' ? 'Unbekannter Nutzer' : 'Unknown user')
-  const shareDetails = t.sharing.sharedBy
-    .replace('{name}', () => ownerName)
+    ?? (translations[locale].editorWorkspace.unknownUser)
+  const shareDetails = fill(t.sharing.sharedBy, { name: ownerName })
     .concat(` · ${permission}`)
   // One grammar for every row: the leading icon says who is involved, the
   // trailing hover actions say what can be done — and the details action
   // appears exactly where a details page exists.
   const rowKind = editorDocumentRowKind(document)
   const railCapabilities = editorDocumentRailCapabilities(document)
-  const detailsLabel = locale === 'de' ? 'Dokumentdetails' : 'Document details'
+  const detailsLabel = translations[locale].editorWorkspace.documentDetails
   const title = (
     <span
       className="flex min-w-0 items-center gap-1.5"
       title={document.recovery
-        ? locale === 'de' ? 'Lokales Recovery-Artefakt' : 'Local recovery artifact'
+        ? translations[locale].editorWorkspace.localRecoveryArtifact
         : rowKind === 'shared-with-me' ? shareDetails : undefined}
     >
-      {railCapabilities.leadingRole === 'file' ? (
-        <FileText aria-hidden="true" className="icon-sm shrink-0 text-muted-foreground" />
-      ) : (
-        <Users
-          aria-label={rowKind === 'owned-shared' ? t.sharing.collaborationBadge : t.sharing.sharedBadge}
-          className="icon-sm shrink-0 text-muted-foreground"
-        />
-      )}
       <span className="min-w-0 truncate">{document.title}</span>
       {document.recovery ? (
         <span className="shrink-0 rounded-sm border border-warning/40 bg-warning-subtle px-1 py-0.5 t-hint text-foreground">
@@ -3203,16 +3400,24 @@ function EditorDocumentTreeItem({
       ) : null}
     </span>
   )
-  const detailsAction = {
+  // The icon at the start tells a document from a folder; who else is
+  // involved stands at the row's end, where a document's states stand.
+  const sharedSign = railCapabilities.leadingRole === 'file' ? null : (
+    <Users
+      aria-label={rowKind === 'owned-shared' ? t.sharing.collaborationBadge : t.sharing.sharedBadge}
+      className="icon-sm shrink-0 text-muted-foreground"
+    />
+  )
+  const detailsAction = onDetails ? {
     ariaLabel: `${detailsLabel}: ${document.title}`,
     icon: <Info className="icon-sm" />,
     label: detailsLabel,
     onSelect: onDetails,
-  }
+  } : null
   const ownerActions = [
     // A private document has no details page — offering the icon would open
     // an unrelated activation gate, so it only appears once details exist.
-    ...(railCapabilities.canOpenDetails ? [detailsAction] : []),
+    ...(railCapabilities.canOpenDetails && detailsAction ? [detailsAction] : []),
     {
       ariaLabel: `${isPinned ? copy.unpinDocument : copy.pinDocument}: ${document.title}`,
       icon: isPinned ? <PinOff className="icon-sm" /> : <Pin className="icon-sm" />,
@@ -3232,17 +3437,30 @@ function EditorDocumentTreeItem({
     <div
       className="group/editor-document relative"
       data-editor-document-id={document.id}
+      onContextMenu={(event) => {
+        // The menu of the row replaces the browser's, but not inside the
+        // field that renames the document.
+        if (event.target instanceof HTMLInputElement) return
+        event.preventDefault()
+        onMenu({ x: event.clientX, y: event.clientY }, event.currentTarget.querySelector<HTMLElement>('[data-explorer-cells]'))
+      }}
       onFocusCapture={onPrefetch}
       onPointerEnter={onPrefetch}
     >
       {showBeforeIndicator ? <DropIndicator className="-top-1" /> : null}
       {showAfterIndicator ? <DropIndicator className="-bottom-1" /> : null}
       <ExplorerHistoryRow
-        actions={railCapabilities.canDelete ? ownerActions : [detailsAction]}
+        actions={railCapabilities.canDelete ? ownerActions : detailsAction ? [detailsAction] : []}
         active={isActive}
         dragging={isDragging}
-        indicator={isRunning ? <ExplorerRunningIndicator label={copy.runningSuggestion} /> : undefined}
-        nested={isNested}
+        indicator={isRunning || sharedSign ? (
+          <>
+            {sharedSign}
+            {isRunning ? <ExplorerRunningIndicator label={copy.runningSuggestion} /> : null}
+          </>
+        ) : undefined}
+        leading={<ExplorerRowIcon><FileText aria-hidden="true" className="icon-sm" /></ExplorerRowIcon>}
+        level={isNested ? 2 : 1}
         onPointerDown={railCapabilities.canDrag
           ? (event) => beginDocumentDrag(event, document.id)
           : undefined}
@@ -3259,7 +3477,8 @@ function EditorDocumentTreeItem({
           />
         ) : undefined}
         renameLabel={railCapabilities.canRename ? copy.renameDocument : undefined}
-        timeLabel={timeLabel}
+        // Like the sidebar's other rows a document shows its title alone.
+        timeLabel=""
         title={title}
       />
     </div>
@@ -3277,111 +3496,23 @@ function countEditorDocumentWords(markdown: string): number {
     ?.length ?? 0
 }
 
-function ImportReportMenu({
-  copy,
-  dispatch,
-  reportOptions,
-  triggerClassName,
-  variant = 'icon',
-}: {
-  copy: EditorCopy
-  dispatch: Dispatch<ResearchDeskAction>
-  reportOptions: CompletedReportOption[]
-  triggerClassName?: string
-  variant?: 'button' | 'icon'
-}) {
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          aria-label={copy.importReport}
-          className={cn(
-            variant === 'icon' && 'size-8 rounded-md',
-            variant === 'button' && 'justify-center',
-            triggerClassName,
-          )}
-          size={variant === 'button' ? 'default' : 'icon'}
-          type="button"
-          variant={variant === 'button' ? 'outline' : 'ghost'}
-        >
-          <BookOpen className="size-4" />
-          {variant === 'button' ? <span className="min-w-0 truncate">{copy.importReport}</span> : null}
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent
-        align="start"
-        className="w-64 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl p-0 shadow-lg"
-      >
-        <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
-          <span className="t-meta-sm font-medium text-muted-foreground">{copy.importReport}</span>
-          <span className="ml-auto t-hint tabular-nums text-muted-foreground/50">
-            {reportOptions.length}
-          </span>
-        </div>
-        <div className="py-1">
-          {reportOptions.length === 0 ? (
-            <div className="px-2.5 py-2 t-meta text-muted-foreground">
-              {copy.noReports}
-            </div>
-          ) : reportOptions.map((report) => (
-            <DropdownMenuItem
-              className="group relative w-full min-w-0 items-start gap-2.5 rounded-none px-2.5 py-1.5 hover:bg-accent/50 focus:bg-accent/80 data-[highlighted]:bg-accent/80"
-              key={report.runId}
-              onSelect={() => dispatch({ runId: report.runId, type: 'importResearchReportToEditor' })}
-            >
-              <span className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-brand opacity-0 transition-opacity group-hover:opacity-100 group-focus:opacity-100 group-data-[highlighted]:opacity-100" />
-              <FileText className="mt-0.5 icon-md shrink-0 text-muted-foreground/70 transition-colors group-hover:text-brand group-focus:text-brand group-data-[highlighted]:text-brand" />
-              <span className="min-w-0 flex-1">
-                <span className="block max-w-full truncate t-list text-foreground">
-                  @research:{report.label}
-                </span>
-                <span className="block max-w-full truncate t-meta-sm text-muted-foreground">
-                  {report.title}
-                </span>
-              </span>
-            </DropdownMenuItem>
-          ))}
-        </div>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
-}
-
 /**
- * The single header control that collapses/expands one editor side panel (file
- * tree on the left, comments on the right). Lives at the leading/trailing edge
- * of the editor header and stays put across the document/empty-state swap, so
- * the toggles never move and a collapsed panel always has a reopen path.
+ * The header control that collapses and expands the comments panel. It stays
+ * at the trailing edge of the editor header across the document/empty-state
+ * swap, so it never moves and a collapsed panel always has a reopen path.
  */
-function EditorPanelToggle({
+function EditorCommentsToggle({
   copy,
   dispatch,
   onToggle,
-  side,
   visible,
 }: {
   copy: EditorCopy
   dispatch: Dispatch<ResearchDeskAction>
   onToggle?: (visible: boolean) => void
-  side: 'left' | 'right'
   visible: boolean
 }) {
-  return side === 'left' ? (
-    <PanelToggle
-      collapseLabel={copy.hideTree}
-      controlsId={EDITOR_TREE_PANEL_ID}
-      expandLabel={copy.showTree}
-      expanded={visible}
-      onToggle={(next) => {
-        if (onToggle) {
-          onToggle(next)
-          return
-        }
-        dispatch({ isVisible: next, type: 'setEditorTreeVisible' })
-      }}
-      side="left"
-    />
-  ) : (
+  return (
     <PanelToggle
       collapseLabel={copy.hideComments}
       controlsId={EDITOR_COMMENTS_PANEL_ID}
@@ -3412,13 +3543,11 @@ export function editorRecoveryMarkdown({
 }): string {
   const normalizedTitle = title.replace(/\s+/g, ' ').trim()
   const body = documentMarkdown.trim()
-    || `# ${normalizedTitle || (locale === 'de' ? 'Wiederhergestelltes Dokument' : 'Recovered document')}`
+    || `# ${normalizedTitle || (translations[locale].editorWorkspace.recoveredDocument)}`
   if (commentDrafts.length === 0) return body
-  const sectionTitle = locale === 'de'
-    ? 'Nicht gesendete Kommentarentwürfe'
-    : 'Unsent comment drafts'
+  const sectionTitle = translations[locale].editorWorkspace.unsentCommentDrafts
   const drafts = commentDrafts.map((draft, index) => (
-    `### ${locale === 'de' ? 'Entwurf' : 'Draft'} ${index + 1}\n\n${draft}`
+    `### ${translations[locale].editorWorkspace.draft} ${index + 1}\n\n${draft}`
   ))
   return `${body}\n\n---\n\n## ${sectionTitle}\n\n${drafts.join('\n\n')}`
 }
@@ -3620,7 +3749,7 @@ export function EditorConflictCopyNotice({
         {editorConflictCopyNotice(locale, newest.reason, 'original', newestCopy.title)}
       </p>
       <Button
-        className="h-7 px-1"
+        className="px-1"
         onClick={() => dispatch({ documentId: newestCopy.id, type: 'openEditorDocument' })}
         size="sm"
         type="button"
@@ -3670,7 +3799,7 @@ function CollaborationRecoveryBar({
         variant="outline"
       >
         <RefreshCw className={pending ? 'animate-spin' : undefined} />
-        {locale === 'de' ? 'Jetzt erneut verbinden' : 'Reconnect now'}
+        {translations[locale].editorWorkspace.reconnectNow}
       </Button>
     </div>
   )
@@ -3692,7 +3821,6 @@ export function EditorTopBar({
   isCommentPanelVisible,
   isDiffVisible,
   isDirty,
-  isTreeVisible,
   onCommentPanelVisibleChange,
   onCollaborationLogin,
   onCollaborationReconnect,
@@ -3700,7 +3828,6 @@ export function EditorTopBar({
   onExportWordMarkdown,
   onSetDiffAnchor,
   onShareDocument,
-  onTreeVisibleChange,
   onWriteModeChange,
   sharingAvailable,
   viewMode,
@@ -3723,7 +3850,6 @@ export function EditorTopBar({
   isCommentPanelVisible: boolean
   isDiffVisible: boolean
   isDirty: boolean
-  isTreeVisible: boolean
   onCommentPanelVisibleChange?: (visible: boolean) => void
   onCollaborationLogin?: () => void
   onCollaborationReconnect?: () => Promise<void>
@@ -3734,7 +3860,6 @@ export function EditorTopBar({
     document: EditorDocumentRecord,
     returnFocusTarget?: HTMLElement | null,
   ) => void
-  onTreeVisibleChange?: (visible: boolean) => void
   onWriteModeChange: (mode: 'comment' | 'edit' | 'suggest') => void
   sharingAvailable: boolean
   viewMode: ProjectState['editorUi']['viewMode']
@@ -3838,8 +3963,8 @@ export function EditorTopBar({
   const diffAnchorDisabled = !ownerControls
     || diffAnchorPending
     || Boolean(diffAnchorDisabledReason)
-  const overflowLabel = locale === 'de' ? 'Weitere Dokumentaktionen' : 'More document actions'
-  const shareLabel = locale === 'de' ? 'Dokument teilen' : 'Share document'
+  const overflowLabel = translations[locale].editorWorkspace.moreDocumentActions
+  const shareLabel = translations[locale].editorWorkspace.shareDocument
 
   return (
     <>
@@ -3850,7 +3975,7 @@ export function EditorTopBar({
             <DropdownMenuTrigger asChild>
               <Button
                 aria-label={overflowLabel}
-                className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+                className="shrink-0"
                 data-editor-topbar-overflow
                 ref={overflowTriggerRef}
                 size="icon"
@@ -3937,24 +4062,16 @@ export function EditorTopBar({
               ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
-          <EditorPanelToggle
+          <EditorCommentsToggle
             copy={copy}
             dispatch={dispatch}
             onToggle={onCommentPanelVisibleChange}
-            side="right"
             visible={isCommentPanelVisible}
           />
         </>
       )}
       leading={(
         <>
-        <EditorPanelToggle
-          copy={copy}
-          dispatch={dispatch}
-          onToggle={onTreeVisibleChange}
-          side="left"
-          visible={isTreeVisible}
-        />
         <div className="min-w-0" data-editor-topbar-title title={documentStatusText}>
           <div className="flex min-w-0 items-center gap-1.5">
             {isEditingTitle ? (
@@ -4396,7 +4513,6 @@ export function EditorAssistantComposer({
     return (
       <div className="shrink-0 px-4 pb-4 pt-2">
         <Button
-          className="h-8 rounded-md"
           onClick={() => dispatch({ isVisible: true, type: 'setEditorAssistantVisible' })}
           size="sm"
           type="button"
@@ -4571,7 +4687,7 @@ export function EditorAssistantComposer({
           type="file"
         />
         <Dropzone disabled={isRunning} label={t.chat.dropFiles} onFiles={onAttachFiles}>
-        <div className="relative rounded-xl border border-border bg-card px-3 py-2 shadow-[0_8px_28px_-12px_var(--shadow-soft)] transition-[border-color,box-shadow] duration-150 focus-within:border-brand/60 focus-within:ring-2 focus-within:ring-brand/15">
+        <div className="relative rounded-xl border border-border bg-card px-3 py-2 shadow-float transition-[border-color,box-shadow] duration-150 focus-within:border-brand/60 focus-within:ring-2 focus-within:ring-brand/15">
           <TextImproveFloatingLayer
             labels={{
               accept: t.textImprove.accept,
@@ -4675,17 +4791,11 @@ export function EditorAssistantComposer({
             {!isRunning && contextOverflow && canEditorSend ? (
               <DropdownMenu onOpenChange={setOverflowConfirmOpen} open={overflowConfirmOpen}>
                 <DropdownMenuTrigger asChild>
-                  <Button
-                    aria-label={copy.send}
-                    className="size-7 rounded-md bg-brand text-brand-foreground hover:bg-brand/90 hover:text-brand-foreground"
-                    size="icon"
-                    type="button"
-                    variant="default"
-                  >
-                    <SendHorizontal className="size-4" />
+                  <Button aria-label={copy.send} size="icon" type="button">
+                    <SendHorizontal />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-64 rounded-xl p-0 shadow-lg" side="top" sideOffset={8}>
+                <DropdownMenuContent align="end" className="w-64 p-0" side="top" sideOffset={8}>
                   <div className="px-2.5 py-2">
                     <p className="flex items-center gap-1.5 t-meta-sm font-medium text-warning">
                       <AlertTriangle className="size-3.5 shrink-0" />
@@ -4700,14 +4810,12 @@ export function EditorAssistantComposer({
                       {t.chat.contextOverflowCancel}
                     </Button>
                     <Button
-                      className="bg-brand text-brand-foreground hover:bg-brand/90 hover:text-brand-foreground"
                       onClick={() => {
                         setOverflowConfirmOpen(false)
                         guardedSend()
                       }}
                       size="sm"
                       type="button"
-                      variant="default"
                     >
                       {t.chat.contextOverflowConfirmSend}
                     </Button>
@@ -4721,10 +4829,7 @@ export function EditorAssistantComposer({
                 <Button
                   aria-label={copy.send}
                   className={cn(
-                    'size-7 rounded-md',
-                    attachedComments.length === 0 && draft.trim().length === 0
-                      ? 'text-muted-foreground/45'
-                      : 'bg-brand text-brand-foreground hover:bg-brand/90 hover:text-brand-foreground',
+                    attachedComments.length === 0 && draft.trim().length === 0 && 'text-muted-foreground/45',
                   )}
                   disabled={Boolean(aiReadOnlyReason) || (attachedComments.length === 0 && draft.trim().length === 0)}
                   onClick={guardedSend}
@@ -4837,13 +4942,11 @@ function EditorCommentsPanel({
           <span>{copy.comments}</span>
         </div>
         <p className="mt-0.5 t-hint text-muted-foreground">
-          {locale === 'de'
-            ? 'Nur für mich sichtbar · niemals automatisch mit dem Team oder der KI geteilt'
-            : 'Visible only to me · never shared with the team or AI automatically'}
+          {translations[locale].editorWorkspace.visibleOnlyToMe}
         </p>
       </div>
       <div className="flex flex-col gap-2 border-b border-border px-3 py-2">
-        <div className="grid grid-cols-2 gap-0.5 rounded-md bg-muted/60 p-0.5">
+        <div className="grid h-control-sm grid-cols-2 gap-0.5 rounded-md bg-accent p-0.5">
           <CommentStatusTab active={statusTab === 'open'} count={openComments.length} label={copy.tabOpen} onClick={() => setStatusTab('open')} />
           <CommentStatusTab active={statusTab === 'resolved'} count={resolvedComments.length} label={copy.tabResolved} onClick={() => setStatusTab('resolved')} />
         </div>
@@ -4923,8 +5026,8 @@ function CommentStatusTab({ active, count, label, onClick }: {
   return (
     <button
       className={cn(
-        'flex h-7 items-center justify-center gap-1.5 rounded-[5px] text-xs font-medium transition-colors',
-        active ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
+        'flex h-full items-center justify-center gap-1.5 rounded-sm text-xs font-medium transition-colors inqtrix-focus',
+        active ? 'bg-card text-foreground shadow-thumb' : 'text-muted-foreground hover:text-foreground',
       )}
       onClick={onClick}
       type="button"
@@ -5024,7 +5127,7 @@ function EditorCommentCard({
         >
           <Button
             aria-label={copy.editComment}
-            className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+            className="shrink-0"
             onClick={(event) => {
               event.stopPropagation()
               startEditing()
@@ -5037,7 +5140,7 @@ function EditorCommentCard({
           </Button>
           <Button
             aria-label={isResolved ? copy.reopen : copy.resolve}
-            className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+            className="shrink-0"
             onClick={(event) => {
               event.stopPropagation()
               dispatch({ commentId: comment.id, status: isResolved ? 'open' : 'resolved', type: 'setEditorCommentStatus' })
@@ -5050,7 +5153,7 @@ function EditorCommentCard({
           </Button>
           <Button
             aria-label={copy.deleteComment}
-            className="size-6 shrink-0 text-muted-foreground hover:text-destructive"
+            className="shrink-0 hover:text-destructive"
             onClick={(event) => {
               event.stopPropagation()
               dispatch({ commentId: comment.id, type: 'deleteEditorComment' })
@@ -5081,10 +5184,10 @@ function EditorCommentCard({
               value={editDraft}
             />
             <div className="mt-1.5 flex items-center justify-end gap-1.5">
-              <Button className="h-7" onClick={() => setIsEditing(false)} size="sm" type="button" variant="ghost">
+              <Button onClick={() => setIsEditing(false)} size="sm" type="button" variant="ghost">
                 {copy.cancel}
               </Button>
-              <Button className="h-7" disabled={!editDraft.trim()} onClick={saveEdit} size="sm" type="button">
+              <Button disabled={!editDraft.trim()} onClick={saveEdit} size="sm" type="button">
                 {copy.save}
               </Button>
             </div>
@@ -5119,12 +5222,12 @@ function EditorCommentCard({
                 {copy.suggestionStale}
               </div>
               <div className="mt-2 flex items-center justify-end gap-1.5">
-                <Button className="h-7" onClick={() => onRejectSuggestion(suggestion.id)} size="sm" type="button" variant="ghost">
+                <Button onClick={() => onRejectSuggestion(suggestion.id)} size="sm" type="button" variant="ghost">
                   <X className="size-3.5" />
                   {copy.reject}
                 </Button>
                 {(
-                  <Button className="h-7" disabled={Boolean(aiReadOnlyReason)} onClick={() => onRunComment(comment)} size="sm" type="button" variant="outline">
+                  <Button disabled={Boolean(aiReadOnlyReason)} onClick={() => onRunComment(comment)} size="sm" type="button" variant="outline">
                     <Sparkles className="size-3.5" />
                     {copy.regenerate}
                   </Button>
@@ -5267,7 +5370,6 @@ function SuggestionReview({ copy, error, onAccept, onReject, publishDisabledReas
           {error ? <SuggestionErrorLine message={error} /> : null}
         <div className="mt-2 flex items-center justify-end gap-1.5">
           <Button
-            className="h-7"
             disabled={Boolean(publishDisabledReason)}
             onClick={() => onReject(suggestion.id)}
             size="sm"
@@ -5279,7 +5381,6 @@ function SuggestionReview({ copy, error, onAccept, onReject, publishDisabledReas
             {copy.reject}
           </Button>
           <Button
-            className="h-7 bg-brand text-brand-foreground hover:bg-brand/90 hover:text-brand-foreground"
             disabled={Boolean(publishDisabledReason)}
             onClick={() => onAccept(suggestion)}
             size="sm"
@@ -5296,42 +5397,34 @@ function SuggestionReview({ copy, error, onAccept, onReject, publishDisabledReas
   )
 }
 
+/** The editor without an open document: what is missing, in one sentence,
+ * and the one action that leads on. A report of a research comes in through
+ * the menu of the file area. */
 function EditorEmptyState({
   copy,
   dispatch,
-  reportOptions,
 }: {
   copy: EditorCopy
   dispatch: Dispatch<ResearchDeskAction>
-  reportOptions: CompletedReportOption[]
 }) {
   return (
     <div className="flex min-h-0 w-full flex-1 items-center justify-center bg-background px-6 py-8">
-      <WelcomeState
-        actions={(
-          <div className="flex flex-wrap justify-center gap-2">
-            <Button
-              className="h-8 gap-1.5 rounded-md bg-brand px-3 text-xs text-brand-foreground hover:bg-brand/90 hover:text-brand-foreground"
-              onClick={() => dispatch({ type: 'createEditorDocument' })}
-              type="button"
-              variant="default"
-            >
-              <SquarePen className="icon-sm" />
-              {copy.createDocument}
-            </Button>
-            <ImportReportMenu
-              copy={copy}
-              dispatch={dispatch}
-              reportOptions={reportOptions}
-              triggerClassName="h-8 gap-1.5 rounded-md px-3 text-xs"
-              variant="button"
-            />
-          </div>
+      <EmptyState
+        action={(
+          <Button
+            onClick={() => {
+              requestNewDocumentFocus()
+              dispatch({ type: 'createEditorDocument' })
+            }}
+            type="button"
+          >
+            <SquarePen />
+            {copy.createDocument}
+          </Button>
         )}
-        body={<p>{copy.emptyGuidance}</p>}
-        example={copy.emptyExample}
-        kicker={copy.emptyKicker}
-        subtitle={copy.emptyBody}
+        body={copy.emptyBody}
+        data-editor-empty
+        icon={FileText}
         title={copy.emptyTitle}
       />
     </div>
@@ -5357,7 +5450,7 @@ function ToolbarButton({
         <Button
           aria-label={label}
           aria-pressed={active}
-          className={cn('size-6 rounded-md', active && 'bg-brand-subtle text-brand')}
+          className={cn(active && 'bg-brand-subtle text-brand')}
           disabled={disabled}
           onClick={onClick}
           size="icon"
@@ -5390,7 +5483,7 @@ function TooltipButton({
       <TooltipTrigger asChild>
         <Button
           aria-label={label}
-          className={cn('size-7 rounded-md', className)}
+          className={cn('shrink-0', className)}
           disabled={disabled}
           onClick={onClick}
           size="icon"
@@ -5409,10 +5502,8 @@ function confirmProjectionFallbackExport(
   confirmedAt: string,
   locale: 'de' | 'en',
 ): boolean {
-  const timestamp = new Date(confirmedAt).toLocaleString(locale)
-  return window.confirm(locale === 'de'
-    ? `Die Live-Projektion ist nicht verfügbar. Den zuletzt bestätigten Stand vom ${timestamp} exportieren?`
-    : `The live projection is unavailable. Export the last confirmed version from ${timestamp}?`)
+  const timestamp = new Date(confirmedAt).toLocaleString(intlLocale(locale))
+  return window.confirm(fill(translations[locale].editorWorkspace.theLiveProjectionIs, { timestamp }))
 }
 
 function messageFromUnknown(error: unknown) {
@@ -5452,15 +5543,13 @@ function EditorDocumentBodyError({
       <div className="flex max-w-md flex-col items-center gap-3 text-center">
         <AlertTriangle aria-hidden="true" className="size-5 text-warning" />
         <p className="t-body font-medium text-foreground">
-          {locale === 'de'
-            ? 'Der Dokumentinhalt konnte nicht geladen werden.'
-            : 'The document body could not be loaded.'}
+          {translations[locale].editorWorkspace.theDocumentBodyCould}
         </p>
         {error ? <p className="t-meta text-muted-foreground">{error}</p> : null}
         {onRetry ? (
           <Button onClick={onRetry} size="sm" type="button" variant="outline">
             <RefreshCw aria-hidden="true" className="icon-sm" />
-            {locale === 'de' ? 'Erneut versuchen' : 'Try again'}
+            {translations[locale].common.retry}
           </Button>
         ) : null}
       </div>

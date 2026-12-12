@@ -1,19 +1,31 @@
-import { useEffect, useMemo, useState } from 'react'
+import { Fragment, type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
 
-import {
-  AlertTriangle,
-  Check,
-  FolderPlus,
-  Plus,
-  Search,
-  Trash2,
-  X,
-} from '@/components/icons'
-import type { AdminUser, WorkspaceRoleValue } from '@/api/inqtrixClient'
+import { LayoutGrid, MoreHorizontal, PencilLine, Plus, Trash2, X } from '@/components/icons'
+import type { AdminUser, AdminWorkspace, WorkspaceMember, WorkspaceRoleValue } from '@/api/inqtrixClient'
 import { InitialsAvatar } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
+import {
+  DataList,
+  DataListBody,
+  DataListCell,
+  DataListChevron,
+  DataListColumn,
+  DataListDetail,
+  DataListHead,
+  DataListName,
+  DataListRow,
+} from '@/components/ui/data-list'
 import { Dialog } from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { IconTile } from '@/components/ui/icon-tile'
 import { Input } from '@/components/ui/input'
+import { SearchField } from '@/components/ui/search-field'
 import {
   Select,
   SelectContent,
@@ -21,19 +33,34 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { SheetBody, SheetHead, SheetTitle } from '@/components/ui/sheet'
+import { Skeleton } from '@/components/ui/skeleton'
+import { WindowSheet } from '@/components/ui/window'
+import { SectionIntro, SectionNotice } from '@/components/ui/settings-list'
 import { useLocale } from '@/i18n/LocaleProvider'
-import { cn } from '@/lib/utils'
 import type { useAdminWorkspaces } from './useAdminWorkspaces'
-import { candidateUsers, wouldOrphanLastOwner } from './workspaceModel'
+import { candidateUsers, sortMembers, wouldOrphanLastOwner } from './workspaceModel'
 
-const MEMBER_GRID =
-  'grid grid-cols-[minmax(0,1fr)_8.5rem_2.5rem] items-center gap-2'
+/** The columns of the list: a workspace and how many people work in it. */
+const COLUMNS = {
+  narrow: 'minmax(0, 1fr) auto',
+  roomy: 'minmax(0, 1fr) 10rem',
+  wide: 'minmax(0, 1fr) 10rem',
+}
 
-const ADMIN_SEARCH_INPUT =
-  'h-8 w-full rounded-md border border-border bg-background pl-8 pr-3 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring'
+/** The columns of a workspace's members: who, and in which role. */
+const MEMBER_COLUMNS = {
+  narrow: 'minmax(0, 1fr) auto',
+  roomy: 'minmax(0, 1.6fr) 10rem',
+  wide: 'minmax(0, 1.6fr) 10rem',
+}
 
-const TABLE_ROLE_SELECT =
-  'border-border bg-background disabled:bg-surface/60 disabled:text-muted-foreground disabled:opacity-100'
+/** The matches of the search for a person: who, and the sign that adds. */
+const MATCH_COLUMNS = {
+  narrow: 'minmax(0, 1fr) auto',
+  roomy: 'minmax(0, 1fr) auto',
+  wide: 'minmax(0, 1fr) auto',
+}
 
 const ROLE_ORDER: WorkspaceRoleValue[] = [
   'viewer',
@@ -46,510 +73,561 @@ const SEARCH_DEBOUNCE_MS = 200
 const MIN_QUERY_LENGTH = 2
 const MAX_RESULTS = 8
 
+const shownName = (person: { display_name: string | null; email: string | null }, id: string) =>
+  person.display_name ?? person.email ?? id
+
+/**
+ * The workspaces of this installation as a list: a workspace and how many
+ * people work in it. A workspace has content of its own, its members, so
+ * its row opens a sheet at the window's end: there stand the members as a
+ * list, the search that adds a person, and in the head what one does to the
+ * workspace itself. A member is a role and no more, so a member's row opens
+ * in place.
+ */
 export function AdminWorkspacesPanel({
   admin,
+  sessionUserId,
   users,
 }: {
   admin: ReturnType<typeof useAdminWorkspaces>
+  sessionUserId: string | null
   users: AdminUser[]
 }) {
   const { t } = useLocale()
+  const w = t.adminWorkspaces
   const { loadMembers, state } = admin
-  const roleLabel = (role: WorkspaceRoleValue) => t.adminWorkspaces.roles[role]
+  const [openId, setOpenId] = useState<string | null>(null)
+  const [naming, setNaming] = useState<{ workspace: AdminWorkspace | null } | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<AdminWorkspace | null>(null)
+  const titleId = useId()
+  const moreRef = useRef<HTMLButtonElement>(null)
 
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [creating, setCreating] = useState(false)
-  const [newName, setNewName] = useState('')
-  const [renaming, setRenaming] = useState(false)
-  const [renameValue, setRenameValue] = useState('')
-  const [deleteOpen, setDeleteOpen] = useState(false)
-  const [addQuery, setAddQuery] = useState('')
-  const [debouncedQuery, setDebouncedQuery] = useState('')
-  const [addRole, setAddRole] = useState<WorkspaceRoleValue>('viewer')
-
-  // Debounce the add-member query so a large loaded user list is not
-  // re-filtered on every keystroke (the typeahead "feel").
+  // The members of the open workspace (the demo has them from the start).
   useEffect(() => {
-    const timer = window.setTimeout(
-      () => setDebouncedQuery(addQuery),
-      SEARCH_DEBOUNCE_MS,
-    )
-    return () => window.clearTimeout(timer)
-  }, [addQuery])
-
-  // Keep a valid selection as the list changes (default to the first).
-  useEffect(() => {
-    if (state.workspaces.length === 0) {
-      if (selectedId !== null) setSelectedId(null)
-      return
-    }
-    if (!state.workspaces.some((workspace) => workspace.workspace_id === selectedId)) {
-      setSelectedId(state.workspaces[0].workspace_id)
-    }
-  }, [selectedId, state.workspaces])
-
-  // Load the selected workspace's members (no-op in demo: pre-seeded).
-  // `loadMembers` is a stable callback, so this fires only on selection change.
-  useEffect(() => {
-    if (selectedId) void loadMembers(selectedId)
-  }, [loadMembers, selectedId])
-
-  const selected = state.workspaces.find(
-    (workspace) => workspace.workspace_id === selectedId,
-  )
-  const members = (selectedId && state.members[selectedId]) || []
-  const memberUserIds = useMemo(
-    () => new Set(members.map((member) => member.user_id)),
-    [members],
-  )
-  const addResults = useMemo(
-    () =>
-      candidateUsers(users, memberUserIds, debouncedQuery).slice(0, MAX_RESULTS),
-    [debouncedQuery, memberUserIds, users],
-  )
+    if (openId) void loadMembers(openId)
+  }, [loadMembers, openId])
 
   if (!state.available) {
-    return (
-      <p className="t-meta text-muted-foreground">
-        {t.adminWorkspaces.notAdmin}
-      </p>
-    )
+    return <p className="t-meta text-muted-foreground">{w.notAdmin}</p>
   }
 
-  const banner = state.mutationError
+  // A workspace that is gone closes its sheet.
+  const opened = state.workspaces.find((workspace) => workspace.workspace_id === openId) ?? null
+  const failure = state.mutationError
     ? state.mutationError === 'last_owner'
-      ? t.adminWorkspaces.lastOwner
-      : t.adminWorkspaces.mutationFailed
+      ? w.lastOwner
+      : w.mutationFailed
     : null
 
-  async function submitCreate() {
-    const name = newName.trim()
-    if (!name) return
+  const submitName = async (name: string) => {
+    const renamed = naming?.workspace
+    setNaming(null)
+    if (renamed) {
+      await admin.renameWorkspace(renamed.workspace_id, name)
+      return
+    }
+    // A new workspace opens at once: one creates it to add people.
     const created = await admin.createWorkspace(name)
-    setCreating(false)
-    setNewName('')
-    if (typeof created === 'string') setSelectedId(created)
-  }
-
-  async function submitRename() {
-    const name = renameValue.trim()
-    if (!name || !selected) return
-    await admin.renameWorkspace(selected.workspace_id, name)
-    setRenaming(false)
-  }
-
-  function addMemberFromResult(candidate: AdminUser) {
-    if (!selected) return
-    void admin.addMember(
-      selected.workspace_id,
-      {
-        display_name: candidate.display_name,
-        email: candidate.email,
-        user_id: candidate.id,
-      },
-      addRole,
-    )
-    setAddQuery('')
+    if (typeof created === 'string') setOpenId(created)
   }
 
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <p className="t-meta max-w-xl text-muted-foreground">
-        {t.adminWorkspaces.description}
-      </p>
+    <div className="flex min-w-0 flex-col gap-4" data-admin-workspaces>
+      <SectionIntro
+        action={(
+          <Button onClick={() => setNaming({ workspace: null })} type="button">
+            <Plus />
+            {w.newWorkspace}
+          </Button>
+        )}
+      >
+        {w.description}
+      </SectionIntro>
 
-      {banner ? (
-        <p className="flex gap-1.5 text-xs font-medium text-destructive" role="alert">
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <span>{banner}</span>
-        </p>
+      {/* A load that failed says so: an empty list would claim there are no
+          workspaces. */}
+      {state.status === 'error' ? <SectionNotice>{w.loadFailed}</SectionNotice> : null}
+
+      {/* What went wrong stands where the person looks: in the open sheet,
+          or here while none is open. */}
+      {failure && !opened ? <SectionNotice>{failure}</SectionNotice> : null}
+
+      {state.status === 'loading' && state.workspaces.length === 0 ? (
+        <div aria-busy="true" className="flex flex-col gap-2" data-admin-workspaces-loading>
+          <Skeleton className="h-control-lg" />
+          <Skeleton className="h-control-lg" />
+          <Skeleton className="h-control-lg" />
+        </div>
+      ) : state.workspaces.length === 0 ? (
+        state.status === 'error' ? null : (
+          <p className="py-6 text-center t-meta text-muted-foreground" data-admin-workspaces-empty>
+            {w.noWorkspaces} {w.noWorkspacesHint}
+          </p>
+        )
+      ) : (
+        <DataList columns={COLUMNS} data-admin-workspaces-list label={w.navLabel}>
+          <DataListHead>
+            <DataListColumn>{w.colName}</DataListColumn>
+            <DataListColumn>{w.colMembers}</DataListColumn>
+          </DataListHead>
+          <DataListBody>
+            {state.workspaces.map((workspace) => (
+              <DataListRow
+                current={workspace.workspace_id === opened?.workspace_id}
+                data-workspace={workspace.workspace_id}
+                key={workspace.workspace_id}
+              >
+                <DataListName
+                  leading={<IconTile icon={LayoutGrid} size="sm" tone="quiet" />}
+                  onClick={() => setOpenId(workspace.workspace_id)}
+                  title={workspace.name}
+                />
+                <DataListCell className="t-list-regular tabular-nums text-muted-foreground" data-workspace-count>
+                  {workspace.member_count}
+                </DataListCell>
+              </DataListRow>
+            ))}
+          </DataListBody>
+        </DataList>
+      )}
+
+      <WindowSheet
+        labelledBy={titleId}
+        name="workspace"
+        onClose={() => setOpenId(null)}
+        open={opened !== null}
+        resizeLabel={t.common.resizeSheet}
+        subject={opened?.workspace_id}
+      >
+        {opened ? (
+          <>
+            <SheetHead backLabel={t.common.back} closeLabel={t.common.close} onClose={() => setOpenId(null)}>
+              <IconTile icon={LayoutGrid} size="sm" tone="quiet" />
+              <SheetTitle className="ml-1" id={titleId}>{opened.name}</SheetTitle>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    aria-label={w.more(opened.name)}
+                    data-workspace-more
+                    ref={moreRef}
+                    size="icon"
+                    type="button"
+                    variant="ghost"
+                  >
+                    <MoreHorizontal />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => setNaming({ workspace: opened })}>
+                    <PencilLine aria-hidden className="text-muted-foreground" />
+                    {w.rename}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    className="text-destructive focus:text-destructive"
+                    onSelect={() => setDeleteTarget(opened)}
+                  >
+                    <Trash2 aria-hidden />
+                    {w.deleteWorkspace}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </SheetHead>
+            <SheetBody className="inqtrix-place flex flex-col gap-4" data-workspace-sheet={opened.workspace_id}>
+              {failure ? <SectionNotice>{failure}</SectionNotice> : null}
+              <WorkspaceMembers
+                members={state.members[opened.workspace_id]}
+                name={opened.name}
+                onAdd={(candidate, role) => void admin.addMember(
+                  opened.workspace_id,
+                  { display_name: candidate.display_name, email: candidate.email, user_id: candidate.id },
+                  role,
+                )}
+                onRemove={(userId) => void admin.removeMember(opened.workspace_id, userId)}
+                onSetRole={(userId, role) => void admin.setMemberRole(opened.workspace_id, userId, role)}
+                sessionUserId={sessionUserId}
+                users={users}
+              />
+            </SheetBody>
+          </>
+        ) : null}
+      </WindowSheet>
+
+      {naming ? (
+        <NameDialog
+          description={naming.workspace ? undefined : w.createDescription}
+          initial={naming.workspace?.name ?? ''}
+          onClose={() => setNaming(null)}
+          onSubmit={(name) => void submitName(name)}
+          returnFocusTarget={naming.workspace ? moreRef.current : undefined}
+          submitLabel={naming.workspace ? t.common.save : w.create}
+          title={naming.workspace ? w.renameTitle : w.newWorkspace}
+        />
       ) : null}
 
-      <section className="grid min-h-[20rem] min-w-0 overflow-hidden md:grid-cols-[14rem_minmax(0,1fr)]">
-        {/* Left rail: the workspace list. */}
-        <aside className="flex flex-col gap-1.5 border-b border-border/70 p-3 md:border-b-0 md:border-r">
-          <div className="flex items-center justify-between">
-            <span className="t-caption text-muted-foreground">
-              {t.adminWorkspaces.railTitle}
-            </span>
-            <Button
-              aria-label={t.adminWorkspaces.newWorkspace}
-              className="text-muted-foreground"
-              onClick={() => {
-                setCreating(true)
-                setNewName('')
-              }}
-              size="icon"
-              title={t.adminWorkspaces.newWorkspace}
-              variant="ghost"
-            >
-              <Plus className="icon-md" />
-            </Button>
-          </div>
-
-          {creating ? (
-            <form
-              className="flex items-center gap-1"
-              onSubmit={(event) => {
-                event.preventDefault()
-                void submitCreate()
-              }}
-            >
-              <Input
-                aria-label={t.adminWorkspaces.newWorkspacePlaceholder}
-                autoFocus
-                className="h-8"
-                onChange={(event) => setNewName(event.target.value)}
-                placeholder={t.adminWorkspaces.newWorkspacePlaceholder}
-                value={newName}
-              />
-              <Button aria-label={t.adminWorkspaces.create} size="icon" type="submit">
-                <Check className="icon-md" />
-              </Button>
-              <Button
-                aria-label={t.adminWorkspaces.cancel}
-                onClick={() => setCreating(false)}
-                size="icon"
-                type="button"
-                variant="ghost"
-              >
-                <X className="icon-md" />
-              </Button>
-            </form>
-          ) : null}
-
-          {state.workspaces.length === 0 && !creating ? (
-            <p className="t-meta-sm px-1 text-muted-foreground">
-              {t.adminWorkspaces.noWorkspaces}
-            </p>
-          ) : null}
-
-          <ul className="flex flex-col gap-0.5">
-            {state.workspaces.map((workspace) => {
-              const active = workspace.workspace_id === selectedId
-              return (
-                <li key={workspace.workspace_id}>
-                  <button
-                    className={cn(
-                      'flex w-full items-center justify-between gap-2 rounded-md border-l-2 border-transparent px-2 py-1.5 text-left transition-colors',
-                      active
-                        ? 'border-brand bg-brand-subtle text-brand'
-                        : 'text-foreground hover:bg-accent',
-                    )}
-                    onClick={() => {
-                      setSelectedId(workspace.workspace_id)
-                      setRenaming(false)
-                    }}
-                    type="button"
-                  >
-                    <span className="t-list truncate">{workspace.name}</span>
-                    <span className="t-hint shrink-0 tabular-nums text-muted-foreground">
-                      {workspace.member_count}
-                    </span>
-                  </button>
-                </li>
-              )
-            })}
-          </ul>
-        </aside>
-
-        {/* Right: the selected workspace's members. */}
-        <section className="min-w-0">
-          {!selected ? (
-            <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
-              <span className="flex size-9 items-center justify-center rounded-full bg-surface">
-                <FolderPlus className="icon-md text-muted-foreground" />
-              </span>
-              <p className="t-card text-foreground">
-                {t.adminWorkspaces.noWorkspaces}
-              </p>
-              <p className="t-meta max-w-xs text-muted-foreground">
-                {t.adminWorkspaces.noWorkspacesHint}
-              </p>
-            </div>
-          ) : (
-            <div className="flex min-h-full flex-col">
-              {/* Header: name + rename + delete. */}
-              <div className="px-4 py-3">
-                {renaming ? (
-                  <form
-                    className="flex flex-1 items-center gap-1"
-                    onSubmit={(event) => {
-                      event.preventDefault()
-                      void submitRename()
-                    }}
-                  >
-                    <Input
-                      aria-label={t.adminWorkspaces.rename}
-                      autoFocus
-                      className="h-8 max-w-xs"
-                      onChange={(event) => setRenameValue(event.target.value)}
-                      value={renameValue}
-                    />
-                    <Button aria-label={t.adminWorkspaces.save} size="icon" type="submit">
-                      <Check className="icon-md" />
-                    </Button>
-                    <Button
-                      aria-label={t.adminWorkspaces.cancel}
-                      onClick={() => setRenaming(false)}
-                      size="icon"
-                      type="button"
-                      variant="ghost"
-                    >
-                      <X className="icon-md" />
-                    </Button>
-                  </form>
-                ) : (
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="t-section truncate text-foreground">
-                      {selected.name}
-                    </h3>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <Button
-                        onClick={() => {
-                          setRenameValue(selected.name)
-                          setRenaming(true)
-                        }}
-                        size="sm"
-                        variant="ghost"
-                      >
-                        {t.adminWorkspaces.rename}
-                      </Button>
-                      <Button
-                        aria-label={t.adminWorkspaces.deleteWorkspace}
-                        className="text-muted-foreground hover:text-destructive"
-                        onClick={() => setDeleteOpen(true)}
-                        size="icon"
-                        title={t.adminWorkspaces.deleteWorkspace}
-                        variant="ghost"
-                      >
-                        <Trash2 className="icon-md" />
-                      </Button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-                <div
-                  className={cn(
-                    MEMBER_GRID,
-                    'border-b border-border/70 bg-surface/45 px-4 py-1.5',
-                  )}
-                >
-                <span className="t-caption text-muted-foreground">
-                  {t.adminWorkspaces.colMember}
-                </span>
-                <span className="t-caption text-muted-foreground">
-                  {t.adminWorkspaces.colRole}
-                </span>
-                <span aria-hidden="true" />
-              </div>
-
-              <div className="min-h-0">
-                {members.length === 0 ? (
-                  <p className="px-4 py-6 text-center t-meta text-muted-foreground">
-                    {t.adminWorkspaces.emptyMembers}
-                  </p>
-                ) : (
-                  <ul className="grid gap-0.5 px-1 py-1">
-                    {members.map((member) => {
-                      // The sole-owner lock mirrors the server's last-owner
-                      // guard (shared rule) — its role + remove are disabled.
-                      const soleOwner = wouldOrphanLastOwner(
-                        members,
-                        member.user_id,
-                        false,
-                      )
-                      return (
-                        <li
-                          className={cn(
-                            MEMBER_GRID,
-                            'rounded-md px-3 py-2 transition-colors hover:bg-accent/40',
-                          )}
-                          key={member.user_id}
-                        >
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <InitialsAvatar
-                              displayName={member.display_name}
-                              email={member.email}
-                            />
-                            <div className="min-w-0">
-                              <span className="t-list block truncate text-foreground">
-                                {member.display_name ?? member.email ?? member.user_id}
-                              </span>
-                              {member.email ? (
-                                <span className="t-meta-sm block truncate text-muted-foreground">
-                                  {member.email}
-                                </span>
-                              ) : null}
-                            </div>
-                          </div>
-                          <Select
-                            disabled={soleOwner}
-                            onValueChange={(value) =>
-                              void admin.setMemberRole(
-                                selected.workspace_id,
-                                member.user_id,
-                                value as WorkspaceRoleValue,
-                              )
-                            }
-                            value={member.role}
-                          >
-                            <SelectTrigger
-                              className={TABLE_ROLE_SELECT}
-                              density="table"
-                              title={
-                                soleOwner ? t.adminWorkspaces.lastOwner : undefined
-                              }
-                            >
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {ROLE_ORDER.map((role) => (
-                                <SelectItem key={role} value={role}>
-                                  {roleLabel(role)}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                          <Button
-                            aria-label={t.adminWorkspaces.removeMember}
-                            className="size-7 justify-self-end text-muted-foreground hover:text-destructive"
-                            disabled={soleOwner}
-                            onClick={() =>
-                              void admin.removeMember(
-                                selected.workspace_id,
-                                member.user_id,
-                              )
-                            }
-                            size="icon"
-                            title={
-                              soleOwner
-                                ? t.adminWorkspaces.lastOwner
-                                : t.adminWorkspaces.removeMember
-                            }
-                            variant="ghost"
-                          >
-                            <X className="icon-md" />
-                          </Button>
-                        </li>
-                      )
-                    })}
-                  </ul>
-                )}
-              </div>
-
-              {/* Add-member typeahead: search the tenant's users (the loaded
-                  admin list — deliberately NOT the workspace-scoped
-                  /v1/users/search), pick a role, click a result to assign. */}
-              <div className="border-t border-border/70 bg-surface/30 px-4 py-2">
-                <div className={MEMBER_GRID}>
-                  <div className="relative min-w-0">
-                    <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                    <input
-                      aria-label={t.adminWorkspaces.searchMember}
-                      className={ADMIN_SEARCH_INPUT}
-                      onChange={(event) => setAddQuery(event.target.value)}
-                      placeholder={t.adminWorkspaces.searchMember}
-                      type="text"
-                      value={addQuery}
-                    />
-                  </div>
-                  <Select
-                    onValueChange={(value) =>
-                      setAddRole(value as WorkspaceRoleValue)
-                    }
-                    value={addRole}
-                  >
-                    <SelectTrigger
-                      className={TABLE_ROLE_SELECT}
-                      density="table"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {ROLE_ORDER.map((role) => (
-                        <SelectItem key={role} value={role}>
-                          {roleLabel(role)}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <span aria-hidden="true" />
-                </div>
-                {addQuery.trim().length >= MIN_QUERY_LENGTH ? (
-                  <div className="mt-2 overflow-hidden rounded-md border border-border bg-background">
-                    {addResults.length === 0 ? (
-                      <p className="px-3 py-2 t-meta text-muted-foreground">
-                        {t.adminWorkspaces.searchEmpty}
-                      </p>
-                    ) : (
-                      <ul className="max-h-44 overflow-y-auto">
-                        {addResults.map((candidate) => (
-                          <li key={candidate.id}>
-                            <button
-                              className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-accent"
-                              onMouseDown={(event) => {
-                                event.preventDefault()
-                                addMemberFromResult(candidate)
-                              }}
-                              type="button"
-                            >
-                              <InitialsAvatar
-                                displayName={candidate.display_name}
-                                email={candidate.email}
-                              />
-                              <span className="min-w-0 flex-1">
-                                <span className="t-list block truncate text-foreground">
-                                  {candidate.display_name ??
-                                    candidate.email ??
-                                    candidate.id}
-                                </span>
-                                {candidate.email ? (
-                                  <span className="t-meta-sm block truncate text-muted-foreground">
-                                    {candidate.email}
-                                  </span>
-                                ) : null}
-                              </span>
-                              <Plus className="icon-sm shrink-0 text-muted-foreground" />
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                ) : null}
-              </div>
-            </div>
-          )}
-        </section>
-      </section>
-
-      {deleteOpen && selected ? (
+      {deleteTarget ? (
         <Dialog
-          closeLabel={t.adminWorkspaces.cancel}
-          description={t.adminWorkspaces.deleteHint}
-          onClose={() => setDeleteOpen(false)}
+          closeLabel={t.common.close}
+          footer={(
+            <>
+              <Button onClick={() => setDeleteTarget(null)} type="button" variant="ghost">{t.common.cancel}</Button>
+              <Button
+                data-workspace-delete-confirm
+                onClick={() => {
+                  void admin.deleteWorkspace(deleteTarget.workspace_id)
+                  setDeleteTarget(null)
+                  setOpenId(null)
+                }}
+                type="button"
+                variant="destructive"
+              >
+                {t.common.delete}
+              </Button>
+            </>
+          )}
+          onClose={() => setDeleteTarget(null)}
           open
-          title={t.adminWorkspaces.deleteConfirm(selected.name)}
+          returnFocusTarget={moreRef.current}
+          title={w.deleteConfirm(deleteTarget.name)}
         >
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <Button onClick={() => setDeleteOpen(false)} size="sm" variant="ghost">
-              {t.adminWorkspaces.cancel}
-            </Button>
-            <Button
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => {
-                void admin.deleteWorkspace(selected.workspace_id)
-                setDeleteOpen(false)
-              }}
-              size="sm"
-            >
-              {t.adminWorkspaces.delete}
-            </Button>
-          </div>
+          <p className="t-body text-foreground">{w.deleteHint}</p>
         </Dialog>
       ) : null}
     </div>
+  )
+}
+
+/**
+ * What the sheet of a workspace shows: first the search that adds a person,
+ * then the members as a list. A member's row opens in place and shows the
+ * role and the way out of the workspace.
+ */
+export function WorkspaceMembers({
+  members,
+  name,
+  onAdd,
+  onRemove,
+  onSetRole,
+  sessionUserId,
+  users,
+}: {
+  /** Absent while the members are loading. */
+  members: WorkspaceMember[] | undefined
+  /** The workspace's name, for the list's own name. */
+  name: string
+  onAdd: (candidate: AdminUser, role: WorkspaceRoleValue) => void
+  onRemove: (userId: string) => void
+  onSetRole: (userId: string, role: WorkspaceRoleValue) => void
+  sessionUserId: string | null
+  /** The accounts of the installation: whom the search can add. */
+  users: AdminUser[]
+}) {
+  const { t } = useLocale()
+  const w = t.adminWorkspaces
+  const [openMember, setOpenMember] = useState<string | null>(null)
+  const detailId = useId()
+  const listRef = useRef<HTMLDivElement>(null)
+  const rows = useMemo(() => sortMembers(members ?? []), [members])
+  const memberIds = useMemo(() => new Set(rows.map((member) => member.user_id)), [rows])
+
+  const remove = (userId: string) => {
+    // The row is about to go: the keyboard moves on to its neighbour, or to
+    // the sheet, instead of being left nowhere.
+    const names = [...(listRef.current?.querySelectorAll<HTMLElement>('[data-list-name]') ?? [])]
+    const at = rows.findIndex((member) => member.user_id === userId)
+    const next = names[at + 1] ?? names[at - 1] ?? listRef.current?.closest<HTMLElement>('[data-sheet]')
+    next?.focus()
+    setOpenMember(null)
+    onRemove(userId)
+  }
+
+  return (
+    <>
+      <AddMember memberIds={memberIds} onAdd={onAdd} users={users} />
+      {members === undefined ? (
+        <div aria-busy="true" className="flex flex-col gap-2" data-workspace-members-loading>
+          <Skeleton className="h-control-lg" />
+          <Skeleton className="h-control-lg" />
+        </div>
+      ) : rows.length === 0 ? (
+        <p className="py-6 text-center t-meta text-muted-foreground" data-workspace-members-empty>{w.emptyMembers}</p>
+      ) : (
+        <div ref={listRef}>
+          <DataList columns={MEMBER_COLUMNS} data-workspace-members label={w.membersOf(name)}>
+            <DataListHead>
+              <DataListColumn>{w.colMember}</DataListColumn>
+              <DataListColumn>{w.colRole}</DataListColumn>
+            </DataListHead>
+            <DataListBody>
+              {rows.map((member) => {
+                const open = openMember === member.user_id
+                const shown = shownName(member, member.user_id)
+                return (
+                  <Fragment key={member.user_id}>
+                    <DataListRow data-member={member.user_id} open={open}>
+                      <DataListName
+                        aria-controls={open ? `${detailId}-${member.user_id}` : undefined}
+                        aria-expanded={open}
+                        detail={member.email}
+                        leading={<InitialsAvatar className="size-6" displayName={member.display_name} email={member.email} />}
+                        onClick={() => setOpenMember(open ? null : member.user_id)}
+                        title={member.user_id === sessionUserId ? (
+                          <>
+                            {shown}
+                            <span className="text-muted-foreground" data-member-self> · {t.adminUsers.you}</span>
+                          </>
+                        ) : shown}
+                      />
+                      <DataListCell className="justify-between">
+                        <span className="truncate t-list-regular text-muted-foreground" data-member-role>
+                          {w.roles[member.role]}
+                        </span>
+                        <DataListChevron />
+                      </DataListCell>
+                    </DataListRow>
+                    {open ? (
+                      <DataListDetail data-member-detail={member.user_id} id={`${detailId}-${member.user_id}`}>
+                        <MemberDetail
+                          // The server keeps a workspace's last owner; the
+                          // same rule locks the controls here.
+                          lastOwner={wouldOrphanLastOwner(rows, member.user_id, false)}
+                          member={member}
+                          onRemove={() => remove(member.user_id)}
+                          onSetRole={(role) => onSetRole(member.user_id, role)}
+                        />
+                      </DataListDetail>
+                    ) : null}
+                  </Fragment>
+                )
+              })}
+            </DataListBody>
+          </DataList>
+        </div>
+      )}
+    </>
+  )
+}
+
+/**
+ * What the open row of a member shows right under it: the role, and at the
+ * end the way out of the workspace. The last owner can neither be demoted
+ * nor removed, and says so in words.
+ */
+export function MemberDetail({
+  lastOwner,
+  member,
+  onRemove,
+  onSetRole,
+}: {
+  lastOwner: boolean
+  member: WorkspaceMember
+  onRemove: () => void
+  onSetRole: (role: WorkspaceRoleValue) => void
+}) {
+  const { t } = useLocale()
+  const w = t.adminWorkspaces
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+        <span className="flex items-center gap-2">
+          <span className="t-meta text-muted-foreground">{w.colRole}</span>
+          <Select
+            disabled={lastOwner}
+            onValueChange={(value) => onSetRole(value as WorkspaceRoleValue)}
+            value={member.role}
+          >
+            <SelectTrigger
+              aria-label={`${w.colRole}: ${shownName(member, member.user_id)}`}
+              className="w-40"
+              density="table"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {ROLE_ORDER.map((role) => (
+                <SelectItem key={role} value={role}>{w.roles[role]}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </span>
+        <span className="ml-auto flex items-center gap-1" data-member-actions>
+          <Button disabled={lastOwner} onClick={onRemove} size="sm" type="button" variant="ghost">
+            <X />
+            {t.common.remove}
+          </Button>
+        </span>
+      </div>
+      {lastOwner ? (
+        <p className="t-meta text-muted-foreground" data-member-locked>{w.lastOwner}</p>
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * The search that adds a person to a workspace: it looks through the
+ * accounts of the installation (not through the co-members a sharing search
+ * would be narrowed to), shows who is not a member yet, and adds the chosen
+ * one in the role picked beside the field.
+ */
+function AddMember({
+  memberIds,
+  onAdd,
+  users,
+}: {
+  memberIds: ReadonlySet<string>
+  onAdd: (candidate: AdminUser, role: WorkspaceRoleValue) => void
+  users: AdminUser[]
+}) {
+  const { t } = useLocale()
+  const w = t.adminWorkspaces
+  const [query, setQuery] = useState('')
+  const [settled, setSettled] = useState('')
+  const [role, setRole] = useState<WorkspaceRoleValue>('viewer')
+  const placeRef = useRef<HTMLElement>(null)
+
+  // The matches follow the typing after a short pause, so a long list of
+  // accounts is not searched on every key.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSettled(query), SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+  }, [query])
+
+  const matches = useMemo(
+    () => candidateUsers(users, memberIds, settled).slice(0, MAX_RESULTS),
+    [memberIds, settled, users],
+  )
+  // Matches show once the pause has passed for what stands in the field.
+  const searching = query.trim().length >= MIN_QUERY_LENGTH && settled.trim().length >= MIN_QUERY_LENGTH
+
+  return (
+    <section
+      className="flex flex-col gap-2"
+      data-workspace-add
+      onKeyDown={(event) => {
+        // Arrow down leads from the field into its matches.
+        const target = event.target
+        if (event.key !== 'ArrowDown' || !(target instanceof HTMLElement) || target.getAttribute('role') !== 'searchbox') return
+        const first = placeRef.current?.querySelector<HTMLElement>('[data-list-name]')
+        if (!first) return
+        event.preventDefault()
+        first.focus()
+      }}
+      ref={placeRef}
+    >
+      <h3 className="t-caption text-muted-foreground">{w.addMember}</h3>
+      <div className="flex items-center gap-2">
+        <SearchField
+          bordered
+          className="min-w-0 flex-1"
+          clearLabel={t.common.clearSearch}
+          label={w.searchMember}
+          onChange={setQuery}
+          placeholder={w.searchMember}
+          value={query}
+        />
+        <Select onValueChange={(value) => setRole(value as WorkspaceRoleValue)} value={role}>
+          <SelectTrigger aria-label={w.addRole} className="w-36 shrink-0" density="table">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {ROLE_ORDER.map((entry) => (
+              <SelectItem key={entry} value={entry}>{w.roles[entry]}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      {!searching ? null : matches.length === 0 ? (
+        <p className="t-meta text-muted-foreground" data-workspace-add-empty>{w.searchEmpty}</p>
+      ) : (
+        <DataList columns={MATCH_COLUMNS} data-workspace-add-matches label={w.searchResults}>
+          <DataListBody>
+            {matches.map((candidate) => {
+              const shown = shownName(candidate, candidate.id)
+              return (
+                <DataListRow data-candidate={candidate.id} key={candidate.id}>
+                  <DataListName
+                    aria-label={w.addPerson(shown)}
+                    detail={candidate.email}
+                    leading={<InitialsAvatar className="size-6" displayName={candidate.display_name} email={candidate.email} />}
+                    onClick={() => {
+                      // The match is about to go: the keyboard returns to
+                      // the field, ready for the next person.
+                      placeRef.current?.querySelector<HTMLElement>('[role="searchbox"]')?.focus()
+                      onAdd(candidate, role)
+                      setQuery('')
+                    }}
+                    title={shown}
+                  />
+                  <DataListCell>
+                    <Plus aria-hidden className="icon-sm text-muted-foreground" />
+                  </DataListCell>
+                </DataListRow>
+              )
+            })}
+          </DataListBody>
+        </DataList>
+      )}
+    </section>
+  )
+}
+
+/** The dialog that names a workspace: a new one, or one that is renamed. */
+function NameDialog({
+  description,
+  initial,
+  onClose,
+  onSubmit,
+  returnFocusTarget,
+  submitLabel,
+  title,
+}: {
+  description: ReactNode
+  initial: string
+  onClose: () => void
+  onSubmit: (name: string) => void
+  returnFocusTarget: HTMLElement | null | undefined
+  submitLabel: string
+  title: string
+}) {
+  const { t } = useLocale()
+  const w = t.adminWorkspaces
+  const [value, setValue] = useState(initial)
+  const fieldRef = useRef<HTMLInputElement>(null)
+  const name = value.trim()
+  const ready = name !== '' && name !== initial
+  return (
+    <Dialog
+      closeLabel={t.common.close}
+      description={description}
+      footer={(
+        <>
+          <Button onClick={onClose} type="button" variant="ghost">{t.common.cancel}</Button>
+          <Button data-workspace-name-submit disabled={!ready} onClick={() => onSubmit(name)} type="button">
+            {submitLabel}
+          </Button>
+        </>
+      )}
+      initialFocusRef={fieldRef}
+      onClose={onClose}
+      open
+      returnFocusTarget={returnFocusTarget}
+      title={title}
+    >
+      <form
+        onSubmit={(event) => {
+          event.preventDefault()
+          if (ready) onSubmit(name)
+        }}
+      >
+        <Input
+          aria-label={w.nameField}
+          onChange={(event) => setValue(event.target.value)}
+          placeholder={w.nameField}
+          ref={fieldRef}
+          value={value}
+        />
+      </form>
+    </Dialog>
   )
 }

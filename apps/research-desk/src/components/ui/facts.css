@@ -1,0 +1,19 @@
+@layer components {
+  .inqtrix-facts {
+    display: grid;
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+    gap: 6px 12px;
+    align-items: baseline;
+    margin: 0;
+  }
+
+  .inqtrix-facts > dt {
+    color: var(--muted-foreground);
+  }
+
+  .inqtrix-facts > dd {
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+}

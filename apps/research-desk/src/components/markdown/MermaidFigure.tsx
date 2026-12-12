@@ -21,6 +21,7 @@ import { BoundedLruCache, MARKDOWN_RENDER_CACHE_CAPACITY } from './boundedLruCac
 import { useMermaidLayout } from './figureRows'
 import type { MarkdownRendererVariant } from './MarkdownRenderer'
 import { mermaidNaturalWidth, mermaidPreviewMaxWidth } from './mermaidSizing'
+import { useOverflowEdges } from './overflowEdges'
 import {
   MERMAID_CHART_TOKENS,
   MERMAID_FONT_SIZE,
@@ -37,6 +38,7 @@ import {
 import { useMarkdownCacheEntry } from './useMarkdownCacheEntry'
 import { useProgressiveMarkdownWork } from './useProgressiveMarkdownWork'
 import { readerError } from '@/api/requestErrorText'
+import { fill } from '@/i18n/fill'
 
 /**
  * Renders a ```mermaid fence as a diagram.
@@ -380,6 +382,7 @@ export function MermaidFigure({
   const renderWidth = adaptive ? drawWidth : undefined
   const key = cacheKey(code, theme, preset, contrastMode, renderWidth)
   const diagramRef = useRef<HTMLDivElement | null>(null)
+  const scrollerRef = useRef<HTMLDivElement | null>(null)
   const [previewOpen, setPreviewOpen] = useState(false)
   const copyAction = useMarkdownBlockAction()
   const pngAction = useMarkdownBlockAction()
@@ -387,7 +390,7 @@ export function MermaidFigure({
     cache: mermaidCache,
     cacheKey: key,
   })
-  const fallbackLabel = t.markdown.mermaidDiagramLabel.replace('{type}', () => diagramType ?? 'mermaid')
+  const fallbackLabel = fill(t.markdown.mermaidDiagramLabel, { type: diagramType ?? 'mermaid' })
   // The accessible root is applied at injection so a locale switch renames
   // an untitled diagram without touching the render cache.
   const svg = useMemo(
@@ -401,6 +404,8 @@ export function MermaidFigure({
     ? mermaidPreviewMaxWidth(entry.svg)
     : undefined
   const blocksStructuralReveal = useStructuralRenderBlocker(entry === undefined)
+  // The scroller exists once the diagram is drawn; its edges follow it then.
+  const edges = useOverflowEdges(scrollerRef, svg)
 
   const runRender = useCallback(() => {
     // The measurement normally lands before the first run (layout effect).
@@ -431,7 +436,7 @@ export function MermaidFigure({
         <div className="flex items-start gap-2 border-b border-warning/30 px-3 py-2">
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" />
           <span className="min-w-0 break-words t-meta text-foreground/90">
-            {t.markdown.mermaidError.replace('{message}', () => entry.message)}
+            {fill(t.markdown.mermaidError, { message: entry.message })}
           </span>
         </div>
         <pre className="max-w-full overflow-x-auto p-3 font-mono text-xs text-muted-foreground">
@@ -515,39 +520,58 @@ export function MermaidFigure({
     >
       <MarkdownBlockFrame actions={actions}>
         {svg ? (
-          <div
-            // A diagram wider or taller than its frame scrolls here. Without a
-            // tab stop that scrolling is mouse-only: a keyboard user cannot
-            // reach the part of the diagram that is off-frame (WCAG 2.1.1).
-            // The stop is named after the diagram type, so it announces what
-            // it scrolls; the SVG inside keeps its own accTitle-derived name.
-            aria-label={fallbackLabel}
-            className="w-full overflow-auto"
-            data-testid="mermaid-scroller"
-            role="group"
-            style={{ maxHeight: `${MERMAID_MAX_FIGURE_HEIGHT}px` }}
-            tabIndex={0}
-          >
+          <div className="relative">
             <div
-              className={cn('mx-auto max-w-full', naturalWidth && 'w-full')}
-              ref={diagramRef}
-              style={naturalWidth
-                ? {
-                  maxWidth: `${naturalWidth}px`,
-                  minWidth: `${Math.ceil(naturalWidth * MERMAID_MIN_SCALE)}px`,
-                }
-                : undefined}
+              // A diagram wider or taller than its frame scrolls here. Without a
+              // tab stop that scrolling is mouse-only: a keyboard user cannot
+              // reach the part of the diagram that is off-frame (WCAG 2.1.1).
+              // The stop is named after the diagram type, so it announces what
+              // it scrolls; the SVG inside keeps its own accTitle-derived name.
+              aria-label={fallbackLabel}
+              className="w-full overflow-auto"
+              data-testid="mermaid-scroller"
+              ref={scrollerRef}
+              role="group"
+              style={{ maxHeight: `${MERMAID_MAX_FIGURE_HEIGHT}px` }}
+              tabIndex={0}
             >
               <div
-                className={cn(
-                  'inqtrix-mermaid [&_svg]:mx-auto [&_svg]:block [&_svg]:!h-auto',
-                  naturalWidth && '[&_svg]:!w-full [&_svg]:!max-w-none',
-                )}
-                // Mermaid's own strict-mode SVG output (sanitized labels, no
-                // scripts); the sandbox contract lives in ensureMermaidRender.
-                dangerouslySetInnerHTML={{ __html: svg }}
-              />
+                className={cn('mx-auto max-w-full', naturalWidth && 'w-full')}
+                ref={diagramRef}
+                style={naturalWidth
+                  ? {
+                    maxWidth: `${naturalWidth}px`,
+                    minWidth: `${Math.ceil(naturalWidth * MERMAID_MIN_SCALE)}px`,
+                  }
+                  : undefined}
+              >
+                <div
+                  className={cn(
+                    'inqtrix-mermaid [&_svg]:mx-auto [&_svg]:block [&_svg]:!h-auto',
+                    naturalWidth && '[&_svg]:!w-full [&_svg]:!max-w-none',
+                  )}
+                  // Mermaid's own strict-mode SVG output (sanitized labels, no
+                  // scripts); the sandbox contract lives in ensureMermaidRender.
+                  dangerouslySetInnerHTML={{ __html: svg }}
+                />
+              </div>
             </div>
+            {/* Where the diagram goes on sideways, the shade of a wide
+                table says so at that edge; a saved picture holds none. */}
+            <span
+              aria-hidden
+              className="inqtrix-scroll-more"
+              data-edge="start"
+              data-shown={edges.start ? '' : undefined}
+              data-variant="figure"
+            />
+            <span
+              aria-hidden
+              className="inqtrix-scroll-more"
+              data-edge="end"
+              data-shown={edges.end ? '' : undefined}
+              data-variant="figure"
+            />
           </div>
         ) : (
           <p className="px-1 py-6 t-meta text-muted-foreground sm:px-3">

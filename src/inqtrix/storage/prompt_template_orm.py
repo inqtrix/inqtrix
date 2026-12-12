@@ -7,6 +7,10 @@ mirroring the in-memory records exactly.
 ``owner_user_id`` is the canonical UUID. The destructive v0.2 migration adds
 the physical cross-metadata foreign key with ``ON DELETE RESTRICT``; ``NULL``
 remains reserved for ownerless records in unscoped deployments.
+
+``updated_by_user_id`` names who saved the current version (revision 0104,
+foreign key ``ON DELETE RESTRICT`` as well). ``NULL`` means not recorded:
+saved before 0104, or the writer's account was erased, which clears it.
 """
 
 from __future__ import annotations
@@ -51,6 +55,7 @@ prompt_templates = Table(
     Column(
         "revision", BigInteger, nullable=False, server_default=text("1")
     ),
+    Column("updated_by_user_id", UUID(as_uuid=True), nullable=True),
     CheckConstraint(
         "category IS NULL OR category IN "
         "('instruction', 'function', 'context')",

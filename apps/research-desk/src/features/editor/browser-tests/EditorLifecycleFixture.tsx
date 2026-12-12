@@ -37,7 +37,6 @@ import type {
   EditorSuggestionRecord,
   ProjectState,
 } from '@/features/project/types'
-import { ProfileAvatar } from '@/features/researchDesk/components/ProfileAvatar'
 import { researchDeskReducer } from '@/features/researchDesk/state'
 import { ShareDialog } from '@/features/sharing/ShareDialog'
 import type { MentionComposerHandle } from '@/features/composer/MentionComposer'
@@ -1978,7 +1977,6 @@ function ViewOnlyAiFixture() {
         isCommentPanelVisible={false}
         isDiffVisible={false}
         isDirty={false}
-        isTreeVisible={false}
         onExportWordMarkdown={async () => document.contentMarkdown}
         onSetDiffAnchor={() => setAnchorInvocations((count) => count + 1)}
         onShareDocument={noOp}
@@ -2159,7 +2157,6 @@ function ShareMenuFocusFixture() {
         isCommentPanelVisible={false}
         isDiffVisible={false}
         isDirty={false}
-        isTreeVisible={false}
         onExportWordMarkdown={async () => document.contentMarkdown}
         onSetDiffAnchor={noOp}
         onShareDocument={(_document, target) => {
@@ -2348,33 +2345,6 @@ function PresenceLabelFixture() {
       >
         <EditorContent editor={editor} />
       </section>
-    </main>
-  )
-}
-
-function ProfileMenuFixture() {
-  const [logoutCount, setLogoutCount] = useState(0)
-  return (
-    <main className="relative h-screen bg-background">
-      <output data-testid="profile-logout-count">{logoutCount}</output>
-      <div className="absolute bottom-2 left-2">
-        <ProfileAvatar
-          authMode="local"
-          onLogin={noOp}
-          onLogout={() => setLogoutCount((count) => count + 1)}
-          onOpenSecuritySettings={noOp}
-          session={{
-            projectNamespace: 'ws_browser_fixture',
-            status: 'authenticated',
-            user: {
-              displayName: 'Fixture Owner',
-              email: 'owner@example.invalid',
-              id: 'fixture-owner',
-              role: 'admin',
-            },
-          }}
-        />
-      </div>
     </main>
   )
 }
@@ -2712,8 +2682,6 @@ const fixture = scenario === 'switch'
                         ? <ExplorerActionModalFixture />
                       : scenario === 'presence-label'
                         ? <PresenceLabelFixture />
-                      : scenario === 'profile-menu'
-                        ? <ProfileMenuFixture />
                       : scenario === 'recovery-copy-notice'
                         ? <RecoveryCopyNoticeFixture />
                       : scenario === 'instruction-answer-switch'

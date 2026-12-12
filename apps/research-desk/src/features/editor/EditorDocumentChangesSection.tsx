@@ -56,7 +56,6 @@ export function EditorDocumentChangesSection({
           <div className="rounded-md border border-border bg-background p-2" key={group.groupId}>
             <div className="mb-2 flex flex-wrap items-center justify-end gap-1.5">
               <Button
-                className="h-7"
                 disabled={rejectableCount === 0 || Boolean(publishDisabledReason)}
                 onClick={() => onRejectGroup(group.groupId)}
                 size="sm"
@@ -68,7 +67,6 @@ export function EditorDocumentChangesSection({
                 {labels.rejectAll}
               </Button>
               <Button
-                className="h-7 bg-brand text-brand-foreground hover:bg-brand/90 hover:text-brand-foreground"
                 disabled={pendingCount === 0 || Boolean(publishDisabledReason)}
                 onClick={() => onAcceptGroup(group.groupId)}
                 size="sm"
@@ -125,7 +123,7 @@ function DocumentChangeCard({
   const isStale = suggestion.status === 'stale'
   return (
     <div
-      className="cursor-pointer rounded-md border border-border bg-surface/40 p-2 transition-colors hover:bg-surface/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="cursor-pointer rounded-md border border-border bg-surface/40 p-2 transition-colors hover:bg-surface/70 inqtrix-focus"
       onClick={(event) => {
         const target = event.target instanceof HTMLElement ? event.target : null
         if (target?.closest('button')) return
@@ -168,7 +166,6 @@ function DocumentChangeCard({
       ) : null}
       <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
         <Button
-          className="h-7"
           disabled={Boolean(publishDisabledReason)}
           onClick={() => onReject(suggestion.id)}
           size="sm"
@@ -180,7 +177,6 @@ function DocumentChangeCard({
           {labels.reject}
         </Button>
         <Button
-          className="h-7 bg-brand text-brand-foreground hover:bg-brand/90 hover:text-brand-foreground"
           disabled={isStale || Boolean(publishDisabledReason)}
           onClick={() => onAccept(suggestion)}
           size="sm"

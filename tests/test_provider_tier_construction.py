@@ -17,8 +17,7 @@ from inqtrix.providers import create_providers
 from inqtrix.providers.anthropic import AnthropicLLM
 from inqtrix.providers.azure import AzureOpenAILLM
 from inqtrix.providers.bedrock import BedrockLLM
-from inqtrix.providers.litellm import LiteLLM
-from inqtrix.settings import ModelSettings, Settings
+from inqtrix.settings import AzureProfileSettings, ProviderSettings, Settings
 
 
 def _azure(**kwargs) -> AzureOpenAILLM:
@@ -31,10 +30,6 @@ def _anthropic(**kwargs) -> AnthropicLLM:
 
 def _bedrock(**kwargs) -> BedrockLLM:
     return BedrockLLM(**kwargs)
-
-
-def _litellm(**kwargs) -> LiteLLM:
-    return LiteLLM(api_key="k", **kwargs)
 
 
 def test_anthropic_constructor_routes_tiers_and_overrides() -> None:
@@ -62,12 +57,6 @@ def test_azure_constructor_routes_tiers() -> None:
     assert resolve_model("classify", llm.models) == "gpt5-mini"
 
 
-def test_litellm_constructor_routes_tiers() -> None:
-    llm = LiteLLM(api_key="k", default_model="R", tier_mid_model="lmid")
-    assert resolve_model("plan", llm.models) == "lmid"
-    assert resolve_model("evaluate", llm.models) == "lmid"
-
-
 def test_bedrock_claim_extract_uses_fast_tier_when_set() -> None:
     # Regression: pinning claim_extract to default_model would shadow the
     # fast tier on Bedrock's highest-volume node.
@@ -75,7 +64,7 @@ def test_bedrock_claim_extract_uses_fast_tier_when_set() -> None:
     assert resolve_model("claim_extract", llm.models) == "bfast"
 
 
-@pytest.mark.parametrize("factory", [_azure, _anthropic, _bedrock, _litellm])
+@pytest.mark.parametrize("factory", [_azure, _anthropic, _bedrock])
 def test_provider_constructors_expose_direct_chat_tiers(
     factory: Callable[..., Any],
 ) -> None:
@@ -97,7 +86,7 @@ def test_provider_constructors_expose_direct_chat_tiers(
     assert resolve_effort("direct_chat", llm.models, requested_tier="fast") == "low"
 
 
-@pytest.mark.parametrize("factory", [_azure, _anthropic, _bedrock, _litellm])
+@pytest.mark.parametrize("factory", [_azure, _anthropic, _bedrock])
 def test_provider_constructors_keep_direct_chat_override_authoritative(
     factory: Callable[..., Any],
 ) -> None:
@@ -128,20 +117,21 @@ def test_bedrock_explicit_claim_extract_override_wins() -> None:
 def test_no_tiers_means_everything_uses_reasoning_model() -> None:
     # Backward-compat: with nothing but default_model set, every node resolves
     # to it and effort stays unset (inherit provider default).
-    llm = LiteLLM(api_key="k", default_model="only")
+    llm = _azure(default_model="only")
     for node in ("classify", "plan", "evaluate", "answer", "claim_extract", "direct_chat"):
         assert resolve_model(node, llm.models) == "only"
         assert resolve_effort(node, llm.models) == ""
 
 
-def test_create_providers_maps_env_tier_fields() -> None:
-    settings = Settings(models=ModelSettings(
-        reasoning_model="R",
-        tier_high_model="H",
-        tier_mid_model="M",
-        tier_fast_model="F",
-        tier_high_effort="high",
-    ))
+def test_create_providers_maps_the_profile_tiers() -> None:
+    settings = Settings(
+        providers=ProviderSettings(
+            llm_providers=["azure"],
+            azure_openai_endpoint="https://t.openai.azure.com/",
+            azure_openai_api_key="k",
+        ),
+        azure_profile=AzureProfileSettings(high_model="H", mid_model="M", fast_model="F", high_effort="high"),
+    )
     providers = create_providers(settings)
     models = providers.llm.models
     assert resolve_model("answer", models) == "H"

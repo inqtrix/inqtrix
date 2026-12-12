@@ -4,6 +4,7 @@ import type {
   FileAssetUploadStatus,
 } from '@/features/project/types'
 import { createProjectEntityId } from '@/features/project/entityId'
+import { foldToAscii } from '@/lib/asciiFold'
 import { createDefaultFileParser, type FileParser, type ParsedFile } from './parsing'
 
 export type IngestOrigin = {
@@ -14,10 +15,8 @@ export type IngestOrigin = {
 
 function slugifyFileName(fileName: string): string {
   const base = fileName.replace(/\.[^.]+$/, '')
-  const slug = base
-    .normalize('NFKD')
+  const slug = foldToAscii(base)
     .toLowerCase()
-    .replace(/[̀-ͯ]/g, '')
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48)

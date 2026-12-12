@@ -6,8 +6,8 @@ Same provider stack as the sibling
 [``anthropic_perplexity.py``](anthropic_perplexity.py):
 
 1. **Anthropic Messages API** via ``AnthropicLLM`` (native ``urllib``).
-2. **Perplexity Sonar API** via ``PerplexitySearch`` (OpenAI SDK pointed
-   at ``https://api.perplexity.ai``).
+2. **Perplexity Agent API** — via ``PerplexitySearch``, which runs a search
+   preset (``fast-search`` by default) through the Perplexity SDK.
 
 The only difference is the run mode: instead of a single hard-coded
 ``QUESTION``, this script opens a chat-style loop in the terminal.
@@ -242,12 +242,12 @@ def _build_agent() -> ResearchAgent:
         tier_fast_model="claude-haiku-4-5",  tier_fast_effort="none",
     )
 
-    # ── Search Provider ─────────────────────────────────────────────
-    #
-    # PerplexitySearch pointed directly at the Perplexity Sonar API.
-    # base_url has no /v1 suffix — the OpenAI SDK appends
-    # /chat/completions internally. Model names are Perplexity-native
-    # (sonar-pro, sonar), not LiteLLM aliases.
+    # PerplexitySearch talks to the Perplexity Agent API through the Perplexity
+    # SDK. Without `model` it runs a search preset: `fast-search` by default,
+    # which answers with inline [n] citations; `preset="pro-search"` searches
+    # more thoroughly. An explicit `model` names an Agent model (for example
+    # "perplexity/sonar") instead of the preset; the citation format then rests
+    # on `instructions`.
     search = PerplexitySearch(
         api_key=perplexity_key,
         base_url="https://api.perplexity.ai",

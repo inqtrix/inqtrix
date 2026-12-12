@@ -76,6 +76,9 @@ const lifecycle = new VerificationLifecycleClient({
 // smoke: the accounts the run creates save it, the borrowed admin and
 // tester must already have it.
 const interfaceLocale = SYSTEM_SMOKE_LOCALE
+// From this width the frame's sidebar stands beside the view; the account
+// browsers of this engine open at 1440 px (fixtures/sessions.mjs).
+const FRAME_BESIDE_MIN_WIDTH = 1_200
 const liveSlashActions = [
   { id: 'paragraph', label: 'Absatz', selector: 'p' },
   { id: 'heading1', label: 'Überschrift 1', selector: 'h1' },
@@ -1153,23 +1156,28 @@ async function verifyDocumentMatrix(matrix) {
 }
 
 async function openDocument(actor, document) {
-  await actor.page.goto('/', { waitUntil: 'domcontentloaded' })
-  const editorButton = actor.page.getByRole('button', { name: 'Editor', exact: true })
-  await editorButton.waitFor({ state: 'visible', timeout: 20_000 })
-  await editorButton.click()
-  const search = actor.page.getByRole('searchbox', {
-    name: /^(Dokumente suchen|Search documents)$/,
-  })
-  await search.waitFor({ state: 'visible', timeout: 20_000 })
-  await search.fill(document.title)
-  const title = actor.page.getByText(document.title, { exact: true }).first()
+  const page = actor.page
+  await page.goto('/', { waitUntil: 'domcontentloaded' })
+  await page.locator('[data-frame]').waitFor({ state: 'visible', timeout: 20_000 })
+  const width = page.viewportSize()?.width ?? 0
+  assert(
+    width >= FRAME_BESIDE_MIN_WIDTH,
+    `${actor.label} opens documents with the sidebar beside the view, but the window is ${width}px wide.`,
+  )
+  await openEditorView(page)
+  const row = page
+    .locator(`[data-editor-document-id="${document.id}"]`)
+    .filter({ visible: true })
+    .first()
   try {
-    await title.waitFor({ state: 'visible', timeout: 20_000 })
+    await revealDocumentRow(page, row)
   } catch (error) {
-    const availableTitles = await actor.page
-      .locator('[data-editor-document-id] [class*="truncate"]')
-      .allTextContents()
-    const bodyText = (await actor.page.locator('body').innerText())
+    const visibleRows = await page
+      .locator('[data-editor-document-id]')
+      .evaluateAll((elements) => elements.map((element) => (
+        `${(element.textContent ?? '').trim()}:${element.getAttribute('data-editor-document-id')}`
+      )))
+    const bodyText = (await page.locator('body').innerText())
       .replaceAll(/\s+/g, ' ')
       .slice(0, 1_500)
     const serverListing = await fetchJson(
@@ -1181,24 +1189,32 @@ async function openDocument(actor, document) {
       .filter((candidate) => candidate.id.includes(runKey))
       .map((candidate) => `${candidate.title}:${candidate.id}`)
     throw new Error(
-      `${actor.label} cannot see ${document.title} in the editor tree. `
-      + `Visible results: ${availableTitles.join(', ') || 'none'}. `
+      `${actor.label} cannot see ${document.title} in the sidebar. `
+      + `Visible rows: ${visibleRows.join(', ') || 'none'}. `
       + `Server results: ${serverTitles.join(', ') || 'none'}. `
       + `Page text: ${bodyText}. `
       + `Browser errors: ${actor.errors.join(' | ') || 'none'}. `
       + `Cause: ${error.message}`,
     )
   }
-  await title.click()
-  await actor.page.locator('.editor-prose').first().waitFor({ state: 'visible', timeout: 20_000 })
-  const healthyStatus = actor.page
+  // One click on the row's button, never two: a double click starts renaming.
+  await row.locator('[data-explorer-cells]').first().click()
+  // The surface names the document it shows; until the click takes effect,
+  // the document of the last visit can still be on screen.
+  await page
+    .locator(`[data-editor-open-document-id="${document.id}"]:not([role="status"])`)
+    .filter({ visible: true })
+    .first()
+    .waitFor({ state: 'visible', timeout: 20_000 })
+  await page.locator('.editor-prose').first().waitFor({ state: 'visible', timeout: 20_000 })
+  const healthyStatus = page
     .locator('[data-editor-status-label]')
     .filter({ hasText: /^(Gespeichert|Saved|Schreibgeschützt|Read-only)$/ })
     .first()
   try {
     await healthyStatus.waitFor({ state: 'visible', timeout: 30_000 })
   } catch (error) {
-    const labels = await actor.page.locator('[data-editor-status-label]').allTextContents()
+    const labels = await page.locator('[data-editor-status-label]').allTextContents()
     throw new Error(
       `${actor.label} did not reach a healthy collaboration state. `
       + `Status labels: ${labels.join(', ') || 'none'}. `
@@ -1206,6 +1222,49 @@ async function openDocument(actor, document) {
       + `Cause: ${error.message}`,
     )
   }
+}
+
+/** Chooses the Editor in the frame's switch (the group "Arbeitsfläche") and
+ * waits until the frame shows the view. */
+async function openEditorView(page) {
+  const frame = page.locator('[data-frame]')
+  const editorChoice = page
+    .getByRole('group', { name: /^(Arbeitsfläche|Workspace)$/ })
+    .filter({ visible: true })
+    .getByRole('button', { exact: true, name: 'Editor' })
+  const shown = async () => (await frame.getAttribute('data-view')) === 'editor'
+  await editorChoice.click()
+  try {
+    await waitUntil(shown, 3_000, 'the Editor view')
+  } catch {
+    // Initial hydration can replace a choice sent while the frame was
+    // already visible. Choose once more; a second loss stays a failure.
+    await editorChoice.click()
+    await waitUntil(shown, 20_000, 'the Editor view')
+  }
+}
+
+/** Brings the document's row into view, revealing more rows of the
+ * sidebar's lists until it stands there. */
+async function revealDocumentRow(page, row) {
+  const visibleRows = page.locator('[data-editor-document-id]:visible')
+  const showMore = page
+    .locator('[data-editor-shared-documents], [data-editor-owned-documents]')
+    .getByRole('button', { name: /^(Mehr anzeigen|Show more)$/ })
+    .filter({ visible: true })
+    .first()
+  await waitUntil(
+    async () => await row.isVisible() || await showMore.isVisible(),
+    20_000,
+    'the document row or a reveal control',
+  )
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    if (await row.isVisible() || !await showMore.isVisible()) break
+    const before = await visibleRows.count()
+    await showMore.click()
+    await waitUntil(async () => await visibleRows.count() > before, 20_000, 'more document rows')
+  }
+  await row.waitFor({ state: 'visible', timeout: 20_000 })
 }
 
 async function exerciseAccountSuggestionUndo(owner, collaborator, documentRecord) {

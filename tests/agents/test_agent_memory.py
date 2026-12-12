@@ -27,6 +27,10 @@ from inqtrix.auth.principal import (
 )
 from inqtrix.server.routers.agent_memory import build_router
 from inqtrix.services.agent_memory_service import AgentMemoryService
+from inqtrix.prompt_language import resolve_answer_language
+from tests._catalog import declared_tool_names, kernel_tooling
+from tests._process_loop import run_on_configured_loop
+from tests.agents._agent_helpers import event_recorder
 
 OWNER_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
 OTHER_ID = uuid.UUID("22222222-2222-4222-8222-222222222222")
@@ -538,6 +542,7 @@ def _kernel_algo_and_deps(
         checkpointer=None,  # type: ignore[arg-type]
         platform=SimpleNamespace(),  # type: ignore[arg-type]
         agent_memory_service=service,
+        **kernel_tooling(),
     )
     events: list[tuple[str, dict[str, Any]]] = []
     deps = KernelDeps(
@@ -551,6 +556,7 @@ def _kernel_algo_and_deps(
         event_sink=lambda event_type, payload: events.append(
             (event_type, payload)
         ),
+        aevent_sink=event_recorder(events),
     )
     deps.memory = service
     deps.memory_opt_in = opt_in
@@ -580,19 +586,19 @@ def test_kernel_recall_injects_the_memory_briefing() -> None:
         question="Wie praesentiere ich Anbieter?", history="", session_id=""
     )
 
-    algo._recall_memory_briefing(request, deps)
+    run_on_configured_loop(algo._recall_memory_briefing(request, deps))
 
     assert deps.memory_status == "used"
     assert "Bevorzugt kompakte Vergleichstabellen." in deps.memory_briefing
 
     message = build_kernel_user_message(
-        "Frage", memory_briefing=deps.memory_briefing
+        "Frage", tool_names=declared_tool_names(), memory_briefing=deps.memory_briefing, answer_language=resolve_answer_language("Frage")
     )
     assert "Non-citable long-term memory" in message
     assert "Bevorzugt kompakte Vergleichstabellen." in message
     assert "NEVER cite it as evidence" in message
     # Without a briefing the memory section must not render at all.
-    assert "long-term memory" not in build_kernel_user_message("Frage")
+    assert "long-term memory" not in build_kernel_user_message("Frage", tool_names=declared_tool_names(), answer_language=resolve_answer_language("Frage"))
 
 
 def test_shared_run_recipient_cannot_read_owner_memory() -> None:
@@ -617,7 +623,7 @@ def test_shared_run_recipient_cannot_read_owner_memory() -> None:
         question="Summarize the shared run.", history="", session_id=""
     )
 
-    algo._recall_memory_briefing(request, deps)
+    run_on_configured_loop(algo._recall_memory_briefing(request, deps))
 
     assert "OWNER private project context." not in deps.memory_briefing
     assert deps.memory_status == "empty"
@@ -636,13 +642,13 @@ def test_kernel_recall_respects_opt_out_and_narrates_unavailable() -> None:
     request = SimpleNamespace(question="Frage", history="", session_id="")
 
     algo, deps, _events = _kernel_algo_and_deps(service, opt_in=False)
-    algo._recall_memory_briefing(request, deps)
+    run_on_configured_loop(algo._recall_memory_briefing(request, deps))
     assert deps.memory_status == "disabled"
     assert provider.recall_queries == []
 
     provider.fail_recall = True
     algo, deps, events = _kernel_algo_and_deps(service, opt_in=True)
-    algo._recall_memory_briefing(request, deps)
+    run_on_configured_loop(algo._recall_memory_briefing(request, deps))
     assert deps.memory_status == "unavailable"
     narrations = [
         payload
@@ -724,7 +730,32 @@ def test_kernel_recall_latches_once_per_segment() -> None:
     request = SimpleNamespace(
         question="Wie praesentiere ich Anbieter?", history="", session_id=""
     )
-    algo._recall_memory_briefing(request, deps)
-    algo._recall_memory_briefing(request, deps)
+    run_on_configured_loop(algo._recall_memory_briefing(request, deps))
+    run_on_configured_loop(algo._recall_memory_briefing(request, deps))
     assert len(provider.recall_queries) == 1
     assert deps.memory_status == "used"
+
+
+def test_the_kernel_reflects_on_memory_under_the_runs_decided_language(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The candidates are reader text: the reflection gets the run's one
+    decision, never a neutral one in its place."""
+    from inqtrix.agents import memory_reflection
+    from inqtrix.agents.phase_models import MemoryReflection
+    from inqtrix.prompt_language import AnswerLanguage
+
+    pytest.importorskip("langchain")
+    from inqtrix.agents.kernel.algorithm import _stage_kernel_memory
+
+    decided: list[object] = []
+
+    def recording(*args, **kwargs):
+        decided.append(kwargs.get("answer_language"))
+        return SimpleNamespace(value=MemoryReflection(candidates=[]), usage={})
+
+    monkeypatch.setattr(memory_reflection, "run_memory_reflection", recording)
+    _algo, deps, _events = _kernel_algo_and_deps(_service(FakeMemoryProvider()), opt_in=True)
+    deps.answer_language = AnswerLanguage("de", "ui")
+    _stage_kernel_memory(deps, "Finale Antwort mit Substanz.")
+    assert decided == [AnswerLanguage("de", "ui")]

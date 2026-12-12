@@ -31,6 +31,38 @@ RESERVED_ISSUERS: frozenset[str] = frozenset({LOCAL_ISSUER, DELETED_ACCOUNT_ISSU
 
 
 @dataclass(frozen=True)
+class SignInIssuer:
+    """The issuer under which the running mode signs accounts in.
+
+    A personal access token counts only for an owner bound under this
+    issuer, compared with the very rule of the sign-in. The ``oidc`` form
+    ignores trailing slashes on both sides, as :class:`~inqtrix.auth.oidc.OidcClient`
+    admits a discovery document and an id_token, and keeps its value
+    without them, so two equal rules compare equal; ``local`` and
+    ``gateway`` compare exactly.
+
+    Raises:
+        ValueError: The issuer is empty, or only slashes in the ``oidc``
+            form (a wiring error).
+    """
+
+    value: str
+    ignores_trailing_slashes: bool = False
+
+    def __post_init__(self) -> None:
+        if self.ignores_trailing_slashes:
+            object.__setattr__(self, "value", self.value.rstrip("/"))
+        if not self.value.strip():
+            raise ValueError("the sign-in issuer is empty")
+
+    def matches(self, issuer: str) -> bool:
+        """Whether an account bound under *issuer* signs in under this issuer."""
+        if self.ignores_trailing_slashes:
+            return issuer.rstrip("/") == self.value
+        return issuer == self.value
+
+
+@dataclass(frozen=True)
 class MirroredUser:
     """One mirrored identity (memory backend's record shape).
 

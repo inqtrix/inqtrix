@@ -9,19 +9,33 @@ it around each segment.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import hashlib
 import logging
 import threading
+from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, get_args
 
 from inqtrix import aio
 from inqtrix.agents.context_sources import SourceCoverageLedger
+from inqtrix.agents.run_access import SAME_AS_ACTOR
 from inqtrix.agents.tier_policy import blocked_kernel_tools, resolve_tier_policy
-from inqtrix.core.results import SourcePolicy, WebRecency
+from inqtrix.harness.contracts.results import SourcePolicy
+# The facade as a whole: its function ``dispatch`` shares the name of the module it lives in.
+from inqtrix import harness
+from inqtrix.harness import role_refusal, skill_allows, skill_refusal, source_refusal, tier_refusal
+from inqtrix.harness.contracts.context import PolicySnapshot
+from inqtrix.harness.contracts.evidence import SourceKind, WebRecency
+from inqtrix.harness.contracts.operations import render_tool_names
+from inqtrix.harness.contracts.telemetry import INQTRIX_OPERATION_PURPOSE, INQTRIX_TOOL_CAPABILITY
+from inqtrix.prompt_language import AnswerLanguage
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+
     from inqtrix.agents.control_ports import AgentControlStore
     from inqtrix.providers.base import LLMProvider
     from inqtrix.settings import AgentPlatformSettings
@@ -35,18 +49,35 @@ tool may name for a research child, read from the type of the run request
 so the two cannot drift apart."""
 
 
-BLOCKED_TOOL_HINTS: dict[str, str] = {
-    "delegate_batch": "use the existing results",
-    "run_web_research": "use the existing results",
-    "ask_user": "make a visibly named assumption",
-    "analyze_document": (
-        "read the document window by window with read_project_document"
-    ),
-}
-"""What the model is told to do instead of a tier-blocked tool. The
-blocked set itself is derived from the tier table
-(:func:`inqtrix.agents.tier_policy.blocked_kernel_tools`) and enforced at
-:meth:`KernelDeps.require_tool_allowed`, never prompt-only."""
+SOURCE_RECEIPT_TOOLS = frozenset({"read_context", "search_context", "read_canvas"})
+"""The tools whose message carries a source receipt; a resumed segment and the transcript read it there."""
+
+def kernel_policy(deps: "KernelDeps") -> PolicySnapshot:
+    """The rules of the segment *deps* runs, as the guards of the call path read them.
+
+    Folded at every call from the segment's values as they are then: a skill
+    loaded in a model turn restricts the calls of the next turn on
+    (:meth:`KernelDeps.apply_loaded_skills`). The guards and
+    :meth:`KernelDeps.require_tool_allowed` read the same fold, so a rule
+    holds alike for a model's call and for a check the kernel makes by name.
+    """
+    profile = deps.work_profile
+    tier = deps.tier or ""
+    return PolicySnapshot(
+        role=profile.name if profile is not None else "",
+        role_tools=frozenset(profile.allowed_tools) if profile is not None else None,
+        tier=tier,
+        tier_blocked_tools=blocked_kernel_tools(resolve_tier_policy(tier)) if tier else frozenset(),
+        # Web and knowledge follow the run's switches; a kind without a switch is open.
+        source_access={
+            **{kind.value: "available" for kind in SourceKind},
+            SourceKind.WEB.value: deps.source_policy.web,
+            SourceKind.KNOWLEDGE.value: deps.source_policy.knowledge,
+        },
+        skill_tools=frozenset(deps.allowed_tool_union) if deps.allowed_tool_union is not None else None,
+        autonomy=deps.autonomy,
+        child_workflows=deps.child_workflows,
+    )
 
 
 _TIER_SOURCE_BUDGETS: dict[str, tuple[str, str, str]] = {
@@ -61,6 +92,14 @@ _TIER_SOURCE_BUDGETS: dict[str, tuple[str, str, str]] = {
         "project-knowledge search(es)",
     ),
 }
+
+
+def _refuse(text: str | None) -> None:
+    """Raise the refusal *text* of a rule as the loud policy error of the chokepoint."""
+    if text:
+        from inqtrix.exceptions import AgentPolicyDenied
+
+        raise AgentPolicyDenied(text)
 
 
 def _tier_source_budget(
@@ -95,17 +134,28 @@ class KernelDeps:
             (tier resolution result), ``None`` for provider default.
         reasoning_effort: Resolved effort override, ``None`` when unset.
         timeout: Per-LLM-call timeout in seconds.
-        event_sink: Structured run-event emitter; ``None`` without an
-            event stream.
-        capability_registry: The curated read-only capability surface;
-            ``None`` degrades every capability tool to a visible
-            not-available result, never a crash.
-        capability_context: Per-segment identity for capability calls —
-            built by the ALGORITHM from the verified principal (never a
-            tool argument).
-        run_service: Child-run submission seam (``None`` disables the
-            child tools visibly).
+        event_sink: Structured run-event emitter of the transition lane (the
+            review pass); ``None`` without an event stream.
+        aevent_sink: The awaited emitter of the segment on the process loop;
+            ``None`` without an event stream.
+        plugin_registry: The frozen catalog of the plugins' operations, which
+            every operation call goes through; ``None`` degrades every
+            operation tool to a visible not-available result, never a crash.
+        tool_names: The model tool of each operation the declared catalog names
+            (operation id -> tool name); the kernel's own texts name a tool from it
+            (:func:`named_tools`), never by hand.
+        execution: The segment's frozen context for capability calls,
+            built by the host from the run's binding (never from a tool
+            argument).
+        run_service: Where the child tools read their children (``None``
+            disables the child tools visibly).
         resolver: Builds child ``ResolvedAgentContext``s.
+        child_ports: The host's factory of this run's child-run port
+            (``None`` disables the child tools visibly).
+        child_workflows: The workflows this run's workflow declares for
+            its children; a child in any other is refused.
+        interaction_ports: The host's factory of this run's interaction port
+            (``None`` leaves questions to the user unavailable, visibly).
         principal: The verified submitting identity, threaded into
             child submissions for attribution/quota.
         depth: The run's thoroughness: ``normal`` or
@@ -113,23 +163,23 @@ class KernelDeps:
             gates the extra verification pass.
         autonomy: The run's wire autonomy mode; research and batch children
             inherit it, a role run works in ``autonomous``.
-        skill_service: Skill lookups for ``load_skill`` and the
-            disclosure block (``None`` disables both visibly).
+        skill_service: Skill lookups for the disclosure block (``None``
+            disables it visibly); the model loads a skill through the
+            skills plugin.
         skills: ACTIVATED skills of this segment (attached at submit +
             loaded via ``load_skill``, incl. reconstructions from
-            checkpointed load markers).
+            checkpointed load markers). A skill the model loaded in this
+            segment is held as its id, revision and tool list
+            (``segment_ports.LoadedSkill``).
         allowed_tool_union: Kernel-tool allowlist union of the
             activated skills; ``None`` = unrestricted. Enforced at the
             tool-body chokepoint (:meth:`require_tool_allowed`).
         source_policy: Effective per-run availability of web and project
             knowledge (web as switched for the session, knowledge iff the
             message attached a collection).
-        web_research_allowed: Server-derived permission for a multi-step
-            research child. The normal Kernel may choose the shared compact
-            Research-Desk workflow adaptively; speed tiers can still disable
-            it deterministically.
-        web_research_profile: Server-selected profile for a permitted
-            research child; ``None`` when the tool is not permitted.
+        web_research_profile: Server-selected profile of a research child;
+            ``None`` when the tier takes research away, whose guard refuses
+            the tool before a child is prepared.
         tool_use_counts: Successful source-tool invocations in this run
             segment, split into web and project knowledge for transparency.
         tool_call_limit: Effective run-wide tool-call allowance after folding
@@ -219,11 +269,42 @@ routing.
     """The titles of :attr:`attached_report_ids`, resolved with them: a tool
     row names a report by the title the user saw, never by its run id."""
     event_sink: Any = None
-    capability_registry: Any = None
-    capability_context: Any = None
+    aevent_sink: Any = None
+    plugin_registry: Any = None
+    tool_names: Mapping[str, str] = field(default_factory=dict)
+    execution: Any = None
+    visible_to: Any = None
+    """The segment actor's visibility context (UserContext or None).
+
+    The run owner's context, where it differs, is :attr:`owner_visible_to`.
+
+    Child runs are created with the parent's principal, so reading a child
+    row/result/outcome must present the SAME visibility the store
+    authorizes against — under RLS a ``visible_to=None`` read only sees
+    anonymous rows (``created_by_user_id IS NULL``), so an authenticated
+    parent projecting its child would be denied (``RunNotFound``). Resolved
+    once per segment, when the host opens it."""
+    search_provider: Any = None
+    """The run's search provider, guarded by its authority; capability calls
+    get it through the segment host."""
+    provider_retry_observer: Any = None
+    """Shows one provider retry in the segment's answer language; ``None``
+    without an event stream."""
     run_service: Any = None
     resolver: Any = None
+    child_ports: Any = None
+    child_workflows: frozenset[str] = frozenset()
+    interaction_ports: Any = None
     principal: Any = None
+    owner_visible_to: Any = SAME_AS_ACTOR
+    """The run owner's visibility, for reads that both subjects must pass.
+
+    A segment that another editor continues reads, revises and lists a
+    session canvas document only when the editor and the owner may both
+    see the run that anchors it
+    (:func:`inqtrix.agents.run_access.arun_visible_to_both`). The segment
+    sets it once; :data:`~inqtrix.agents.run_access.SAME_AS_ACTOR` when the
+    actor is the owner or the run has no recorded owner."""
     autonomy: str = "balanced"
     depth: str = "normal"
     tier: str = ""
@@ -239,12 +320,18 @@ routing.
     skipped rather than that the run verifies nothing."""
     skill_service: Any = None
     skills: list[Any] = field(default_factory=list)
+    loaded_skills: list[Any] = field(default_factory=list)
+    """The skills the model loaded in the current model turn: they join ``skills`` at the
+    next turn boundary (:meth:`apply_loaded_skills`), so every call of one turn meets the
+    same rule, whichever of them finishes first."""
+    offered_skills: dict[str, str] = field(default_factory=dict)
+    """The label of every skill the segment's catalog offers the model to load, by id: an
+    approval card names a skill load by it."""
     attached_skills: tuple[Any, ...] = ()
     """The skills the request attached, as the segment resolved them before
     any ``load_skill``. The run's first message states the output-form rule
     from these; every rebuild of that message (the review's assignment)
     reads the same set, so a skill loaded mid-run never changes the rule."""
-    skill_answers: dict[str, dict[str, str]] = field(default_factory=dict)
     report_requirement: str = ""
     """The composed result requirement this run is frozen under (free text
     plus attached rules, each with its origin marker). The kernel writes
@@ -269,9 +356,20 @@ routing.
     prior_evidence_count: int = 0
     effective_response_form: str = ""
     question: str = ""
+    answer_language: AnswerLanguage = field(
+        default_factory=lambda: AnswerLanguage(code=None, source="unresolved")
+    )
+    """The segment's one answer-language decision (code and source), set by
+    the kernel's ``_build_deps`` from the unfiltered question and the
+    request's interface language, or for a role run from its handover. Every
+    server text of the run reads its code, every writing prompt its
+    directive. The default only serves dependencies a test builds by hand."""
+    time_zone: str = ""
+    """The IANA zone of the run's date: the request's zone, else the
+    operator's (``INQTRIX_TIME_ZONE``); empty reads the server's own clock.
+    The assignment's date line and every child run read it."""
     allowed_tool_union: set[str] | None = None
     source_policy: SourcePolicy = field(default_factory=SourcePolicy)
-    web_research_allowed: bool = False
     web_research_profile: str | None = None
     tool_use_counts: dict[str, int] = field(
         default_factory=lambda: {"web": 0, "knowledge": 0}
@@ -305,12 +403,25 @@ routing.
     into the balanced gate predicate: a user-scoped search is already
     approved by the act of scoping. Fail-closed — an unset flag (legacy
     row, missing segment context) keeps the gate."""
+    shown_gate: tuple[frozenset[str], frozenset[str]] | None = None
+    """The calls of the turn a tool approval parked and, of those, the calls its card showed
+    (both as tool-call ids); set when a segment resumes such an approval. A shown call stays
+    gated whatever the rule says by now, so the decision meets it: the rule as this segment
+    folds it can differ (a run-wide grant counts only for its giver). A call of the turn the
+    card did not show runs only while the rule still frees it; otherwise it lands in
+    :attr:`not_asked`."""
+    not_asked: set[str] = field(default_factory=set)
+    """The calls of a resumed turn that the rule gates by now and nobody was asked about (tool-call
+    ids). Each is answered without running, in the same state update as the decision
+    (:class:`~inqtrix.agents.kernel.middleware.KernelApprovalMiddleware`), so the checkpoint
+    holds the answer when the run parks again or the process ends before the tools run: the
+    model reads that it needs an approval of its own, and a new call of the tool asks for it."""
     tool_grants: frozenset[str] = frozenset()
     """Run-wide tool grants: tools the user approved with
     ``approval_scope='run'``, folded from decided approval rows at every
     segment start (``effective_tool_grants``). Only the balanced-mode
     gate predicates consult this — strict stays per-call and
-    ``ALWAYS_GATED_TOOLS`` are excluded by construction."""
+    the tools gated in every mode are excluded by construction."""
     knowledge_batch_granted: bool = False
     """Whether the user granted, for the run, a batch with a knowledge
     assignment at a card that named the collections; folded with the
@@ -324,7 +435,7 @@ routing.
     other document; empty means the model may work on any document it has
     read."""
     work_profile: Any = None
-    """The ``WorkProfile`` of an internal role run; ``None`` for the
+    """The ``RoleProfile`` of an internal role run; ``None`` for the
     conversational kernel. A role has a bounded tool surface, enforced at
     compile time (the tool is absent from the prompt) AND at the dispatch
     chokepoint below — one visibility, two layers."""
@@ -356,7 +467,7 @@ routing.
     run's LAST read of the document found, set by the two editor read tools
     next to the receipt. Rebuilt with the receipts at segment start, and
     only from the read tool's own record in its tool-message artifact
-    (:data:`~inqtrix.agents.kernel.tools.EDITOR_READ_RECORD`), never from
+    (:data:`~inqtrix.agents.kernel.projections.editor.EDITOR_READ_RECORD`), never from
     the result text. A document missing here is not known to be in
     collaboration mode, and a proposal to it asks for approval as before.
     Read through :func:`collaboration_document_read` only."""
@@ -395,6 +506,8 @@ routing.
     _evidence_lock: threading.RLock = field(
         default_factory=threading.RLock, repr=False
     )
+    _evidence_write: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    """One ledger write at a time, each with the ledger as it stands when its turn comes."""
     document_analyses: list[dict[str, Any]] = field(default_factory=list)
     """The reading records of this run's document analyses
     (``agents.document_table``): rebuilt from the checkpointed messages of
@@ -419,12 +532,18 @@ routing.
     context_trigger_tokens: int = 0
     context_offload_chars: int = 0
     context_input_budget: int = 0
+    model_gateway: Any = None
+    """The run's ``ModelPort`` (``providers.gateway.ModelGateway``); every model call of the segment goes through it."""
+    model_route: Any = None
+    """The route of the segment's own node, resolved once by the gateway."""
     compaction_hold_tokens: int = 0
     compaction_stall_warned: bool = False
     context_sources_available: bool = False
     _source_receipt: dict[str, Any] = field(default_factory=dict, repr=False)
     _source_receipt_lock: Any = field(default_factory=threading.RLock, repr=False)
     source_service: Any = None
+    tool_attempts: dict[tuple[str, str, str], int] = field(default_factory=dict)
+    """How many attempt markers each call of the run left when the segment started."""
     context_has_external_inputs: bool = False
     memory: Any = None
     """The shared AgentMemoryService (None = feature not wired)."""
@@ -461,10 +580,22 @@ routing.
     in-prompt review is called again)."""
     outcome_sent: bool = False
     """Whether this segment sent its outcome record."""
+    review_line_open: bool = False
+    """Whether the review's transcript line still says it is in progress; a
+    stop ends it (``close_open_calls``)."""
+    transcript_archive_id: str = ""
+    """The transcript this segment archived; the end of the segment archives
+    one first where it is empty, and deletes the checkpoint only then."""
 
     def emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        """Emit one run event from the transition lane (the review pass)."""
         if self.event_sink is not None:
             self.event_sink(event_type, payload)
+
+    async def aemit(self, event_type: str, payload: dict[str, Any]) -> None:
+        """Emit one run event from the process loop."""
+        if self.aevent_sink is not None:
+            await self.aevent_sink(event_type, payload)
 
     def book_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
         # Tool calls of one model turn run side by side and book here.
@@ -515,108 +646,125 @@ routing.
 
         self.allowed_tool_union = allowed_tool_names(self.skills)
 
-    def require_tool_allowed(self, tool_name: str) -> None:
-        """The skill, tier and source-policy dispatch chokepoint.
+    def record_loaded_skill(self, record: Any) -> None:
+        """Hold a skill the model loaded until the next model turn begins."""
+        if any(existing.id == record.id for existing in (*self.skills, *self.loaded_skills)):
+            return
+        self.loaded_skills.append(record)
+
+    def apply_loaded_skills(self) -> None:
+        """At a turn boundary: activate the skills the model loaded in the turn that ended."""
+        loaded, self.loaded_skills = self.loaded_skills, []
+        for record in loaded:
+            self.activate_skill(record)
+
+    async def require_tool_allowed(self, tool_name: str) -> None:
+        """Every rule over *tool_name*, asked by name: per assignment of a batch, and before a re-read is offered.
+
+        The run's authority, the role, the tier's search budget, the tools the
+        tier takes away, the activated skills and the source policy, in that
+        order. Role, tier, the activated skills and the source policy are the
+        rules the guards of the call path ask for a generated tool
+        (:mod:`inqtrix.harness.core_guards`, the plugin ``skills``).
+        A generated tool is checked as its manifest says (``skill_check_as``,
+        ``skill_exempt``).
 
         Raises:
-            PermissionError: The activated skills restrict tools and
-                *tool_name* is outside the union, or the schnell tier
-                blocks the tool — surfaced as a loud tool error the
-                model must acknowledge.
+            PermissionError: One of the rules refuses the tool, surfaced as a
+                loud tool error the model must acknowledge.
         """
-        authority_check = getattr(
-            self.capability_context, "authority_check", None
-        )
-        if authority_check is not None:
-            authority_check()
-        if (
-            self.work_profile is not None
-            and tool_name not in self.work_profile.allowed_tools
-        ):
-            log.warning(
-                "Tool %s blocked: outside the '%s' work profile.",
-                tool_name,
-                self.work_profile.name,
-            )
-            from inqtrix.exceptions import AgentPolicyDenied
+        from inqtrix.agents.source_policy import KNOWLEDGE_TOOL_NAMES, WEB_TOOL_NAMES, require_kernel_tool_allowed
 
-            raise AgentPolicyDenied(
-                f"Tool {tool_name} is not part of the "
-                f"'{self.work_profile.name}' role."
-            )
+        policy = kernel_policy(self)
+        await self._require_authority()
+        _refuse(role_refusal(policy, tool_name))
+        self._require_search_budget(tool_name)
+        _refuse(tier_refusal(policy, tool_name, self._tier_hint(tool_name)))
+        _refuse(self._skill_reason(policy, tool_name))
+        if tool_name in WEB_TOOL_NAMES or tool_name in KNOWLEDGE_TOOL_NAMES:
+            _refuse(source_refusal(policy, tool_name, "web" if tool_name in WEB_TOOL_NAMES else "knowledge"))
+        else:
+            # Any other name: the policy's own check. It knows the batch, which is generated and
+            # reaches its sources through the check of each assignment, not through this line.
+            require_kernel_tool_allowed(tool_name, policy=self.source_policy)
+
+    async def require_call_allowed(self, tool_name: str) -> None:
+        """What a generated tool's call still meets before the call path: authority and search budget.
+
+        Role, tier, source policy and the activated skills check the guards of
+        the call path (:mod:`inqtrix.harness.core_guards`, the plugin
+        ``skills``); the tier's search budget counts within the segment and
+        stays here.
+
+        Raises:
+            PermissionError: The tier's search budget refuses the tool.
+        """
+        await self._require_authority()
+        self._require_search_budget(tool_name)
+
+    def _model_tool(self, tool_name: str) -> Any:
+        """How the catalog declares *tool_name* as a model tool, or ``None`` where no operation of it declares one."""
+        if self.plugin_registry is None or not self.plugin_registry.frozen:
+            return None
+        try:
+            return self.plugin_registry.operation_for_tool(tool_name).model_tool
+        except KeyError:
+            return None
+
+    def _skill_terms(self, tool_name: str) -> dict[str, Any]:
+        """Under which name a skill's tool list checks *tool_name*, and whether its manifest frees it."""
+        tool = self._model_tool(tool_name)
+        return {
+            "check_as": tool.skill_check_as if tool is not None else None,
+            "exempt": tool is not None and tool.skill_exempt,
+        }
+
+    def _skill_reason(self, policy: PolicySnapshot, tool_name: str) -> str | None:
+        """Why the activated skills refuse *tool_name* under *policy*, or ``None``; a refusal is logged."""
+        return skill_refusal(policy, tool_name, **self._skill_terms(tool_name))
+
+    def skill_allows(self, tool_name: str) -> bool:
+        """Whether the activated skills let the segment call *tool_name* now.
+
+        Asked at every model call, so it writes nothing and counts nothing; the call itself
+        still meets every rule (:meth:`require_tool_allowed`).
+        """
+        return skill_allows(kernel_policy(self), tool_name, **self._skill_terms(tool_name))
+
+    def _tier_hint(self, tool_name: str) -> str:
+        """What a tier refusal tells the model to do instead: the hint the tool's manifest names."""
+        tool = self._model_tool(tool_name)
+        return tool.blocked_hint if tool is not None else ""
+
+    async def _require_authority(self) -> None:
+        # Every tool call checks the run's authority, also in a segment
+        # without an actor.
+        if self.execution is not None:
+            await self.execution.authority_check()
+
+    def _require_search_budget(self, tool_name: str) -> None:
         source_budget = _tier_source_budget(self.tier, tool_name)
-        if source_budget is not None:
-            limit, counter, label = source_budget
-            used = int(getattr(self, counter))
-            if used >= limit:
-                # The published tier budget (tier table, `/v1/capabilities`)
-                # is enforced here; the checkpoint-derived counter survives
-                # park/resume, so the bound holds across the whole run
-                # (never prompt-only).
-                log.warning(
-                    "%s blocked by the '%s' tier budget (%d of %d %s used).",
-                    tool_name,
-                    self.tier,
-                    used,
-                    limit,
-                    label,
-                )
-                from inqtrix.exceptions import AgentPolicyDenied
-
-                raise AgentPolicyDenied(
-                    f"The '{self.tier}' tier allows at most {limit} {label} "
-                    "per run — answer from the results you already have."
-                )
-        if self.tier and tool_name in blocked_kernel_tools(
-            resolve_tier_policy(self.tier)
-        ):
-            # The Stufen ladder is a deterministic budget, never
-            # prompt-only: schnell removes interrupts, children and the
-            # document analysis — a run without a Stufe (legacy depth)
-            # keeps every tool.
+        if source_budget is None:
+            return
+        limit, counter, label = source_budget
+        used = int(getattr(self, counter))
+        if used >= limit:
+            # The published tier budget (tier table, `/v1/capabilities`)
+            # is enforced here; the checkpoint-derived counter survives
+            # park/resume, so the bound holds across the whole run
+            # (never prompt-only).
             log.warning(
-                "Tool %s blocked by tier %s.",
+                "%s blocked by the '%s' tier budget (%d of %d %s used).",
                 tool_name,
                 self.tier,
+                used,
+                limit,
+                label,
             )
-            from inqtrix.exceptions import AgentPolicyDenied
-
-            raise AgentPolicyDenied(
-                f"Tool {tool_name} is not available in the tier "
-                f"'{self.tier}' — "
-                + BLOCKED_TOOL_HINTS.get(tool_name, "answer in the chat")
-                + "."
+            _refuse(
+                f"The '{self.tier}' tier allows at most {limit} {label} "
+                "per run — answer from the results you already have."
             )
-        union = self.allowed_tool_union
-        from inqtrix.agents.skills_runtime import SKILL_TOOL_IMPLIED_BY
-
-        # ask_user is the interrupt PRIMITIVE, not a work tool: skill
-        # allowed_tools never scoped it (routing it through this
-        # chokepoint is new with the tier enforcement), and a skill must
-        # not silently remove the human gate. A tool a skill's list allows
-        # under another name (the document analysis reads documents) is
-        # allowed where that name is; tier, role and source policy still
-        # check it under its own name.
-        if (
-            union is not None
-            and tool_name not in union
-            and SKILL_TOOL_IMPLIED_BY.get(tool_name) not in union
-            and tool_name != "ask_user"
-        ):
-            log.warning(
-                "Tool %s blocked by skill allowed_tools (allowed: %s).",
-                tool_name,
-                ", ".join(sorted(union)),
-            )
-            from inqtrix.exceptions import AgentPolicyDenied
-
-            raise AgentPolicyDenied(
-                f"Tool {tool_name} is not allowed by the activated skills "
-                f"(allowed: {', '.join(sorted(union))})."
-            )
-        from inqtrix.agents.source_policy import require_kernel_tool_allowed
-
-        require_kernel_tool_allowed(tool_name, policy=self.source_policy)
 
     def require_released(self, kind: str, source_id: str) -> None:
         """A role re-reads what its parent run reached — nothing else.
@@ -657,9 +805,9 @@ routing.
         whether the guard holds, so each block is projected to its user
         half first (:func:`report_quality.user_authored_text`).
 
-        ``skill_answers`` is deliberately absent: its values are filled by
-        an extraction call (``check_skill_points``) unless the user was
-        asked, so it is model output wearing the user's shape.
+        A skill's answers are deliberately absent: they come from an
+        extraction call (the skills plugin's input check) unless the user was
+        asked, so they are model output wearing the user's shape.
 
         KNOWN GAP, deliberate: ``session_history`` is hydrated only where
         a segment composes a user message, and a segment RESUMED from an
@@ -702,7 +850,6 @@ routing.
             writer_identifiers,
         )
         from inqtrix.i18n import t
-        from inqtrix.prompt_language import resolve_answer_language
 
         with self._evidence_lock:
             registered = list(self.evidence_refs.values())
@@ -711,7 +858,7 @@ routing.
             writer_identifiers(registered),
             authored_by=self.user_text(),
             marker=t(
-                {"language": resolve_answer_language(self.question).code},
+                {"language": self.answer_language.code},
                 "agent_reader_identifier_removed",
             ),
         )
@@ -736,7 +883,7 @@ routing.
         """
         return str(ref.get("reference_id") or cls.reference_id(ref))
 
-    def hydrate_evidence(self, run_id: str = "") -> None:
+    async def hydrate_evidence(self, run_id: str = "") -> None:
         """Restore the evidence ledger: this run's after park/resume, or a released run's.
 
         Args:
@@ -749,7 +896,7 @@ routing.
         Raises:
             AgentPolicyDenied: The released run is no longer visible.
         """
-        from inqtrix.agents.control_ports import ArtifactNotFound
+        from inqtrix.harness.contracts.ports import ArtifactNotFound
 
         source_run_id = run_id or self.run_id
         if source_run_id != self.run_id:
@@ -757,7 +904,7 @@ routing.
             try:
                 if store is None:
                     raise LookupError("run store unavailable")
-                store.get(source_run_id, visible_to=self.visible_to)
+                await store.aget(source_run_id, visible_to=self.visible_to)
             except Exception as exc:  # noqa: BLE001 — every miss is a denial
                 from inqtrix.exceptions import AgentPolicyDenied
 
@@ -767,9 +914,7 @@ routing.
             self.released_evidence_run_id = source_run_id
         artifact_id = f"art_{source_run_id[-12:]}_evidence"
         try:
-            record, _ = run_coro(
-                self.control.get_artifact(source_run_id, artifact_id)
-            )
+            record, _ = await self.control.get_artifact(source_run_id, artifact_id)
         except ArtifactNotFound:
             return
         changed = False
@@ -803,11 +948,11 @@ routing.
                     if isinstance(marked, list)
                     else stored_ids
                 )
-            if changed and source_run_id == self.run_id:
-                # A released ledger is read, never written back.
-                self._persist_evidence_artifact(artifact_id=artifact_id)
+        if changed and source_run_id == self.run_id:
+            # A released ledger is read, never written back.
+            await self._persist_evidence_artifact()
 
-    def register_references(
+    async def register_references(
         self,
         refs: list[dict[str, Any]] | tuple[dict[str, Any], ...],
         *,
@@ -864,34 +1009,39 @@ routing.
                 if gathered and ref_id not in self.gathered_reference_ids:
                     self.gathered_reference_ids.add(ref_id)
                     changed = True
-            if changed:
-                self._persist_evidence_artifact()
+        if changed:
+            await self._persist_evidence_artifact()
         return registered
 
-    def _persist_evidence_artifact(self, *, artifact_id: str = "") -> None:
-        """Persist trusted refs and provider-returned search lineage."""
+    async def _persist_evidence_artifact(self) -> None:
+        """Persist trusted refs and provider-returned search lineage.
 
-        run_coro(
-            self.control.upsert_artifact(
+        Writes queue in the order they were asked for, and each writes the
+        ledger as it stands when its turn comes: a later write never stores
+        less than an earlier one.
+        """
+        async with self._evidence_write:
+            with self._evidence_lock:
+                payload = {
+                    "schema_version": 1,
+                    "web_search_ledger": dict(self.web_search_ledger),
+                    "gathered_reference_ids": sorted(self.gathered_reference_ids),
+                }
+                refs = [dict(ref) for ref in self.evidence_refs.values()]
+            await self.control.upsert_artifact(
                 run_id=self.run_id,
                 kind="evidence_bundle",
                 session_id=None,
                 title="Kernel evidence",
                 status="ready",
                 content_markdown="",
-                payload={
-                    "schema_version": 1,
-                    "web_search_ledger": dict(self.web_search_ledger),
-                    "gathered_reference_ids": sorted(self.gathered_reference_ids),
-                },
-                refs=list(self.evidence_refs.values()),
+                payload=payload,
+                refs=refs,
                 updated_by="agent",
-                artifact_id=artifact_id
-                or f"art_{self.run_id[-12:]}_evidence",
+                artifact_id=f"art_{self.run_id[-12:]}_evidence",
             )
-        )
 
-    def register_web_search_ledger(
+    async def register_web_search_ledger(
         self,
         ledger: dict[str, Any],
         references: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
@@ -919,8 +1069,8 @@ routing.
             )
             changed = merged != self.web_search_ledger
             self.web_search_ledger = merged
-            if changed:
-                self._persist_evidence_artifact()
+        if changed:
+            await self._persist_evidence_artifact()
         if not references:
             return []
         # The run's ledger also holds searches of other origin, a child's
@@ -931,9 +1081,9 @@ routing.
             self.web_search_ledger,
             registering=tuple(registering) if isinstance(registering, dict) else (),
         )
-        return self.register_references(projected, gathered=gathered)
+        return await self.register_references(projected, gathered=gathered)
 
-    def register_instant_web_search(self, output: Any) -> list[dict[str, Any]]:
+    async def register_instant_web_search(self, output: Any) -> list[dict[str, Any]]:
         """Register one ``web.search.instant`` result without re-fetching it."""
 
         from inqtrix.agents.evidence import shorten_grounded_support
@@ -1002,7 +1152,7 @@ routing.
                     "provider": str(output.provider),
                 }
             ]
-        return self.register_web_search_ledger(ledger, references)
+        return await self.register_web_search_ledger(ledger, references)
 
     def _ensure_reference_label(
         self, ref_id: str, ref: dict[str, Any]
@@ -1055,47 +1205,44 @@ routing.
             return [dict(self.evidence_refs[item]) for item in reference_ids]
 
     @property
-    def visible_to(self) -> Any:
-        """The owner's per-run visibility context (UserContext or None).
+    def narrowed(self) -> bool:
+        """Whether another editor continues the run, so the segment reads only what both may read.
 
-        Child runs are created with the parent's principal, so reading
-        a child row/result/outcome must present the SAME visibility the
-        store authorizes against — under RLS a ``visible_to=None`` read
-        only sees anonymous rows (``created_by_user_id IS NULL``), so an
-        authenticated parent projecting its child would be denied
-        (``RunNotFound``). Resolved once per segment on the capability
-        context.
+        An owner whose visibility could not be resolved counts too: the private
+        stores then stay off rather than open.
         """
-        return getattr(self.capability_context, "visible_to", None)
+        return self.owner_visible_to is not SAME_AS_ACTOR
 
     @property
     def context_archive_prefix(self) -> str:
         """The run-local archive catalogue identity."""
-        from inqtrix.agents.context_archive import archive_prefix
+        from inqtrix.harness.contracts.sources import archive_prefix
 
         return archive_prefix(self.run_id)
 
-    def append_context_archive(self, section_title: str, text: str) -> str:
+    async def append_context_archive(self, section_title: str, text: str) -> str:
         """Store one logical source; its first reference supports continuation."""
-        ids = self.append_context_archive_chunked(section_title, text)
+        ids = await self.append_context_archive_chunked(section_title, text)
         if not ids:
             raise ValueError("Empty captured text has no archive source.")
         return ids[0]
 
-    def append_private_context_archive(self, title: str, text: str, messages: list[Any], representation: str) -> str:
+    async def append_private_context_archive(
+        self, title: str, text: str, messages: list[Any], representation: str
+    ) -> str:
         from inqtrix.agents.kernel.transcript import public_message_dump, transcript_descriptor
 
-        run_coro(self.source_service.assert_scope(self.capability_context))
+        await self.source_service.assert_scope(self.execution)
         encoded = [public_message_dump(message) for message in messages]
         descriptor = transcript_descriptor(self, encoded, text, representation)
-        records = run_coro(self.control.put_context_archive(
+        records = await self.control.put_context_archive(
             run_id=self.run_id, title=title, text=text, transcript=descriptor,
-        ))
+        )
         if not records:
             raise ValueError("Private archive returned no source.")
         return records[0].artifact_id
 
-    def append_context_archive_chunked(
+    async def append_context_archive_chunked(
         self, section_title: str, text: str
     ) -> list[str]:
         """Commit unchanged text parts atomically through the existing store.
@@ -1106,9 +1253,9 @@ routing.
         """
         if text == "":
             return []
-        records = run_coro(self.control.put_context_archive(
+        records = await self.control.put_context_archive(
             run_id=self.run_id, title=section_title, text=text,
-        ))
+        )
         return [record.artifact_id for record in records]
 
     def remember_source_receipt(self, receipt: dict[str, Any]) -> None:
@@ -1130,28 +1277,37 @@ routing.
         values = dict(getattr(state, "values", {}) or {})
         self.remember_source_receipt(values.get(SOURCE_RECEIPT) or {})
         for message in values.get("messages") or []:
-            if getattr(message, "type", "") != "tool" or getattr(message, "name", "") not in {"read_context", "search_context", "read_canvas"}:
+            if getattr(message, "type", "") != "tool" or getattr(message, "name", "") not in SOURCE_RECEIPT_TOOLS:
                 continue
             artifact = getattr(message, "artifact", None)
             if isinstance(artifact, dict):
                 self.remember_source_receipt(artifact.get(SOURCE_RECEIPT) or {})
 
-    def check_source_authority(self) -> None:
+    async def acheck_source_authority(self) -> None:
         """Revalidate transferred originals without changing budget timing."""
         receipt = self.source_receipt()
         if receipt:
-            from inqtrix.capabilities import CapabilityError
-            from inqtrix.execution_authority import AuthorizationRevoked
+            from inqtrix.harness.contracts.errors import AuthorizationRevoked, OperationError
 
             if self.source_service is None:
                 raise AuthorizationRevoked("Conversation source authorization is unavailable.")
+            # The check also runs after the model loop (the review pass), where no tool binds the
+            # segment, and the service reads the segment's values from that binding: like a host
+            # call, it binds the segment it checks.
+            token = _KERNEL_DEPS.set(self)
             try:
-                aio.call_from_thread(self.source_service.validate_receipt(self.capability_context, receipt))
-            except CapabilityError as exc:
+                await self.source_service.validate_receipt(self.execution, receipt)
+            except OperationError as exc:
                 raise AuthorizationRevoked("Previously read conversation sources are no longer authorized.") from exc
+            finally:
+                _KERNEL_DEPS.reset(token)
 
     def check_abort(self) -> None:
-        """Stop the loop at the model-call boundary (cancel or budget).
+        """:meth:`acheck_abort` from the transition lane (the review pass)."""
+        run_coro(self.acheck_abort())
+
+    async def acheck_abort(self) -> None:
+        """Stop the loop at the model-call boundary (cancel, source authority or budget).
 
         Mirrors the research graph's node-boundary check
         (``state.raise_if_cancelled``): a model call in flight ends
@@ -1160,12 +1316,13 @@ routing.
         Raises:
             AgentCancelled: The cancel event is set, or the configured
                 token budget is reached by the run-cumulative total.
+            AuthorizationRevoked: A source the run read is no longer authorized.
         """
         from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
 
         if self.cancel_token is not None and self.cancel_token.is_set():
             raise AgentCancelled("Run cancelled.")
-        self.check_source_authority()
+        await self.acheck_source_authority()
         if self.token_budget:
             used = sum(self.run_usage().values())
             if used >= self.token_budget:
@@ -1183,6 +1340,11 @@ routing.
 _KERNEL_DEPS: contextvars.ContextVar[KernelDeps | None] = (
     contextvars.ContextVar("inqtrix_kernel_deps", default=None)
 )
+NOT_ASKED_TEXT = (
+    "This call needs an approval of its own: the decision that resumed the run did not ask about it. "
+    "Call the tool again if you still need it."
+)
+"""What the model reads for a call of a resumed turn that nobody was asked about."""
 
 
 def collaboration_document_read(deps: Any, document_id: Any) -> bool:
@@ -1191,18 +1353,26 @@ def collaboration_document_read(deps: Any, document_id: Any) -> bool:
     THE shared reading of "this proposal targets a document in collaboration
     mode": such a document accepts no agent proposal. The patch gate's
     ``when`` predicate keeps the approval card away from exactly these calls,
-    and ``propose_editor_patch`` refuses them in its body without calling the
-    capability — one authority per call, as for the child tools'
+    and the kernel's preparation of ``propose_editor_patch`` refuses them without calling the
+    operation — one authority per call, as for the child tools'
     :func:`~inqtrix.agents.kernel.middleware.last_turn_child_calls`. No path
     turns a collaboration document back into a Markdown one, so a recorded
     collaboration mode stays true. Everything else is not known to be such a
     proposal: an unread document, a read without a recorded mode, and an
     argument that is no document id.
     """
-    if not isinstance(document_id, str) or not document_id:
-        return False
+    return isinstance(document_id, str) and bool(document_id) and document_id in collaboration_documents(deps)
+
+
+def collaboration_documents(deps: Any) -> frozenset[str]:
+    """The editor documents the run last read in collaboration mode: one reading for the tool and its gate."""
     modes = getattr(deps, "editor_read_modes", None) or {}
-    return modes.get(document_id) == "collaboration"
+    return frozenset(document_id for document_id, mode in modes.items() if mode == "collaboration")
+
+
+def bound_kernel_deps() -> KernelDeps | None:
+    """The deps of the kernel segment bound to this context, if any."""
+    return _KERNEL_DEPS.get()
 
 
 def kernel_deps() -> KernelDeps:
@@ -1212,10 +1382,78 @@ def kernel_deps() -> KernelDeps:
     return deps
 
 
+def named_tools(text: str, deps: KernelDeps | None = None) -> str:
+    """*text* with each ``{tool:<operation id>}`` named as the catalog declares the tool.
+
+    *deps* defaults to the segment bound to the calling context. Only the server's own
+    sentences are rendered, never a user's or a source's text.
+
+    Raises:
+        ValueError: *text* names an operation the catalog declares no model tool for.
+    """
+    return render_tool_names(text, (deps or kernel_deps()).tool_names)
+
+
 def set_kernel_deps(deps: KernelDeps | None) -> None:
     _KERNEL_DEPS.set(deps)
 
 
 def run_coro(coro: Any) -> Any:
-    """Await one coroutine on the process loop from the sync worker thread."""
+    """Await one coroutine on the process loop from the transition lane (the review pass)."""
     return aio.call_from_thread(coro)
+
+
+async def acall_operation(
+    deps: KernelDeps,
+    operation_id: str,
+    payload: Mapping[str, Any] | BaseModel,
+    *,
+    purpose: str,
+) -> Any:
+    """Run one operation the host calls on its own for the segment *deps* runs; return its output.
+
+    The call names its *purpose*, such as the collection listing of an approval card,
+    also when it happens inside a model tool call: it is the host's call, never the
+    model's. A model's call reaches its operation through the tool's binding, which
+    carries the tool call's id. The digest of the call reads the payload in its JSON
+    form.
+
+    A host call is a step of its own in the trace: it runs in a span named after the
+    operation, with the operation and the purpose on it, so the call path marks that
+    span and leaves the span of the run, or of the tool it happens inside, as it was.
+
+    Any other exception of the operation's handler passes through unchanged.
+
+    Raises:
+        ValueError: *purpose* is empty; a call without one would pass for a call nobody made.
+        OperationError: The call path or the operation refused or failed the call.
+        AuthorizationRevoked: The actor or the run lost its authority.
+    """
+    if not purpose:
+        raise ValueError(f"A call of {operation_id} the host makes on its own names its purpose.")
+    registry = deps.plugin_registry
+    invocation = harness.invocation_for(registry, operation_id, payload, run_id=deps.execution.run_id, purpose=purpose)
+    # The call binds the segment it names: the kernel also calls operations before
+    # and after its model loop, where no tool binds the segment, and a handler reads
+    # the host's values of the segment from that binding.
+    token = _KERNEL_DEPS.set(deps)
+    try:
+        with _host_call_span(operation_id, purpose):
+            return (await harness.dispatch(registry, operation_id, payload, invocation, deps.execution)).output
+    finally:
+        _KERNEL_DEPS.reset(token)
+
+
+def _host_call_span(operation_id: str, purpose: str) -> AbstractContextManager[Any]:
+    """The span of a call the host makes on its own.
+
+    The span carries the call's failure code from the call path; the caller decides
+    what a failure means, so the span records no exception itself.
+    """
+    from inqtrix.observability.otel import operation_span
+
+    return operation_span(
+        operation_id,
+        {INQTRIX_TOOL_CAPABILITY: operation_id, INQTRIX_OPERATION_PURPOSE: purpose},
+        record_exceptions=False,
+    )

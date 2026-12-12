@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from inqtrix.auth.permissions import SharePermission
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 
 if TYPE_CHECKING:
     from inqtrix.auth.directory import MemoryUserDirectory
@@ -306,8 +306,14 @@ class MemoryAuthorityCoordinator:
         resource_id: str,
         scope: str,
         additional_targets: Sequence[uuid.UUID] = (),
+        outcome: str = "success",
+        correlation: dict[str, str] | None = None,
     ) -> None:
-        """Append audit and invalidations inside the held mutation boundary."""
+        """Append audit and invalidations inside the held mutation boundary.
+
+        *outcome* and *correlation* fill the audit index row like the
+        Postgres twin does, so a failed or cancelled job never reads as a success.
+        """
         _users, identity = self._require_bound()
         identity._append_resource_effects_locked(
             tenant_id=tenant_id,
@@ -318,6 +324,8 @@ class MemoryAuthorityCoordinator:
             resource_id=resource_id,
             scope=scope,
             additional_targets=additional_targets,
+            outcome=outcome,
+            correlation=correlation,
         )
 
     def append_audit_row(
@@ -359,6 +367,8 @@ class MemoryAuthorityCoordinator:
         resource_id: str,
         scope: str,
         additional_targets: Sequence[uuid.UUID] = (),
+        outcome: str = "success",
+        correlation: dict[str, str] | None = None,
     ) -> None:
         """Resolve the current owner and append resource effects under the lock."""
         snapshot = self._resource_snapshot_locked(
@@ -377,6 +387,8 @@ class MemoryAuthorityCoordinator:
             resource_id=resource_id,
             scope=scope,
             additional_targets=additional_targets,
+            outcome=outcome,
+            correlation=correlation,
         )
 
     def revoke_deleted_resource(

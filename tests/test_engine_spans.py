@@ -13,10 +13,12 @@ import logging
 
 import pytest
 
-from inqtrix.agents.kernel import tools as kernel_tools
 from inqtrix.observability.otel import add_span_event, operation_span
 from inqtrix.runtime_logging import emit_runtime_event
 from tests._tracing_helpers import everything_a_span_exports
+from tests._segments import SegmentsHost
+
+HOST = SegmentsHost()
 
 
 def test_add_span_event_flattens_nested_values(recording):
@@ -80,58 +82,6 @@ def test_bridge_is_silent_without_active_span(recording):
     assert recording.get_finished_spans() == ()
 
 
-def test_capability_span_is_a_plain_child_without_raw_exception_text(
-    recording, monkeypatch
-):
-    """The kernel tool observation is the ``execute_tool <name>`` span of
-    the tool-call middleware; the capability span inside it is a plain
-    child span. It keeps the capability id, but carries no GenAI operation
-    (which would make it a second tool observation), no arguments even with
-    content capture on, and no exception prose: an exception crossing it
-    is recorded once, projected, on the tool span."""
-    from opentelemetry.trace import StatusCode
-
-    from inqtrix.observability import content as content_module
-    from inqtrix.observability.content import ContentCapturePolicy
-
-    monkeypatch.setattr(
-        content_module,
-        "_active_policy",
-        ContentCapturePolicy(configured_capture=True, max_attr_bytes=32_768),
-    )
-    monkeypatch.setattr(
-        kernel_tools,
-        "_invoke_capability_inner",
-        lambda capability_id, payload: {"ok": True},
-    )
-    with operation_span("execute_tool web_instant") as outer:
-        result = kernel_tools._invoke_capability(
-            "web.search.instant", {"query": "MARKER-ARGS"}
-        )
-    assert result == {"ok": True}
-    inner, outer_span = recording.get_finished_spans()
-    assert outer_span.name == "execute_tool web_instant"
-    assert inner.name == "web.search.instant"
-    assert inner.parent.span_id == outer.get_span_context().span_id
-    attrs = dict(inner.attributes)
-    assert "gen_ai.operation.name" not in attrs
-    assert attrs["inqtrix.tool.capability"] == "web.search.instant"
-    assert "inqtrix.tool.failure_code" not in attrs
-    assert "MARKER-ARGS" not in everything_a_span_exports(inner)
-
-    def _raise(capability_id, payload):
-        raise RuntimeError("MARKER-INNER")
-
-    monkeypatch.setattr(kernel_tools, "_invoke_capability_inner", _raise)
-    with pytest.raises(RuntimeError, match="MARKER-INNER"):
-        kernel_tools._invoke_capability("web.search.instant", {"query": "q"})
-    failed = recording.get_finished_spans()[-1]
-    assert failed.name == "web.search.instant"
-    assert failed.status.status_code is StatusCode.UNSET
-    assert not [event for event in failed.events if event.name == "exception"]
-    assert "MARKER-INNER" not in everything_a_span_exports(failed)
-
-
 def test_json_text_content_of_a_dict_stays_valid_and_capped(recording):
     """The tool observation's input and output pass one content path that
     always writes valid JSON within the byte cap: text as a JSON string,
@@ -188,17 +138,13 @@ def test_json_text_content_of_a_dict_stays_valid_and_capped(recording):
 
 def test_knowledge_search_span_names_the_searched_boundary(recording):
     """The searched collection set is traceable without content capture:
-    the capability span under the tool observation carries the resolved
-    ids and their count as plain attributes (the query stays behind the
-    content policy)."""
+    the span the search runs in carries the resolved ids and their count as
+    plain attributes (the query stays behind the content policy)."""
     import asyncio
 
     from inqtrix.auth.principal import Principal
-    from inqtrix.capabilities.catalog.knowledge import (
-        KnowledgeSearchInput,
-        build_knowledge_capabilities,
-    )
-    from inqtrix.capabilities.registry import CapabilityContext, CapabilityError
+    from inqtrix.plugins.knowledge.operations import KnowledgeSearchInput, build_handlers
+    from inqtrix.harness.contracts.errors import OperationError
     from inqtrix.knowledge.stores.ports import VectorStoreUnavailable
     from inqtrix.observability.otel import operation_span
 
@@ -209,17 +155,14 @@ def test_knowledge_search_span_names_the_searched_boundary(recording):
         async def search_reported(self, *args, **kwargs):  # noqa: ANN002, ANN003
             raise VectorStoreUnavailable("refused")
 
-    (definition,) = [
-        d for d in build_knowledge_capabilities(_Service())  # type: ignore[arg-type]
-        if d.id == "knowledge.search"
-    ]
-    context = CapabilityContext(
+    search = build_handlers(_Service(), HOST)["knowledge.search"]  # type: ignore[arg-type]
+    context = HOST.open(
         principal=Principal(user_id=None, kind="anonymous"),
         knowledge_collection_ids=frozenset({"kc_b", "kc_a"}),
     )
     with operation_span("knowledge.search", {}):
-        with pytest.raises(CapabilityError):
-            asyncio.run(definition.handler(KnowledgeSearchInput(query="Frist?"), context))
+        with pytest.raises(OperationError):
+            asyncio.run(search(KnowledgeSearchInput(query="Frist?"), context))
     (span,) = recording.get_finished_spans()
     attrs = dict(span.attributes)
     # Pinned boundary, no explicit ids: the whole boundary, sorted.
@@ -229,41 +172,18 @@ def test_knowledge_search_span_names_the_searched_boundary(recording):
     assert "Frist" not in str(attrs)
     # An unscoped principal (no pinned boundary, no ids) searches its whole
     # tenant: the span says so instead of claiming zero collections.
-    unbounded = CapabilityContext(
+    unbounded = HOST.open(
         principal=Principal(user_id=None, kind="anonymous"),
         knowledge_collection_ids=None,
     )
     with operation_span("knowledge.search", {}):
-        with pytest.raises(CapabilityError):
-            asyncio.run(definition.handler(KnowledgeSearchInput(query="Frist?"), unbounded))
+        with pytest.raises(OperationError):
+            asyncio.run(search(KnowledgeSearchInput(query="Frist?"), unbounded))
     (_, span2) = recording.get_finished_spans()
     attrs2 = dict(span2.attributes)
     assert attrs2["inqtrix.knowledge.scope"] == "unbounded"
     assert "inqtrix.knowledge.collection_ids" not in attrs2
     assert "inqtrix.knowledge.collection_count" not in attrs2
-
-
-def test_capability_failure_text_marks_the_span(recording, monkeypatch):
-    failure = kernel_tools._CapabilityFailureText(
-        "nicht verfuegbar", code="capability_denied"
-    )
-    monkeypatch.setattr(
-        kernel_tools,
-        "_invoke_capability_inner",
-        lambda capability_id, payload: failure,
-    )
-    result = kernel_tools._invoke_capability("knowledge.search", {})
-    assert result is failure
-    (span,) = recording.get_finished_spans()
-    assert (
-        dict(span.attributes)["inqtrix.tool.failure_code"]
-        == "capability_denied"
-    )
-
-
-# ------------------------------------------------------------------ #
-# Task spans, evidence cuts and node decisions on the trace
-# ------------------------------------------------------------------ #
 
 
 def test_evidence_cut_is_visible_on_the_node_span(recording, monkeypatch):

@@ -258,6 +258,32 @@ def test_the_split_reads_each_rule_under_the_marker_its_part_names():
     assert split_composed_requirement(shared, [{"label": "a"}]) is None
 
 
+def test_an_own_rule_its_owner_did_not_save_last_names_its_writer_and_reads_back_only_so():
+    """The part keeps the writer's kind, so the split expects the marker the
+    rule was composed under; the owner's own version keeps the bare marker
+    and the part shape every stored part has."""
+    from inqtrix.agents.report_requirement import rule_part, rule_requirement_block, split_composed_requirement
+
+    other = rule_requirement_block("a", "A.", editor="other_user")
+    unknown = rule_requirement_block("a", "A.", editor="unknown")
+    assert other == "[Rule: a (own rule, last edited by another user)]\nA.\n[End rule: a]"
+    assert unknown == "[Rule: a (own rule, last editor not recorded)]\nA.\n[End rule: a]"
+    assert rule_requirement_block("a", "A.", editor="owner") == "[Rule: a]\nA.\n[End rule: a]"
+    assert rule_requirement_block("a", "A.", shared=True, editor="other_user") == (
+        "[Rule: a (shared by another user)]\nA.\n[End rule: a]"
+    )
+    assert split_composed_requirement(other, [{"label": "a", "editor": "other_user"}]) == ([other], "")
+    assert split_composed_requirement(unknown, [{"label": "a", "editor": "unknown"}]) == ([unknown], "")
+    assert split_composed_requirement(other, [{"label": "a"}]) is None
+    assert split_composed_requirement(other, [{"label": "a", "editor": "unknown"}]) is None
+
+    part = {"template_id": "t", "label": "a", "revision": 2}
+    assert rule_part({**part, "editor": "other_user"}) == {**part, "editor": "other_user"}
+    assert rule_part({**part, "editor": "owner"}) == part
+    assert rule_part({**part, "editor": None}) == part
+    assert rule_part({**part, "shared": True, "editor": "unknown"}) == {**part, "shared": True}
+
+
 def test_the_attached_event_names_rules_and_counts_the_typed_text(caplog):
     """What the user attached, as the transcript shows it: each rule by
     id, label and the revision the run is frozen under, the typed text

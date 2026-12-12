@@ -13,7 +13,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from inqtrix.agents.patterns._structured import StructuredOutcome, structured_call
+from inqtrix.harness.contracts.model import StructuredOutcome
+from inqtrix.providers.gateway import structured_call
 from inqtrix.agents.phase_models import (
     SufficiencyJudgement,
 )

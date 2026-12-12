@@ -70,6 +70,25 @@ export function formatTimeOfDay(
   }).format(date)
 }
 
+/** When something happened, as a list of things says it beside a name: the
+ * clock time on the same day, "gestern" the day before, the day and month
+ * within the year, the year too before that (`17:49`, `gestern`, `18. Nov.`,
+ * `18. Nov. 2025`). Days are the viewer's own; an unreadable time says nothing. */
+export function formatWhen(value: string | number, locale: string, now: number): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  const today = new Date(now)
+  const dayStart = (day: Date) => new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime()
+  const daysAgo = Math.round((dayStart(today) - dayStart(date)) / 86_400_000)
+  if (daysAgo === 0) return formatTimeOfDay(date, locale)
+  if (daysAgo === 1) return new Intl.RelativeTimeFormat(intlLocale(locale), { numeric: 'auto' }).format(-1, 'day')
+  return new Intl.DateTimeFormat(intlLocale(locale), {
+    day: 'numeric',
+    month: 'short',
+    ...(date.getFullYear() === today.getFullYear() ? {} : { year: 'numeric' as const }),
+  }).format(date)
+}
+
 /** A count in the desk language (`1.234`, `1,234`). */
 export function formatCount(value: number, locale: string): string {
   return new Intl.NumberFormat(intlLocale(locale)).format(value)

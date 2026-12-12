@@ -4,6 +4,17 @@ A known violation stands in ``async_exceptions.py`` with its count. The list is 
 ratchet in both directions, per module and rule: one more hit is red, and one fewer
 is red until the entry shrinks with it. A message names the file and line the scanner
 read, never a line written down by hand.
+
+A call is read under every name it can match: as written, and with its first name
+resolved through the module's imports, so ``from threading import Thread`` is seen as
+``threading.Thread``. A thread lock held by ``with`` inside an ``async def`` counts only
+when its body awaits: a short section that never yields keeps the loop waiting no longer
+than an assignment, while a lock held across an ``await`` lets another coroutine of the
+same thread run under it, or keeps a bridge thread waiting until the coroutine resumes.
+
+What the scan does not see, by decision: a call through a store's own ``_call`` attribute and a
+reference to a bridge that is not a call (both go with the stores' synchronous faces), a bridge
+reached through ``getattr`` or an alias of an alias.
 """
 
 from __future__ import annotations
@@ -30,7 +41,19 @@ THREAD_CREATORS = (
     "to_thread",
     "run_in_executor",
 )
-LEGACY_BRIDGE = ("aio.call_from_thread", "aio.submit_from_thread", "aio.run_legacy_segment")
+LEGACY_BRIDGE = (
+    "aio.call_from_thread",
+    "aio.submit_from_thread",
+    "aio.run_legacy_segment",
+    # The kernel's own crossing: its wrapper around ``aio.call_from_thread`` (``agents/kernel/deps.py``).
+    "run_coro",
+    # The stores' synchronous face of an async method (``runs/shared.py``), and the loop's own submit.
+    "bridge_to_loop",
+    "asyncio.run_coroutine_threadsafe",
+)
+SUPPRESSORS = ("contextlib.suppress", "suppress")
+"""A ``with`` over one of these that names cancellation swallows it like a handler without ``raise``."""
+SWALLOWED = frozenset({"CancelledError", "BaseException"})
 BLOCKING_IN_ASYNC = (
     "time.sleep",
     "urllib.request.urlopen",
@@ -74,7 +97,10 @@ HOOK_PAIRS = {
     "wrap_model_call": "awrap_model_call",
     "wrap_tool_call": "awrap_tool_call",
 }
+KERNEL_GRAPH_PACKAGE = "inqtrix.agents.kernel."
+"""The kernel graph runs only awaited: a middleware there defines no synchronous hook, not even beside its twin."""
 MIDDLEWARE_BASE = "AgentMiddleware"
+MIDDLEWARE_MODULE = "langchain.agents.middleware"
 ENGINE_ALLOWED = (
     "inqtrix.storage.db",
     "inqtrix.storage.migrate",
@@ -121,6 +147,60 @@ def _matches(called: str, patterns: tuple[str, ...]) -> bool:
     return False
 
 
+def _imported_names(tree: ast.Module) -> dict[str, str]:
+    """What each name an absolute import binds in this module stands for, by its full dotted name."""
+    names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    names[alias.asname] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            for alias in node.names:
+                names[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return names
+
+
+def _call_names(called: str, imported: dict[str, str]) -> set[str]:
+    """The names a call answers to: as written, and with its first name resolved through the imports.
+
+    ``Thread`` after ``from threading import Thread`` is also ``threading.Thread``; a name of
+    the package itself also stands without its ``inqtrix.`` prefix, as the rules write it.
+    """
+    head, _, rest = called.partition(".")
+    origin = imported.get(head)
+    if origin is None:
+        return {called, called.removeprefix("inqtrix.")}
+    full = f"{origin}.{rest}" if rest else origin
+    return {called, full, full.removeprefix("inqtrix.")}
+
+
+def _matches_any(names: set[str], patterns: tuple[str, ...]) -> bool:
+    return any(_matches(name, patterns) for name in names)
+
+
+def _awaits(statements: list[ast.stmt]) -> bool:
+    """Whether *statements* await, outside a function nested in them."""
+    stack: list[ast.AST] = list(statements)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        if isinstance(node, (ast.Await, ast.AsyncFor, ast.AsyncWith)):
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _suppresses_cancellation(expression: ast.AST, imported: dict[str, str]) -> bool:
+    """Whether a ``with`` item suppresses cancellation, as a handler without ``raise`` swallows it."""
+    if not isinstance(expression, ast.Call):
+        return False
+    if not _matches_any(_call_names(_dotted(expression.func), imported), SUPPRESSORS):
+        return False
+    return any(_dotted(argument).split(".")[-1] in SWALLOWED for argument in expression.args)
+
+
 def _calls(node: ast.AST) -> Iterator[ast.Call]:
     return (child for child in ast.walk(node) if isinstance(child, ast.Call))
 
@@ -136,17 +216,34 @@ def _own_body(function: ast.AsyncFunctionDef) -> Iterator[ast.AST]:
         stack.extend(ast.iter_child_nodes(node))
 
 
-def _primitive_attributes(tree: ast.Module) -> set[str]:
-    """Attributes this module builds from a blocking ``threading`` primitive."""
+def _builds_primitive(value: ast.expr | None, imported: dict[str, str]) -> bool:
+    """Whether *value* builds a blocking ``threading`` primitive, directly or as a dataclass field's factory."""
+    if not isinstance(value, ast.Call):
+        return False
+    if _matches_any(_call_names(_dotted(value.func), imported), THREADING_PRIMITIVES):
+        return True
+    return _dotted(value.func).split(".")[-1] == "field" and any(
+        keyword.arg == "default_factory"
+        and _matches_any(_call_names(_dotted(keyword.value), imported), THREADING_PRIMITIVES)
+        for keyword in value.keywords
+    )
+
+
+def _primitive_attributes(tree: ast.Module, imported: dict[str, str]) -> set[str]:
+    """Attributes this module builds from a blocking ``threading`` primitive, annotated or not."""
     names = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            if _matches(_dotted(node.value.func), THREADING_PRIMITIVES):
-                for target in node.targets:
-                    if isinstance(target, ast.Attribute):
-                        names.add(target.attr)
-                    elif isinstance(target, ast.Name):
-                        names.add(target.id)
+        if isinstance(node, ast.Assign) and _builds_primitive(node.value, imported):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and _builds_primitive(node.value, imported):
+            targets = [node.target]
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Attribute):
+                names.add(target.attr)
+            elif isinstance(target, ast.Name):
+                names.add(target.id)
     return names
 
 
@@ -154,7 +251,7 @@ def _swallows(handler: ast.ExceptHandler) -> bool:
     caught = handler.type
     kinds = caught.elts if isinstance(caught, ast.Tuple) else [caught]
     broad = caught is None or any(
-        _dotted(kind).split(".")[-1] in {"CancelledError", "BaseException"}
+        _dotted(kind).split(".")[-1] in SWALLOWED
         for kind in kinds
         if kind is not None
     )
@@ -162,46 +259,65 @@ def _swallows(handler: ast.ExceptHandler) -> bool:
 
 
 def _middleware_classes(trees: dict[str, ast.Module]) -> set[str]:
-    """The names of all classes that derive from the framework's middleware base."""
+    """The names of all classes that derive from the framework's middleware base, directly, through a
+    class of the project or through a middleware the framework builds on it (imported from its module)."""
     bases: dict[str, set[str]] = {}
+    library = {MIDDLEWARE_BASE}
     for tree in trees.values():
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 names = {_dotted(base).split(".")[-1] for base in node.bases}
                 bases.setdefault(node.name, set()).update(names)
-    found = {MIDDLEWARE_BASE}
+            elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith(MIDDLEWARE_MODULE):
+                library |= {
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if (alias.asname or alias.name).endswith("Middleware")
+                }
+    found = set(library)
     while True:
         more = {name for name, parents in bases.items() if parents & found} - found
         if not more:
-            return found - {MIDDLEWARE_BASE}
+            return found - library
         found |= more
 
 
 def module_hits(module: str, tree: ast.Module, middleware: set[str]) -> Iterator[Hit]:
     """Yield every violation of the parsed rules in one module."""
+    imported = _imported_names(tree)
     if module not in LOOP_ENTRY_MODULES:
         for call in _calls(tree):
-            if _matches(_dotted(call.func), LOOP_CREATORS):
+            if _matches_any(_call_names(_dotted(call.func), imported), LOOP_CREATORS):
                 yield Hit(module, "loop", call.lineno)
     if module != THREAD_BRIDGE_MODULE:
         for call in _calls(tree):
-            if _matches(_dotted(call.func), THREAD_CREATORS):
+            names = _call_names(_dotted(call.func), imported)
+            if _matches_any(names, THREAD_CREATORS):
                 yield Hit(module, "thread", call.lineno)
-            elif _matches(_dotted(call.func), LEGACY_BRIDGE):
+            elif _matches_any(names, LEGACY_BRIDGE):
                 yield Hit(module, "legacy_bridge", call.lineno)
-    primitives = _primitive_attributes(tree)
+    primitives = _primitive_attributes(tree, imported)
     for function in ast.walk(tree):
         if isinstance(function, ast.AsyncFunctionDef):
             for node in _own_body(function):
+                if isinstance(node, ast.With):
+                    # A thread lock held across an await: see the module docstring.
+                    held = any(_dotted(item.context_expr).split(".")[-1] in primitives for item in node.items)
+                    if held and _awaits(node.body):
+                        yield Hit(module, "blocking", node.lineno)
+                    continue
                 if not isinstance(node, ast.Call):
                     continue
-                called = _dotted(node.func)
-                if _matches(called, BLOCKING_IN_ASYNC):
+                if _matches_any(_call_names(_dotted(node.func), imported), BLOCKING_IN_ASYNC):
                     yield Hit(module, "blocking", node.lineno)
                 elif isinstance(node.func, ast.Attribute) and node.func.attr in {"acquire", "wait"}:
                     if _dotted(node.func.value).split(".")[-1] in primitives:
                         yield Hit(module, "blocking", node.lineno)
     for node in ast.walk(tree):
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if _suppresses_cancellation(item.context_expr, imported):
+                    yield Hit(module, "cancel", node.lineno)
         if isinstance(node, ast.ClassDef) and node.name in middleware:
             defined = {
                 item.name
@@ -209,7 +325,7 @@ def module_hits(module: str, tree: ast.Module, middleware: set[str]) -> Iterator
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
             }
             for hook, async_hook in HOOK_PAIRS.items():
-                if hook in defined and async_hook not in defined:
+                if hook in defined and (async_hook not in defined or module.startswith(KERNEL_GRAPH_PACKAGE)):
                     yield Hit(module, "hook_pair", node.lineno)
         if isinstance(node, ast.ExceptHandler) and _swallows(node):
             yield Hit(module, "cancel", node.lineno)
@@ -410,6 +526,15 @@ def _hits(source: str, module: str = "inqtrix.runs.probe") -> list[str]:
                     return state
             """,
         ),
+        (
+            "hook_pair",
+            """
+            from langchain.agents.middleware import HumanInTheLoopMiddleware
+            class Gate(HumanInTheLoopMiddleware):
+                def after_model(self, state, runtime):
+                    return None
+            """,
+        ),
         ("cancel", "import asyncio\ntry:\n    work()\nexcept asyncio.CancelledError:\n    pass"),
         ("cancel", "try:\n    work()\nexcept BaseException:\n    pass"),
         ("cancel", "try:\n    work()\nexcept:\n    pass"),
@@ -419,6 +544,72 @@ def _hits(source: str, module: str = "inqtrix.runs.probe") -> list[str]:
         ("engine", "build_engine(url)"),
         ("engine", "from sqlalchemy.ext.asyncio import create_async_engine\ncreate_async_engine(url)"),
         ("engine", "from inqtrix.storage import db\ndb.build_engine(url)"),
+        # A name imported on its own is read as what it stands for.
+        ("loop", "from asyncio import run\nrun(work())"),
+        ("thread", "from threading import Thread\nThread(target=work)"),
+        ("thread", "import threading as th\nth.Thread(target=work)"),
+        ("blocking", "from time import sleep\nasync def f():\n    sleep(1)"),
+        ("legacy_bridge", "from inqtrix.aio import call_from_thread\ncall_from_thread(work())"),
+        (
+            "blocking",
+            """
+            from threading import Lock
+            class Holder:
+                def __init__(self):
+                    self._lock = Lock()
+                async def use(self):
+                    self._lock.acquire()
+            """,
+        ),
+        # The kernel's wrapper of the thread bridge is a crossing like the bridge itself.
+        ("legacy_bridge", "from inqtrix.agents.kernel.deps import run_coro\nrun_coro(work())"),
+        # The stores' bridge of a synchronous method to their loop, and the loop's thread-safe submit.
+        ("legacy_bridge", "from inqtrix.runs.shared import bridge_to_loop\ncancel = bridge_to_loop(acancel)"),
+        ("legacy_bridge", "import asyncio\nasyncio.run_coroutine_threadsafe(work(), loop)"),
+        # The bridge reached through the package's full name.
+        ("legacy_bridge", "import inqtrix.aio\ninqtrix.aio.call_from_thread(work())"),
+        # A thread lock held across an await.
+        (
+            "blocking",
+            """
+            import threading
+            class Holder:
+                def __init__(self):
+                    self._lock = threading.RLock()
+                async def use(self):
+                    with self._lock:
+                        await work()
+            """,
+        ),
+        # A lock kept as a dataclass field or as an annotated attribute is a lock all the same.
+        (
+            "blocking",
+            """
+            import threading
+            from dataclasses import dataclass, field
+            @dataclass
+            class Holder:
+                _lock: threading.RLock = field(default_factory=threading.RLock)
+                async def use(self):
+                    with self._lock:
+                        await work()
+            """,
+        ),
+        (
+            "blocking",
+            """
+            import threading
+            class Holder:
+                def __init__(self):
+                    self._lock: threading.Lock = threading.Lock()
+                async def use(self):
+                    with self._lock:
+                        await work()
+            """,
+        ),
+        # Cancellation suppressed by a context manager is swallowed like a bare handler.
+        ("cancel", "import asyncio\nfrom contextlib import suppress\nasync def f(task):\n    with suppress(asyncio.CancelledError):\n        await task"),
+        ("cancel", "import contextlib\nwith contextlib.suppress(KeyError, BaseException):\n    work()"),
     ],
 )
 def test_a_violation_of_each_rule_is_seen(rule: str, source: str) -> None:
@@ -441,10 +632,63 @@ def test_a_violation_of_each_rule_is_seen(rule: str, source: str) -> None:
             async def abefore_model(self, state):
                 return state
         """,
+        # A short section under a thread lock that never yields.
+        """
+        import threading
+        class Holder:
+            def __init__(self):
+                self._lock = threading.Lock()
+            async def use(self):
+                with self._lock:
+                    return self._value
+        """,
+        # The section defines a coroutine but awaits nothing while the lock is held.
+        """
+        import threading
+        class Holder:
+            def __init__(self):
+                self._lock = threading.Lock()
+            async def use(self):
+                with self._lock:
+                    async def later():
+                        await work()
+                return later
+        """,
+        # An asyncio lock is the loop's own and may be held across an await.
+        """
+        import asyncio
+        class Holder:
+            def __init__(self):
+                self._lock = asyncio.Lock()
+            async def use(self):
+                async with self._lock:
+                    await work()
+        """,
+        "from contextlib import suppress\nwith suppress(KeyError):\n    work()",
+        "from inqtrix.aio import run_coro_later\nrun_coro_later(work())",
     ],
 )
 def test_what_the_rules_allow_stays_allowed(source: str) -> None:
     assert _hits(source) == []
+
+
+def test_a_kernel_middleware_defines_no_synchronous_hook() -> None:
+    """Under ``astream`` the kernel graph never calls a synchronous hook: there it is dead code even beside its twin."""
+    both = """
+        class Hook(AgentMiddleware):
+            def before_model(self, state):
+                return state
+            async def abefore_model(self, state):
+                return state
+        """
+    awaited_only = """
+        class Hook(AgentMiddleware):
+            async def abefore_model(self, state):
+                return state
+        """
+    assert _hits(both, "inqtrix.agents.kernel.probe") == ["hook_pair"]
+    assert _hits(both) == []
+    assert _hits(awaited_only, "inqtrix.agents.kernel.probe") == []
 
 
 @pytest.mark.parametrize(

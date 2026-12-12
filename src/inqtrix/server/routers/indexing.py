@@ -42,11 +42,16 @@ from inqtrix.server.stream_authorization import (
 from inqtrix.services.indexing_service import ReindexUnsupported
 from inqtrix.services.request_parsing import (
     error_response,
+    read_optional_json_object,
     workspace_id_from_request,
 )
 
 if TYPE_CHECKING:
     from inqtrix.server.container import AppContainer
+
+
+INDEX_ID_MAX_CHARS = 200
+"""The longest ``index_id`` a reindex request may name; it is job metadata that comes back in the job record."""
 
 
 def build_router(container: "AppContainer") -> APIRouter:
@@ -103,15 +108,22 @@ def build_router(container: "AppContainer") -> APIRouter:
         principal: Principal = Depends(principal_dep),
         visible_to: UserContext | None = Depends(user_context_dep),
     ):
-        """Queue a background re-embed of one collection's documents."""
-        try:
-            body = await req.json()
-        except Exception:
-            body = {}
-        if not isinstance(body, dict):
-            body = {}
+        """Queue a background re-embed of one collection's documents.
+
+        Every field is optional, so a request without a body rebuilds with
+        the defaults; a body that is sent is one JSON object, and
+        ``index_id`` is a string or ``null``.
+        """
+        body, refusal = await read_optional_json_object(req)
+        if refusal is not None:
+            return refusal
         index_id = body.get("index_id")
-        index_id = str(index_id) if index_id is not None else None
+        if index_id is not None and (not isinstance(index_id, str) or len(index_id) > INDEX_ID_MAX_CHARS):
+            return error_response(
+                400,
+                f"index_id must be a string of at most {INDEX_ID_MAX_CHARS} characters, or null",
+                "invalid_request_error",
+            )
         try:
             workspace_id = workspace_id_from_request(req, body)
         except HTTPException as exc:

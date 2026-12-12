@@ -7,7 +7,6 @@ import {
   loadTerminalResult,
   queueUntilDemanded,
   replayTerminalEventPages,
-  routeResultError,
   runResultIsUsed,
   shareResultLoad,
   shouldReplayTerminalAgentEvents,
@@ -185,29 +184,25 @@ describe('finished runs on a refresh pulse', () => {
     status,
   })
 
-  it('loads a completed result until this view holds it, and again for a waiting caller', () => {
+  it('loads a completed result until this view holds it', () => {
     const loaded = new Set<string>()
-    expect(terminalRunAction(standard('completed'), loaded, false)).toBe('load_result')
+    expect(terminalRunAction(standard('completed'), loaded)).toBe('load_result')
     loaded.add('run-1')
-    expect(terminalRunAction(standard('completed'), loaded, false)).toBe('none')
-    expect(terminalRunAction(standard('completed'), loaded, true)).toBe('load_result')
-    expect(terminalRunAction(standard('failed'), new Set<string>(), false)).toBe('none')
+    expect(terminalRunAction(standard('completed'), loaded)).toBe('none')
+    expect(terminalRunAction(standard('failed'), new Set<string>())).toBe('none')
     expect(terminalRunAction({
       kind: 'agent',
       mode: 'agent_kernel',
       run_id: 'run-agent',
       status: 'completed',
-    }, loaded, false)).toBe('replay_events')
+    }, loaded)).toBe('replay_events')
   })
 
-  it('leaves a knowledge result until its question is in view, unless a caller waits on it', () => {
-    // A knowledge result attaches to its question; with the question not yet
-    // loaded, the result fetched at start was dropped and still counted as
-    // loaded (34 finished runs, 20 stored questions).
+  it('loads no result of a finished knowledge ask, since nothing reads it', () => {
+    // A start listed 34 finished knowledge asks; each result would be fetched
+    // and thrown away.
     const knowledge = { ...standard('completed'), mode: 'knowledge' as ResearchRunSummary['mode'] }
-    expect(terminalRunAction(knowledge, new Set<string>(), false)).toBe('defer_result')
-    expect(terminalRunAction(knowledge, new Set<string>(), true)).toBe('load_result')
-    expect(terminalRunAction(knowledge, new Set(['run-1']), false)).toBe('none')
+    expect(terminalRunAction(knowledge, new Set<string>())).toBe('none')
   })
 
   it('hands on the result with the run finish and remembers the run once it arrived', async () => {
@@ -246,25 +241,6 @@ describe('finished runs on a refresh pulse', () => {
   })
 })
 
-describe('a finished result that failed to load', () => {
-  it('reaches the consumer as a result error, not as a failed run', () => {
-    const seen: string[] = []
-    routeResultError({
-      onResultError: (runId, message) => { seen.push(`result:${runId}:${message}`) },
-      onRunError: (runId, message) => { seen.push(`run:${runId}:${message}`) },
-    }, 'run-done', 'timeout')
-    expect(seen).toEqual(['result:run-done:timeout'])
-  })
-
-  it('fails the run for a consumer that keeps nothing but the result', () => {
-    const seen: string[] = []
-    routeResultError({
-      onRunError: (runId, message) => { seen.push(`run:${runId}:${message}`) },
-    }, 'run-done', 'timeout')
-    expect(seen).toEqual(['run:run-done:timeout'])
-  })
-})
-
 describe('loading only what an open view shows', () => {
   const agentSummary = (runId: string) => ({
     kind: 'agent', mode: 'agent_kernel', run_id: runId, status: 'completed',
@@ -289,14 +265,15 @@ describe('loading only what an open view shows', () => {
     expect(queue.pending.size).toBe(0)
   })
 
-  it('does not load results that the agent desk never reads', () => {
+  it('does not load results that nothing reads', () => {
     // An agent run keeps its answer as an artifact; its result payload was
-    // fetched for every finished agent run and thrown away.
+    // fetched for every finished agent run and thrown away. Nothing reads the
+    // result of a knowledge ask either.
     expect(runResultIsUsed({ kind: 'agent', mode: 'agent_kernel' })).toBe(false)
     expect(runResultIsUsed({ kind: 'agent', mode: 'workspace_agent' })).toBe(false)
     expect(runResultIsUsed({ kind: 'agent_child', mode: 'workspace_agent' })).toBe(false)
     expect(runResultIsUsed({ kind: 'standard', mode: 'research' })).toBe(true)
-    expect(runResultIsUsed({ kind: 'standard', mode: 'knowledge' })).toBe(true)
+    expect(runResultIsUsed({ kind: 'standard', mode: 'knowledge' })).toBe(false)
   })
 
   it('asks for one result once while it is on its way', async () => {

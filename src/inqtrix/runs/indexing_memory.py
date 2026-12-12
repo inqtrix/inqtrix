@@ -37,7 +37,7 @@ from inqtrix.contextualization_circuit import (
     ContextualizationCircuitBreaker,
     MemoryContextualizationCircuitBreaker,
 )
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.runs.shared import bridge_to_loop, inline_on_loop
 from inqtrix.runs.indexing_auto_resume import (
     AutoResumePolicy,
@@ -49,6 +49,7 @@ from inqtrix.runs.indexing_auto_resume import (
 from inqtrix.runs.indexing_records import (
     IndexingCleanup,
     ACTIVE_INDEXING_STATUSES,
+    INDEXING_INVALIDATION_SCOPE,
     IndexingExecutionSpec,
     IndexingJobConflict,
     IndexingJobHandle,
@@ -209,13 +210,17 @@ class IndexingJobStore:
     ) -> None:
         if self._authority is None or not record.created_by_tenant_id:
             return
+        # The audit row of a job state is its index entry too: like the
+        # Postgres twin, a failed or cancelled terminal never reads as success.
         self._authority.append_registered_resource_effects(
             tenant_id=record.created_by_tenant_id,
             actor_user_id=actor_user_id or record.created_by_user_id,
             action=action,
             resource_type="knowledge_collection",
             resource_id=record.collection_id,
-            scope="knowledge",
+            scope=INDEXING_INVALIDATION_SCOPE,
+            outcome="failure" if action.endswith((".failed", ".cancelled")) else "success",
+            correlation={"run_id": record.job_id},
         )
 
     @classmethod

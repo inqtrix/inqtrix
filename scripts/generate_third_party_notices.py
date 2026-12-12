@@ -29,6 +29,10 @@ SURFACE_ORDER = {
 }
 
 PYTHON_LICENSE_OVERRIDES: dict[str, tuple[str, str]] = {}
+# The extras of the project that the API image installs (`--extra` in
+# `deploy/docker/Dockerfile.api`); what they bring in ships, so it counts as
+# runtime. A test keeps this list and the image equal.
+IMAGE_EXTRAS = frozenset({"agent", "knowledge-qdrant", "metrics", "observability", "queue-valkey"})
 
 # JavaScript packages that ship a LICENSE file but omit the `license` field from
 # package-lock.json, so the npm metadata carries no SPDX id and the automatic
@@ -97,9 +101,10 @@ def _marker_applies(marker: str | None, *, extra: str = "") -> bool:
         raise NoticeGenerationError(f"Invalid dependency marker {marker!r} in uv.lock.") from exc
 
 
-def _dependency_names(items: list[dict[str, Any]] | None, *, extra: str = "") -> set[str]:
+def _dependency_edges(items: list[dict[str, Any]] | None, *, extra: str = "") -> set[tuple[str, frozenset[str]]]:
+    """The dependencies of *items* with the extras each one asks for."""
     return {
-        canonical_name(str(item["name"]))
+        (canonical_name(str(item["name"])), frozenset(str(name) for name in item.get("extra") or ()))
         for item in items or []
         if isinstance(item, dict)
         and item.get("name")
@@ -107,18 +112,26 @@ def _dependency_names(items: list[dict[str, Any]] | None, *, extra: str = "") ->
     }
 
 
-def _closure(start: set[str], packages: Mapping[str, Mapping[str, Any]]) -> set[str]:
-    seen: set[str] = set()
-    pending = list(sorted(start))
+def _closure(
+    start: set[tuple[str, frozenset[str]]], packages: Mapping[str, Mapping[str, Any]]
+) -> set[str]:
+    """Every package *start* brings in, through the extras an edge asks for as
+    well: ``markitdown[pdf]`` brings the packages of markitdown's ``pdf`` extra."""
+    seen: set[tuple[str, frozenset[str]]] = set()
+    pending = sorted(start, key=lambda edge: (edge[0], sorted(edge[1])))
     while pending:
-        current = pending.pop()
-        if current in seen or current not in packages:
+        edge = pending.pop()
+        name, extras = edge
+        if edge in seen or name not in packages:
             continue
-        seen.add(current)
-        for dep in _dependency_names(packages[current].get("dependencies")):
-            if dep not in seen:
-                pending.append(dep)
-    return seen
+        seen.add(edge)
+        package = packages[name]
+        edges = _dependency_edges(package.get("dependencies"))
+        optional = package.get("optional-dependencies") or {}
+        for extra in sorted(extras):
+            edges |= _dependency_edges(optional.get(extra), extra=extra)
+        pending.extend(sorted(edges - seen, key=lambda item: (item[0], sorted(item[1]))))
+    return {name for name, _extras in seen}
 
 
 def _metadata_get(metadata: Any, key: str) -> str:
@@ -198,12 +211,13 @@ def collect_python_entries(
     if not root:
         raise NoticeGenerationError("uv.lock does not contain the editable inqtrix package.")
 
-    runtime_roots = _dependency_names(root.get("dependencies"))
-    dev_roots: set[str] = set()
+    runtime_roots = _dependency_edges(root.get("dependencies"))
+    dev_roots: set[tuple[str, frozenset[str]]] = set()
     for group_name, group in (root.get("optional-dependencies") or {}).items():
-        dev_roots.update(_dependency_names(group, extra=str(group_name)))
+        roots = runtime_roots if group_name in IMAGE_EXTRAS else dev_roots
+        roots.update(_dependency_edges(group, extra=str(group_name)))
     for group_name, group in (root.get("dev-dependencies") or {}).items():
-        dev_roots.update(_dependency_names(group, extra=str(group_name)))
+        dev_roots.update(_dependency_edges(group, extra=str(group_name)))
 
     runtime = _closure(runtime_roots, packages)
     dev = _closure(dev_roots, packages)

@@ -48,7 +48,8 @@ Each `compare` run writes three deterministic artefacts into the report director
 ## Configuring the analysis model
 
 `--llm-analysis` auto-creates the default LLM provider from `Settings()`.
-By default it uses `REASONING_MODEL`; pass `--analysis-model <model>` to
+By default it uses the high model of the default provider, the first one
+`INQTRIX_LLM_PROVIDERS` lists; pass `--analysis-model <model>` to
 override the model name for the diagnostic pass. The analysis timeout uses the
 effective `REASONING_TIMEOUT` (600 seconds by default) for the single optional
 analysis call that summarizes the complete comparison. If that call fails or

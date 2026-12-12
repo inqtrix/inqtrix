@@ -124,29 +124,20 @@ def test_invalid_usage_detail_is_warned_without_inventing_a_count(value, caplog)
     assert "not a nonnegative integer" in caplog.text
 
 
-@pytest.mark.parametrize("provider_name", ["azure", "litellm"])
 @pytest.mark.parametrize("operation", ["metadata", "structured", "chat", "text"])
-def test_openai_provider_paths_preserve_token_subsets(
-    provider_name, operation, monkeypatch
-):
+def test_openai_provider_paths_preserve_token_subsets(operation, monkeypatch):
+    from inqtrix.providers.azure import AzureOpenAILLM
+
     client = MagicMock()
     client.chat.completions.create.return_value = ChatCompletion.model_validate(
         completion_payload()
     )
-    if provider_name == "azure":
-        from inqtrix.providers.azure import AzureOpenAILLM
-
-        llm = AzureOpenAILLM(
-            azure_endpoint="https://test.openai.azure.com",
-            api_key="test-key",
-            default_model="gpt-4o",
-        )
-        serve_sdk_calls(llm, client)
-    else:
-        from inqtrix.providers.litellm import LiteLLM
-
-        llm = LiteLLM(api_key="test-key", default_model="gpt-4o")
-        serve_sdk_calls(llm, client)
+    llm = AzureOpenAILLM(
+        azure_endpoint="https://test.openai.azure.com",
+        api_key="test-key",
+        default_model="gpt-4o",
+    )
+    serve_sdk_calls(llm, client)
     state = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
     if operation == "text":
         _assert_traced_native_text(llm, state, input_tokens=20, reasoning_tokens=3)

@@ -20,7 +20,7 @@ from inqtrix.services.request_parsing import (
     request_timeout_seconds,
     text_wait_seconds,
 )
-from inqtrix.settings import AgentSettings, ModelSettings, ServerSettings, Settings
+from inqtrix.settings import AgentSettings, ServerSettings, Settings
 
 
 class _StubLLM:
@@ -39,7 +39,7 @@ class _StubSearch:
 def _timeouts(agent: AgentSettings) -> dict[str, int]:
     app = create_app(
         settings=Settings(
-            models=ModelSettings(), agent=agent, server=ServerSettings()
+            agent=agent, server=ServerSettings()
         ),
         providers=ProviderContext(llm=_StubLLM(), search=_StubSearch()),
     )

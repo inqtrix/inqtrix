@@ -198,7 +198,8 @@ Semantics worth knowing as an operator:
   graph node boundaries — exactly the in-memory two-phase semantics.
 * SIGTERM stops claiming and drains in-flight runs (90s); undrained
   runs are NOT cancelled — heartbeat silence hands them to another
-  worker. Per-worker parallelism: `INQTRIX_WORKER_CONCURRENCY`
+  worker. Compose waits 120s before it kills the worker
+  (`stop_grace_period`), the same window as the Helm chart. Per-worker parallelism: `INQTRIX_WORKER_CONCURRENCY`
   (default 100). It sizes the research loop directly; the indexing,
   upload and deletion loops each run at the lower of it and their own
   ceiling, and a ceiling that binds is named in the startup log.

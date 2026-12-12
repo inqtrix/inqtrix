@@ -1,7 +1,7 @@
 /**
  * Cross-language parity of the derived artifact file names.
  * The fixture is generated FROM the Python reference
- * (`src/inqtrix/agents/artifact_names.py`) and consumed here
+ * (`src/inqtrix/artifact_names.py`) and consumed here
  * byte-identically — the same pattern as the anchor-resolver fixture.
  */
 import { readFileSync } from 'node:fs'

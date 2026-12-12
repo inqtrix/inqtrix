@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 
 from inqtrix.core.context import RunContext
-from inqtrix.core.results import RunRequest
+from inqtrix.harness.contracts.results import RunRequest
 from inqtrix.knowledge.algorithm import SPARSE_MARKER_TOKENIZER_MISMATCH
 
 from tests.test_knowledge_algorithm_profiles import ScriptedLLM, make_algorithm
@@ -40,7 +40,7 @@ def _run(
             agent_settings=context.agent_settings,
             event_sink=lambda event, payload: events.append((event, payload)),
         )
-    return algorithm.run(
+    return algorithm.run_sync(
         RunRequest(
             mode="knowledge",
             question=question,
@@ -155,14 +155,14 @@ class TestSparseLanguageProperty:
         )
 
         active = QdrantVectorIndex(
-            url="http://localhost:6333", sparse="bm25_german"
+            url="http://127.0.0.1:1", sparse="bm25_german"
         )
         assert active.sparse_language == "de"
-        off = QdrantVectorIndex(url="http://localhost:6333", sparse="off")
+        off = QdrantVectorIndex(url="http://127.0.0.1:1", sparse="off")
         assert off.sparse_language is None
 
         legacy = QdrantKnowledgeStore(
-            url="http://localhost:6333", sparse="bm25_german"
+            url="http://127.0.0.1:1", sparse="bm25_german"
         )
         assert legacy.sparse_language == "de"
 
@@ -175,7 +175,7 @@ class TestSparseLanguageProperty:
         # index without the property (MemoryVectorIndex) reports None.
         from inqtrix.knowledge.stores.postgres_store import PostgresKnowledgeStore
         from inqtrix.knowledge.stores.qdrant_store import QdrantVectorIndex
-        from inqtrix.knowledge.stores.vector_index import MemoryVectorIndex
+        from tests._memory_vector_index import MemoryVectorIndex
         from inqtrix.storage.db import build_engine
 
         engine = build_engine(
@@ -185,7 +185,7 @@ class TestSparseLanguageProperty:
             engine=engine,
             app_role="app",
             vector_index=QdrantVectorIndex(
-                url="http://localhost:6333", sparse="bm25_german"
+                url="http://127.0.0.1:1", sparse="bm25_german"
             ),
         )
         assert hybrid.sparse_language == "de"

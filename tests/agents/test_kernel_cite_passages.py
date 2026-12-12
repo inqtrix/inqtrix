@@ -9,6 +9,7 @@ review learns what the run read from the run's coverage ledger.
 
 from __future__ import annotations
 
+
 import asyncio
 from types import SimpleNamespace
 
@@ -28,21 +29,23 @@ from inqtrix.agents.context_sources import (
 from inqtrix.agents.kernel.algorithm import _checkpointed_tool_use_counts
 from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.kernel.evidence_read import own_reading_outputs, run_reading_diagnostics
-from inqtrix.agents.kernel.tools import build_kernel_tools
-from inqtrix.agents.prompts import build_agent_kernel_system_prompt
 from inqtrix.agents.source_policy import kernel_tool_allowed
-from inqtrix.core.results import SourcePolicy
+from inqtrix.quote_limits import CITE_QUOTES_MAX
+from inqtrix.harness.contracts.results import SourcePolicy
 
+from tests._catalog import bound_kernel_tools
 from tests.agents.test_source_coverage import _call, _reader_deps
 from tests.test_capabilities import ANON, _cite_fixture
+from tests._process_loop import run_on_configured_loop
+from tests._catalog import kernel_system_prompt
 
 QUOTE = "Paragraph 3 sentence 7 describes the review step 37."
 
 
 def _setup():
     service, registry, document, _window = _cite_fixture()
-    deps = _reader_deps(capability_registry=registry, capability_context=ANON)
-    tools = {tool.name: tool for tool in build_kernel_tools()}
+    deps = _reader_deps(plugin_registry=registry, execution=ANON)
+    tools = {tool.name: tool for tool in bound_kernel_tools()}
     return service, document, deps, tools
 
 
@@ -82,10 +85,10 @@ def test_a_read_passage_becomes_the_evidence_a_search_hit_on_its_section_is():
         f"1. Evidence [{ref['label']}] — reference_id: {ref['reference_id']}"
     )
     # The identity of a search hit on the same section: no second label.
-    [as_hit] = deps.register_references([{
+    [as_hit] = run_on_configured_loop(deps.register_references([{
         "document_id": document.id, "chunk_index": holder.chunk_index,
         "title": document.title, "excerpt": holder.source_text,
-    }])
+    }]))
     assert (as_hit["reference_id"], as_hit["label"]) == (ref["reference_id"], ref["label"])
     assert len(deps.evidence_refs) == 1
     assert cited.artifact[MATERIAL_DEPENDENCIES] == {
@@ -99,6 +102,8 @@ def test_only_what_this_run_read_is_citable():
     _service, document, deps, tools = _setup()
     unread = _cite(tools, document.id, "v-unknown", 0, 50, [QUOTE])
     assert unread.content.startswith("Not read in this run:")
+    # The call failed: the model reads why, and no document stands behind the message.
+    assert (unread.status, unread.artifact) == ("error", None)
     record = _read(deps, tools, document.id)
     start, end = record["read_ranges"][0]
     other_version = _cite(tools, document.id, "v-other", start, end, [QUOTE], "call_other")
@@ -106,6 +111,20 @@ def test_only_what_this_run_read_is_citable():
     assert other_version.content.startswith("Not read in this run:")
     assert beyond.content.startswith("Not read in this run:")
     assert deps.evidence_refs == {}
+
+
+def test_a_role_run_fails_a_document_read_outside_its_handover():
+    from inqtrix.agents.work_profiles import resolve_work_profile
+
+    _service, document, deps, tools = _setup()
+    deps.work_profile = resolve_work_profile("review")
+
+    foreign = tools["read_project_document"].invoke(
+        _call("read_project_document", {"document_id": document.id}, "call_foreign")
+    )
+
+    assert (foreign.status, foreign.artifact) == ("error", None)
+    assert foreign.content.startswith("Tool blocked: This source is not part of your handover.")
 
 
 def test_each_passage_that_cannot_be_cited_names_why():
@@ -126,9 +145,40 @@ def test_each_passage_that_cannot_be_cited_names_why():
     assert lines[0].startswith("1. Evidence [")
     assert lines[1].startswith("2. Not citable: too short")
     assert lines[2].startswith("3. Not citable: not verbatim in that window")
+    # The passage may stand verbatim in another window: the text names that way out too.
+    assert lines[2].endswith("or cite it with the window it stands in.")
     assert lines[3].startswith("4. Not citable: longer than 1200 characters")
     assert lines[4].startswith("5. Not citable: it crosses a section boundary")
     assert len(deps.evidence_refs) == 1
+
+
+def test_a_passage_the_kernel_turns_away_keeps_its_place_in_the_answer():
+    """The kernel refuses a passage that is too long, and any beyond the number one call
+    takes, before the server checks the rest; the answer still numbers every passage in
+    the order given, also when the server checks none."""
+    _service, document, deps, tools = _setup()
+    record = _read(deps, tools, document.id)
+    start, end = record["read_ranges"][0]
+    too_long = "word " * 300
+
+    only_refused = _cite(tools, document.id, record["version"], start, end, [too_long], "call_long")
+    beyond = _cite(
+        tools, document.id, record["version"], start, end, [QUOTE] * CITE_QUOTES_MAX + [too_long, QUOTE], "call_many"
+    )
+
+    assert (only_refused.status, only_refused.content) == (
+        "success", "1. Not citable: longer than 1200 characters; cite a shorter passage.",
+    )
+    assert only_refused.artifact[MATERIAL_DEPENDENCIES] == {
+        "knowledge_documents": [{"document_id": document.id, "collection_id": ""}],
+    }
+    lines = beyond.content.splitlines()
+    assert len(lines) == CITE_QUOTES_MAX + 2
+    assert lines[CITE_QUOTES_MAX - 1].startswith(f"{CITE_QUOTES_MAX}. Evidence [")
+    assert lines[CITE_QUOTES_MAX:] == [
+        f"{CITE_QUOTES_MAX + 1}. Not citable: longer than 1200 characters; cite a shorter passage.",
+        f"{CITE_QUOTES_MAX + 2}. Not citable: more than {CITE_QUOTES_MAX} passages in one call; cite it in another call.",
+    ]
 
 
 def test_citing_follows_the_permission_to_read():
@@ -160,12 +210,16 @@ def test_a_citation_spends_no_source_budget():
 
 
 def test_the_kernel_is_told_that_read_text_needs_its_own_citation():
-    prompt = build_agent_kernel_system_prompt()
+    """The read tool's note says how its text becomes citable, the search tool's note what a hit's label covers."""
+    prompt = kernel_system_prompt()
     assert (
-        "Text from read_project_document carries no evidence label: to cite it, pass "
-        "the exact passages to cite_document_passages and cite only the label it "
-        "returns for each; never cite a search hit's label for text its excerpt does "
-        "not contain."
+        "read_project_document for the full text of a hit. Its text carries no evidence label: to "
+        "cite it, pass the exact passages to cite_document_passages and cite only the label it "
+        "returns for each."
+    ) in prompt
+    assert (
+        "search_project_knowledge for internal knowledge; never cite a search hit's label for text "
+        "its excerpt does not contain."
     ) in prompt
 
 

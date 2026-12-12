@@ -76,6 +76,7 @@ function renderPanel(runtime: AdminSystemRuntime): string {
         <SystemStatusPanel
           capabilities={null}
           health={null}
+          modelCount={0}
           runtime={runtime}
           runtimeError={null}
           runtimeStatus="ready"
@@ -112,7 +113,7 @@ describe('SystemStatusPanel queue telemetry', () => {
 describe('SystemStatusPanel files', () => {
   it('shows the parser that prepares uploads while knowledge is off', () => {
     const markup = renderPanel(runtimeFixture())
-    const parser = /Dokumenten-Parser[\s\S]*?<span class="t-mono text-foreground">([^<]*)<\/span>/
+    const parser = /Dokumenten-Parser[\s\S]*?data-system-code="true">([^<]*)<\/span>/
       .exec(markup)?.[1]
 
     expect(parser).toBe('MarkItDown')

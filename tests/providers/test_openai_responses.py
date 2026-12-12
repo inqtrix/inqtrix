@@ -40,7 +40,6 @@ from inqtrix.providers._openai_responses import (
 )
 from inqtrix.providers.azure import AzureOpenAIAPIError, AzureOpenAILLM
 from inqtrix.providers.base import PROVIDER_STATE_FIELD, ChatTurn, LLMProvider, redact_thinking
-from inqtrix.providers.litellm import LiteLLM
 
 _URL = "https://t.openai.azure.com/openai/v1/responses"
 _TOOL = {
@@ -58,7 +57,7 @@ _SECRET = "REASONING-SENTINEL-5531"
 def _usage(prompt: int = 12, completion: int = 7, reasoning: int = 4, cached: int = 2) -> ResponseUsage:
     return ResponseUsage(
         input_tokens=prompt,
-        input_tokens_details=InputTokensDetails(cached_tokens=cached),
+        input_tokens_details=InputTokensDetails(cached_tokens=cached, cache_write_tokens=0),
         output_tokens=completion,
         output_tokens_details=OutputTokensDetails(reasoning_tokens=reasoning),
         total_tokens=prompt + completion,
@@ -413,15 +412,6 @@ def test_structured_output_on_a_responses_model_uses_the_text_format() -> None:
     ))
     assert client.responses_calls[0]["text"]["format"]["type"] == "json_schema"
     assert result.parsed == {"answer": "yes"}
-
-
-def test_litellm_routes_by_the_same_card() -> None:
-    client = _FakeClient(responses=[_tool_call_response()])
-    llm = LiteLLM(api_key="k")
-    llm._async_client = lambda: client  # type: ignore[method-assign]
-    turn = asyncio.run(llm.achat([{"role": "user", "content": "Weather?"}], tools=[_TOOL], model="openai/gpt-6.1-terra"))
-    assert client.chat_calls == []
-    assert turn.provider_state["provider"] == "litellm"
 
 
 class _Provider(LLMProvider):

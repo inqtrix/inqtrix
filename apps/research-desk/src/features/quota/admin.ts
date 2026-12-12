@@ -1,3 +1,5 @@
+import { DEMO_USER_IDS } from '@/features/admin/demo'
+import { DEMO_OWNER } from '@/features/sharing/demoShares'
 import type { LimitDraftAction, QuotaDimensionKey } from './model'
 
 /** One workspace membership row from `GET /v1/workspaces`. */
@@ -108,6 +110,104 @@ export function cellFraction(cell: QuotaAdminCell | undefined): number | null {
   return cell.used / cell.limit
 }
 
+/** The dimension a person is closest to the limit in, or ``null`` when none
+ * of them is limited: the one value a row shows where it has room for one. */
+export function scarcestDimension(
+  subject: QuotaAdminSubject,
+  dimensions: ReadonlyArray<string>,
+): string | null {
+  let scarcest: string | null = null
+  let highest = -1
+  for (const dimension of dimensions) {
+    const fraction = cellFraction(subject.dimensions[dimension])
+    if (fraction != null && fraction > highest) {
+      scarcest = dimension
+      highest = fraction
+    }
+  }
+  return scarcest
+}
+
+/** The limit everyone has who has none of their own: the one set for all,
+ * else the installation's. ``0`` means unlimited. */
+export function standardLimit(
+  snapshot: Pick<QuotaAdminSnapshot, 'env_defaults' | 'tenant_default'>,
+  dimension: string,
+): number {
+  return snapshot.tenant_default[dimension] ?? snapshot.env_defaults[dimension] ?? 0
+}
+
+/** The limit that holds, as the server resolves it: a person's own wins over
+ * the one for all, that over the installation's; ``0`` is unlimited at any
+ * of them, and the installation's ceiling caps the result, an unlimited one
+ * included. ``null`` = unlimited. */
+export function effectiveLimit(
+  snapshot: Pick<QuotaAdminSnapshot, 'ceilings' | 'env_defaults' | 'tenant_default'>,
+  dimension: string,
+  override: number | null,
+): number | null {
+  const chosen = override ?? standardLimit(snapshot, dimension)
+  const base = chosen > 0 ? chosen : null
+  const ceiling = (snapshot.ceilings[dimension] ?? 0) > 0 ? snapshot.ceilings[dimension] : null
+  if (base == null) return ceiling
+  return ceiling == null ? base : Math.min(base, ceiling)
+}
+
+/** Who a row of the list is about, for a person the demo adds to it. */
+export type QuotaAdminPerson = Pick<QuotaAdminSubject, 'display_name' | 'email' | 'user_id'>
+
+/** The snapshot after one limit was set (`value`) or dropped (`null`): a
+ * person's own, or with {@link QUOTA_DEFAULT_USER_ID} the one for all. The
+ * demo has no server to ask, so it resolves every limit that follows from the
+ * change itself. A `person` who is not in the list yet joins it. */
+export function withQuotaLimit(
+  snapshot: QuotaAdminSnapshot,
+  userId: string,
+  dimension: string,
+  value: number | null,
+  person?: QuotaAdminPerson,
+): QuotaAdminSnapshot {
+  const forAll = userId === QUOTA_DEFAULT_USER_ID
+  const next = forAll
+    ? { ...snapshot, tenant_default: { ...snapshot.tenant_default, [dimension]: value } }
+    : snapshot
+  const listed = forAll || snapshot.subjects.some((subject) => subject.user_id === userId)
+  const subjects = listed || !person
+    ? snapshot.subjects
+    : [...snapshot.subjects, { ...person, dimensions: {} }]
+  const periodStart = quotaPeriodStart(snapshot)
+  return {
+    ...next,
+    subjects: subjects.map((subject) => ({
+      ...subject,
+      dimensions: Object.fromEntries(snapshot.dimensions.map((dim) => {
+        const cell = subject.dimensions[dim]
+          ?? { limit: null, override: null, period_start: snapshot.stock_dimensions.includes(dim) ? 0 : periodStart, used: 0 }
+        const override = subject.user_id === userId && dim === dimension ? value : cell.override
+        return [dim, { ...cell, limit: effectiveLimit(next, dim, override), override }]
+      })),
+    })),
+  }
+}
+
+/** The snapshot after a person's usage of the month was set back to nothing
+ * in the given dimensions (the demo's side of "reset usage"). */
+export function withQuotaUsageReset(
+  snapshot: QuotaAdminSnapshot,
+  userId: string,
+  dimensions: ReadonlyArray<string>,
+): QuotaAdminSnapshot {
+  return {
+    ...snapshot,
+    subjects: snapshot.subjects.map((subject) => subject.user_id !== userId ? subject : {
+      ...subject,
+      dimensions: Object.fromEntries(Object.entries(subject.dimensions).map(([dim, cell]) => (
+        [dim, dimensions.includes(dim) ? { ...cell, used: 0 } : cell]
+      ))),
+    }),
+  }
+}
+
 /** The storage fields edit in GB; the API speaks bytes. The field shows up
  * to two decimals so a sub-GiB cap never collapses to ``0`` (which is the
  * "unlimited" sentinel) — i.e. a real limit is never displayed as unlimited.
@@ -195,7 +295,9 @@ export function sortAdminSubjects(
 }
 
 /** A plausible admin snapshot for demo mode (no backend) — exercises the
- * standard / custom-limit / exhausted row states the panel renders. */
+ * standard / custom-limit / exhausted row states the panel renders. Its
+ * people are accounts of the demo, so the list names nobody the
+ * administration does not know. */
 export function seedQuotaAdminSnapshot(nowSeconds: number): QuotaAdminSnapshot {
   const month = nowSeconds
   const cell = (
@@ -230,9 +332,9 @@ export function seedQuotaAdminSnapshot(nowSeconds: number): QuotaAdminSnapshot {
           runs: cell(142, null, def.runs),
           stored_bytes: cell(640_000_000, null, def.stored_bytes),
         },
-        display_name: 'Olga Owner',
-        email: 'olga@example.com',
-        user_id: '00000000-0000-4000-8000-000000000001',
+        display_name: DEMO_OWNER.displayName,
+        email: DEMO_OWNER.email,
+        user_id: DEMO_OWNER.userId,
       },
       {
         // Custom run/storage limit, runs in the warning band.
@@ -242,9 +344,9 @@ export function seedQuotaAdminSnapshot(nowSeconds: number): QuotaAdminSnapshot {
           runs: cell(320, 400, 400),
           stored_bytes: cell(1_400_000_000, 3 * GIB, 3 * GIB),
         },
-        display_name: 'Rita Recipient',
-        email: 'rita@example.com',
-        user_id: '00000000-0000-4000-8000-000000000002',
+        display_name: 'Ines Adesina',
+        email: 'ines.adesina@example.com',
+        user_id: DEMO_USER_IDS.ines,
       },
       {
         // Runs exhausted.
@@ -254,9 +356,9 @@ export function seedQuotaAdminSnapshot(nowSeconds: number): QuotaAdminSnapshot {
           runs: cell(200, null, def.runs),
           stored_bytes: cell(420_000_000, null, def.stored_bytes),
         },
-        display_name: 'Stefan Schulz',
-        email: 'stefan@example.com',
-        user_id: '00000000-0000-4000-8000-000000000003',
+        display_name: 'Tomas Berg',
+        email: 'tomas.berg@example.com',
+        user_id: DEMO_USER_IDS.tomas,
       },
     ],
     tenant_default: {

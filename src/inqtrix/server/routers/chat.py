@@ -1,8 +1,8 @@
 """OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
 Streamed and non-streamed responses both dispatch the resolved mode through
-the :class:`~inqtrix.core.algorithms.AlgorithmRegistry`: streaming via
-:func:`guarded_stream` (which drives ``algorithm.run`` with a per-request
+the :class:`~inqtrix.harness.contracts.workflows.WorkflowRegistry`: streaming via
+:func:`guarded_stream` (which drives ``workflow.runner.run_sync`` with a per-request
 :class:`~inqtrix.core.context.RunContext`), the non-streaming path via the
 :class:`~inqtrix.services.chat_service.ChatService`. Both share the single
 graph seam ``inqtrix.research.web_research.run_web_graph``.
@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from inqtrix.auth.principal import Principal, UserContext
-from inqtrix.core.results import RunRequest
+from inqtrix.harness.contracts.results import RunRequest
 from inqtrix.knowledge.stores.ports import CollectionNotFound
 from inqtrix.quota.models import QuotaDimension, consumed_tokens
 from inqtrix.server.routers import (
@@ -111,7 +111,7 @@ def build_router(container: "AppContainer") -> APIRouter:
             question, messages = question_and_messages(body, settings.server)
             incognito = incognito_from_request(body)
             resolved = resolver.resolve(body)
-            ui_language = ui_language_from_request(body, resolved.mode)
+            ui_language = ui_language_from_request(body, resolved.mode, modes=("knowledge",))
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content=exc.detail)
         except StackResolutionError as exc:
@@ -180,8 +180,8 @@ def build_router(container: "AppContainer") -> APIRouter:
             )
 
         if stream:
-            algorithm = container.registry.get(resolved.mode)
-            if not algorithm.capabilities().get("supports_chat_completions"):
+            workflow = container.registry.workflow(resolved.mode)
+            if not workflow.supports_chat_completions:
                 # An algorithm that is not a chat-completions peer (e.g.
                 # agent_kernel, which needs run_id + park) cannot serve this
                 # surface. Reject loudly rather than dispatch it into a context
@@ -210,7 +210,7 @@ def build_router(container: "AppContainer") -> APIRouter:
                     question,
                     history,
                     sem,
-                    algorithm=algorithm,
+                    workflow=workflow,
                     runtime=container.runtime,
                     run_request=run_request,
                     providers=resolved.providers,

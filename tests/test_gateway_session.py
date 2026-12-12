@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 from joserfc import jwt as jose_jwt
 from joserfc.jwk import KeySet, RSAKey
 
-from inqtrix.auth.directory import MemoryUserDirectory
+from inqtrix.auth.directory import MemoryUserDirectory, SignInIssuer
 from inqtrix.auth.gateway import (
     OUTCOME_STATUS,
     REJECTION_WARNING_INTERVAL_SECONDS,
@@ -162,7 +162,7 @@ class World:
                 pepper="p" * 32,
                 user_lookup=self.users,
                 max_ttl_seconds=pat_max_ttl_days * 86_400.0,
-                source_issuer=issuer_key,
+                sign_in_issuer=SignInIssuer(issuer_key),
             ),
             pat_service=PatService(store=pat_store, pepper="p" * 32, max_ttl_days=pat_max_ttl_days),
             registration_gate=RegistrationGate(
@@ -955,7 +955,13 @@ def test_the_token_verifier_must_accept_only_the_source() -> None:
             users=users,
             session_secret="s" * 32,
             session_max_age_seconds=3600,
-            pats=PatVerifier(store=MemoryPatStore(), pepper="p" * 32, user_lookup=users),
+            # A verifier for another issuer, here the oidc form of the same text.
+            pats=PatVerifier(
+                store=MemoryPatStore(),
+                pepper="p" * 32,
+                user_lookup=users,
+                sign_in_issuer=SignInIssuer(ISSUER, ignores_trailing_slashes=True),
+            ),
         )
 
 
@@ -1219,7 +1225,8 @@ def test_the_built_provider_accepts_tokens_of_its_identity_source_only(
 ) -> None:
     provider = build_gateway_provider(_settings(values))
 
-    assert provider.pats.source_issuer == issuer_key
+    # The exact form: the gateway binds accounts byte for byte.
+    assert provider.pats.sign_in_issuer == provider.source.sign_in_issuer == SignInIssuer(issuer_key)
 
 
 def test_the_builder_sets_the_token_bounds() -> None:

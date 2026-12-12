@@ -12,6 +12,8 @@ to avoid redundant API calls within one research run.
 
 from __future__ import annotations
 
+from inqtrix.providers.headers import check_extra_headers
+
 import asyncio
 import copy
 import dataclasses
@@ -38,6 +40,7 @@ from inqtrix.providers.attempts import (
     estimate_request_tokens,
 )
 from inqtrix.providers.base import (
+    close_loop_client,
     _apply_domain_filters,
     _bounded_timeout,
     _build_recency_language_hints,
@@ -130,7 +133,8 @@ class PerplexitySearch(AsyncNativeSearchProvider):
         if base_url:
             self._client_kwargs["base_url"] = base_url
         if default_headers:
-            self._client_kwargs["default_headers"] = dict(default_headers)
+            # A provider sets its own key and framing: a caller's header for them is refused.
+            self._client_kwargs["default_headers"] = check_extra_headers(default_headers, setting="default_headers")
         self._clients: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, AsyncPerplexity
         ] = weakref.WeakKeyDictionary()
@@ -152,6 +156,10 @@ class PerplexitySearch(AsyncNativeSearchProvider):
             client = AsyncPerplexity(**self._client_kwargs)
             self._clients[loop] = client
         return client
+
+    async def aclose(self) -> None:
+        """Close the client of the running loop; a serving process calls it at shutdown."""
+        await close_loop_client(self._clients)
 
     # -- public interface --------------------------------------------------
 

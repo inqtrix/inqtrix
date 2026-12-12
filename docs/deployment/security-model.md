@@ -110,7 +110,8 @@ subject in the form of an email address is refused (`subject_is_email`):
 such values change or pass to another person, who would then inherit the
 account. Inqtrix never links accounts across issuers or by email, and
 in this mode it accepts sessions and personal access tokens only of
-accounts bound under the identity source. The session never stands in
+accounts bound under the identity source; personal access tokens count in
+every mode only for accounts the running sign-in signs in. The session never stands in
 for the API gateway's assertion: every request must assert the person
 the session belongs to, otherwise the session ends. Disabling a user, by
 an admin or through SCIM (`active: false`), ends their sessions and
@@ -136,7 +137,20 @@ Collaboration editor documents additionally permit `suggest`; this does not
 expand the permission vocabulary of other resource types. Workspace roles do
 not imply resource rights, and files are owner-bound. Services re-check the
 resource owner, active user, current share, permission, and optional
-common-workspace restriction at the access boundary.
+common-workspace restriction at the access boundary. An edit grant on a skill
+covers its text only: who may activate it, its plan rule and its tool list
+stay the owner's, and a version another user saved last does not activate on
+its own in the owner's runs until the owner saves it
+([Skills](../architecture/agent-platform.md#skills)). An edit grant on a
+library rule covers its text; when another user saved an own rule last, the
+requirement frame of the owner's run says so as a kind, never who
+([Runs API](../extending/runs-api.md#result-requirement)).
+Sharing a run also shares what it has read. Its history carries what the
+owner's segments read, such as the memory briefing, the session history, the
+index of canvas documents and the catalogs of skills and collections, and
+everyone the run is shared with reads that history, also with fewer rights
+than the owner. An editor who continues the run reads only what the editor and
+the owner may both read ([Agent platform](../architecture/agent-platform.md)).
 Long-running work repeats those checks at safepoints. The run and indexing
 SSE streams gate every data frame and quiet keepalive on a commit-ordered
 per-user authorization generation: every permission-relevant mutation

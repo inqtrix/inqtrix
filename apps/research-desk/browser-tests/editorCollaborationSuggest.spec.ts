@@ -31,13 +31,13 @@ import {
 /** What the editor says for each refusal reason; a reword must be caught
  * here. */
 const REFUSAL_TEXT = {
-  adjacent_own_suggestion_conflict: 'Diese Änderung schließt direkt an einen anderen offenen Vorschlag von Ihnen an und lässt sich nicht mit ihm verbinden. Ändern Sie an anderer Stelle.',
-  foreign_collision: 'Diese Bearbeitung überschneidet sich mit einer Änderung einer anderen Person. Prüfen Sie die markierte Änderung zuerst.',
-  foreign_suggestion_changed: 'Diese Änderung würde einen offenen Vorschlag einer anderen Person verändern. Ändern Sie an anderer Stelle oder warten Sie, bis über den Vorschlag entschieden ist.',
-  format_overlaps_own_suggestion: 'Diese Formatierung würde Ihren eigenen offenen Vorschlag verändern. Formatieren Sie nur innerhalb Ihres Vorschlags oder nur außerhalb davon.',
+  adjacent_own_suggestion_conflict: 'Diese Änderung schließt direkt an einen anderen offenen Vorschlag von dir an und lässt sich nicht mit ihm verbinden. Ändere an anderer Stelle.',
+  foreign_collision: 'Diese Bearbeitung überschneidet sich mit einer Änderung einer anderen Person. Prüfe die markierte Änderung zuerst.',
+  foreign_suggestion_changed: 'Diese Änderung würde einen offenen Vorschlag einer anderen Person verändern. Ändere an anderer Stelle oder warte, bis über den Vorschlag entschieden ist.',
+  format_overlaps_own_suggestion: 'Diese Formatierung würde deinen eigenen offenen Vorschlag verändern. Formatiere nur innerhalb deines Vorschlags oder nur außerhalb davon.',
   node_marks_unsupported: 'Diese Änderung betrifft einen ganzen Block oder ein eingebettetes Element und lässt sich nicht als Vorschlag darstellen.',
-  split_moves_content: 'Im Modus „Vorschlagen“ kann ein neuer Absatz nur am Ende eines Absatzes beginnen. Setzen Sie den Cursor ans Absatzende.',
-  suggestion_would_disappear: 'Damit würde Ihr eigener offener Vorschlag ganz entfernt. Ein Vorschlag lässt sich nur zurückziehen, nicht löschen.',
+  split_moves_content: 'Im Modus „Vorschlagen“ kann ein neuer Absatz nur am Ende eines Absatzes beginnen. Setze den Cursor ans Absatzende.',
+  suggestion_would_disappear: 'Damit würde dein eigener offener Vorschlag ganz entfernt. Ein Vorschlag lässt sich nur zurückziehen, nicht löschen.',
   unsupported_structure: 'Diese Änderung lässt sich nicht als Vorschlag darstellen.',
 } as const
 

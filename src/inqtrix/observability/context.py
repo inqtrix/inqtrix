@@ -346,3 +346,31 @@ def bind_purpose(purpose: str):
 def current_purpose() -> PurposeContext | None:
     """The bound purpose, or ``None`` outside every bind."""
     return _PURPOSE.get()
+
+
+# --------------------------------------------------------------------- #
+# Counted input (trace only)
+#
+# The kernel counts the input of its model call itself and compacts on
+# that count. A provider reports what it really read, which can be more:
+# the count does not see the state a provider gets back with each turn.
+# The kernel binds its count around the call, and the generation shows
+# the two side by side.
+# --------------------------------------------------------------------- #
+
+_COUNTED_INPUT: ContextVar[int | None] = ContextVar("inqtrix_counted_input", default=None)
+
+
+@contextmanager
+def bind_counted_input(tokens: int):
+    """Let every model call inside the block carry the caller's own count of its input."""
+    token = _COUNTED_INPUT.set(int(tokens))
+    try:
+        yield
+    finally:
+        _COUNTED_INPUT.reset(token)
+
+
+def current_counted_input() -> int | None:
+    """The bound count, or ``None`` outside every bind."""
+    return _COUNTED_INPUT.get()

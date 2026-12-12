@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Callable
 
 from inqtrix import aio
 from inqtrix.auth.principal import Principal
-from inqtrix.execution_authority import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.execution_failures import classify_execution_failure
 from inqtrix.indexing_failures import IndexingDependencyError
 from inqtrix.knowledge.contextualize import (

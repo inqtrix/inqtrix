@@ -347,7 +347,10 @@ tolerance a visible warning, the tolerance being the range across the base repor
 and at least two histogram buckets; a p95 delivery delay above 1 second or an
 event-loop lag p99 above 50 ms in the plateau is red; another stage, another setup
 (scenario file, stand-in latency and selection, replicas) or a value that was not
-measured is red as well. Against the base the p95 only warns, because in those four
+measured is red as well. The threads of a worker are judged on the median over the
+plateau, not the peak: more than 10 % above the highest base is red; a base from
+before this measure judges nothing, and the report names the rule as a warning with
+the reason `no_base_measure`. Against the base the p95 only warns, because in those four
 runs it moved by half while the median moved by two buckets, and the same holds for
 the p95 of submit, first event, lists and result.
 

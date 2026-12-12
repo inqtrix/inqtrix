@@ -1041,16 +1041,16 @@ def test_unknown_inqtrix_logger_names_are_reported(
 def test_a_level_set_for_one_area_reaches_only_its_modules(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from inqtrix.agents import scheduler
+    from inqtrix.agents import context_sources
     from inqtrix.providers import bedrock
 
     _configure(config=_org_config(**{"inqtrix.providers": {"level": "DEBUG"}}))
     bedrock.log.debug("adapter detail %d", 1)
-    scheduler.log.debug("scheduler detail %d", 2)
+    context_sources.log.debug("source detail %d", 2)
 
     out = capsys.readouterr().out
     assert "ORG DEBUG inqtrix.providers.bedrock adapter detail 1" in out
-    assert "scheduler detail" not in out
+    assert "source detail" not in out
 
 
 def test_custom_configuration_keeps_existing_loggers_enabled(
@@ -1328,7 +1328,6 @@ _WEBSERVER_EXAMPLES = (
     "azure_knowledge_quickstart",
     "azure_openai_perplexity",
     "bedrock_perplexity",
-    "litellm_perplexity",
     "multi_stack",
 )
 
@@ -1400,14 +1399,17 @@ def test_child_processes_of_these_tests_write_no_bytecode(tmp_path: Path) -> Non
 
 
 def test_child_processes_of_these_tests_load_no_dotenv_file(tmp_path: Path) -> None:
-    from tests._hermetic import dotenv_probe_after_magika
+    from tests._hermetic import dotenv_probe_after_load, dotenv_probe_after_parser_imports
 
     (tmp_path / ".env").write_text("ZZ_DOTENV_PROBE=loaded\n", encoding="utf-8")
     child = _process_env(tmp_path)
     without_switch = {name: value for name, value in child.items() if name != "PYTHON_DOTENV_DISABLED"}
 
-    assert dotenv_probe_after_magika(tmp_path, without_switch) == "loaded"
-    assert dotenv_probe_after_magika(tmp_path, child) == ""
+    # A child that loads a ``.env`` itself, as the example scripts do, finds the
+    # file without the switch and nothing with the environment these tests give it.
+    assert dotenv_probe_after_load(tmp_path, without_switch) == "loaded"
+    assert dotenv_probe_after_load(tmp_path, child) == ""
+    assert dotenv_probe_after_parser_imports(tmp_path, child) == ""
 
 
 def test_worker_process_reports_status_and_a_projected_crash(tmp_path: Path) -> None:
@@ -1478,6 +1480,13 @@ def test_api_process_logs_status_and_uvicorn_lines_as_json(tmp_path: Path) -> No
             INQTRIX_SERVER_PORT=str(port),
             INQTRIX_LOG_TARGET="both",
             INQTRIX_LOG_DIR=str(tmp_path / "logs"),
+            # The server needs one LLM provider; nothing here calls it.
+            INQTRIX_LLM_PROVIDERS="azure",
+            INQTRIX_AZURE_HIGH_MODEL="gpt-6.1-terra",
+            INQTRIX_AZURE_MID_MODEL="gpt-6.1-terra",
+            INQTRIX_AZURE_FAST_MODEL="gpt-6-luna",
+            AZURE_OPENAI_ENDPOINT="http://127.0.0.1:9",
+            AZURE_OPENAI_API_KEY="test-key",
         ),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

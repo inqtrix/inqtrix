@@ -36,7 +36,8 @@ from inqtrix.knowledge.stores.ports import (
     IndexGenerationSuperseded,
 )
 from inqtrix.knowledge.stores.postgres_store import PostgresKnowledgeStore
-from inqtrix.knowledge.stores.vector_index import ChunkVector, MemoryVectorIndex
+from inqtrix.knowledge.stores.vector_index import ChunkVector
+from tests._memory_vector_index import MemoryVectorIndex
 from inqtrix.storage.db import build_engine, build_session_factory
 from inqtrix.storage.identity_orm import users
 from inqtrix.storage.indexing_orm import indexing_job_events, indexing_jobs

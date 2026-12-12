@@ -778,7 +778,7 @@ def test_build_knowledge_context_disabled_by_default():
 
 
 def test_build_knowledge_context_constructs_from_settings():
-    from inqtrix.providers.embeddings import LiteLLMEmbeddings
+    from inqtrix.providers.embeddings import OpenAICompatibleEmbeddings
     from inqtrix.server.container import build_knowledge_context
     from inqtrix.settings import KnowledgeSettings
 
@@ -786,6 +786,8 @@ def test_build_knowledge_context_constructs_from_settings():
         agent=AgentSettings(reasoning_timeout=713),
         knowledge=KnowledgeSettings(
             enabled=True,
+            embedding_base_url="http://127.0.0.1:9/v1",
+            embedding_api_key="k",
             embedding_model="text-embedding-3-small",
             selectable_embedding_models=(
                 "text-embedding-3-small, text-embedding-3-large"
@@ -798,7 +800,7 @@ def test_build_knowledge_context_constructs_from_settings():
     assert context is not None
     # The tracing wrapper is transparent: capability surface and private
     # knobs delegate, and the backend class stays reachable via _provider.
-    assert isinstance(context.embeddings._provider, LiteLLMEmbeddings)
+    assert isinstance(context.embeddings._provider, OpenAICompatibleEmbeddings)
     assert context.embeddings.default_model == "text-embedding-3-small"
     assert context.embeddings.selectable_embedding_models == [
         "text-embedding-3-small",
@@ -1262,21 +1264,28 @@ def test_a_knowledge_ask_hands_its_interface_language_to_the_run_service(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("extra", "message"),
+    ("route", "extra", "message"),
     [
-        ({"mode": "knowledge", "ui_language": "fr"}, "ui_language must be de or en."),
-        ({"mode": "research", "ui_language": "de"}, "ui_language applies only to knowledge mode."),
+        ("/v1/runs", {"mode": "knowledge", "ui_language": "fr"}, "ui_language must be de or en."),
+        ("/v1/runs", {"mode": "research", "ui_language": "de"},
+         "ui_language applies only to knowledge and agent_kernel modes."),
+        ("/v1/chat/completions", {"mode": "research", "ui_language": "de"},
+         "ui_language applies only to knowledge mode."),
     ],
 )
-def test_an_interface_language_outside_a_knowledge_ask_is_refused(extra, message):
-    """Only a knowledge ask reads the interface language; anywhere else, or
-    in a language the interface does not have, the field is refused rather
-    than ignored."""
+def test_an_interface_language_outside_the_modes_that_read_it_is_refused(route, extra, message):
+    """Only an engine that reads the interface language takes it: on
+    ``/v1/runs`` a knowledge ask and an agent run, on the chat route a
+    knowledge ask. Anywhere else, or in a language the interface does not
+    have, the field is refused rather than ignored."""
+    question = "Wie ist die Haftung geregelt?"
+    body = (
+        {"question": question, **extra} if route == "/v1/runs"
+        else {"messages": [{"role": "user", "content": question}], "stream": False, **extra}
+    )
     client, _ = make_knowledge_client()
     with client:
-        response = client.post(
-            "/v1/runs", json={"question": "Wie ist die Haftung geregelt?", **extra},
-        )
+        response = client.post(route, json=body)
 
     assert response.status_code == 400
     assert response.json()["error"]["message"] == message

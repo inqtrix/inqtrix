@@ -36,7 +36,9 @@ from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from typing import Any
 
+from inqtrix.agents.artifact_lines import MAX_COUNTED_LINES
 from inqtrix.agents.critic_phase import SOURCE_BASIS_PREFIX
+from inqtrix.markdown_text import normalize_writer_markdown
 from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.phase_models import DeepReviewFinding, DeepRevisionBundle
 from inqtrix.agents.report_quality import (
@@ -87,6 +89,7 @@ FINDING_REASONS: tuple[str, ...] = (
     "anchor_ambiguous",
     "anchor_overlap",
     "provider_context_only",
+    "outside_turn",
     "edit_not_single",
     "edit_unchanged",
     "edit_deletes",
@@ -123,6 +126,15 @@ and none of which holds stored source text. The review measured the passage
 against the search provider's summary alone, and a statement that summary
 leaves out is no wrong statement; the passage stays as written and is marked
 for the reader. Such a result is no revision decision (:func:`is_counted`)."""
+
+OUTSIDE_TURN = "outside_turn"
+"""The reason of a finding on a document the run did not write alone, at a
+place the run's own writes did not change against the revision it started
+from (:func:`changed_units`): a targeted change leaves the rest of the
+document to the person who asked for it, so such a finding is reported, never
+applied. Like :data:`PROVIDER_CONTEXT_ONLY` it asks for no revision."""
+
+_ASKS_NO_REVISION = frozenset({PROVIDER_CONTEXT_ONLY, OUTSIDE_TURN})
 
 RECHECK_REASONS: tuple[str, ...] = (
     "no_source_text",
@@ -165,11 +177,17 @@ review's revisions ended between 0.82 and 1.32 of their draft, while the one
 that deleted section after section kept 0.10."""
 
 
+def asks_no_revision(reason: str) -> bool:
+    """Whether a result never reached a revision because its passage stays as
+    written: a marked passage (:data:`PROVIDER_CONTEXT_ONLY`) or a finding
+    outside what the run changed (:data:`OUTSIDE_TURN`)."""
+    return reason in _ASKS_NO_REVISION
+
+
 def is_counted(reason: str) -> bool:
-    """Whether a result counts as a revision decision: every result but a
-    marked passage (:data:`PROVIDER_CONTEXT_ONLY`), which never reached a
-    revision."""
-    return reason != PROVIDER_CONTEXT_ONLY
+    """Whether a result counts as a revision decision: every result but one
+    that asks for no revision (:func:`asks_no_revision`)."""
+    return not asks_no_revision(reason)
 
 
 @dataclass(frozen=True)
@@ -380,6 +398,7 @@ def locate_findings(
     criteria_count: int,
     knowledge_mode: bool = False,
     unstored_basis_ids: Collection[str] = frozenset(),
+    bases: Mapping[str, str | None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[FindingResult]]:
     """Resolve every finding against the same unmodified output snapshot.
 
@@ -419,11 +438,27 @@ def locate_findings(
     numbers are guarded (:func:`_edit_problem`). Without the set nothing is
     known to lack stored text, and no finding is held to these rules.
 
+    *bases* holds, per canvas the run did not write alone, the stored text
+    of its revision before the run's first write to it, or ``None`` when that
+    cannot be told (``ReviewSubject.turn_bases``). A finding that passes every
+    check above on such a canvas is applied only inside what the run changed
+    (:func:`changed_units`, :func:`within_scope`); otherwise, and on every
+    canvas whose base is ``None``, it is named :data:`OUTSIDE_TURN` and keeps
+    its span claimed. An output without an entry is the run's own and stays
+    fully revisable.
+
     Returns the located items and the results of the named findings.
     """
     located: list[dict[str, Any]] = []
     named: list[FindingResult] = []
     claimed: list[tuple[str, int, int]] = []
+    scopes = {
+        output_id: (
+            changed_units(base, outputs.get(output_id, ""), output_id=output_id)
+            if base is not None else None
+        )
+        for output_id, base in (bases or {}).items()
+    }
     for index, finding in enumerate(findings, start=1):
         finding_id = f"finding_{index}"
         target = finding.artifact_id if finding.target == "artifact" else "chat"
@@ -490,6 +525,16 @@ def locate_findings(
                 finding_id,
             )
             named.append(named_result(item, PROVIDER_CONTEXT_ONLY))
+            continue
+        if target in scopes and (
+            scopes[target] is None or not within_scope(scopes[target], start, end)
+        ):
+            log.info(
+                "Review finding %s lies outside what this run changed in its document; "
+                "it is reported, not applied.",
+                finding_id,
+            )
+            named.append(named_result(item, OUTSIDE_TURN))
             continue
         located.append({
             **item,
@@ -668,7 +713,10 @@ def spliced_replacement(replacement: str) -> str:
 
     A replacement is writer text: its grouped citations are written singly
     first. Every reader of an applied edit reads this one string, so what is
-    checked is what the output holds.
+    checked is what the output holds. Its dollar signs pass the writer's
+    escaping only after the re-check, read where the replacement stands in
+    the delivered text (:func:`delivered_spans`,
+    :func:`~inqtrix.markdown_text.normalize_agent_markdown_at`).
     """
     return canonicalize_citations(replacement, DELEGATED_FAMILIES)
 
@@ -729,6 +777,43 @@ def spliced_positions(spans: Sequence[tuple[int, int, str]]) -> list[tuple[int, 
         placed[index] = (start + shift, start + shift + len(replacement))
         shift += len(replacement) - (end - start)
     return [placed[index] for index in range(len(spans))]
+
+
+def delivered_spans(
+    applied: Sequence[Mapping[str, Any]],
+    replacements: Mapping[str, str],
+    originals: Mapping[str, str],
+) -> dict[str, list[tuple[str, tuple[int, int]]]]:
+    """Per output, where each applied finding's replacement stands in the
+    delivered text: ``(finding_id, (start, end))`` in order of position.
+
+    Every applied edit of an output moved the text after it, by the span the
+    revision spliced (:func:`edit_span` on *originals*, in order of
+    position); :func:`spliced_positions` places each replacement where the
+    delivered text holds it. *applied* are the located findings whose edit
+    was applied, *replacements* their spliced replacements by finding id.
+    """
+    delivered: dict[str, list[tuple[str, tuple[int, int]]]] = {}
+    for output_id in dict.fromkeys(str(item["output_id"]) for item in applied):
+        spliced: list[tuple[str, tuple[int, int, str]]] = []
+        after = 0
+        for item in sorted(
+            (item for item in applied if str(item["output_id"]) == output_id),
+            key=lambda item: int(item["start"]),
+        ):
+            replacement = replacements[str(item["finding_id"])]
+            start, end = edit_span(
+                originals[output_id], int(item["start"]), int(item["end"]),
+                replacement, after=after,
+            )
+            after = end
+            spliced.append((str(item["finding_id"]), (start, end, replacement)))
+        positions = spliced_positions([span for _finding_id, span in spliced])
+        delivered[output_id] = [
+            (finding_id, position)
+            for (finding_id, _span), position in zip(spliced, positions)
+        ]
+    return delivered
 
 
 @dataclass(frozen=True)
@@ -798,11 +883,84 @@ def changed_segments(
     ]
 
 
+def changed_units(
+    base: str, reviewed: str, *, output_id: str,
+) -> list[tuple[int, int, bool]] | None:
+    """Every unit of *reviewed* with its span and whether the run changed it against *base*.
+
+    *base* is the stored text of the revision a document had before the
+    run's first write to it. It passes the writer's boundary first
+    (:func:`~inqtrix.markdown_text.normalize_writer_markdown`, then the
+    canonical citation form), as the writer's text did, so a person's
+    version the writer copied opens no paragraph by its normalization alone.
+    *reviewed* must already be in that canonical form, because the units are
+    found in it by position. Both sides are read in the units of the
+    re-check at sentence level (``clauses=False``: a finding that quotes a
+    changed sentence whole stays inside) and compared by :func:`_unit_key`;
+    a unit of *reviewed* in a ``replace`` or ``insert`` run is changed.
+
+    Returns ``None`` when the scope cannot be told: *reviewed* not canonical,
+    or more units on a side than
+    :data:`~inqtrix.agents.artifact_lines.MAX_COUNTED_LINES`. The warning
+    names *output_id* and the cause, never text.
+    """
+    if canonicalize_citations(reviewed, DELEGATED_FAMILIES) != reviewed:
+        log.warning(
+            "The review scope of canvas %s is not determinable: the reviewed text "
+            "is not in canonical form; its findings are reported, not applied.",
+            output_id,
+        )
+        return None
+    old_text = canonicalize_citations(normalize_writer_markdown(base), DELEGATED_FAMILIES)
+    old = _comparison_units(old_text, at_line_start=True, at_line_end=True, clauses=False)
+    new = _comparison_units(reviewed, at_line_start=True, at_line_end=True, clauses=False)
+    if max(len(old), len(new)) > MAX_COUNTED_LINES:
+        log.warning(
+            "The review scope of canvas %s is not determinable: %d and %d units "
+            "exceed the comparison limit %d; its findings are reported, not applied.",
+            output_id, len(old), len(new), MAX_COUNTED_LINES,
+        )
+        return None
+    matcher = SequenceMatcher(
+        None,
+        [_unit_key(unit, form) for unit, _span, form in old],
+        [_unit_key(unit, form) for unit, _span, form in new],
+        autojunk=False,
+    )
+    changed = [False] * len(new)
+    for tag, _old_first, _old_end, new_first, new_end in matcher.get_opcodes():
+        if tag in ("replace", "insert"):
+            for index in range(new_first, new_end):
+                changed[index] = True
+    return [(span[0], span[1], changed[index]) for index, (_unit, span, _form) in enumerate(new)]
+
+
+def within_scope(units: Sequence[tuple[int, int, bool]], start: int, end: int) -> bool:
+    """Whether the passage ``[start, end)`` lies inside what the run changed.
+
+    Every unit the passage touches is changed, and the passage starts no
+    earlier than the first and ends no later than the last of them; the
+    whitespace between them counts as theirs. A passage that touches no
+    unit lies outside.
+    """
+    touched = [(first, last, changed) for first, last, changed in units if first < end and start < last]
+    return (
+        bool(touched)
+        and all(changed for _first, _last, changed in touched)
+        and start >= touched[0][0]
+        and end <= touched[-1][1]
+    )
+
+
 def _comparison_units(
-    text: str, *, at_line_start: bool, at_line_end: bool,
+    text: str, *, at_line_start: bool, at_line_end: bool, clauses: bool = True,
 ) -> list[tuple[CitationSegment, tuple[int, int], str]]:
     """*text*'s units for :func:`changed_segments`, each with its span in
     *text* and its form.
+
+    *clauses* splits each sentence once more after a ``;`` or ``:`` that
+    whitespace follows, as the re-check reads it; the scope of a run's
+    writes (:func:`changed_units`) reads whole sentences.
 
     Every unit is a substring of *text*, the canonical form
     :func:`~inqtrix.citation_labels.citation_segments` reads, so each is
@@ -853,7 +1011,7 @@ def _comparison_units(
         ):
             form = "sentence"
         clause_position = start
-        for part in _CLAUSE_BREAK.split(segment.text):
+        for part in (_CLAUSE_BREAK.split(segment.text) if clauses else (segment.text,)):
             if clause := part.strip():
                 clause_start = text.find(clause, clause_position)
                 clause_position = clause_start + len(clause)

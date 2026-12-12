@@ -4,6 +4,7 @@ import type {
   ResearchRunAccess,
   ResearchRunStatus,
 } from '@/features/researchRuns/types'
+import { PLACES, type PlaceView } from './frame/places'
 
 export type LocalizedText = Record<Locale, string>
 
@@ -54,7 +55,6 @@ export type ResearchJob = {
     rounds: string
     sources: number
   }
-  phaseVisitCounts: Record<JobPhase, number>
   queueNote?: LocalizedText
   /** The report profile the run was asked for, as its record stores it;
    * absent for a run started without one, which gets no label. */
@@ -71,8 +71,12 @@ export type ResearchJob = {
 
 export type JobFilter = Extract<JobStatus, 'cancelled' | 'completed' | 'failed' | 'queued' | 'running'> | 'all'
 
-export type AppView = 'research' | 'chat' | 'agent' | 'editor' | 'knowledge' | 'prompt-library' | 'database' | 'settings'
+/** A view of the app: a place, or a view of Research Desk, Knowledge Desk or
+ * Chat that a stored project may still name. */
+export type AppView = PlaceView | 'research' | 'chat' | 'knowledge'
 
-export function localizedText(value: LocalizedText, locale: Locale) {
-  return value[locale]
-}
+/** The views the app shows: its places (`frame/places.ts`). Research Desk,
+ * Knowledge Desk and Chat are not among them; a stored or requested one opens
+ * the Agent Desk. So does a stored view that is none any more: the settings,
+ * which are a window over the app. */
+export const FRAME_VIEWS: ReadonlySet<AppView> = new Set<AppView>(PLACES.map((place) => place.view))

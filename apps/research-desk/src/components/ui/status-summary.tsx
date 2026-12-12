@@ -4,8 +4,7 @@ import { cn } from '@/lib/utils'
 /**
  * Shared building blocks for a read-only "what is configured" summary inside a
  * dropdown — a labelled group of rows, each a label on the left and a tone-coded
- * value pill on the right. Used by the Research Desk run-settings overview and the
- * Knowledge Desk profile/retrieval overview so both read as one design.
+ * value pill on the right. Used by the status menu of the Agent Desk.
  */
 
 /** A labelled section of status rows (uppercase eyebrow + the rows). */

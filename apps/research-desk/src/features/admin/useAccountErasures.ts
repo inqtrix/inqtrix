@@ -47,7 +47,7 @@ export function useAccountErasures({
   if (observerRef.current === null) {
     observerRef.current = createAccountErasureObserver({
       failureText: (error) =>
-        carriedErrorText(error, readerTexts().adminUsers.erasureFailed),
+        carriedErrorText(error, readerTexts().common.deleteFailed),
       onErased: (userId) => {
         setProgress((current) => {
           const next = { ...current }

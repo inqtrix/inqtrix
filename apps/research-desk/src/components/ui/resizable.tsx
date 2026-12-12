@@ -34,31 +34,34 @@ const ResizablePanel = ({
  * comfortable drag target. The line stays quiet at rest and only brightens on
  * hover, then turns to the brand colour while dragging (`data-separator` is the
  * state hook react-resizable-panels sets: inactive | hover | drag). No grip
- * pill — the affordance is the cursor plus the subtle highlight. Shared by the
- * research-desk report split and the chat history split so both feel identical.
+ * pill — the affordance is the cursor plus the subtle highlight. `horizontal`
+ * (side-by-side panels) is a vertical seam with col-resize; `vertical`
+ * (stacked panels) a horizontal seam with row-resize. Shared by every split
+ * and by the frame's sidebar edge, so all of them feel identical.
  */
+function resizeHandleClassName(orientation: "horizontal" | "vertical") {
+  return cn(
+    "relative shrink-0 bg-border transition-colors duration-150",
+    "hover:bg-foreground/20 data-[separator=hover]:bg-foreground/20 data-[separator=drag]:bg-brand",
+    "inqtrix-focus",
+    orientation === "vertical"
+      ? "h-px cursor-row-resize after:absolute after:inset-x-0 after:top-1/2 after:h-4 after:-translate-y-1/2"
+      : "w-px cursor-col-resize after:absolute after:inset-y-0 after:left-1/2 after:w-4 after:-translate-x-1/2",
+  )
+}
+
 const ResizableHandle = ({
   className,
   orientation = "horizontal",
   ...props
 }: React.ComponentProps<typeof ResizablePrimitive.Separator> & {
-  /** Match the parent `ResizablePanelGroup` direction. `horizontal` (default,
-   * side-by-side panels) keeps a vertical seam + col-resize; `vertical`
-   * (stacked panels) is a horizontal seam + row-resize. */
+  /** Match the parent `ResizablePanelGroup` direction. */
   orientation?: "horizontal" | "vertical"
 }) => (
   <ResizablePrimitive.Separator
-    className={cn(
-      "relative shrink-0 bg-border outline-none transition-colors duration-150",
-      "hover:bg-foreground/20 data-[separator=hover]:bg-foreground/20 data-[separator=drag]:bg-brand",
-      "focus-visible:ring-1 focus-visible:ring-ring",
-      orientation === "vertical"
-        ? "h-px cursor-row-resize after:absolute after:inset-x-0 after:top-1/2 after:h-4 after:-translate-y-1/2"
-        : "w-px cursor-col-resize after:absolute after:inset-y-0 after:left-1/2 after:w-4 after:-translate-x-1/2",
-      className
-    )}
+    className={cn(resizeHandleClassName(orientation), className)}
     {...props}
   />
 )
 
-export { ResizablePanelGroup, ResizablePanel, ResizableHandle }
+export { ResizablePanelGroup, ResizablePanel, ResizableHandle, resizeHandleClassName }

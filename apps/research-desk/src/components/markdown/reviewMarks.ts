@@ -6,7 +6,7 @@
  * tables their header; the mark sits on the innermost block that holds a
  * changed line: the paragraph of a loose list item, the item of a tight
  * list, the table row, the heading, the code block. A marked block carries
- * `data-review-changed`, styled in `globals.css`.
+ * `data-review-changed`, styled in `styles/content/markdown.css`.
  */
 
 type ReviewMarkHastNode = {

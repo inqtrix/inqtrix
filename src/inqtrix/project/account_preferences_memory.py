@@ -37,6 +37,7 @@ class MemoryAccountPreferencesStore:
         agent_model_tier="",
         last_research_profile="",
         last_agent_tier="",
+        model_provider="",
     ) -> AccountPreferences:
         prefs = AccountPreferences(
             user_id=user_id, contrast_mode=contrast_mode, locale=locale, theme=theme,
@@ -46,6 +47,7 @@ class MemoryAccountPreferencesStore:
             agent_model_tier=agent_model_tier,
             last_research_profile=last_research_profile,
             last_agent_tier=last_agent_tier,
+            model_provider=model_provider,
             updated_at=updated_at,
         )
         self._rows[user_id] = prefs

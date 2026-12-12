@@ -44,7 +44,7 @@ from fastapi import HTTPException
 from joserfc import jwt as jose_jwt
 from starlette.requests import Request
 
-from inqtrix.auth.directory import RESERVED_ISSUERS
+from inqtrix.auth.directory import RESERVED_ISSUERS, SignInIssuer
 from inqtrix.auth.invitations import CONFIRMED_EMAIL_REQUIRED, RegistrationDenied
 from inqtrix.auth.jwks import (
     GATEWAY_JWKS_TTL_SECONDS,
@@ -298,6 +298,11 @@ class IdentitySource:
         self.check_issuer_key(self.issuer_key)
         if not isinstance(self.resolver, GatewayIdentityResolver):
             raise TypeError("the resolver does not implement GatewayIdentityResolver")
+
+    @property
+    def sign_in_issuer(self) -> SignInIssuer:
+        """The issuer this source binds accounts under, compared exactly."""
+        return SignInIssuer(self.issuer_key)
 
     @staticmethod
     def check_issuer_key(issuer_key: str) -> None:
@@ -1124,10 +1129,10 @@ class GatewayAuthProvider(OidcAuthProvider):
                 "the user lifecycle must count the admins of the identity source "
                 "(its source_issuer must equal the source's issuer key)"
             )
-        if pats is not None and pats.source_issuer != source.issuer_key:
+        if pats is not None and pats.sign_in_issuer != source.sign_in_issuer:
             raise ValueError(
                 "the token verifier must accept only accounts of the identity "
-                "source (its source_issuer must equal the source's issuer key)"
+                "source (its sign_in_issuer must equal the source's)"
             )
         super().__init__(
             client=None,
@@ -1621,7 +1626,7 @@ def build_gateway_provider(
         user_lookup=users,
         max_ttl_seconds=auth.gateway_pat_max_ttl_days * _DAY_SECONDS,
         owner_inactive_seconds=auth.gateway_pat_inactive_days * _DAY_SECONDS,
-        source_issuer=source.issuer_key,
+        sign_in_issuer=source.sign_in_issuer,
     )
     mapping = claim_mapping_from_settings(auth)
     provider = GatewayAuthProvider(

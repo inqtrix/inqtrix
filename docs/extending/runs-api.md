@@ -27,7 +27,7 @@ actual `usage`. A saved target also returns `current` with `title`,
 `invalid_title`, or `title_changed`. Quota denial uses the standard quota
 envelope. The client keeps its provisional title and does not delay the answer.
 
-The call requires `TIER_FAST_MODEL`, has an eight-second deadline, and accepts
+The call requires a fast-tier model (`INQTRIX_<PROVIDER>_FAST_MODEL`, or `tier_fast_model` on a constructor), has an eight-second deadline, and accepts
 at most six words and 60 characters. Invalid output is discarded, not repaired
 or retried. Optional work has a separate two-thread executor and process-local
 admission: six requests per user per minute, two concurrent calls. Shared quota
@@ -63,7 +63,7 @@ Native runs are short-lived server resources addressed by an opaque `run_id`:
 
 | Route | Method | Purpose |
 |---|---|---|
-| `/v1/runs` | POST | Create a queued research run. Accepts either `question` or OpenAI-style `messages`. Agent runs additionally accept `response_form` (`"auto"`\|`"chat"`\|`"canvas"`) and `source_policy`; see below. A `mode: knowledge` ask accepts `"incognito": true` (only `true` or `false`, and never together with `session_id`; 400 otherwise): its spans carry no content whatever `INQTRIX_TRACE_CONTENT` says, and the run is deleted `RUN_INCOGNITO_RETENTION_SECONDS` after it ended. A `mode: knowledge` ask also accepts `"ui_language"` (`"de"` or `"en"`; 400 for any other value and for any other mode): the interface language, which the answer and every server text of the run use only where the question's own language is unclear; a question with a clear language is answered in it. Returns HTTP 202 with the run summary. `knowledge_filters` carries either explicit `collection_ids` (chips) or `scope: "all"` (the session knowledge switch: every collection the signed-in caller may see, resolved and pinned at submission; an unscoped principal keeps its tenant-wide view; 400 for any other `scope` value, and 400 for a `collection_ids` list with a non-string or empty entry — chips win over the switch, and the persisted filters then carry no `scope`); the run's execution snapshot reports the choice as `knowledge_scope` (`all`, `pinned`, `inherited`) plus `knowledge_collection_count`. A request that pins knowledge collections, uses `scope: "all"` or is a `mode: knowledge` ask is refused with HTTP 503 `knowledge_store_unavailable` (`reason`: `operator_disabled` or `store_unreachable`) while the knowledge store is not configured or does not answer the availability probe. |
+| `/v1/runs` | POST | Create a queued research run. Accepts either `question` or OpenAI-style `messages`. Agent runs additionally accept `response_form` (`"auto"`\|`"chat"`\|`"canvas"`) and `source_policy`; see below. A `mode: knowledge` ask accepts `"incognito": true` (only `true` or `false`, and never together with `session_id`; 400 otherwise): its spans carry no content whatever `INQTRIX_TRACE_CONTENT` says, and the run is deleted `RUN_INCOGNITO_RETENTION_SECONDS` after it ended. A `mode: knowledge` ask and a `mode: agent_kernel` run also accept `"ui_language"` (`"de"` or `"en"`; 400 for any other value and for any other mode, with a message that names the modes): the interface language, which the answer, every prompt that writes reader text and every server text of the run use only where the question's own language is unclear, under a directive that asks for the question's language first; a question with a clear language is answered in it. `/v1/chat/completions` accepts it for `mode: knowledge` only. Every run also accepts `"time_zone"`, an IANA name such as `"Europe/Berlin"`: the date in the run's prompts follows it, and the run's child runs take it over. A missing name, or one the server's zone database does not know, is no error: the run then dates its prompts in `INQTRIX_TIME_ZONE`, or by the server's own clock when that is empty. Returns HTTP 202 with the run summary. `knowledge_filters` carries either explicit `collection_ids` (chips) or `scope: "all"` (the session knowledge switch: every collection the signed-in caller may see, resolved and pinned at submission; an unscoped principal keeps its tenant-wide view; 400 for any other `scope` value, and 400 for a `collection_ids` list with a non-string or empty entry — chips win over the switch, and the persisted filters then carry no `scope`); the run's execution snapshot reports the choice as `knowledge_scope` (`all`, `pinned`, `inherited`) plus `knowledge_collection_count`. A request that pins knowledge collections, uses `scope: "all"` or is a `mode: knowledge` ask is refused with HTTP 503 `knowledge_store_unavailable` (`reason`: `operator_disabled` or `store_unreachable`) while the knowledge store is not configured or does not answer the availability probe. |
 | `/v1/runs` | GET | List visible queued, running, waiting, and retained terminal runs from the configured run store. |
 | `/v1/runs/import` | POST | Persist a COMPLETED report carried in from a loaded project file — a terminal-run snapshot with no server-side execution, so it costs no run quota. `source_run_id` is required, but is provenance and an owner-scoped idempotency key only; the server always allocates the public `run_id`. `mode` names the kind of report and is `research` when the file leaves it out. Returns 200 with the run summary. |
 | `/v1/runs/{run_id}` | GET | Fetch the current run summary. |
@@ -88,6 +88,12 @@ Native runs are short-lived server resources addressed by an opaque `run_id`:
 The opaque `run_id` identifies the job, while the server binds that job to its
 tenant, workspace, owner, and optional shares. Clients address work by
 `run_id`; possession of an id never grants access.
+
+A run that names a saved agent or knowledge session (`session_id`) joins it only
+in the session's workspace. A request from another workspace, or from none,
+answers `404` like an unknown session, because the run would otherwise be stored
+outside the session, missing from its history. A session stored before
+workspaces existed admits every request.
 
 With `messages`, the last message is the run's question and the messages
 before it are its history. The earlier `user` turns stay instructions in
@@ -149,7 +155,11 @@ only to agent modes.
 The server composes one requirement block: every rule as
 `[Rule: <label>] … [End rule: <label>]` (a rule another user shared
 with the caller opens with `[Rule: <label> (shared by another user)]`,
-naming its source as a kind and never the person), the typed text last as
+an own rule another user saved last with
+`[Rule: <label> (own rule, last edited by another user)]` and one whose
+writer is not recorded with `[Rule: <label> (own rule, last editor not
+recorded)]`, naming its source as a kind and never the person), the typed
+text last as
 `[Free requirement] …`, blocks separated by one blank line. Labels are
 folded to one line with their brackets — ASCII and fullwidth — turned
 into parentheses. Inside a body or the typed text, a frame marker has
@@ -241,7 +251,11 @@ own composition, in code points). A client pre-checks a selection by
 adding the `composed_chars` of the attached rules, two characters for
 each separator between blocks and, for typed text, the
 `[Free requirement]` marker line plus the trimmed text; it never
-re-implements the composition.
+re-implements the composition. Responses to a template's owner also carry
+`last_editor`, who saved the current version as a kind and never a person:
+`owner`, `other_user` or `unknown` (saved before migration 0104, or the
+writer's account was erased); recipients get no such field. The owner's
+`composed_chars` counts the frame that names a writer other than the owner.
 
 ## Queue and lifecycle
 
@@ -261,12 +275,14 @@ stateDiagram
     [*] --> queued
     queued --> running: capacity available
     queued --> cancelled: cancel before start
+    queued --> failed: restart without a queue worker, lost execution, or queue wait expired
     running --> completed: result stored
-    running --> failed: worker exception
+    running --> failed: worker exception, or restart without a queue worker
     running --> cancelled: cancel observed at node boundary
     running --> waiting: agent interrupt (approval/input)
     waiting --> queued: decision recorded, re-dispatch
     waiting --> cancelled: cancel, or waiting TTL expired
+    waiting --> failed: restart without a queue worker
     completed --> [*]: TTL cleanup
     failed --> [*]: TTL cleanup
     cancelled --> [*]: TTL cleanup
@@ -286,12 +302,13 @@ children serialises the batch instead of deadlocking it. For every waiting statu
 cancel ends the run (reason `cancelled_while_waiting`), or the waiting TTL
 expires (default seven days) and the store auto-cancels it with the visible
 reason `approval_timeout` (human waits) or `children_timeout` (children wait).
-Waiting runs are excluded from orphan/stuck sweeps.
+Waiting runs are excluded from the lost-execution fence and the stuck-row
+failsafe; only the restart sweep without a queue worker ends them (below).
 
 A run that ends other than by completing takes its live children along, in
-the same transaction: a failed run (also one a restart or a lost worker
-failed, or one whose execution authority is gone) cancels them with the
-reason `parent_failed`, a cancelled run (also one whose wait timed out, or one
+the same transaction: a failed run (also one a lost worker failed, or one
+whose execution authority is gone) cancels them with the reason
+`parent_failed`, a cancelled run (also one whose wait timed out, or one
 that stopped on its own) with `parent_cancelled`. Queued and waiting children
 end at once, a running child is asked to stop. Cancelling a run asks its whole
 tree to stop; a child that was already asked keeps its own request. A running
@@ -307,19 +324,32 @@ out) ends as `cancelled` with the reason `workflow_contract_changed` (or
 `workflow_retired`) and loses its stored agent state. A parked run of that
 kind does not wait for its next claim: the worker ends it when it starts
 and then once a minute, so nobody answers an approval for a run that can no
-longer continue. Without a queue worker (`INQTRIX_QUEUE_BACKEND=memory`)
-the API process ends such runs once, when it starts: a parked run becomes
-outdated only through an update, and an update restarts the process (with
-in-memory storage no parked run outlives a restart). A run the sweep ends
-cancels its active children with the reason `parent_cancelled`, and a child
-the sweep ends wakes its waiting parent as any ended child does. In that
-mode no parked run of an earlier process can resume at all, because its work
-was retained in that process: a run waiting for an approval or an answer
-under the current contract stays parked after a restart until its wait
-expires, and an answer to it is refused; a run waiting for its children is
-woken when the restart fails them, finds no work to resume and ends as a
-queued run that no process executes (`queued_timeout`, after two hours by
-default). A run bound to a newer contract, or
+longer continue. A run the sweep ends cancels its active children with the
+reason `parent_cancelled`, and a child the sweep ends wakes its waiting
+parent as any ended child does. A run whose stored request no longer
+validates against the request contract of this release also ends as
+`cancelled` with the reason `workflow_contract_changed`, when a worker
+claims it; its event carries no `bound_contract`. A run stays on the model provider (stack)
+it was accepted on: where a worker does not have that provider any more, the run
+ends as `failed` with the type `provider_unavailable` and never moves to another
+provider.
+
+Without a queue worker (`INQTRIX_QUEUE_BACKEND=memory` with Postgres
+storage) the work of a run lives in the API process that runs it, a parked
+run's included, so no run of an earlier process can go on after a restart.
+When the API process starts, its restart sweep ends every open run an
+earlier process created as `failed` with the error type `server_restarted`:
+queued and running runs, and parked ones waiting for an approval, an
+answer or their children, whatever their workflow binding. Each run of a
+family ends with its own error, so no parent is woken by a child that ends
+in the same pass, and the stored agent state stays until the run is
+removed. If that pass fails, a later database access retries it, at most
+every 15 seconds; until it lands, an answer to a parked run of the earlier
+process is refused. A run this process created is never part of the sweep.
+A second API process without a queue on the same database would lose every
+open run it created before the other one started; run several replicas
+only with the queue backend. With in-memory storage no run outlives a
+restart at all. A run bound to a newer contract, or
 of a mode the worker has not registered, waits for a worker that carries it;
 a worker that cannot run it stops claiming runs until the run is cancelled,
 ends or parks, and then claims again by itself.
@@ -487,7 +517,10 @@ base a kernel run executed itself, one per successful
 `search_project_knowledge`; a document read counts in
 `tool_use_counts.knowledge` only, and so does a batch with a knowledge
 assignment: the searches of its knowledge children are not added to the
-parent's count. A stored mission run kept no count of its searches
+parent's count. A knowledge child reports the searches it ran as
+`knowledge_queries` in its snapshot (since v0.2.0.14), and a client adds
+them to the run's `knowledge_searches` for the searches a turn ran, as it
+adds the `executed_queries` of its research children. A stored mission run kept no count of its searches
 alone and reads `null`, as does a payload written before the field: a
 client then has only the counter of source uses, which takes a document
 read like a search.
@@ -529,8 +562,8 @@ Event payloads are sanitized through the same recursive drop-list used by runtim
 | `inqtrix.run.completed` | Result payload was stored. `metrics.prompt_tokens`/`completion_tokens` are run-cumulative across parked and resumed segments. | `metrics`, `result_url`, `snapshot` |
 | `inqtrix.run.waiting` | Agent run parked itself for an approval, user input, or its running children. | `status` (`waiting_for_approval` / `waiting_for_input` / `waiting_for_children`), `snapshot` |
 | `inqtrix.run.cancel_requested` | Cancellation was requested while running. | `status`, `reason` (`client_requested_cancel`, also for a running child when its parent's tree is cancelled; `cancelled_by_admin` when an instance admin cancelled runs this server cannot run; `parent_failed` / `parent_cancelled` for a running child of a run that failed / ended in another way than by cancelling its tree; `session_deleting` while its session is deleted) |
-| `inqtrix.run.cancelled` | Run is terminal cancelled. | `status`, `reason` (`cancelled_while_waiting` / `approval_timeout` / `children_timeout` for parked runs; `workflow_contract_changed` / `workflow_retired` for a run its workflow binding ended, which also carries `bound_contract` and, when the worker carries the mode, `worker_contract`; `cancelled_by_admin` for a run an instance admin cancelled because this server cannot run its binding; `parent_failed` / `parent_cancelled` for each active child of a run that failed / ended in another way than by cancelling its tree, while a cancelled tree gives each child the reason of its own state (`cancelled_before_start`, `cancelled_while_waiting`, or after a request `client_requested_cancel`); `session_deleting` for a run of a deleted session; a run that was asked to stop ends with the reason of its latest request), `snapshot` |
-| `inqtrix.run.failed` | Worker failed. | `status`, `error`, `snapshot` |
+| `inqtrix.run.cancelled` | Run is terminal cancelled. | `status`, `reason` (`cancelled_while_waiting` / `approval_timeout` / `children_timeout` for parked runs; `workflow_contract_changed` / `workflow_retired` for a run its workflow binding ended, which also carries `bound_contract` and, when the worker carries the mode, `worker_contract`; `workflow_contract_changed` without `bound_contract` for a run whose stored request no longer validates; `cancelled_by_admin` for a run an instance admin cancelled because this server cannot run its binding; `parent_failed` / `parent_cancelled` for each active child of a run that failed / ended in another way than by cancelling its tree, while a cancelled tree gives each child the reason of its own state (`cancelled_before_start`, `cancelled_while_waiting`, or after a request `client_requested_cancel`); `session_deleting` for a run of a deleted session; a run that was asked to stop ends with the reason of its latest request), `snapshot` |
+| `inqtrix.run.failed` | The run failed; `error.type` names the reason, for example `server_restarted`. | `status`, `error`, `snapshot` |
 
 A resumed run first emits another `inqtrix.run.queued` event with
 `resumed: true`; `inqtrix.run.resumed` follows only when the worker actually
@@ -575,7 +608,10 @@ clients reconcile via the GET endpoints above):
 The cognitive kernel (`mode=agent_kernel`) additionally
 emits `inqtrix.agent.tool.started` (`tool`, `tool_call_id`, redacted
 `args_preview`), `inqtrix.agent.tool.finished` (`tool`, `tool_call_id`,
-`status`, `result_preview`, `result_call: true` on a role run's typed result
+`status` (`success` or `error`; when the run is stopped, a call it had started
+and not ended gets `cancelled`, or `outcome_unknown` where its operation is not
+idempotent and may have taken effect before the stop; the Agent Desk shows
+both as stopped), `result_preview`, `result_call: true` on a role run's typed result
 call — the call that delivers its verdict, no step of its work —,
 `call_ordinal` (the call's position in the run's sequence of counted calls,
 taken when its start is emitted; absent on the typed result call and on a call
@@ -615,7 +651,8 @@ waives the pass; a request without a Stufe keeps the legacy rule
 `depth=deep`), and the review reports as one narration with
 `narration_id=kernel_deep_review` — "running", then the located finding
 count while the revision runs, and after a verdict the run's outcome
-record `summary` — plus an `inqtrix.node.model_resolution` event for the
+record `summary`; a stop before that ends the line as "stopped" — plus an
+`inqtrix.node.model_resolution` event for the
 `agent_deep_review` node. Besides completeness, support and
 contradictions, the review asks the fidelity questions of every cited
 statement: force (duty, expectation, permission, example or indicator),
@@ -628,9 +665,13 @@ rules. Findings are located, applied or named one by one: when the
 review returns findings, one `inqtrix.agent.activity` event
 (`kind=deep_review_findings`, `scope=run`, `label`, `detail`, `findings[]`
 with `quote`, `finding` and `target` — the flagged passage and what is
-wrong with it) lists the located ones before the revision call. The
-anchors, grounds and snapshot offsets that drive the edits stay
-server-side. The revision returns only replacement text for each finding.
+wrong with it) lists the located ones before the revision call, and with
+them, flagged `marked: true`, the ones that ask for no revision: their
+passage stays as written. Why a finding asks for none is its reason in the
+outcome record (`provider_context_only` or `outside_turn`), not a field of
+the activity. The anchors, grounds and snapshot offsets that drive the
+edits stay server-side. The revision returns only replacement text for
+each finding.
 An edit cites only its passage's labels and its basis's labels in the
 target output's label space, matched by reference identity; a kernel
 canvas cannot take a source it does not cite, so such a finding is named.
@@ -638,11 +679,30 @@ A passage owns the citation run right after it (`Satz. [K12]`). Without a
 chat finding no chat edit is generated. Untouched text stays verbatim, and
 an edit that changes how it cites (an opened fence, a lone backtick) is
 named; artifact changes use the existing atomic expected-revision check.
+An applied replacement passes the writer's currency escaping where it
+stands in the text: a dollar sign it writes in a code line or a code span
+stays as written, one in prose is escaped, and no byte outside an applied
+replacement changes.
+A turn on a canvas that existed before it keeps the rest of that canvas:
+the review revises only the headings, sentences, list items, table rows
+and code blocks the run's own writes changed against the revision the
+canvas had before the run's first write to it, and reports every other
+finding there (`outside_turn`). The server tells this from its own records:
+the write receipt `write_canvas` keeps for the one revision each call
+stored, and the stored base revision. When it cannot tell (a revision
+someone else stored in between, such as a person saving during a
+clarification or another run; a write without a receipt, as in a run that
+wrote before an upgrade; a base it cannot read; a reviewed text outside the
+canonical citation form; a canvas beyond the comparison limit), it revises
+nothing on that canvas, reports every finding there and logs a warning
+that names the canvas and the cause, never text. The chat answer and a
+canvas the run created and wrote alone stay revisable everywhere.
 Unresolvable or overlapping anchors, invalid grounds, rule-breaking edits,
 context limits and refused writes name that finding with its reason code;
 they are visible outcomes, not successful corrections: the summary counts
-them, and a `critic_revision_discarded` activity lists each named finding
-with its reason.
+them, and a `critic_revision_discarded` activity lists each finding the
+revision decided against with its reason (a finding that asked for no
+revision is not among them).
 
 Every `inqtrix.agent.phase.changed` snapshot carries the canonical
 `execution` projection described above, so clients can distinguish the
@@ -731,7 +791,8 @@ no record. The fields:
   a finding the revision left unapplied) and `not_checked`, and as
   `revised` an unmet output requirement
   that at least one counted model finding concerns, every such finding
-  applied, whether the re-check held those edits or not: its gap in the
+  applied, whether the re-check held those edits or not, and no finding
+  about it outside what the run changed (`outside_turn`): its gap in the
   reviewed draft was worked on, which never shows the criterion met, since
   nothing checked the criterion again.
   An unmet criterion without its `state` reads open. `open.by_code` maps
@@ -752,8 +813,8 @@ no record. The fields:
   kind `marked`. A named finding's reason is one of `finding_invalid`,
   `basis_invalid`, `basis_outside_output`, `remove_labels_invalid`,
   `anchor_missing`, `anchor_ambiguous`, `anchor_overlap`,
-  `provider_context_only`, `edit_not_single`, `edit_unchanged`,
-  `edit_deletes`, `edit_shrinks`, `edit_rewrites_unchecked`,
+  `provider_context_only`, `outside_turn`, `edit_not_single`,
+  `edit_unchanged`, `edit_deletes`, `edit_shrinks`, `edit_rewrites_unchecked`,
   `edit_drops_figure`, `identifier_added`, `citation_malformed`,
   `label_not_citable`, `quote_label_dropped`, `label_moved`,
   `segment_without_basis_label`, `labels_whole_text`, `output_emptied`,
@@ -767,7 +828,12 @@ no record. The fields:
   word, moving a label or adding a sentence of its own
   (`edit_rewrites_unchecked` otherwise), and no fix drops a number of its
   passage (`edit_drops_figure`); a correction from general knowledge, in a
-  run without sources, may change a number.
+  run without sources, may change a number. `outside_turn` names a finding
+  on a canvas the run did not write alone, at a place the run's own writes
+  did not change, or on such a canvas whose changes the server cannot tell:
+  it is reported and never applied, counts neither as applied nor as
+  discarded, reads as a line of kind `finding` among the findings not
+  applied, and keeps the criterion it concerns open.
 - `claims`: what the delivered statements rest on, per output (`chat` for
   the answer, otherwise the canvas's artifact id), as `total` and one count
   per state. A statement is a run of sentences up to the citation group

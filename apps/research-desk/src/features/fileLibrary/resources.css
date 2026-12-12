@@ -1,0 +1,231 @@
+@layer components {
+  /* The quota beside a page's first words turns to the error colour once it
+     is used up, and shows then in a narrow place too. */
+  .inqtrix-storage[data-exhausted] {
+    display: inline-flex;
+    color: var(--destructive);
+  }
+
+  /* Where a person is on a page with levels: the way there as steps, how much
+     the level holds, and at the row's end what belongs to the level. 32 px. */
+  .inqtrix-path-row {
+    display: flex;
+    min-height: 2rem;
+    flex: none;
+    align-items: center;
+    gap: 10px;
+    padding-bottom: 8px;
+  }
+
+  .inqtrix-path-step {
+    min-width: 0;
+    overflow: hidden;
+    border-radius: var(--radius-sm);
+    color: var(--muted-foreground);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .inqtrix-path-step:hover {
+    color: var(--foreground);
+  }
+
+  .inqtrix-path-step:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+  }
+
+  .inqtrix-storage {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding-inline: 8px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+
+    @variant narrow-place {
+      display: none;
+    }
+  }
+
+  /* The collections or groups of a level, above its list: a card each with
+     its tile, its name and how much it holds. The name's button covers the
+     card; what else can be pressed lies above it. A card takes what is
+     dropped onto it and says so with the brand's colour. The last card, with
+     a dashed line, makes a new one. From 220 px a card; in a narrow place two
+     side by side. */
+  .inqtrix-level-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(13.75rem, 100%), 1fr));
+    gap: 10px;
+    padding-bottom: 14px;
+
+    @variant narrow-place {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+  }
+
+  .inqtrix-level-card {
+    position: relative;
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    background: var(--card);
+    text-align: start;
+    transition:
+      border-color var(--motion-control),
+      background-color var(--motion-control);
+
+    @variant narrow-place {
+      gap: 8px;
+      padding: 8px 10px;
+
+      & > .inqtrix-icon-tile {
+        display: none;
+      }
+    }
+  }
+
+  .inqtrix-level-card:hover {
+    border-color: color-mix(in oklab, var(--foreground) 28%, var(--border));
+  }
+
+  .inqtrix-level-card[data-drop] {
+    border-color: var(--brand);
+    background: var(--brand-subtle);
+  }
+
+  .inqtrix-level-card[data-level-new] {
+    border-style: dashed;
+    background: transparent;
+  }
+
+  .inqtrix-level-card[data-level-new]:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+  }
+
+  .inqtrix-level-name {
+    outline: none;
+    text-align: start;
+  }
+
+  .inqtrix-level-name::after {
+    position: absolute;
+    inset: 0;
+    border-radius: var(--radius-card);
+    content: "";
+  }
+
+  .inqtrix-level-name:focus-visible::after {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+  }
+
+  .inqtrix-level-card :is(button, a):not(.inqtrix-level-name) {
+    position: relative;
+    z-index: 1;
+  }
+
+  /* A file to look at, in its sheet and in its large view: a bar that chooses
+     between the file itself and the text read from it, and below it the view,
+     which scrolls by itself. */
+  .inqtrix-file-view {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+  }
+
+  .inqtrix-file-bar {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    min-height: 2.5rem;
+    padding: 4px 0.5rem 4px 1rem;
+    border-block-end: 1px solid var(--border);
+  }
+
+  /* Where a file has the screen, its text stands in a column to read. */
+  .inqtrix-file-measure {
+    max-width: 46rem;
+    margin-inline: auto;
+  }
+
+  /* The pages of a document take the keyboard, to be scrolled without a
+     pointer; the ring lies inside, where the view's edge would cut it. */
+  .inqtrix-pdf-pages:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset-inset);
+  }
+
+  /* The strip beside the pages of a document: every page small, the one being
+     read on the ground of a chosen row. A narrow place has no room for it. */
+  .inqtrix-pdf-rail {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: 4px;
+    width: 8.5rem;
+    overflow-y: auto;
+    padding: 0.75rem;
+    border-inline-end: 1px solid var(--border);
+    scrollbar-width: thin;
+
+    @variant narrow-place {
+      display: none;
+    }
+  }
+
+  .inqtrix-pdf-thumb {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 6px 4px;
+    border-radius: var(--radius-sm);
+    color: var(--muted-foreground);
+    transition:
+      background-color var(--motion-control),
+      color var(--motion-control);
+  }
+
+  .inqtrix-pdf-thumb:hover,
+  .inqtrix-pdf-thumb[aria-current="page"] {
+    background: var(--accent);
+    color: var(--foreground);
+  }
+
+  .inqtrix-pdf-thumb:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset-inset);
+  }
+
+  .inqtrix-pdf-thumb-page {
+    display: block;
+    width: 5.5rem;
+    aspect-ratio: 1 / 1.414;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    background: var(--muted);
+  }
+
+  /* What there is to know about a file, below its view: how it is called, and
+     its facts as names and values. */
+  .inqtrix-file-facts {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: 10px;
+    padding: 0.75rem 1rem 1rem;
+    border-block-start: 1px solid var(--border);
+  }
+}

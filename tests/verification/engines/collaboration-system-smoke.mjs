@@ -30,6 +30,8 @@ import {
 import {
   cleanupOwnedProjectDocuments,
 } from '../fixtures/project-documents.mjs'
+import { documentSwitchLine } from '../fixtures/document-switch.mjs'
+import { leasePeakLine } from '../fixtures/lease-peak.mjs'
 import { assertVerificationRunId } from '../fixtures/run-scope.mjs'
 import { grantAndAccept } from '../fixtures/shares.mjs'
 import { httpsErrorsIgnored } from '../fixtures/https-errors.mjs'
@@ -249,6 +251,8 @@ try {
   await runPlaywright(playwrightCli, playwrightGrep)
   progress('Cross-browser system-smoke passed.')
 } finally {
+  progress(leasePeakLine(process.env.INQTRIX_VERIFICATION_REPORT_DIR))
+  progress(documentSwitchLine(process.env.INQTRIX_VERIFICATION_REPORT_DIR))
   await new Promise((resolve) => setTimeout(resolve, 500))
   if (admin) {
     for (const document of [...documents].reverse()) {
@@ -312,6 +316,10 @@ async function runPlaywright(cli, grep) {
       'playwright.config.ts',
       '--grep',
       grep,
+      // Repeat runs of one browser project (e2e/README.md); unset runs all.
+      ...(process.env.INQTRIX_E2E_PLAYWRIGHT_PROJECT
+        ? ['--project', process.env.INQTRIX_E2E_PLAYWRIGHT_PROJECT]
+        : []),
     ],
     {
       cwd: process.cwd(),

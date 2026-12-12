@@ -19,34 +19,17 @@ import type {
   AccountPreferencesPayload,
   ServerAccountPreferences,
 } from '@/api/inqtrixClient'
-import type { Locale } from '@/i18n/translations'
+import { isLocale } from '@/i18n/locales'
 import { agentTierIdOf } from '@/features/agent/runSetupLabels'
 import type { ProjectPreferences } from '@/features/project/types'
-import { reportProfileOf } from '@/features/researchDesk/components/Composer'
+import { reportProfileOf } from '@/features/researchRuns/reportProfile'
 import type {
   LastAgentTier,
   LastResearchProfile,
   ModelTierPreference,
 } from '@/features/researchRuns/types'
-import type {
-  ContrastMode,
-  ThemeMode,
-  ThemePreset,
-  UserBubbleTone,
-} from '@/theme/ThemeProvider'
+import { isContrastMode, isThemeMode, isThemePreset, isUserBubbleTone } from '@/theme/themes'
 
-const VALID_CONTRAST: ReadonlySet<string> = new Set(['standard', 'high'])
-const VALID_LOCALE: ReadonlySet<string> = new Set(['de', 'en'])
-const VALID_THEME: ReadonlySet<string> = new Set(['light', 'dark', 'system'])
-const VALID_PRESET: ReadonlySet<string> = new Set(['petrol', 'standard', 'slate', 'graphite', 'sage'])
-const VALID_USER_BUBBLE_TONE: ReadonlySet<string> = new Set([
-  'gray',
-  'mint',
-  'orange',
-  'sky',
-  'violet',
-  'ink',
-])
 /** `''` is a legitimate value here — it means "no preference", which is what
  * the picker shows as its server-default entry. */
 const VALID_MODEL_TIER: ReadonlySet<string> = new Set(['', 'high', 'mid', 'fast'])
@@ -71,6 +54,11 @@ export function lastAgentTierOf(value: unknown): LastAgentTier {
   return agentTierIdOf(value) ?? ''
 }
 
+/** A stored provider choice, or `''` for a value without the shape of a stack name. */
+export function modelProviderOf(value: unknown): string {
+  return typeof value === 'string' && /^[a-z0-9_]{0,64}$/.test(value) ? value : ''
+}
+
 /** A project file's preferences, keeping the current last picks where the file
  * names none: an older file, or one saved before any pick, must not undo
  * them. */
@@ -82,6 +70,7 @@ export function preferencesWithLastChoicesKept(
     ...incoming,
     lastAgentTier: incoming.lastAgentTier || current.lastAgentTier,
     lastResearchProfile: incoming.lastResearchProfile || current.lastResearchProfile,
+    modelProvider: incoming.modelProvider || current.modelProvider,
   }
 }
 
@@ -100,9 +89,7 @@ export function preferencesFromServer(
         : fallback.agentMemoryEnabled,
     agentModelTier: modelTierOrFallback(server.agent_model_tier, fallback.agentModelTier),
     chatModelTier: modelTierOrFallback(server.chat_model_tier, fallback.chatModelTier),
-    contrastMode: VALID_CONTRAST.has(server.contrast_mode)
-      ? (server.contrast_mode as ContrastMode)
-      : fallback.contrastMode,
+    contrastMode: isContrastMode(server.contrast_mode) ? server.contrast_mode : fallback.contrastMode,
     // The row decides for its account: an empty or unknown value is no
     // pick, so a pick another account left on this device does not carry
     // over. Only a row without the fields keeps the device's pick.
@@ -110,19 +97,18 @@ export function preferencesFromServer(
       server.last_agent_tier == null
         ? fallback.lastAgentTier
         : lastAgentTierOf(server.last_agent_tier),
+    modelProvider:
+      server.model_provider == null
+        ? fallback.modelProvider
+        : modelProviderOf(server.model_provider),
     lastResearchProfile:
       server.last_research_profile == null
         ? fallback.lastResearchProfile
         : lastResearchProfileOf(server.last_research_profile),
-    locale: VALID_LOCALE.has(server.locale) ? (server.locale as Locale) : fallback.locale,
-    theme: VALID_THEME.has(server.theme) ? (server.theme as ThemeMode) : fallback.theme,
-    themePreset: VALID_PRESET.has(server.theme_preset)
-      ? (server.theme_preset as ThemePreset)
-      : fallback.themePreset,
-    userBubbleTone:
-      server.user_bubble_tone && VALID_USER_BUBBLE_TONE.has(server.user_bubble_tone)
-        ? (server.user_bubble_tone as UserBubbleTone)
-        : fallback.userBubbleTone,
+    locale: isLocale(server.locale) ? server.locale : fallback.locale,
+    theme: isThemeMode(server.theme) ? server.theme : fallback.theme,
+    themePreset: isThemePreset(server.theme_preset) ? server.theme_preset : fallback.themePreset,
+    userBubbleTone: isUserBubbleTone(server.user_bubble_tone) ? server.user_bubble_tone : fallback.userBubbleTone,
   }
 }
 
@@ -145,6 +131,7 @@ export function serverAccountPreferencesPayload(
     agent_model_tier: preferences.agentModelTier,
     last_research_profile: preferences.lastResearchProfile,
     last_agent_tier: preferences.lastAgentTier,
+    model_provider: preferences.modelProvider,
     updated_at: updatedAt,
   }
 }
@@ -167,5 +154,6 @@ export function preferencesFingerprint(preferences: ProjectPreferences): string 
     `agent:${preferences.agentModelTier}`,
     `profile:${preferences.lastResearchProfile}`,
     `stufe:${preferences.lastAgentTier}`,
+    `provider:${preferences.modelProvider}`,
   ].join('|')
 }

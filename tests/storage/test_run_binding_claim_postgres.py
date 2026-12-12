@@ -9,7 +9,6 @@ and leaves the run and its checkpoint as they were.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import uuid
 
@@ -21,6 +20,7 @@ from inqtrix.runs.postgres_store import PostgresRunStore
 from inqtrix.storage.db import build_engine
 from inqtrix.storage.migrate import run_migrations
 from inqtrix.storage.runs_orm import run_events, runs
+from tests._run_bodies import on_lane
 
 TEST_DATABASE_URL = os.environ.get("INQTRIX_TEST_DATABASE_URL", "")
 
@@ -45,22 +45,18 @@ class _Dispatch:
         self.enqueued.append(run_id)
 
 
-def _committed_status(run_id: str) -> str | None:
-    """The status other connections see, read on this thread's own loop."""
-
-    async def read() -> str | None:
-        engine = build_engine(TEST_DATABASE_URL, null_pool=True)
-        try:
-            async with engine.connect() as connection:
-                return (
-                    await connection.execute(
-                        select(runs.c.status).where(runs.c.run_id == run_id)
-                    )
-                ).scalar_one_or_none()
-        finally:
-            await engine.dispose()
-
-    return asyncio.run(read())
+async def _committed_status(run_id: str) -> str | None:
+    """The status other connections see, read on a connection of its own."""
+    engine = build_engine(TEST_DATABASE_URL, null_pool=True)
+    try:
+        async with engine.connect() as connection:
+            return (
+                await connection.execute(
+                    select(runs.c.status).where(runs.c.run_id == run_id)
+                )
+            ).scalar_one_or_none()
+    finally:
+        await engine.dispose()
 
 
 @pytest.fixture()
@@ -76,10 +72,10 @@ def unclaimed():
 
 @pytest.fixture()
 def store(cleaned, unclaimed):
-    def cleanup(run_id: str, mode: str, *, never_claimed: bool = False) -> None:
-        # Runs on a thread once the claim has ended the run; the shared test
+    async def cleanup(run_id: str, mode: str, *, never_claimed: bool = False) -> None:
+        # Awaited once the claim has ended the run; the shared test
         # database may hand it other tests' runs, which the assertions skip.
-        cleaned.append((run_id, mode, _committed_status(run_id)))
+        cleaned.append((run_id, mode, await _committed_status(run_id)))
         if never_claimed:
             unclaimed.append(run_id)
 
@@ -108,7 +104,7 @@ def _submit(store, mode: str, contract: int, *, attempt: int = 0) -> str:
     run_id = store.submit(
         question="Was gilt?",
         stack_name="default",
-        work=lambda _handle: None,
+        work=on_lane(lambda _handle: None),
         mode=mode,
         workflow_contract=contract,
         request_payload={"question": "Was gilt?", "body": {"mode": mode}},

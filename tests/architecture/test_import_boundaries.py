@@ -4,12 +4,17 @@ A known violation stands in ``boundary_exceptions.py`` with its reason. The list
 ratchet in both directions: a new violation is red, and so is an entry whose edge has
 gone. A message names the file and line the scanner read, never a line written down by
 hand. ``tests/web_gateway/test_architecture.py`` is the pattern for the smaller package.
+
+What the scan does not see, by decision: an attribute path over the root package after
+``import inqtrix.x``, a relative import that binds a package, ``getattr`` on a module, and a
+dynamic import through an alias of ``import_module`` or through ``pkgutil.resolve_name``.
 """
 
 from __future__ import annotations
 
+import ast
 import textwrap
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import pytest
@@ -68,6 +73,74 @@ def private_name_violations(edges: Iterable[Edge]) -> set[tuple[str, str]]:
     return found
 
 
+FACADE = "inqtrix.harness"
+KERNEL_LAYERS = frozenset({"K0", "K1", "K2", "K3"})
+
+
+def _dotted_name(node: ast.AST) -> str:
+    """``a.b`` for a name or an attribute chain of names, else an empty string."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        return ".".join([node.id, *reversed(parts)])
+    return ""
+
+
+def facade_reads(path: Path) -> Iterator[tuple[str, int]]:
+    """What a module reads of the kernel's facade: each name it imports from it, and each attribute it reads of it.
+
+    The facade's package carries its submodules as attributes once anything imported them, so an
+    attribute read through a name bound to the facade reaches past it like an import would.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    bound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == FACADE:
+            for alias in node.names:
+                yield alias.name, node.lineno
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "inqtrix":
+            bound.update(alias.asname or alias.name for alias in node.names if alias.name == "harness")
+        elif isinstance(node, ast.Import):
+            bound.update(alias.asname or alias.name for alias in node.names if alias.name == FACADE)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and _dotted_name(node.value) in bound:
+            yield node.attr, node.lineno
+
+
+def facade_violations(exported: frozenset[str], files: Iterable[tuple[str, Path]]) -> list[str]:
+    """Each read of the facade, outside the kernel, of a name the facade does not export."""
+    return [
+        f"{module} reads {FACADE}.{name} at {path}:{line}"
+        for module, path in files
+        if layer_of(module) not in KERNEL_LAYERS
+        for name, line in sorted(facade_reads(path), key=lambda read: read[1])
+        if name not in exported
+    ]
+
+
+def _exported() -> frozenset[str]:
+    import inqtrix.harness
+
+    return frozenset(inqtrix.harness.__all__)
+
+
+DYNAMIC_IMPORT_LAYERS = frozenset({*KERNEL_LAYERS, "P", "R"})
+"""The layers that import nothing by a name they compute: the kernel, the plugins, the agents."""
+
+
+def dynamic_imports(files: Iterable[tuple[str, Path]]) -> list[str]:
+    """Each call in those layers that imports a module by name; the layer table sees only import statements."""
+    return [
+        f"{module} imports by name at {path}:{node.lineno}"
+        for module, path in files
+        if layer_of(module) in DYNAMIC_IMPORT_LAYERS
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+        if isinstance(node, ast.Call) and _dotted_name(node.func).split(".")[-1] in {"import_module", "__import__"}
+    ]
+
+
 def locations(edges: Iterable[Edge]) -> dict[tuple[str, str], list[Edge]]:
     """The imports behind each edge, as the scanner read them."""
     found: dict[tuple[str, str], list[Edge]] = {}
@@ -110,6 +183,87 @@ def kernel_entries(entries: Iterable[BoundaryException]) -> list[str]:
         for entry in entries
         if entry.importer == "inqtrix.harness" or entry.importer.startswith("inqtrix.harness.")
     ]
+
+
+def test_the_facade_is_read_only_through_what_it_exports() -> None:
+    violations = facade_violations(_exported(), iter_module_files())
+
+    assert not violations, "the kernel's facade is read past its exports:\n" + "\n".join(violations)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from inqtrix import harness\nharness.core_guards.CORE_GUARDS",
+        "from inqtrix import harness as kernel\nkernel.registry.PluginRegistry",
+        "import inqtrix.harness\ninqtrix.harness.runtime.tool_binding",
+        "import inqtrix.harness as h\ndef f():\n    return h.preview",
+        "from inqtrix.harness import _private_helper",
+    ],
+)
+def test_a_read_past_the_facades_exports_is_seen(tmp_path: Path, source: str) -> None:
+    path = tmp_path / "x.py"
+    path.write_text(source, encoding="utf-8")
+
+    assert len(facade_violations(_exported(), [("inqtrix.services.x", path)])) == 1
+
+
+@pytest.mark.parametrize(
+    ("module", "source"),
+    [
+        ("inqtrix.services.x", "from inqtrix import harness\nharness.dispatch\nharness.invocation_for"),
+        ("inqtrix.services.x", "from inqtrix.harness import PluginRegistry, dispatch"),
+        ("inqtrix.services.x", "from inqtrix import harness_like\nharness_like.core_guards"),
+        ("inqtrix.harness.registry", "from inqtrix import harness\nharness.core_guards.CORE_GUARDS"),
+    ],
+)
+def test_what_the_facade_exports_and_the_kernels_own_reads_stay_allowed(
+    tmp_path: Path, module: str, source: str
+) -> None:
+    path = tmp_path / "x.py"
+    path.write_text(source, encoding="utf-8")
+
+    assert facade_violations(_exported(), [(module, path)]) == []
+
+
+def test_no_module_of_the_kernel_a_plugin_or_an_agent_imports_by_name() -> None:
+    found = dynamic_imports(iter_module_files())
+
+    assert not found, "an import by name passes the layer table unseen:\n" + "\n".join(found)
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "seen"),
+    [
+        ("plugins/web/x.py", "import importlib\nimportlib.import_module('inqtrix.server')", True),
+        ("agents/x.py", "from importlib import import_module\ndef f():\n    return import_module('inqtrix.server')", True),
+        ("harness/x.py", "import importlib as loader\nloader.import_module('inqtrix.server')", True),
+        ("harness/contracts/x.py", "__import__('inqtrix.server')", True),
+        ("storage/x.py", "import importlib\nimportlib.import_module('inqtrix.storage.y')", False),
+    ],
+)
+def test_an_import_by_name_is_seen_where_the_layers_forbid_it(
+    tmp_path: Path, name: str, source: str, seen: bool
+) -> None:
+    root = tmp_path / "inqtrix"
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+
+    assert bool(dynamic_imports(iter_module_files(root))) is seen
+
+
+def test_only_the_schemas_migrations_are_left_out_of_the_scan(tmp_path: Path) -> None:
+    root = tmp_path / "inqtrix"
+    for name in ("__init__.py", "storage/migrations/versions/0001_first.py", "plugins/web/migrations/x.py"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+
+    modules = {module for module, _path in iter_module_files(root)}
+
+    assert "inqtrix.plugins.web.migrations.x" in modules
+    assert not any(module.startswith("inqtrix.storage.migrations") for module in modules)
 
 
 def test_every_module_belongs_to_exactly_one_layer() -> None:
@@ -241,6 +395,10 @@ def test_a_file_that_does_not_parse_fails(tmp_path: Path) -> None:
     [
         ("inqtrix.text", "inqtrix.urls", True),
         ("inqtrix.text", "inqtrix.agents.x", False),
+        # The base reaches no contract of the kernel; every other layer may.
+        ("inqtrix.text", "inqtrix.harness.contracts.errors", False),
+        ("inqtrix.observability.otel", "inqtrix.harness.contracts.errors", True),
+        ("inqtrix.agents.kernel.deps", "inqtrix.harness.contracts.errors", True),
         ("inqtrix.observability.otel", "inqtrix.auth.log_redaction", True),
         ("inqtrix.observability.otel", "inqtrix.runs.shared", False),
         ("inqtrix.knowledge.algorithm", "inqtrix.providers.base", True),
@@ -269,18 +427,44 @@ def test_a_file_that_does_not_parse_fails(tmp_path: Path) -> None:
         ("inqtrix.harness.dispatch", "inqtrix.harness.runtime.x", False),
         ("inqtrix.harness.runtime.x", "inqtrix.harness.dispatch", True),
         ("inqtrix.harness.dispatch", "inqtrix.urls", False),
-        ("inqtrix.capabilities.x", "inqtrix.harness.contracts.events", True),
-        ("inqtrix.capabilities.x", "inqtrix.harness", True),
-        ("inqtrix.capabilities.x", "inqtrix.harness.dispatch", False),
+        ("inqtrix.plugins.canvas.ops", "inqtrix.harness.contracts.events", True),
+        ("inqtrix.plugins.canvas.ops", "inqtrix.harness", True),
+        ("inqtrix.plugins.canvas.ops", "inqtrix.harness.dispatch", False),
         ("inqtrix.agents.x", "inqtrix.harness.runtime.y", False),
         ("inqtrix.runs.x", "inqtrix.harness", False),
         ("inqtrix.plugins.canvas.ops", "inqtrix.plugins.editor.ops", False),
         ("inqtrix.plugins.canvas.ops", "inqtrix.plugins.canvas.ports", True),
+        ("inqtrix.plugins", "inqtrix.plugins.knowledge.manifest", True),
+        ("inqtrix.plugins", "inqtrix.plugins.knowledge.ports", True),
+        ("inqtrix.plugins", "inqtrix.plugins.knowledge.operations", False),
+        ("inqtrix.plugins", "inqtrix.plugins.knowledge.manifest.extra", False),
+        ("inqtrix.plugins.knowledge.manifest", "inqtrix.plugins", False),
+        ("inqtrix.plugins.knowledge.manifest", "inqtrix.plugins.editor.manifest", False),
+        ("inqtrix.plugins.knowledge.operations", "inqtrix.services.knowledge_service", False),
         ("inqtrix.text", "inqtrix", False),
     ],
 )
 def test_the_layer_table(importer: str, imported: str, allowed: bool) -> None:
     assert edge_allowed(importer, imported) is allowed
+
+
+def test_a_service_reaches_a_plugin_only_through_a_listed_port_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.architecture import import_graph
+
+    assert import_graph.PLUGIN_PORT_MODULES == ("plugins.context.ports", "plugins.skills.ports")
+    assert edge_allowed("inqtrix.services.x", "inqtrix.plugins.knowledge.ports") is False
+    monkeypatch.setattr(import_graph, "PLUGIN_PORT_MODULES", ("plugins.knowledge.ports",))
+    assert edge_allowed("inqtrix.services.x", "inqtrix.plugins.knowledge.ports") is True
+    assert edge_allowed("inqtrix.services.x", "inqtrix.plugins.knowledge.manifest") is False
+    assert edge_allowed("inqtrix.agents.x", "inqtrix.plugins.knowledge.ports") is False
+
+
+def test_only_port_modules_of_plugins_stand_in_the_list() -> None:
+    import re
+
+    from tests.architecture.import_graph import PLUGIN_PORT_MODULES
+
+    assert all(re.fullmatch(r"plugins\.[a-z_]+\.ports", module) for module in PLUGIN_PORT_MODULES)
 
 
 def test_an_unknown_module_has_no_layer() -> None:

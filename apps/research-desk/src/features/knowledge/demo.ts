@@ -1,8 +1,6 @@
 import type {
   KnowledgeDocumentText,
-  KnowledgeProfileManifestEntry,
   KnowledgeSearchHit,
-  ResearchRunEvent,
 } from '@/features/researchRuns/types'
 import type {
   KnowledgeAnswerRecord,
@@ -12,11 +10,9 @@ import { searchTermsFromQuery } from './highlight'
 import type { KnowledgeDataSource } from './types'
 
 /**
- * Demo data for the knowledge workspace: a small German corpus tied to
- * the seeded vector indexes, a profile manifest shaped exactly like
- * `capabilities.knowledge.profiles`, a scripted ask (event sequence +
- * canned cited answer) and a local search — so the whole Ask/Find/Read
- * triad is demonstrable without a backend.
+ * Demo data of the knowledge: a small German corpus tied to the seeded
+ * vector indexes, the text of its documents and a local search, so the
+ * reader and the citations work without a backend.
  */
 
 type DemoDocument = {
@@ -102,44 +98,6 @@ export const DEMO_DOCUMENTS: DemoDocument[] = [
     title: 'Azure-Foundry-WebSearch.pdf',
   },
 ]
-
-/** Mirrors the backend manifest shape so the picker exercises the same
- * pure builder in demo mode (render-only-from-manifest stays honest). */
-export const DEMO_KNOWLEDGE_PROFILE_MANIFEST: KnowledgeProfileManifestEntry[] = [
-  {
-    degraded: [],
-    final_k_factor: 1,
-    id: 'schnell',
-    stages: { decompose: false, gate_rounds: 0, grounding: false, rerank: false, report: false, vocabulary_bridge: false },
-  },
-  {
-    degraded: [],
-    final_k_factor: 1,
-    id: 'standard',
-    stages: { decompose: false, gate_rounds: 0, grounding: true, rerank: true, report: false, vocabulary_bridge: false },
-  },
-  {
-    degraded: ['rerank'],
-    final_k_factor: 1,
-    id: 'gruendlich',
-    stages: { decompose: false, gate_rounds: 2, grounding: true, rerank: false, report: false, vocabulary_bridge: true },
-  },
-  {
-    degraded: [],
-    final_k_factor: 2,
-    id: 'tief',
-    stages: { decompose: true, gate_rounds: 2, grounding: true, rerank: true, report: true, vocabulary_bridge: true },
-  },
-  {
-    delegates_to: ['schnell', 'standard', 'gruendlich'],
-    id: 'auto',
-  },
-]
-
-export const DEMO_KNOWLEDGE_DEFAULT_PROFILE = 'tief'
-export const DEMO_KNOWLEDGE_DEFAULT_TOP_K = 8
-export const DEMO_KNOWLEDGE_EVIDENCE_K_MAX = 40
-export const DEMO_KNOWLEDGE_RERANKER_PROVIDER = 'cohere'
 
 const DEMO_ANSWER_MARKDOWN = [
   'Ein KI-System gilt nach dem AI Act in zwei Konstellationen als Hochrisiko-System:',
@@ -251,115 +209,6 @@ export function seedKnowledgeThreadItem(createdAt: string): KnowledgeThreadItemR
     runId: 'kn-demo-seed',
     sessionId: 'knowledge-session-demo',
     status: 'completed',
-  }
-}
-
-export type DemoAskScriptStep = {
-  delayMs: number
-  event: ResearchRunEvent
-}
-
-export type DemoAskScript = {
-  answer: KnowledgeAnswerRecord
-  steps: DemoAskScriptStep[]
-  /** Delay after the last event before the answer attaches. */
-  completeAfterMs: number
-}
-
-/** Scripted event sequence for a demo ask — the same wire events the
- * backend emits, fed through the real `appendApiRunEvent` pipeline. */
-export function buildDemoAskScript(runId: string): DemoAskScript {
-  let sequence = 0
-  const event = (type: string, data: Record<string, unknown>): ResearchRunEvent => ({
-    created_at: Math.floor(Date.now() / 1000),
-    data,
-    run_id: runId,
-    sequence: (sequence += 1),
-    type,
-  })
-
-  return {
-    answer: demoAnswerRecord({
-      candidateCount: 8,
-      degradedStages: ['rerank'],
-      gateMaxRounds: 4,
-      gateRoundsUsed: 1,
-      gateSufficient: false,
-      profileId: 'tief',
-    }),
-    completeAfterMs: 1200,
-    steps: [
-      {
-        delayMs: 500,
-        event: event('inqtrix.knowledge.profile.resolved', {
-          auto_reason: null,
-          auto_selected: false,
-          decompose: true,
-          degraded_stages: ['rerank'],
-          gate_rounds: 3,
-          grounding: true,
-          profile: 'tief',
-          report: true,
-          requested_profile: 'tief',
-          rerank: false,
-          vocabulary_bridge: true,
-        }),
-      },
-      {
-        delayMs: 700,
-        event: event('inqtrix.knowledge.decomposition.completed', {
-          marker: '_knowledge_decomposition_parsed',
-          sub_query_count: 0,
-        }),
-      },
-      {
-        delayMs: 900,
-        event: event('inqtrix.knowledge.retrieval.completed', {
-          candidate_count: 16,
-          collection_document_count: 6,
-          embedding_model: 'text-embedding-3-large',
-          final_k: 16,
-          final_k_overridden: false,
-          top_k: 8,
-        }),
-      },
-      {
-        delayMs: 800,
-        event: event('inqtrix.knowledge.gate.evaluated', {
-          marker: '_knowledge_gate_parsed',
-          rewritten: true,
-          round: 0,
-          sufficient: false,
-        }),
-      },
-      {
-        // The rewrite surfaces no new evidence → the gate stops early and
-        // moves straight to the answer (demonstrates the gate-exhausted step).
-        delayMs: 900,
-        event: event('inqtrix.knowledge.gate.exhausted', {
-          reason: 'no_new_evidence',
-          round: 1,
-        }),
-      },
-      {
-        // One quote fails verbatim verification → the single visible
-        // answer regeneration (demonstrates the answer-retry step).
-        delayMs: 2400,
-        event: event('inqtrix.knowledge.answer.retry', {
-          attempt: 2,
-          quotes_total: 3,
-          quotes_unverified: 1,
-        }),
-      },
-      {
-        delayMs: 2400,
-        event: event('inqtrix.knowledge.grounding.checked', {
-          marker: '_knowledge_grounding_parsed',
-          quotes_total: 3,
-          quotes_verified: 3,
-        }),
-      },
-    ],
   }
 }
 

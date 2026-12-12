@@ -1,17 +1,17 @@
-"""Provider package — factory for the env-selected provider stack.
+"""Provider package — factory for the env-configured provider stacks.
 
 This package contains the abstract provider contracts (in ``base``),
-concrete LLM providers (``litellm``, ``anthropic``, ``azure``,
-``bedrock``), and concrete search providers (``perplexity``,
+concrete LLM providers (``anthropic``, ``azure``, ``bedrock``), and
+concrete search providers (``perplexity``,
 ``azure_web_search``).
 
-The :func:`create_providers` factory lives here because it instantiates
-concrete providers from sub-modules — placing it in ``base`` would
-create a circular import. The factory is the single env -> constructor
-bridge: it reads :class:`~inqtrix.settings.Settings` and builds the LLM
-provider selected by ``INQTRIX_LLM_PROVIDER`` and the search provider
-selected by ``INQTRIX_SEARCH_PROVIDER`` (two independent axes). Providers
-themselves never read environment variables (constructor-first rule).
+The factories live here because they instantiate concrete providers from
+sub-modules — placing them in ``base`` would create a circular import.
+They are the single env -> constructor bridge: they read
+:class:`~inqtrix.settings.Settings` and build one LLM provider per profile
+that ``INQTRIX_LLM_PROVIDERS`` lists, plus the one search provider
+``INQTRIX_SEARCH_PROVIDER`` selects. Providers themselves never read
+environment variables (constructor-first rule).
 """
 
 from __future__ import annotations
@@ -22,81 +22,75 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from inqtrix.providers.base import LLMProvider, ProviderContext, SearchProvider
-    from inqtrix.settings import ProviderSettings, Settings
+    from inqtrix.settings import LLMProfileSettings, ProviderSettings, Settings
 
 log = logging.getLogger(__name__)
 
 
 def create_providers(settings: "Settings") -> "ProviderContext":
-    """Create the provider pair selected by the env-driven axes.
+    """The provider pair of the default provider profile.
 
     Use this factory when the caller did not inject explicit provider
-    instances into ``AgentConfig`` and the runtime should instead build
-    the stack from environment-backed settings. ``settings.providers``
-    selects the LLM axis (``litellm`` | ``anthropic`` | ``azure`` |
-    ``bedrock``) and the search axis (``perplexity`` | ``azure_foundry``)
-    independently, so any LLM pairs with any search provider. The mapping
-    from ``Settings`` to provider constructors lives here in one place so
-    the auto-create path is predictable and free of duplicated wiring.
-
-    Backward compatibility: the ``ProviderSettings`` defaults
-    (``litellm``/``perplexity``, empty catalogue) reproduce the historical
-    auto-create stack, so an ordinary ``Settings()`` with no provider env
-    set builds the LiteLLM-plus-Perplexity pair with byte-identical
-    constructor arguments. If a caller hands in ``settings.providers=None``
-    (or a settings object without the group), ``_sel`` falls back to those
-    same defaults.
-
-    No silent fallback: when a *selected* non-default provider is missing a
-    required credential the factory raises (and logs a warning) at startup
-    rather than degrading to a different provider. Knobs that the selected
-    provider cannot honour (e.g. ``temperature`` under ``litellm``) are
-    reported with a visible warning, never dropped silently.
+    instances into ``AgentConfig`` and the runtime should build them from
+    environment-backed settings: the first provider ``INQTRIX_LLM_PROVIDERS``
+    lists, built from its profile, paired with the shared search provider.
+    The server builds every listed provider as a stack of its own
+    (:func:`create_profile_providers`).
 
     Args:
         settings: Fully resolved runtime settings. ``settings.providers``
-            supplies the axis selectors, per-provider credentials, and
-            construction knobs; ``settings.models`` supplies model names and
-            tiers; ``settings.server`` supplies the LiteLLM/Perplexity
-            endpoints and keys; ``settings.agent`` supplies search-cache
-            sizing.
+            names the LLM providers and supplies credentials and
+            construction knobs; each listed provider's profile supplies its
+            tier models; ``settings.server`` supplies the Perplexity
+            endpoint and key; ``settings.agent`` supplies timeouts and
+            search-cache sizing.
 
     Returns:
-        ProviderContext: A provider container with the selected LLM in
-        ``llm`` and the selected search provider in ``search``.
+        ProviderContext: The default profile's LLM in ``llm`` and the
+        shared search provider in ``search``.
 
     Raises:
-        RuntimeError: If a selected provider is missing a required
-            credential (anthropic, azure, azure_foundry), an extra-headers
-            setting is invalid, or extra LLM headers are set for bedrock.
+        RuntimeError: If ``INQTRIX_LLM_PROVIDERS`` names no provider, a
+            listed provider is missing a required credential, or an
+            extra-headers setting is invalid.
+    """
+    return create_profile_providers(settings)[settings.providers.llm_providers[0]]
 
-    Example:
-        >>> from inqtrix.providers import create_providers
-        >>> from inqtrix.settings import Settings
-        >>> settings = Settings.model_construct(
-        ...     server=Settings.model_fields["server"].annotation.model_construct(
-        ...         litellm_base_url="http://localhost:4000/v1",
-        ...         litellm_api_key="test-key",
-        ...         perplexity_api_key="test-key",
-        ...     ),
-        ...     models=Settings.model_fields["models"].annotation.model_construct(
-        ...         reasoning_model="gpt-4o",
-        ...         classify_model="",
-        ...         claim_extract_model="gpt-4o-mini",
-        ...         evaluate_model="",
-        ...         search_model="",
-        ...     ),
-        ...     agent=Settings.model_fields["agent"].annotation.model_construct(
-        ...         search_cache_maxsize=256,
-        ...         search_cache_ttl=3600,
-        ...     ),
-        ... )
-        >>> providers = create_providers(settings)
-        >>> providers.llm.models.reasoning_model
-        'gpt-4o'
+
+def create_search_provider(settings: "Settings") -> "SearchProvider":
+    """The search provider ``INQTRIX_SEARCH_PROVIDER`` selects, for a caller that brings its own LLM.
+
+    Raises:
+        RuntimeError: If the selected search provider is missing a
+            required credential or its extra-headers setting is invalid.
+    """
+    return _build_search_provider(settings, settings.providers)
+
+
+NO_LLM_PROVIDER = (
+    "INQTRIX_LLM_PROVIDERS names no LLM provider; set it to one or more of azure, anthropic, bedrock "
+    "(the first is the default) and give each its tier models INQTRIX_<PROVIDER>_HIGH_MODEL, "
+    "_MID_MODEL and _FAST_MODEL."
+)
+"""The start error of an installation without an LLM provider."""
+
+
+def create_profile_providers(settings: "Settings") -> dict[str, "ProviderContext"]:
+    """One provider context per LLM provider ``INQTRIX_LLM_PROVIDERS`` lists, in its order.
+
+    Each LLM is built from its provider's profile. Search is no part of a profile:
+    one search provider is built and shared. Every context is instrumented under
+    its provider's name.
+
+    Raises:
+        RuntimeError: If no provider is listed (:data:`NO_LLM_PROVIDER`), or a
+            listed provider is missing a required credential.
     """
     from inqtrix.providers.base import MAX_PROVIDER_ATTEMPTS, ProviderContext
 
+    providers_cfg = settings.providers
+    if not providers_cfg.llm_providers:
+        raise RuntimeError(NO_LLM_PROVIDER)
     log.info(
         "CONFIG: AI operation policy reasoning=%ss editor=%ss search=%ss "
         "claim_extract=%ss research_run=%ss max_attempts=%s",
@@ -107,16 +101,15 @@ def create_providers(settings: "Settings") -> "ProviderContext":
         settings.agent.max_total_seconds,
         MAX_PROVIDER_ATTEMPTS,
     )
-
-    providers_cfg = getattr(settings, "providers", None)
-    llm = _build_llm_provider(settings, providers_cfg)
+    builders = {"azure": _make_azure_openai, "anthropic": _make_anthropic, "bedrock": _make_bedrock}
     search = _build_search_provider(settings, providers_cfg)
-
-    return instrument_providers(
-        ProviderContext(llm=llm, search=search),
-        settings,
-        provider_name=_sel(providers_cfg, "llm_provider", "litellm"),
-    )
+    contexts: dict[str, ProviderContext] = {}
+    for name in providers_cfg.llm_providers:
+        llm = builders[name](settings, providers_cfg, profile=settings.llm_profile(name))
+        contexts[name] = instrument_providers(
+            ProviderContext(llm=llm, search=search), settings, provider_name=name
+        )
+    return contexts
 
 
 def instrument_providers(
@@ -241,7 +234,6 @@ def _warn_ignored(value: Any, env_name: str, provider: str) -> None:
 
 
 _EXTRA_HEADER_SETTINGS = {
-    "llm": ("llm_extra_headers", "INQTRIX_LLM_EXTRA_HEADERS"),
     "search": ("search_extra_headers", "INQTRIX_SEARCH_EXTRA_HEADERS"),
 }
 
@@ -261,53 +253,52 @@ def _extra_headers(
     return {"default_headers": headers} if headers else {}
 
 
-def _common_llm_model_kwargs(
-    settings: "Settings", providers_cfg: "ProviderSettings | None"
-) -> dict[str, Any]:
-    """Build the model-name/tier/picker kwargs shared by every LLM provider.
+def _profile_model_kwargs(profile: "LLMProfileSettings") -> dict[str, Any]:
+    """The model kwargs of one provider profile: its three tiers and nothing outside them.
 
-    Every concrete LLM constructor accepts this identical block, so role
-    models, tier models, per-tier effort, and the selectable-model catalogue
-    reach the *selected* provider — not just LiteLLM as before.
+    The high model is the provider's default; the role models stay empty, so every
+    role resolves through its tier within the profile.
     """
-    m = settings.models
-    kwargs: dict[str, Any] = {
-        "default_model": m.reasoning_model,
-        "classify_model": m.classify_model,
-        "claim_extract_model": m.claim_extract_model,
-        "evaluate_model": m.evaluate_model,
-        "plan_model": m.plan_model,
-        "answer_model": m.answer_model,
-        "direct_chat_model": m.direct_chat_model,
-        "tier_high_model": m.tier_high_model,
-        "tier_mid_model": m.tier_mid_model,
-        "tier_fast_model": m.tier_fast_model,
-        "tier_high_effort": m.tier_high_effort,
-        "tier_mid_effort": m.tier_mid_effort,
-        "tier_fast_effort": m.tier_fast_effort,
-    }
-    # The provider's coarse context-window size comes from the default model's
-    # card so budget logic (editor context windowing, the graph capacity check)
-    # uses the real window instead of a tiny fallback. Without this the editor
-    # assumed a 16k window and routinely truncated report context ("Bericht-
-    # Kontext gekuerzt"). An unknown model leaves it unset (the documented
-    # unknown-window warning path); test stubs are built directly, not here.
     from inqtrix.model_cards import resolve_model_card
 
-    default_card = resolve_model_card(m.reasoning_model)
-    if default_card is not None:
-        kwargs["context_window_tokens"] = default_card.context_window_tokens
-    # Only forward optional knobs when actually set, like temperature /
-    # token_budget below — so the default path passes the exact constructor
-    # arguments the historical create_providers did (byte-identical), while a
-    # configured catalogue still reaches every provider.
-    selectable = _sel(providers_cfg, "selectable_chat_models", [])
-    if selectable:
-        kwargs["selectable_models"] = list(selectable)
+    kwargs: dict[str, Any] = {
+        "default_model": profile.high_model,
+        "classify_model": "",
+        "claim_extract_model": "",
+        "evaluate_model": "",
+        "plan_model": "",
+        "answer_model": "",
+        "direct_chat_model": "",
+        "tier_high_model": profile.high_model,
+        "tier_mid_model": profile.mid_model,
+        "tier_fast_model": profile.fast_model,
+        "tier_high_effort": profile.high_effort,
+        "tier_mid_effort": profile.mid_effort,
+        "tier_fast_effort": profile.fast_effort,
+    }
+    card = resolve_model_card(profile.high_model)
+    if card is not None:
+        kwargs["context_window_tokens"] = card.context_window_tokens
+    if profile.picker_models:
+        kwargs["selectable_models"] = list(profile.picker_models)
     _warn_models_without_card(
-        [value for key, value in kwargs.items() if key.endswith("_model")] + list(selectable or [])
+        [value for key, value in kwargs.items() if key.endswith("_model")] + list(profile.picker_models)
     )
     return kwargs
+
+
+def _llm_headers(provider: str, profile: "LLMProfileSettings") -> dict[str, Any]:
+    """The ``default_headers`` of an LLM provider: its profile's ``INQTRIX_<PROVIDER>_EXTRA_HEADERS``.
+
+    Raises:
+        RuntimeError: If the setting is not a valid object of headers.
+    """
+    from inqtrix.providers.headers import configured_headers
+
+    headers = configured_headers(
+        profile.extra_headers, setting=f"INQTRIX_{provider.upper()}_EXTRA_HEADERS", provider=provider
+    )
+    return {"default_headers": headers} if headers else {}
 
 
 _warned_without_card: set[str] = set()
@@ -334,25 +325,6 @@ def _warn_models_without_card(models: list[Any]) -> None:
         )
 
 
-def _build_llm_provider(
-    settings: "Settings", providers_cfg: "ProviderSettings | None"
-) -> "LLMProvider":
-    """Dispatch the LLM axis selector to the matching ``_make_*`` builder."""
-    selector = _sel(providers_cfg, "llm_provider", "litellm")
-    if selector == "litellm":
-        return _make_litellm(settings, providers_cfg)
-    if selector == "anthropic":
-        return _make_anthropic(settings, providers_cfg)
-    if selector == "azure":
-        return _make_azure_openai(settings, providers_cfg)
-    if selector == "bedrock":
-        return _make_bedrock(settings, providers_cfg)
-    raise RuntimeError(
-        f"Unknown INQTRIX_LLM_PROVIDER={selector!r}; "
-        "expected one of litellm, anthropic, azure, bedrock."
-    )
-
-
 def _build_search_provider(
     settings: "Settings", providers_cfg: "ProviderSettings | None"
 ) -> "SearchProvider":
@@ -377,40 +349,23 @@ def _build_search_provider(
     )
 
 
-def _make_litellm(
-    settings: "Settings", providers_cfg: "ProviderSettings | None"
-) -> "LLMProvider":
-    """Build the LiteLLM provider (default axis; historical behaviour)."""
-    from inqtrix.providers.litellm import LiteLLM
-
-    kwargs = _common_llm_model_kwargs(settings, providers_cfg)
-    kwargs.update(
-        api_key=settings.server.litellm_api_key,
-        base_url=settings.server.litellm_base_url,
-    )
-    kwargs.update(_extra_headers(providers_cfg, "llm", "litellm"))
-    token_budget = _sel(providers_cfg, "token_budget_parameter", "")
-    if token_budget:
-        kwargs["token_budget_parameter"] = token_budget
-    _warn_ignored(_sel(providers_cfg, "temperature", None), "INQTRIX_TEMPERATURE", "litellm")
-
-    return LiteLLM(**kwargs)
-
-
 def _make_anthropic(
-    settings: "Settings", providers_cfg: "ProviderSettings | None"
+    settings: "Settings",
+    providers_cfg: "ProviderSettings | None",
+    *,
+    profile: "LLMProfileSettings",
 ) -> "LLMProvider":
-    """Build the direct Anthropic provider; requires ``ANTHROPIC_API_KEY``."""
+    """Build the direct Anthropic provider from its *profile*; requires ``ANTHROPIC_API_KEY``."""
     from inqtrix.providers.anthropic import AnthropicLLM
 
-    kwargs = _common_llm_model_kwargs(settings, providers_cfg)
+    kwargs = _profile_model_kwargs(profile)
     kwargs["api_key"] = _require(
         _sel(providers_cfg, "anthropic_api_key", ""), "ANTHROPIC_API_KEY", "anthropic"
     )
     base_url = _sel(providers_cfg, "anthropic_base_url", "")
     if base_url:
         kwargs["base_url"] = base_url
-    kwargs.update(_extra_headers(providers_cfg, "llm", "anthropic"))
+    kwargs.update(_llm_headers("anthropic", profile))
     temperature = _sel(providers_cfg, "temperature", None)
     if temperature is not None:
         kwargs["temperature"] = temperature
@@ -423,12 +378,15 @@ def _make_anthropic(
 
 
 def _make_azure_openai(
-    settings: "Settings", providers_cfg: "ProviderSettings | None"
+    settings: "Settings",
+    providers_cfg: "ProviderSettings | None",
+    *,
+    profile: "LLMProfileSettings",
 ) -> "LLMProvider":
-    """Build the Azure OpenAI provider; requires ``AZURE_OPENAI_API_KEY``."""
+    """Build the Azure OpenAI provider from its *profile*; requires ``AZURE_OPENAI_API_KEY``."""
     from inqtrix.providers.azure import AzureOpenAILLM
 
-    kwargs = _common_llm_model_kwargs(settings, providers_cfg)
+    kwargs = _profile_model_kwargs(profile)
     kwargs["azure_endpoint"] = _require(
         _sel(providers_cfg, "azure_openai_endpoint", ""),
         "AZURE_OPENAI_ENDPOINT",
@@ -437,7 +395,7 @@ def _make_azure_openai(
     kwargs["api_key"] = _require(
         _sel(providers_cfg, "azure_openai_api_key", ""), "AZURE_OPENAI_API_KEY", "azure"
     )
-    kwargs.update(_extra_headers(providers_cfg, "llm", "azure"))
+    kwargs.update(_llm_headers("azure", profile))
     temperature = _sel(providers_cfg, "temperature", None)
     if temperature is not None:
         kwargs["temperature"] = temperature
@@ -448,32 +406,33 @@ def _make_azure_openai(
 
 
 def _make_bedrock(
-    settings: "Settings", providers_cfg: "ProviderSettings | None"
+    settings: "Settings",
+    providers_cfg: "ProviderSettings | None",
+    *,
+    profile: "LLMProfileSettings",
 ) -> "LLMProvider":
-    """Build the AWS Bedrock provider (Bedrock API key or boto3 credential chain)."""
+    """Build the AWS Bedrock provider from its *profile* (Bedrock API key or boto3 credential chain)."""
     from inqtrix.providers.bedrock import BedrockLLM
 
-    if _sel(providers_cfg, "llm_extra_headers", "").strip():
+    if profile.extra_headers.strip():
         log.warning(
-            "CONFIG: INQTRIX_LLM_EXTRA_HEADERS is set but provider 'bedrock' signs "
-            "its calls through boto3 and sends no extra headers; failing loudly."
+            "CONFIG: INQTRIX_BEDROCK_EXTRA_HEADERS is set but provider 'bedrock' signs its calls "
+            "through boto3 and sends no extra headers; failing loudly."
         )
-        raise RuntimeError(
-            "INQTRIX_LLM_EXTRA_HEADERS is not supported with INQTRIX_LLM_PROVIDER=bedrock."
-        )
-    kwargs = _common_llm_model_kwargs(settings, providers_cfg)
+        raise RuntimeError("INQTRIX_BEDROCK_EXTRA_HEADERS is not supported for the provider bedrock.")
+    kwargs = _profile_model_kwargs(profile)
     api_key = _sel(providers_cfg, "aws_bearer_token_bedrock", "").strip() or None
-    profile = _sel(providers_cfg, "aws_profile", "") or None
-    if api_key and profile:
+    aws_profile = _sel(providers_cfg, "aws_profile", "") or None
+    if api_key and aws_profile:
         log.warning(
             "CONFIG: AWS_PROFILE=%s is not used: AWS_BEARER_TOKEN_BEDROCK is set, "
             "so Bedrock calls authenticate with that API key.",
-            profile,
+            aws_profile,
         )
-        profile = None
+        aws_profile = None
     kwargs.update(
         api_key=api_key,
-        profile_name=profile,
+        profile_name=aws_profile,
         region_name=_sel(providers_cfg, "aws_region", "eu-central-1"),
         timeout=settings.agent.reasoning_timeout,
     )
@@ -502,7 +461,7 @@ def _make_perplexity(
     kwargs: dict[str, Any] = {
         "api_key": settings.server.perplexity_api_key,
         "base_url": settings.server.perplexity_base_url or None,
-        "model": settings.models.search_model or None,
+        "model": _sel(providers_cfg, "search_model", "") or None,
         "cache_maxsize": settings.agent.search_cache_maxsize,
         "cache_ttl": settings.agent.search_cache_ttl,
         "timeout": settings.agent.search_timeout,

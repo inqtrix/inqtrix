@@ -1,0 +1,599 @@
+@layer components {
+  /* The four figures of a research under its question: label and number on
+     one line, a thin bar, a line of words. On a narrow page two by two. */
+  .inqtrix-figs {
+    display: grid;
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.22fr) minmax(0, 1fr) minmax(0, 0.98fr);
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--card);
+  }
+
+  .inqtrix-fig {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: baseline;
+    column-gap: 8px;
+    min-width: 0;
+    padding: 8px 12px;
+  }
+
+  .inqtrix-fig + .inqtrix-fig {
+    border-inline-start: 1px solid var(--border);
+  }
+
+  .inqtrix-figs {
+    @variant narrow-place {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .inqtrix-fig:nth-child(3) {
+    @variant narrow-place {
+      border-inline-start: 0;
+    }
+  }
+
+  .inqtrix-fig:nth-child(n + 3) {
+    @variant narrow-place {
+      border-block-start: 1px solid var(--border);
+    }
+  }
+
+  .inqtrix-fig-value {
+    font-variant-numeric: tabular-nums;
+    color: var(--foreground);
+  }
+
+  .inqtrix-fig-line {
+    grid-column: 1 / -1;
+    min-width: 0;
+    color: var(--muted-foreground);
+  }
+
+  /* Two by two a figure is narrow: its words take a second line there rather
+     than lose their end. */
+  .inqtrix-fig .inqtrix-fig-line {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+
+    @variant narrow-place {
+      overflow: visible;
+      text-overflow: clip;
+      white-space: normal;
+    }
+  }
+
+  .inqtrix-fig[data-tone="attention"] .inqtrix-fig-line {
+    color: var(--warning);
+  }
+
+  /* A thin bar of parts, each as wide as its count; empty, it is a quiet line.
+     The parts grow as the counts do. */
+  .inqtrix-fbar {
+    grid-column: 1 / -1;
+    display: flex;
+    gap: 2px;
+    min-width: 0;
+    height: 4px;
+    margin-block: 6px 5px;
+    border-radius: var(--radius-xs);
+  }
+
+  .inqtrix-fbar > i {
+    display: block;
+    min-width: 0;
+    height: 100%;
+    flex: 0 1 0;
+    border-radius: var(--radius-xs);
+    transition: flex-grow var(--motion-panel);
+  }
+
+  .inqtrix-fbar > i[data-zero] {
+    display: none;
+  }
+
+  .inqtrix-fbar[data-empty] {
+    background: var(--accent);
+  }
+
+  /* Ten steps of confidence; one tick per search, never wider than a step. */
+  .inqtrix-fbar[data-bar="meter"] > i {
+    flex: 1 1 0;
+    background: var(--accent);
+  }
+
+  .inqtrix-fbar[data-bar="meter"] > i[data-on] {
+    background: var(--brand);
+  }
+
+  .inqtrix-fbar[data-bar="ticks"] > i {
+    flex: 1 1 0;
+    max-width: 14px;
+    background: var(--brand);
+  }
+
+  .inqtrix-fbar > i[data-part="verified"] { background: var(--success); }
+  .inqtrix-fbar > i[data-part="attributed"],
+  .inqtrix-fbar > i[data-part="mainstream"] { background: color-mix(in oklab, var(--brand) 48%, var(--card)); }
+  .inqtrix-fbar > i[data-part="contested"] { background: var(--destructive); }
+  .inqtrix-fbar > i[data-part="unverified"],
+  .inqtrix-fbar > i[data-part="low"] { background: var(--warning); }
+  .inqtrix-fbar > i[data-part="primary"] { background: var(--brand); }
+  .inqtrix-fbar > i[data-part="stakeholder"] { background: color-mix(in oklab, var(--foreground) 40%, var(--card)); }
+  .inqtrix-fbar > i[data-part="unknown"] { background: color-mix(in oklab, var(--foreground) 18%, var(--card)); }
+
+  /* On a card the bar of the statements runs along its foot, the note of
+     attention at its end. The row is as high as a line of the note whether a
+     note stands there or not, and it sits at the card's foot: the bars of
+     cards side by side stand at one height. */
+  .inqtrix-research-card [data-research-bar] {
+    min-height: 1rem;
+    margin-block-start: auto;
+  }
+
+  .inqtrix-research-card [data-research-bar] > .inqtrix-fbar {
+    flex: 1 1 auto;
+    margin: 0;
+  }
+
+  /* The path in the head of a research's page: the place, then the research. */
+  .inqtrix-crumbs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .inqtrix-crumb {
+    min-width: 0;
+    padding: 2px 6px;
+    border-radius: var(--radius-sm);
+    color: var(--muted-foreground);
+    font-weight: 500;
+  }
+
+  button.inqtrix-crumb {
+    flex: none;
+    transition: background-color var(--motion-control), color var(--motion-control);
+  }
+
+  button.inqtrix-crumb:hover {
+    background: var(--accent);
+    color: var(--foreground);
+  }
+
+  .inqtrix-crumb[aria-current="page"] {
+    color: var(--foreground);
+  }
+
+  /* The page of a research: the report in the reading width of the app (as
+     the Editor's document), in the middle of the place, and its outline at
+     the side where the place is wide enough for both; else the outline is
+     behind "Inhalt" in the head. */
+  .inqtrix-report-page {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 56rem) minmax(0, 1fr);
+  }
+
+  .inqtrix-report-article {
+    grid-column: 2;
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 8px;
+    padding: 2rem 1rem 6rem;
+  }
+
+  .inqtrix-report-article > [data-figures] {
+    margin-block: 12px 8px;
+  }
+
+  .inqtrix-report-rail {
+    display: none;
+  }
+
+  .inqtrix-report-rail {
+    @variant wide-place {
+      position: sticky;
+      top: 0;
+      grid-column: 3;
+      align-self: start;
+      display: flex;
+      max-width: 14rem;
+      flex-direction: column;
+      padding: 9rem 1rem 0 0;
+    }
+  }
+
+  /* Each entry is at least 24 px high, a target a pointer meets (WCAG 2.5.8). */
+  .inqtrix-report-rail > button {
+    min-height: 24px;
+    padding: 4px 10px;
+    border-inline-start: 2px solid var(--border);
+    color: var(--muted-foreground);
+    text-align: start;
+    transition: color var(--motion-control), border-color var(--motion-control);
+  }
+
+  .inqtrix-report-rail > button[data-level="3"] {
+    padding-inline-start: 20px;
+  }
+
+  .inqtrix-report-rail > button:hover {
+    color: var(--foreground);
+  }
+
+  .inqtrix-report-rail > button[aria-current="true"] {
+    border-inline-start-color: var(--brand);
+    color: var(--foreground);
+    font-weight: 500;
+  }
+
+  /* A separating line in a report's text is room on its page, no line; in a
+     preview of one's own file or a comparison it stays. */
+  .inqtrix-research-report hr {
+    border-color: transparent;
+  }
+
+  /* A heading the outline jumps to stops below the page's top. */
+  .inqtrix-research-report :is(h2, h3) {
+    scroll-margin-top: 1rem;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-fbar > i {
+      transition: none;
+    }
+  }
+
+  /* A figure opens what belongs to it in the sheet; the open one stays marked. */
+  button.inqtrix-fig {
+    text-align: start;
+    transition: background-color var(--motion-control);
+  }
+
+  button.inqtrix-fig:hover,
+  button.inqtrix-fig[aria-pressed="true"] {
+    background: var(--accent);
+  }
+
+  button.inqtrix-fig:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset-inset);
+  }
+
+  /* The parts of the sheet beside a research: a name with its figure, a bar,
+     its words. Each part stands apart from the next by a hairline. */
+  .inqtrix-research-part {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-block: 12px 14px;
+  }
+
+  .inqtrix-research-part + .inqtrix-research-part {
+    border-block-start: 1px solid var(--border);
+  }
+
+  .inqtrix-research-part > .inqtrix-fbar {
+    height: 6px;
+    margin: 0;
+    border-radius: var(--radius-sm);
+  }
+
+  .inqtrix-legend {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .inqtrix-legend > li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .inqtrix-legend i {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-xs);
+  }
+
+  .inqtrix-legend i[data-part="verified"] { background: var(--success); }
+  .inqtrix-legend i[data-part="attributed"],
+  .inqtrix-legend i[data-part="mainstream"] { background: color-mix(in oklab, var(--brand) 48%, var(--card)); }
+  .inqtrix-legend i[data-part="contested"] { background: var(--destructive); }
+  .inqtrix-legend i[data-part="unverified"],
+  .inqtrix-legend i[data-part="low"] { background: var(--warning); }
+  .inqtrix-legend i[data-part="primary"] { background: var(--brand); }
+  .inqtrix-legend i[data-part="stakeholder"] { background: color-mix(in oklab, var(--foreground) 40%, var(--card)); }
+  .inqtrix-legend i[data-part="unknown"] { background: color-mix(in oklab, var(--foreground) 18%, var(--card)); }
+
+  .inqtrix-research-facts {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 12px;
+  }
+
+  .inqtrix-research-facts > div {
+    display: contents;
+  }
+
+  .inqtrix-research-facts dd {
+    text-align: end;
+  }
+
+  /* A statement or a source of the sheet: a row of its own. The source the
+     sheet was opened at carries the mark of the design: a pale ground and a
+     straight bar of 2 px that never bends into the corners. */
+  .inqtrix-research-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px;
+    border-radius: var(--radius-sm);
+  }
+
+  .inqtrix-research-source[data-focused] {
+    background:
+      linear-gradient(var(--brand), var(--brand)) left center / 2px calc(100% - 2 * var(--radius-sm)) no-repeat,
+      color-mix(in oklab, var(--brand-subtle) 85%, transparent);
+  }
+
+  .inqtrix-research-source-main {
+    display: flex;
+    min-width: 0;
+    align-items: flex-start;
+    gap: 10px;
+    text-align: start;
+  }
+
+  .inqtrix-research-source:not([data-focused]):hover {
+    background: var(--accent);
+  }
+
+  .inqtrix-research-source-main:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+    border-radius: var(--radius-sm);
+  }
+
+  /* A statement the review marked: the same row, its mark in the colour of a
+     warning while the report shows it. */
+  .inqtrix-research-mark[data-focused] {
+    background:
+      linear-gradient(var(--warning), var(--warning)) left center / 2px calc(100% - 2 * var(--radius-sm)) no-repeat,
+      color-mix(in oklab, var(--warning-subtle) 70%, transparent);
+  }
+
+  .inqtrix-research-mark:not([data-focused]):hover {
+    background: var(--accent);
+  }
+
+  .inqtrix-research-mark-main {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    text-align: start;
+  }
+
+  .inqtrix-research-mark-main:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+    border-radius: var(--radius-sm);
+  }
+
+  /* A statement of the report the review marked: a fine line at the margin of
+     its block, straight at its ends, and a dotted underline that keeps the mark
+     where colour is not seen. A click opens it under "Aussagen". */
+  .inqtrix-research-report .claim-mark[data-claim-state] {
+    text-decoration-line: underline;
+    text-decoration-style: dotted;
+    text-decoration-thickness: 1.5px;
+    text-decoration-color: color-mix(in oklab, var(--warning) 75%, transparent);
+    text-underline-offset: 0.22em;
+    cursor: pointer;
+  }
+
+  .inqtrix-research-report .claim-mark[data-claim-first]:focus-visible {
+    border-radius: var(--radius-xs);
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset);
+  }
+
+  .inqtrix-research-report :is(p, li, td, th, blockquote):has(> .claim-mark, > * > .claim-mark) {
+    position: relative;
+  }
+
+  .inqtrix-research-report :is(p, li, blockquote):has(> .claim-mark, > * > .claim-mark)::before {
+    position: absolute;
+    inset-block: 0.2em;
+    inset-inline-start: -0.875rem;
+    width: 2px;
+    background: var(--warning);
+    content: "";
+  }
+
+  /* The gate a research waits at stands under its figures, as in the Agent Desk,
+     at the width of the page's text; under a question its field of free words. */
+  .inqtrix-research-gate-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* Where a research of the Agent Desk stopped, and "Erneut starten". */
+  .inqtrix-research-ended {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--card);
+  }
+
+  .inqtrix-research-ended[data-research-ended-line="failed"] {
+    border-color: color-mix(in oklab, var(--destructive) 25%, var(--border));
+    background: color-mix(in oklab, var(--destructive) 5%, var(--card));
+  }
+
+  .inqtrix-research-initial {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--card);
+    color: var(--muted-foreground);
+  }
+
+  .inqtrix-research-label {
+    flex: none;
+    padding: 1px 5px;
+    border-radius: var(--radius-sm);
+    background: var(--brand-subtle);
+    color: var(--brand);
+  }
+
+  .inqtrix-research-steps {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .inqtrix-research-steps > li {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    padding: 6px 4px;
+  }
+
+  .inqtrix-research-steps > li + li {
+    border-block-start: 1px solid color-mix(in oklab, var(--border) 70%, transparent);
+  }
+
+  /* The marks of the source the sheet shows light in the report until the
+     sheet shows another view or closes. */
+  .inqtrix-research-report a[data-cited-lit] {
+    border-radius: var(--radius-sm);
+    background: var(--brand-subtle);
+    box-shadow: 0 0 0 2px var(--brand-subtle);
+  }
+
+  /* The menu of a research's card stands over the card's corner, beside the
+     card's own button; the head leaves it room. */
+  .inqtrix-research-card-place {
+    position: relative;
+    min-width: 0;
+  }
+
+  .inqtrix-research-card-place > .inqtrix-card {
+    height: 100%;
+  }
+
+  .inqtrix-research-card .inqtrix-card-head {
+    padding-inline-end: 1.75rem;
+  }
+
+  .inqtrix-research-card-more {
+    position: absolute;
+    top: 10px;
+    right: 8px;
+  }
+
+  /* What a running research does right now, above its figures: a ring with
+     the run's own estimate of its progress, the activity, the last message and
+     the clock. Without an estimate the ring turns and invents no number. */
+  .inqtrix-research-now {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-block-start: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--card);
+  }
+
+  .inqtrix-research-now + [data-figures] {
+    margin-block-start: 0;
+  }
+
+  .inqtrix-research-ring {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-pill);
+    background: conic-gradient(var(--brand) calc(var(--ring) * 1turn), var(--accent) 0);
+    mask: radial-gradient(farthest-side, transparent calc(100% - 4px), black calc(100% - 3px));
+    transition: background var(--motion-panel);
+  }
+
+  .inqtrix-research-ring:not([data-known]) {
+    background: conic-gradient(var(--brand) 0 25%, var(--accent) 0);
+    animation: inqtrix-research-ring-turn var(--duration-round) linear infinite;
+  }
+
+  @keyframes inqtrix-research-ring-turn {
+    to {
+      transform: rotate(1turn);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .inqtrix-research-ring:not([data-known]) {
+      animation: none;
+    }
+  }
+
+  /* A step of the course: green where it is done, the brand's colour where
+     the run is on it. */
+  .inqtrix-research-step-mark {
+    flex: none;
+    align-self: center;
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-pill);
+    background: var(--success);
+  }
+
+  .inqtrix-research-step-mark[data-state="running"] {
+    background: var(--brand);
+  }
+
+  /* A research in the sidebar: two lines, so it reads apart from a
+     conversation; the ring of its progress or the check of its report. */
+  .inqtrix-research-sidebar-row {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    gap: 8px;
+    padding: 4px;
+    border-radius: var(--radius-md);
+    text-align: start;
+    transition: background-color var(--motion-control);
+  }
+
+  .inqtrix-research-sidebar-row:hover {
+    background: var(--accent);
+  }
+
+  .inqtrix-research-sidebar-row:focus-visible {
+    outline: var(--focus-outline);
+    outline-offset: var(--focus-offset-inset);
+  }
+
+  .inqtrix-research-ring[data-size="sm"] {
+    width: 16px;
+    height: 16px;
+    mask: radial-gradient(farthest-side, transparent calc(100% - 3px), black calc(100% - 2px));
+  }
+}

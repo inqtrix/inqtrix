@@ -1,0 +1,10 @@
+@layer components {
+
+  .inqtrix-explorer-reveal {
+    overflow-anchor: none;
+  }
+
+  .inqtrix-explorer-list {
+    overflow-anchor: none;
+  }
+}

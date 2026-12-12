@@ -14,6 +14,8 @@ import { useReducedMotion } from 'motion/react'
 import { fetchResearchRun, type ClientOptions } from '@/api/inqtrixClient'
 import { createProjectEntityId } from '@/features/project/entityId'
 import { shouldRequestAgentTitle } from '@/features/sessionTitle/model'
+import { slashSkill } from '@/features/skills/skillLibrary'
+import { agentRunRequest } from './agentRunRequest'
 import {
   chatRuleOptions,
   completedReportOptions,
@@ -31,7 +33,6 @@ import {
 } from './contextCategories'
 import { sendThenSettle } from './submitSettlement'
 import { decideConversationAppend } from '@/features/scroll/conversationAppend'
-import { clearScrollMemory } from '@/features/scroll/scrollMemory'
 import { useScrollRestoration } from '@/features/scroll/useScrollRestoration'
 import {
   BookOpen,
@@ -59,6 +60,7 @@ import {
 } from '@/components/ui/option-menu'
 import { useAnimatedResizablePanelCollapse } from '@/components/ui/animated-panel-motion'
 import { PanelToggle } from '@/components/ui/panel-toggle'
+import { useFrameNewAction } from '@/features/researchDesk/frame/frameSidebarSlot'
 import {
   ResizablePanel,
   ResizablePanelGroup,
@@ -80,6 +82,7 @@ import type {
 } from '@/features/researchRuns/types'
 import type { ResearchDeskAction } from '@/features/researchDesk/state'
 import { useMediaQuery } from '@/features/researchDesk/hooks/useMediaQuery'
+import { fromWidth } from '@/styles/breakpoints'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { cn } from '@/lib/utils'
 import { StructuralLoadBoundary } from '@/motion/StructuralLoadBoundary'
@@ -90,7 +93,6 @@ import {
   type AgentComposerSubmit,
   type AgentDocumentOption,
 } from './AgentComposer'
-import { AgentSessionRail } from './AgentSessionRail'
 import { questionToAskAgain, restartChoice, type AgentRestartNotice } from './bindingEnd'
 import { useDraftField, type AgentComposerDraft } from './composerDraft'
 import { ComposerGateTray, pendingGate } from './ComposerGateTray'
@@ -115,7 +117,6 @@ import {
   canEditAgentRun,
   isActiveAgentRun,
   resolveAgentArtifact,
-  restoredAgentSessionId,
   type AgentRunRecord,
   type AgentSessionRecord,
 } from './model'
@@ -128,6 +129,7 @@ import {
   DEMO_AGENT_TIERS,
   type AgentDemoActions,
 } from './demo'
+import { useOperationDescriptors } from './presentation/operationDescriptors'
 import {
   sourceAvailabilityFromOverviewSource,
   agentRunsAvailable,
@@ -143,11 +145,13 @@ import {
 } from './executionPolicy'
 import { AgentRunTurn, type AgentTimelineActions } from './timeline/AgentTimeline'
 import { useAgentControlApi } from './useAgentControlApi'
-import { useAgentSessionsApi } from './useAgentSessionsApi'
+import { openResearch } from '@/features/deepResearch/openResearch'
+import { conversationToRestore, holdsResearch } from '@/features/deepResearch/researchLibrary'
+import { setStartMode, startMode, useStartMode } from '@/features/deepResearch/startMode'
+import { StartSwitch } from '@/features/deepResearch/StartSwitch'
+import type { AgentSessionSync } from './useAgentSessionsApi'
 
-const SESSIONS_PANEL_ID = 'agent-sessions-panel'
 const CANVAS_PANEL_ID = 'agent-canvas-panel'
-const AGENT_CENTER_PANEL_ID = 'agent-center-panel'
 const AGENT_TIMELINE_PANEL_ID = 'agent-timeline-panel'
 
 /**
@@ -177,7 +181,6 @@ export function AgentWorkspace({
   onEditorDocumentsChanged,
   onSelectedCollectionIdsChange,
   onSelectedDocumentIdChange,
-  onSessionsPanelSizeChange,
   selectedAutonomy,
   onAutonomyChange,
   selectedDepth = 'normal',
@@ -192,7 +195,8 @@ export function AgentWorkspace({
   selectedCollectionIds,
   selectedDocumentId,
   serverEnabled,
-  titleStack,
+  sessionSync,
+  chosenStack,
   demo = null,
   state,
   submitError = null,
@@ -233,7 +237,6 @@ export function AgentWorkspace({
   onEditorDocumentsChanged: () => void
   onSelectedCollectionIdsChange: (ids: string[]) => void
   onSelectedDocumentIdChange: (id: string | null) => void
-  onSessionsPanelSizeChange: (size: number) => void
   selectedAutonomy: string
   onAutonomyChange: (autonomy: string) => void
   /** Stufe picked on this page; null = none, then `lastTier` or the server
@@ -261,7 +264,12 @@ export function AgentWorkspace({
   selectedDocumentId: string | null
   /** Live server present (false in demo / local-only). */
   serverEnabled: boolean
-  titleStack?: string
+  /** The session sync, run by the shell, which lists the sessions in the
+   * sidebar on every page; the desk creates sessions through it and waits
+   * for its first listing. */
+  sessionSync: AgentSessionSync
+  /** The provider stack the user chose: the session's runs and its title go to it. */
+  chosenStack?: string
   /** Demo runtime: replaces the server actions in demo mode. */
   demo?: AgentDemoActions | null
   state: ProjectState
@@ -273,8 +281,7 @@ export function AgentWorkspace({
 }) {
   const { t, locale } = useLocale()
   const reduceMotion = Boolean(useReducedMotion())
-  const isDesktop = useMediaQuery('(min-width: 1024px)')
-  const [isMobileSessionsOpen, setIsMobileSessionsOpen] = useState(false)
+  const isDesktop = useMediaQuery(fromWidth('lg'))
   // What the last "start again" left to say next to its button, and a count
   // the composer focuses on: a restart that filled the input moves the focus
   // there, so the filled question is read out and can be sent.
@@ -364,6 +371,9 @@ export function AgentWorkspace({
   const saveRegistry = useRef(createCanvasSaveRegistry()).current
   const canvas = state.agentCanvas
   const agentBlock = capabilities?.agent ?? null
+  // The desk's rows, cards and overview read the descriptor register; it
+  // renders again when the descriptors arrive.
+  useOperationDescriptors()
   // Published == enforced: the composer renders the SERVER's limits, so a
   // requirement it accepts is never one the submission is then refused
   // for. The demo simulates a current server and reads its mirror of the
@@ -414,12 +424,7 @@ export function AgentWorkspace({
     () =>
       (skillsApi?.skills ?? [])
         .filter((skill) => skill.include_in_autocomplete)
-        .map((skill) => ({
-          id: skill.id,
-          label: skill.label,
-          description: skill.description,
-          argument_hint: skill.argument_hint,
-        })),
+        .map(slashSkill),
     [skillsApi],
   )
   const overviewSource = agentBlock ?? (demo ? DEMO_AGENT_OVERVIEW_SOURCE : null)
@@ -501,25 +506,7 @@ export function AgentWorkspace({
     workspaceId,
   })
 
-  const {
-    createSession: persistAgentSession,
-    deleteSession: deletePersistedAgentSession,
-    error: sessionSyncError,
-    observationStopped: sessionObservationStopped,
-    retrySessionDeletion,
-    settled: sessionsSettled,
-  } =
-    useAgentSessionsApi({
-      apiKey,
-      dispatch,
-      projectEpoch: state.projectEpoch,
-      sessionGroups: state.agentSessionGroups,
-      sessionOrder: state.agentSessionOrder,
-      selectedSessionId: state.selectedAgentSessionId,
-      sessions: state.agentSessions,
-      syncActive: serverEnabled,
-      workspaceId,
-    })
+  const { createSession: persistAgentSession, settled: sessionsSettled } = sessionSync
 
   // Reload restore: once the session list settles, re-open the persisted
   // selection (or the most recent session) — a reload must land back in
@@ -529,12 +516,34 @@ export function AgentWorkspace({
   // before paint (no one-frame welcome flash).
   const restoredForRef = useRef<string | null>(null)
   const hydrationIdentity = `${workspaceId}:${state.projectEpoch}`
+  // The Agent Desk holds no Deep Research: one chosen however it came to be
+  // (a reload or a loaded project picks the first session there is) gives way
+  // to a conversation, or to none before the session list has settled. Only
+  // the research being started here stays chosen until its page takes over.
+  const holdingResearch = holdsResearch(state.selectedAgentSessionId, state.agentSessions)
+  useLayoutEffect(() => {
+    if (!holdingResearch || startMode() === 'research') return
+    const sessionId = sessionsSettled
+      ? conversationToRestore(false, state.ui.selectedAgentSessionId, state.agentSessionOrder, state.agentSessions, state.agentRuns)
+      : null
+    dispatch({ sessionId, type: 'selectAgentSession' })
+  }, [
+    dispatch,
+    holdingResearch,
+    sessionsSettled,
+    state.agentRuns,
+    state.agentSessionOrder,
+    state.agentSessions,
+    state.ui.selectedAgentSessionId,
+  ])
   useLayoutEffect(() => {
     if (!sessionsSettled) return
     if (restoredForRef.current === hydrationIdentity) return
     restoredForRef.current = hydrationIdentity
     if (state.selectedAgentSessionId) return
-    const sessionId = restoredAgentSessionId(
+    // Never a Deep Research, and none while one is about to start.
+    const sessionId = conversationToRestore(
+      startMode() === 'research',
       state.ui.selectedAgentSessionId,
       state.agentSessionOrder,
       state.agentSessions,
@@ -595,6 +604,13 @@ export function AgentWorkspace({
       .filter((run): run is AgentRunRecord => Boolean(run))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
   }, [selectedSession, state.agentRuns])
+  // A session without a question may start a Deep Research instead of a
+  // conversation; the switch above the input says which.
+  const startsResearch = useStartMode() === 'research' && sessionRuns.length === 0
+  useEffect(() => {
+    // A Deep Research goes at least "Gründlich"; "Schnell" starts none.
+    if (startsResearch && effectiveTier !== 'gruendlich' && effectiveTier !== 'tief') onTierChange?.('gruendlich')
+  }, [effectiveTier, onTierChange, startsResearch])
   const centerScreen = agentCenterScreen({
     hasRuns: sessionRuns.length > 0,
     hasSelectedSession: Boolean(selectedSession),
@@ -1016,6 +1032,13 @@ export function AgentWorkspace({
       const selectedSession = sessionId
         ? state.agentSessions[sessionId]
         : undefined
+      // A Deep Research starts only with the first question of a session. It
+      // goes at least "Gründlich", searches the web and writes its report as
+      // a document.
+      const research = startMode() === 'research' && (selectedSession?.runIds.length ?? 0) === 0
+      const runTier = research ? (tier === 'tief' ? 'tief' : 'gruendlich') : tier
+      const runSourcePolicy = research ? { ...submitSourcePolicy, web: 'available' as const } : submitSourcePolicy
+      const runResponseForm = research ? 'canvas' : responseForm
       if (!sessionId || !selectedSession || selectedSession.persistable === false) {
         // A shared-run view is read-only session scaffolding. A recipient's
         // new run starts in their own syncable session and never sends the
@@ -1029,7 +1052,8 @@ export function AgentWorkspace({
           createdAt: now,
           updatedAt: now,
           runIds: [],
-          sourcePolicy: submitSourcePolicy,
+          sourcePolicy: runSourcePolicy,
+          ...(research ? { kind: 'deep-research' as const } : {}),
           // The switch as the message leaves it (a trailing `/wissen`
           // included) rides the submission, so no stale draft is read here.
           knowledgeSwitch: submitKnowledgeSwitch,
@@ -1042,6 +1066,8 @@ export function AgentWorkspace({
           // local session and no run carrying an unconfirmed id exist.
           return false
         }
+      } else if (research) {
+        dispatch({ sessionId, type: 'markAgentSessionDeepResearch' })
       }
       // Single-document channel: comments bind it; a mention pin
       // travels only with an empty queue. The pin's revision is the
@@ -1063,14 +1089,15 @@ export function AgentWorkspace({
       const ruleIds = ruleIdsForSubmit(selectedRuleIds)
       if (demo) {
         demo.submit({
-          agentTier: tier ?? '',
+          agentTier: runTier ?? '',
           autonomy,
           depth,
           question,
-          responseForm,
+          research,
+          responseForm: runResponseForm,
           ruleIds,
           sessionId,
-          sourcePolicy: submitSourcePolicy,
+          sourcePolicy: runSourcePolicy,
           modelSelection: {
             model: state.ui.selectedAgentModel,
             effort: state.ui.selectedAgentEffort,
@@ -1078,10 +1105,11 @@ export function AgentWorkspace({
           },
         })
         if (shouldRequestAgentTitle(selectedSession)) {
-          dispatch({ type: 'requestSessionTitle', kind: 'agent', id: sessionId, question, language: locale, stack: titleStack ?? null })
+          dispatch({ type: 'requestSessionTitle', kind: 'agent', id: sessionId, question, language: locale, stack: chosenStack ?? null })
         }
         // The demo twin accepts every submission it is handed.
         settleSubmittedAttachments(true)
+        if (research) leaveForResearch(dispatch, sessionId)
         return true
       }
       const overrides = agentOverridesFromSelection(
@@ -1089,40 +1117,37 @@ export function AgentWorkspace({
         state.ui.selectedAgentModelTier,
         state.ui.selectedAgentModel,
         state.ui.selectedAgentEffort,
-        tier,
+        runTier,
       )
       // ONE consumption policy (tested): settled after the server answered
       // — a refused send keeps every comment and every rule for the retry.
       const summary = await sendThenSettle(
-        () => submitRun({
+        () => submitRun(agentRunRequest({
           agentOverrides: overrides,
           autonomy,
           canvasContext: canvasSubmitContext,
+          collectionIds,
           documentId,
-          // Chips pin; the session switch asks for every visible collection
-          // (the server resolves and pins the boundary); otherwise no
-          // knowledge at all.
-          knowledgeFilters:
-            knowledgeScope === 'pinned'
-              ? { collectionIds }
-              : knowledgeScope === 'all'
-                ? { collectionIds: [], scope: 'all' }
-                : undefined,
-          // The kernel is the only engine a run starts on.
-          mode: 'agent_kernel',
+          knowledgeScope,
+          locale,
           question,
-          responseForm,
+          reportIds,
+          responseForm: runResponseForm,
+          ruleIds,
           sessionId,
-          skillIds: skillIds.length > 0 ? skillIds : undefined,
-          sourcePolicy: submitSourcePolicy,
-          reportIds: reportIds.length > 0 ? reportIds : undefined,
-          reportRuleIds: ruleIds.length > 0 ? ruleIds : undefined,
-        }),
+          skillIds,
+          sourcePolicy: runSourcePolicy,
+          stack: chosenStack,
+        })),
         settleSubmittedAttachments,
       )
       if (!summary) return false
       if (shouldRequestAgentTitle(selectedSession)) {
-        dispatch({ type: 'requestSessionTitle', kind: 'agent', id: sessionId, question, language: locale, stack: titleStack ?? null })
+        dispatch({ type: 'requestSessionTitle', kind: 'agent', id: sessionId, question, language: locale, stack: chosenStack ?? null })
+      }
+      if (research) {
+        leaveForResearch(dispatch, sessionId)
+        return true
       }
       // Sending is an explicit user action: it always lands at the
       // bottom, exactly like the chat composer. Without it the own
@@ -1137,7 +1162,7 @@ export function AgentWorkspace({
       // inputs like every other value this callback reads.
       canvasCommentQueue,
       locale,
-      titleStack,
+      chosenStack,
       demo,
       dispatch,
       persistAgentSession,
@@ -1210,12 +1235,6 @@ export function AgentWorkspace({
     }
   }, [canvas, dispatch, latestRun])
 
-  const railVisible = state.ui.isAgentSessionsVisible
-  const railMotion = useAnimatedResizablePanelCollapse({
-    expanded: railVisible,
-    expandedSize: state.ui.panelLayout.agentSessions,
-    reduceMotion,
-  })
   const canvasMotion = useAnimatedResizablePanelCollapse({
     expanded: canvas.open,
     expandedSize: canvasPanelSize,
@@ -1256,68 +1275,8 @@ export function AgentWorkspace({
     [sessionFileNames, state.agentRuns, state.agentSessionArtifacts, t],
   )
 
-  const rail = (
-    <AgentSessionRail
-      creatingSession={creatingSession}
-      onCreateSession={createSession}
-      onCreateSessionGroup={() =>
-        dispatch({ title: t.agent.sessions.createGroup, type: 'createAgentSessionGroup' })}
-      onDeleteSession={(sessionId) => {
-        const session = state.agentSessions[sessionId]
-        if (session?.persistable === false) return
-        // The remembered position dies with the session — otherwise a
-        // later session reusing the id would inherit a stranger's
-        // scroll offset (same reason ResearchDesk clears chat and
-        // knowledge keys on deletion).
-        const memoryKey = agentScrollKey(sessionId)
-        if (memoryKey) clearScrollMemory(memoryKey)
-        void deletePersistedAgentSession(sessionId)
-      }}
-      onRenameSession={(sessionId, title) => {
-        if (state.agentSessions[sessionId]?.persistable === false) return
-        dispatch({ sessionId, title, type: 'renameAgentSession' })
-      }}
-      onRetrySessionDeletion={(sessionId) => {
-        void retrySessionDeletion(sessionId)
-      }}
-      onSelectSession={(sessionId) => {
-        dispatch({ sessionId, type: 'selectAgentSession' })
-        if (!isDesktop) setIsMobileSessionsOpen(false)
-      }}
-      onTogglePinnedSession={(sessionId) =>
-        dispatch({ sessionId, type: 'togglePinnedAgentSession' })}
-      onAdoptVisibleOrder={(itemIds, folderIds) => dispatch({
-        desk: 'agent',
-        folderIds,
-        itemIds,
-        type: 'adoptExplorerOrder',
-      })}
-      onChangeSortMode={(mode) => dispatch({ desk: 'agent', mode, type: 'setExplorerSortMode' })}
-      onDeleteSessionGroup={(groupId) => dispatch({ groupId, type: 'deleteAgentSessionGroup' })}
-      onMoveSessionGroup={(groupId, targetIndex) =>
-        dispatch({ groupId, targetIndex, type: 'moveAgentSessionGroup' })}
-      onMoveSessionToGroup={(sessionId, groupId, targetIndex) => {
-        if (state.agentSessions[sessionId]?.persistable === false) return
-        dispatch({ groupId, sessionId, targetIndex, type: 'moveAgentSessionToGroup' })
-      }}
-      onRenameSessionGroup={(groupId, title) =>
-        dispatch({ groupId, title, type: 'renameAgentSessionGroup' })}
-      sortMode={state.ui.explorerSort.agent}
-      pinnedSessionIds={state.ui.pinnedExplorer.agentSessionIds}
-      syncError={(sessionObservationStopped
-        ? t.common.observationStopped(sessionSyncError)
-        : sessionSyncError) ?? (() => {
-        const conflict = Object.values(state.agentSessions).find((session) => session.titleConflict)?.titleConflict
-        return conflict ? t.sessionTitles.conflict(conflict) : null
-      })()}
-      runs={state.agentRuns}
-      selectedSessionId={state.selectedAgentSessionId}
-      sessionGroupOrder={state.agentSessionGroupOrder}
-      sessionGroups={state.agentSessionGroups}
-      sessionOrder={state.agentSessionOrder}
-      sessions={state.agentSessions}
-    />
-  )
+  // "+ New session" sits in the frame's sidebar and corner.
+  useFrameNewAction({ pending: creatingSession, run: createSession })
 
   const activeGate = runningRun ? pendingGate(runningRun) : null
   // The report pill surfaces the run's document artifact — a stored
@@ -1349,7 +1308,7 @@ export function AgentWorkspace({
     <div className="mx-auto mb-1.5 flex max-w-5xl flex-wrap items-center gap-1.5">
       {runningRun && (
         <button
-          className="inline-flex h-6 items-center gap-1.5 rounded-full border border-brand/20 bg-brand-subtle px-2.5 t-hint font-semibold text-brand transition-colors hover:bg-brand-subtle/80"
+          className="inline-flex h-control-sm items-center gap-1.5 rounded-full border border-brand/20 bg-brand-subtle px-2.5 t-hint font-semibold text-brand transition-colors hover:bg-brand-subtle/80 inqtrix-focus"
           onClick={() =>
             openCanvasView({ runId: runningRun.runId, view: 'run' })}
           type="button"
@@ -1366,7 +1325,7 @@ export function AgentWorkspace({
       )}
       {reportArtifactId && reportRunId && (
         <button
-          className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 t-hint font-semibold text-muted-foreground transition-colors hover:text-foreground"
+          className="inline-flex h-control-sm items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 t-hint font-semibold text-muted-foreground transition-colors hover:text-foreground inqtrix-focus"
           onClick={() => {
             openCanvasView({
               artifactId: reportArtifactId,
@@ -1388,6 +1347,7 @@ export function AgentWorkspace({
       {/* Pills ABOVE the gate tray: a pending gate docks directly onto
           the composer (one decision surface), the follow/report pills
           float above it. */}
+      {sessionRuns.length === 0 ? <StartSwitch /> : null}
       {pills}
       <ComposerGateTray actions={timelineActions} run={runningRun} />
       <AgentComposer
@@ -1491,24 +1451,10 @@ export function AgentWorkspace({
     <div className="inqtrix-contained-panel flex h-full min-h-0 min-w-0 flex-1 flex-col">
       <header
         aria-busy={surfaceTransitioning || undefined}
-        className="z-10 flex inqtrix-panel-header shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3"
+        className="inqtrix-frame-lead z-10 flex inqtrix-panel-header shrink-0 items-center justify-between gap-2 border-b border-border bg-background pe-3"
         data-agent-surface-transitioning={surfaceTransitioning || undefined}
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <PanelToggle
-            collapseLabel={t.agent.sessions.title}
-            controlsId={SESSIONS_PANEL_ID}
-            expandLabel={t.agent.sessions.title}
-            expanded={isDesktop ? railVisible : isMobileSessionsOpen}
-            onToggle={(next) => {
-              if (isDesktop) {
-                if (next !== railVisible) dispatch({ type: 'toggleAgentSessionsVisible' })
-                return
-              }
-              setIsMobileSessionsOpen(next)
-            }}
-            side="left"
-          />
           <h1 className="truncate t-section text-foreground">
             {committedSessionTitle}
           </h1>
@@ -1564,7 +1510,7 @@ export function AgentWorkspace({
           ) : sessionRuns.length === 0 ? (
             <div className="flex min-h-[40vh] items-center justify-center">
               <WelcomeState
-                actions={
+                actions={startsResearch ? undefined : (
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     {[
                       t.agent.empty.exampleWeb,
@@ -1572,7 +1518,7 @@ export function AgentWorkspace({
                       t.agent.empty.exampleDocument,
                     ].map((example) => (
                       <button
-                        className="inline-flex min-h-8 max-w-full items-center justify-center rounded-md border border-border bg-background px-3 py-1.5 text-center text-xs font-medium leading-snug text-muted-foreground transition-colors hover:bg-surface hover:text-foreground sm:max-w-56"
+                        className="inline-flex min-h-control max-w-full items-center justify-center rounded-md border border-border bg-background px-3 py-1.5 text-center text-xs font-medium leading-snug text-muted-foreground transition-colors hover:bg-surface hover:text-foreground sm:max-w-56 inqtrix-focus"
                         key={example}
                         onClick={() => onDraftQuestionChange(example)}
                         type="button"
@@ -1581,9 +1527,9 @@ export function AgentWorkspace({
                       </button>
                     ))}
                   </div>
-                }
-                subtitle={t.agent.empty.subtitle}
-                title={t.agent.empty.title}
+                )}
+                subtitle={startsResearch ? t.deepResearch.startSubtitle : t.agent.empty.subtitle}
+                title={startsResearch ? t.deepResearch.startTitle : t.agent.empty.title}
               />
             </div>
           ) : (
@@ -1641,7 +1587,7 @@ export function AgentWorkspace({
       <DropdownMenuTrigger asChild>
         <Button
           aria-label={t.agent.canvas.addTab}
-          className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+          className="shrink-0"
           size="icon"
           type="button"
           variant="ghost"
@@ -1779,78 +1725,22 @@ export function AgentWorkspace({
   return (
     <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
       <div className="relative flex min-h-0 w-full flex-1 overflow-hidden bg-background">
-        <ResizablePanelGroup
-          className="min-h-0 min-w-0 flex-1 overflow-hidden"
-          elementRef={railMotion.groupRef}
-          onLayoutChanged={(layout: Record<string, number>) => {
-            const size = layout[SESSIONS_PANEL_ID]
-            if (
-              railVisible
-              && !railMotion.isProgrammaticLayoutChange()
-              && typeof size === 'number'
-              && size > 0
-            ) {
-              onSessionsPanelSizeChange(size)
-            }
-          }}
-          orientation="horizontal"
-        >
-          {isDesktop && (
-            <>
-              <ResizablePanel
-                collapsible
-                collapsedSize="0%"
-                defaultSize={`${railVisible ? state.ui.panelLayout.agentSessions : 0}%`}
-                id={SESSIONS_PANEL_ID}
-                maxSize="42%"
-                minSize={railVisible ? '18%' : '0%'}
-                panelRef={railMotion.panelRef}
-              >
-                <AnimatedPanelBody expanded={railVisible} side="left">
-                  {rail}
-                </AnimatedPanelBody>
-              </ResizablePanel>
-              <AnimatedResizableHandle expanded={railVisible} />
-            </>
-          )}
-          <ResizablePanel
-            id={AGENT_CENTER_PANEL_ID}
-            // Identity anchor — must stay unconditional so the center content
-            // survives the desktop/mobile flip.
-            key={AGENT_CENTER_PANEL_ID}
-            minSize="30%"
-          >
-            {timelineAndCanvas}
-          </ResizablePanel>
-        </ResizablePanelGroup>
+        {timelineAndCanvas}
         {!isDesktop && (
-          <>
-            <ResponsiveSidePanel
-              closeLabel={t.agent.sessions.title}
-              controlsId={SESSIONS_PANEL_ID}
-              onOpenChange={setIsMobileSessionsOpen}
-              open={isMobileSessionsOpen}
-              showHeader={false}
-              side="left"
-              title={t.agent.sessions.title}
-            >
-              {rail}
-            </ResponsiveSidePanel>
-            <ResponsiveSidePanel
-              closeLabel={t.agent.canvas.title}
-              controlsId={CANVAS_PANEL_ID}
-              onOpenChange={(open) => {
-                if (open) openCanvas()
-                else dispatch({ type: 'closeAgentCanvas' })
-              }}
-              open={canvas.open}
-              showHeader={false}
-              side="right"
-              title={t.agent.canvas.title}
-            >
-              {canvasHost}
-            </ResponsiveSidePanel>
-          </>
+          <ResponsiveSidePanel
+            closeLabel={t.agent.canvas.title}
+            controlsId={CANVAS_PANEL_ID}
+            onOpenChange={(open) => {
+              if (open) openCanvas()
+              else dispatch({ type: 'closeAgentCanvas' })
+            }}
+            open={canvas.open}
+            showHeader={false}
+            side="right"
+            title={t.agent.canvas.title}
+          >
+            {canvasHost}
+          </ResponsiveSidePanel>
         )}
       </div>
     </section>
@@ -1871,4 +1761,14 @@ function canvasIconFor(descriptor: CanvasViewDescriptor): LucideIcon {
     case 'diff':
       return Repeat2
   }
+}
+
+/** A Deep Research has started: its page under "Deep Research" follows it,
+ * the Agent Desk holds it no longer, and the next new session starts a
+ * conversation again. */
+function leaveForResearch(dispatch: Dispatch<ResearchDeskAction>, sessionId: string) {
+  setStartMode('conversation')
+  openResearch(`agent:${sessionId}`)
+  dispatch({ sessionId: null, type: 'selectAgentSession' })
+  dispatch({ type: 'setActiveView', view: 'deep-research' })
 }

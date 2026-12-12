@@ -3,7 +3,7 @@
 ONE wrap point per capability covers every call site in the codebase:
 ``TracingLLMProvider`` around the :class:`~inqtrix.providers.base.LLMProvider`
 ABC (all ``complete*``/``chat`` callers — research nodes, kernel via
-``_DepsChatProvider``, knowledge, chat, editor), ``TracingSearchProvider``
+the kernel gateway, knowledge, chat, editor), ``TracingSearchProvider``
 around :class:`~inqtrix.providers.base.SearchProvider`, and
 ``TracingEmbeddingProvider`` around the knowledge embedding client.
 
@@ -18,13 +18,14 @@ and run the reasoning check — no OpenTelemetry import is required.
 
 Transparency contract: the wrappers subclass the ABCs, delegate every
 non-instrumented member (including private attributes) to the wrapped
-provider via ``__getattr__``, and expose it as ``_provider`` so the
-existing unwrap helpers (``provider_label``,
-``runtime_logging.unwrap_provider``) reach the real backend class.
+provider via ``__getattr__``, and expose it as ``_provider`` so
+``runtime_logging.unwrap_provider`` reaches the real backend class.
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import threading
@@ -34,7 +35,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from inqtrix.constants import REASONING_TIMEOUT
-from inqtrix.exceptions import AgentRequiredToolCallMissing, AgentToolArgumentsError
+from inqtrix.exceptions import AgentCancelled, AgentRequiredToolCallMissing, AgentToolArgumentsError
 from inqtrix.model_cards import resolve_model_card
 from inqtrix.observability import semconv
 from inqtrix.observability.content import ContentCapturePolicy
@@ -157,6 +158,24 @@ def _card_of(model: str | None):
     return resolve_model_card(model) if model else None
 
 
+def _generation_name(operation: str, attributes: dict[str, Any]) -> str:
+    """A model call's name in the trace: its operation, then the purpose its caller bound, if any."""
+    purpose = attributes.get(semconv.INQTRIX_PURPOSE)
+    return f"{operation} {purpose}" if purpose else operation
+
+
+def _tool_name(tool: dict[str, Any]) -> str:
+    """The name of one offered tool, in the OpenAI function form every provider takes."""
+    return str(tool.get("function", {}).get("name", ""))
+
+
+def _schema_digest(value: Any) -> str:
+    """SHA-256 of *value* as canonical JSON: equal schemas, equal digest, whatever their key order."""
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
+
+
 _THINKING_WATCH = _ThinkingWatch()
 
 
@@ -232,7 +251,8 @@ class _TracingBase:
     def _context_attributes() -> dict[str, Any]:
         """Attribution of the call to its run and call site.
 
-        Read from the bound purpose (:func:`bind_purpose`) and the log
+        Read from the bound purpose (:func:`bind_purpose`), the bound
+        count of the input (:func:`bind_counted_input`) and the log
         context: the wrapper is the one wrap point and cannot know its
         caller, so the caller says who it is. The purpose is mirrored
         into the filterable Langfuse metadata namespace; the rest stays
@@ -240,6 +260,7 @@ class _TracingBase:
         the run events by ``run_id``).
         """
         from inqtrix.observability.context import (
+            current_counted_input,
             current_log_context,
             current_purpose,
         )
@@ -248,6 +269,9 @@ class _TracingBase:
         run_id = current_log_context().get("run_id") or ""
         if run_id:
             attributes[semconv.INQTRIX_RUN_ID] = run_id
+        counted = current_counted_input()
+        if counted is not None:
+            attributes[semconv.INQTRIX_COUNTED_INPUT_TOKENS] = counted
         purpose = current_purpose()
         if purpose is None:
             return attributes
@@ -265,7 +289,7 @@ class _TracingBase:
         if _otel_trace is None:
             yield None
             return
-        from inqtrix.observability.otel import projected_exceptions
+        from inqtrix.observability.otel import record_projected_exception
 
         tracer = _otel_trace.get_tracer(
             "inqtrix.providers", tracer_provider=self._tracer_provider
@@ -275,7 +299,7 @@ class _TracingBase:
             attributes=attributes,
             record_exception=False,
             set_status_on_exception=False,
-        ) as span, projected_exceptions(span), count_attempts() as attempts:
+        ) as span, count_attempts() as attempts:
             # A non-recording span (tracing off, or sampled out) exports
             # nothing — yield None so the whole wrapper collapses to the
             # real call plus duration, and no content redaction/
@@ -283,6 +307,16 @@ class _TracingBase:
             recording = span if span.is_recording() else None
             try:
                 yield recording
+            except (asyncio.CancelledError, AgentCancelled):
+                # The run's stop cut the call off, as a cancel of its task or through the cancel
+                # probe of a sync wait: no answer came, the generation says why, and it is no error.
+                if recording is not None:
+                    recording.set_attribute(semconv.INQTRIX_OUTCOME, semconv.OUTCOME_CANCELLED)
+                raise
+            except Exception as exc:
+                if recording is not None:
+                    record_projected_exception(span, exc)
+                raise
             finally:
                 # Adapters outside the shared attempt hook report none.
                 if recording is not None and attempts.value:
@@ -339,7 +373,8 @@ def _metered_llm(
 
     Independent of tracing state on purpose: metrics must not vanish
     when spans are off or sampled out. No-op without an active holder;
-    recording failures warn once and never touch the call.
+    recording failures warn once and never touch the call. A call the
+    run's stop cancelled is booked as ``cancelled``.
     """
     from inqtrix.observability.metrics_defs import (
         active_metrics,
@@ -351,7 +386,7 @@ def _metered_llm(
     started = time.monotonic()
     try:
         yield meter
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         from inqtrix.observability.metrics_defs import (
             outcome_from_exception,
         )
@@ -420,6 +455,7 @@ def _metered_search(provider_name: str, engine: str) -> Iterator["_CallMeter"]:
     Grounded-search calls carry their OWN provider token usage; the
     caller sets it on the yielded meter so the ledger books the same
     numbers the run folds into its totals (Ledger↔Quota-Konsistenz).
+    A search the run's stop cancelled is booked as ``cancelled``.
     """
     from inqtrix.observability.metrics_defs import active_metrics
 
@@ -428,7 +464,7 @@ def _metered_search(provider_name: str, engine: str) -> Iterator["_CallMeter"]:
     started = time.monotonic()
     try:
         yield meter
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         from inqtrix.observability.metrics_defs import (
             outcome_from_exception,
         )
@@ -652,15 +688,9 @@ class TracingLLMProvider(_TracingBase, LLMProvider):
                 semconv.GEN_AI_REQUEST_MAX_TOKENS, int(request_max_tokens)
             )
 
-    def _record_prompt_content(
-        self,
-        span: Any | None,
-        *,
-        prompt: str,
-        system: str | None,
-        output_text: str,
-        raw: dict[str, Any] | None,
-    ) -> None:
+    def _record_prompt_input(self, span: Any | None, *, prompt: str, system: str | None) -> None:
+        """What a text call was sent, recorded when it starts: a call the run's stop cuts off or the
+        provider fails shows it as well."""
         if span is None or not self._policy.capture_content:
             return
         if system:
@@ -676,6 +706,16 @@ class TracingLLMProvider(_TracingBase, LLMProvider):
             [{"role": "user", "content": prompt}],
             self._policy,
         )
+
+    def _record_prompt_output(
+        self,
+        span: Any | None,
+        *,
+        output_text: str,
+        raw: dict[str, Any] | None,
+    ) -> None:
+        if span is None or not self._policy.capture_content:
+            return
         _set_content(
             span,
             semconv.GEN_AI_OUTPUT_MESSAGES,
@@ -734,7 +774,8 @@ class TracingLLMProvider(_TracingBase, LLMProvider):
             model=model,
             reasoning_effort=call.kwargs["reasoning_effort"],
         )
-        with self._span("text_completion", attributes) as span:
+        with self._span(_generation_name(semconv.OPERATION_TEXT_COMPLETION, attributes), attributes) as span:
+            self._record_prompt_input(span, prompt=prompt, system=system)
             with _metered_llm(
                 self._gen_ai_provider,
                 semconv.OPERATION_TEXT_COMPLETION,
@@ -779,15 +820,17 @@ class TracingLLMProvider(_TracingBase, LLMProvider):
                 # zero would read as a free call; staying silent would let the
                 # trace backend infer counts from the message text, as above.
                 span.set_attribute(semconv.INQTRIX_USAGE_UNAVAILABLE, True)
-            self._record_prompt_content(
-                span, prompt=prompt, system=system, output_text=call.result, raw=None
-            )
+            self._record_prompt_output(span, output_text=call.result, raw=None)
 
     @contextmanager
     def _traced_response(
         self, call: _TracedCall, *, schema_name: str | None = None
     ) -> Iterator[_TracedCall]:
-        """complete_with_metadata() and complete_structured(): usage from the response."""
+        """complete_with_metadata() and complete_structured(): usage from the response.
+
+        A structured call names its schema and its digest, never the schema text: a trace tells which
+        schema a generation answered and whether it changed between calls.
+        """
         (prompt,) = call.args
         model = call.kwargs["model"]
         attributes = self._base_attributes(
@@ -797,8 +840,10 @@ class TracingLLMProvider(_TracingBase, LLMProvider):
         )
         if schema_name is not None:
             attributes[semconv.INQTRIX_SCHEMA_NAME] = schema_name
+            attributes[semconv.INQTRIX_REQUEST_SCHEMA_SHA256] = _schema_digest(call.kwargs["schema"])
         started = time.monotonic()
-        with self._span("text_completion", attributes) as span:
+        with self._span(_generation_name(semconv.OPERATION_TEXT_COMPLETION, attributes), attributes) as span:
+            self._record_prompt_input(span, prompt=prompt, system=call.kwargs["system"])
             with _metered_llm(
                 self._gen_ai_provider,
                 semconv.OPERATION_TEXT_COMPLETION,
@@ -834,13 +879,7 @@ class TracingLLMProvider(_TracingBase, LLMProvider):
                 request_max_tokens=response.request_max_tokens,
                 reasoning_unseen=reasoning_unseen,
             )
-            self._record_prompt_content(
-                span,
-                prompt=prompt,
-                system=call.kwargs["system"],
-                output_text=response.content,
-                raw=response.raw,
-            )
+            self._record_prompt_output(span, output_text=response.content, raw=response.raw)
             call.result = response
 
     def complete(
@@ -1098,8 +1137,14 @@ class TracingLLMProvider(_TracingBase, LLMProvider):
         tool_choice = call.kwargs.get("tool_choice")
         if tool_choice is not None:
             attributes[semconv.INQTRIX_TOOL_CHOICE] = tool_choice
+        tools = call.kwargs["tools"]
+        if tools:
+            # Names and a fingerprint, never the schema text: a trace tells which tools a turn offered
+            # and whether their schemas changed between turns.
+            attributes[semconv.INQTRIX_REQUEST_TOOLS] = tuple(_tool_name(tool) for tool in tools)
+            attributes[semconv.INQTRIX_REQUEST_TOOLS_SHA256] = _schema_digest(tools)
         started = time.monotonic()
-        with self._span("chat", attributes) as span:
+        with self._span(_generation_name(semconv.OPERATION_CHAT, attributes), attributes) as span:
             if span is not None and self._policy.capture_content:
                 _set_content(span, semconv.GEN_AI_INPUT_MESSAGES, redact_thinking(messages), self._policy)
             with _metered_llm(

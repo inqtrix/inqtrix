@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs'
 
 import ts from 'typescript'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import type { ResearchDeskAction } from '@/features/researchDesk/state'
 import type { ResearchRunEvent } from '@/features/researchRuns/types'
@@ -23,6 +25,10 @@ import { CHILD_PROGRESS_PROJECTED_KEYS } from './childProgress'
 import { gateActionRow, gateKnowledgeScope, toolGateHeadline } from './gateSummary'
 import { reportComposedCharsMax, reportRuleIdsMax } from './reportRequirement'
 import { normalizeAgentExecutionSnapshot } from './executionPolicy'
+
+// The desk shows every tool through the descriptors the server publishes.
+beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
+afterEach(() => registerOperationDescriptors([]))
 
 describe('Agent Desk demo contract twin', () => {
   it('publishes the selected run contract in the canonical execution block', () => {
@@ -58,7 +64,7 @@ describe('Agent Desk demo contract twin', () => {
     })
   })
 
-  it('applies a strict quick-web directive exactly like the accepted server route', () => {
+  it('applies a strict quick-web source policy exactly like the accepted server route', () => {
     const summary = demoRunSummary(
       'RA-demo-web',
       'session-test',

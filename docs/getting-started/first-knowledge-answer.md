@@ -14,7 +14,7 @@ The engine is off by default: no knowledge routes are registered (they 404) and 
 INQTRIX_KNOWLEDGE_ENABLED=true
 ```
 
-Ingestion and search embed text through an OpenAI-compatible `/embeddings` endpoint. By default the embedding provider reuses `LITELLM_BASE_URL` and `LITELLM_API_KEY`, with `INQTRIX_EMBEDDING_MODEL` (default `text-embedding-3-small`) as the model for new collections; `INQTRIX_EMBEDDING_BASE_URL` / `INQTRIX_EMBEDDING_API_KEY` override the endpoint independently. Each collection stores its embedding model immutably at creation.
+Ingestion and search embed text through an OpenAI-compatible `/embeddings` endpoint. The endpoint is `INQTRIX_EMBEDDING_BASE_URL` with its key `INQTRIX_EMBEDDING_API_KEY` (both required; the start names a missing one), and `INQTRIX_EMBEDDING_MODEL` (default `text-embedding-3-small`) is the model for new collections; with `INQTRIX_EMBEDDING_PROVIDER=azure` an Azure deployment takes the endpoint's place (see [Settings and env](../configuration/settings-and-env.md)). Each collection stores its embedding model immutably at creation.
 
 Confirm the feature is live:
 

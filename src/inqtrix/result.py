@@ -20,7 +20,7 @@ from pydantic import (
     model_validator,
 )
 
-from inqtrix.core.results import SourcePolicy
+from inqtrix.harness.contracts.results import SourcePolicy
 from inqtrix.evidence import (
     pinned_tiers_from_records,
     attach_web_search_lineage,
@@ -437,7 +437,9 @@ class AgentExecution(BaseModel):
         description=(
             "Searches of the knowledge base the run executed itself; a read "
             "of a document is a use of the source in tool_use_counts and no "
-            "search. Null when the payload did not record it."
+            "search, and a delegated knowledge run counts its own in its "
+            "snapshot (knowledge_queries). Null when the payload did not "
+            "record it."
         ),
     )
     """Searches of the knowledge base the run executed itself; null when the payload did not record it."""

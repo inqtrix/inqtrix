@@ -10,6 +10,7 @@ from inqtrix.agents.kernel.algorithm import (
 )
 from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.report_quality import CitationValidationFailed
+from inqtrix.prompt_language import resolve_answer_language
 
 
 LEDGER = [
@@ -38,6 +39,7 @@ class _Deps:
         self.reasoning_effort = None
         self.timeout = 30.0
         self.question = "What does GPT-5.6 Sol cost?"
+        self.answer_language = resolve_answer_language(self.question)
         self._user_text = user_text
         self.usage: list[tuple[int, int]] = []
         self.events: list[tuple[str, dict[str, Any]]] = []
@@ -186,7 +188,7 @@ def test_an_id_from_an_earlier_user_turn_is_not_a_leak(monkeypatch) -> None:
     """
     from inqtrix.agents.kernel.algorithm import _request_user_text
     from inqtrix.agents.kernel.deps import KernelDeps
-    from inqtrix.core.results import CanvasComment, CanvasContext, RunRequest
+    from inqtrix.harness.contracts.results import CanvasComment, CanvasContext, RunRequest
 
     request = RunRequest(
         mode="agent_kernel",

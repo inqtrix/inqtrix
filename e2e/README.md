@@ -99,6 +99,24 @@ exact commands stand in the `scripts` block of the root `package.json` and
 are not repeated here; `npm run verify:list` prints every profile with its
 scenarios.
 
+To repeat the collaboration scenarios of `system-smoke` or `fault-injection`
+in one browser project, set `INQTRIX_E2E_PLAYWRIGHT_PROJECT` to its name, for
+example `python-gateway-webkit-desktop`; the scenarios of that project still
+run in their order. Such a run does not cover the other projects, so its report
+does not count as a pass of the profile. When a collaboration scenario fails,
+its result carries a `browser-console.txt` attachment with the errors, warnings
+and page errors of every page of both accounts and the values of all their
+arguments, such as the component stack of the app's error screen; the values
+of authorization headers, bearer credentials, cookies, and of URL parameters
+and JSON keys named for a token, secret, password, code or state are replaced,
+and each line is cut at 20 000 characters. Before each scenario the run waits
+until no account has more than 16 collaboration session leases in the last
+minute, so it stays near 20 against the service's limit of 30; the scenario's
+timeout grows by the wait, so the wait does not shorten it. The run's log ends
+with a line on the highest leases per account and minute and the time waited,
+and with a line on the document switches: how many, and the median and highest
+time from the click on a document in the sidebar until the editor names it.
+
 For diagnostics, the same orchestrator can be invoked directly:
 
 ```bash
@@ -141,7 +159,7 @@ stands under `logInspection` in `report.json`: lines, levels, lines that are not
 JSON, missing required fields, and masked message templates of warnings and
 errors. It never stores a log line.
 
-`system-smoke`, `load-smoke`, `agent-desk` and `chat-prompt` fail on a line at
+`system-smoke`, `load-smoke` and `agent-desk` fail on a line at
 `ERROR` or above, on a broken log contract and on a service that stopped during
 the run. `fault-injection`, `load-soak`, `load-ramp` and `load-capacity` provoke
 failures on purpose and check the contract only. `agent-recovery` is not inspected,

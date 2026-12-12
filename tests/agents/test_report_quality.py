@@ -185,7 +185,7 @@ def test_the_projection_reads_the_markers_its_producers_write():
         USER_TURN_MARKERS,
         user_authored_text,
     )
-    from inqtrix.agents.kernel import tools
+    from inqtrix.agents.kernel.projections import interaction
     from inqtrix.services import request_parsing
 
     turn = inspect.getsource(session_context._verbatim_turn)
@@ -216,7 +216,7 @@ def test_the_projection_reads_the_markers_its_producers_write():
         assert theirs not in text, theirs
     assert "User: " in USER_TURN_MARKERS and "User: " in USER_TURN_MARKERS
     assert "Agent: " in MODEL_TURN_MARKERS and "Assistant: " in MODEL_TURN_MARKERS
-    assert "User's answer: " in inspect.getsource(tools)
+    assert "User's answer: " in inspect.getsource(interaction)
 
 
 def test_a_line_inside_a_data_fence_is_never_the_users():
