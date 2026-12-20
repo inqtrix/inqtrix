@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from inqtrix.harness.contracts.shortening import shorten_visibly
+
 PROSE_PREVIEW_LIMIT = 400
 """Character cap of a preview that is prose. Prose is what a reader sees in the
 transcript, and 200 cut delegation assignments mid-sentence, so it gets more room.
@@ -21,9 +23,8 @@ must be named here: ``run_web_research`` asks a ``question``, ``write_canvas`` n
 ``title``; a call without any of them has no preview."""
 
 
-def clip(text: str, limit: int) -> str:
-    """*text* bounded to *limit* characters, with a visible cut marker."""
-    return text if len(text) <= limit else text[:limit] + "…"
+PREVIEW_CUT_MARKER = "…"
+"""Closes a preview that was cut: the reader sees the text goes on."""
 
 
 def intent_preview(args: Mapping[str, object]) -> str:
@@ -32,11 +33,11 @@ def intent_preview(args: Mapping[str, object]) -> str:
     The preview has to survive the length cap as prose: serialising first and
     clipping afterwards produced a truncated JSON dump, unreadable for the reader
     and unparseable for the surface. So the intent argument is chosen before the
-    cut, and the clip lands on a sentence. A call without such an argument (an
+    cut, and the cut lands on a word, never inside a number. A call without such an argument (an
     id-only read) has no preview: an identifier is no words for the reader.
     """
     for name in INTENT_ARGS:
         value = args.get(name)
         if isinstance(value, str) and value.strip():
-            return clip(value.strip(), PROSE_PREVIEW_LIMIT)
+            return shorten_visibly(value, PROSE_PREVIEW_LIMIT, marker=PREVIEW_CUT_MARKER)
     return ""

@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from inqtrix.server.text_improvements import text_looks_sensitive
-from inqtrix.untrusted_content import untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence
 
 log = logging.getLogger(__name__)
 
@@ -213,7 +213,7 @@ def render_reference_documents(docs: Sequence[ReferenceDocument]) -> str:
         that opens with the English primacy note and lists each document under a
         numbered ``[N]`` header whose index matches the ``[N]`` references the
         frontend writes into the instruction text. Content is fenced with
-        :func:`~inqtrix.untrusted_content.untrusted_fence`, so a large
+        :func:`~inqtrix.harness.contracts.untrusted_content.untrusted_fence`, so a large
         attachment stays clearly bounded and cannot speak as an instruction.
     """
     if not docs:

@@ -270,7 +270,7 @@
       "license": "BSD-3-Clause",
       "metadata_source": "python package metadata: License-Expression",
       "name": "httpcore2",
-      "version": "2.16.0"
+      "version": "2.18.1"
     },
     {
       "dependency_surface": "python",
@@ -294,7 +294,7 @@
       "license": "BSD-3-Clause",
       "metadata_source": "python package metadata: License-Expression",
       "name": "httpx2",
-      "version": "2.16.0"
+      "version": "2.18.1"
     },
     {
       "dependency_surface": "python",
@@ -358,7 +358,7 @@
       "license": "MIT License",
       "metadata_source": "python package metadata: classifiers",
       "name": "langchain",
-      "version": "1.5.2"
+      "version": "1.5.3"
     },
     {
       "dependency_surface": "python",
@@ -366,7 +366,7 @@
       "license": "MIT License",
       "metadata_source": "python package metadata: classifiers",
       "name": "langchain-core",
-      "version": "1.8.5"
+      "version": "1.9.2"
     },
     {
       "dependency_surface": "python",
@@ -382,7 +382,7 @@
       "license": "MIT",
       "metadata_source": "python package metadata: License-Expression",
       "name": "langgraph",
-      "version": "1.2.24"
+      "version": "1.3.0"
     },
     {
       "dependency_surface": "python",
@@ -518,7 +518,7 @@
       "license": "Apache-2.0",
       "metadata_source": "python package metadata: License-Expression",
       "name": "openai",
-      "version": "3.60.0"
+      "version": "3.66.0"
     },
     {
       "dependency_surface": "python",
@@ -870,7 +870,7 @@
       "license": "MIT",
       "metadata_source": "python package metadata: License",
       "name": "sqlalchemy",
-      "version": "2.0.58"
+      "version": "2.0.59"
     },
     {
       "dependency_surface": "python",

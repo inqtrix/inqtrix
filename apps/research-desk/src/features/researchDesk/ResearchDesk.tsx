@@ -7,9 +7,9 @@ import {
   useReducer,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { createRunEventCoalescer } from '@/features/agent/deltaCoalescer'
 import { useReducedMotion } from 'motion/react'
 import {
   uploadServerFile,
@@ -37,6 +37,7 @@ import {
 } from '@/features/auth/authMode'
 import { AuthLockScreen } from './components/AuthLockScreen'
 import { useSessionTitle } from '@/features/sessionTitle/useSessionTitle'
+import { clearPendingInputs, createCanvasSaveRegistry, type TabSends } from '@/features/agent'
 import { updateTitleDraftIdentity } from '@/features/sessionTitle/draftStorage'
 import { hydrateSharedEditorTarget } from '@/features/sharing/sharedEditorTarget'
 import { useEditorHistoryApi } from '@/features/editor/useEditorHistoryApi'
@@ -80,6 +81,7 @@ import type {
   ProjectState,
 } from '@/features/project/types'
 import { EMBED_MODELS } from '@/features/project/types'
+import { ANSWER_DELTA_TYPE, createEventContractGate, useBrowserEventStream } from '@/features/researchRuns'
 import { RunStillCancellingError, useResearchRunApi } from '@/features/researchRuns/useResearchRunApi'
 import { useResearchRunImport } from '@/features/researchRuns/useResearchRunImport'
 import { useServerDiscovery } from '@/features/researchRuns/useServerDiscovery'
@@ -95,10 +97,20 @@ import type {
 import { SettingsWindow, type SettingsRequest } from '@/features/settings/SettingsWindow'
 import { AgentSessionList } from '@/features/agent/AgentSessionList'
 import { AgentWorkspace } from '@/features/agent/AgentWorkspace'
-import { DEMO_OPERATION_DESCRIPTORS, registerOperationDescriptors } from '@/features/agent'
+import {
+  browserStorage,
+  createRunEventCoalescer,
+  DEMO_OPERATION_DESCRIPTORS,
+  readLastAgentSession,
+  registerEventCatalog,
+  registerOperationDescriptors,
+  registerWorkflowPhases,
+  rememberLastAgentSession,
+} from '@/features/agent'
+import type { AgentSessionRecord } from '@/features/agent'
 import { useAgentSessionsApi } from '@/features/agent/useAgentSessionsApi'
-import { emptyAgentComposerDraft } from '@/features/agent/composerDraft'
-import { effectiveAgentAutonomy, effectiveAgentDepth } from '@/features/agent/agentStatusOverview'
+import { emptyAgentComposerDraft, hasUnsentAgentDraft } from '@/features/agent/composerDraft'
+import { effectiveAgentAutonomy } from '@/features/agent/agentStatusOverview'
 import { reportComposedCharsMax } from '@/features/agent/reportRequirement'
 import { createAgentDemo } from '@/features/agent/demo'
 import { agentRuleSources } from '@/features/agent/contextCategories'
@@ -116,7 +128,7 @@ import {
 } from '@/features/knowledge/useKnowledgeCollectionsApi'
 import { QuotaMeterProvider } from '@/features/quota/QuotaMeterContext'
 import {
-  carryCollectionsToNewSession,
+  carryToNewSession,
   collectionIdsForSession,
   withSessionCollectionIds,
 } from '@/features/agent/sessionComposer'
@@ -131,6 +143,7 @@ import { refreshTokenFor, useUserInvalidationEvents } from '@/features/sharing/u
 import type { InboxShare } from '@/features/sharing/types'
 import { seedDemoStack } from '@/features/admin/demo'
 import { useTemplateSync } from '@/features/promptLibrary/useTemplateSync'
+import { researchTiers } from '@/features/agent'
 import { DeepResearchWorkspace } from '@/features/deepResearch/DeepResearchWorkspace'
 import { useOpenResearch } from '@/features/deepResearch/openResearch'
 import { useResearchActivity } from '@/features/deepResearch/researchActivity'
@@ -270,6 +283,9 @@ export function ResearchDesk({
   // beyond a successful submit.
   const [authIdentifier, setAuthIdentifier] = useState('')
   const [authPassword, setAuthPassword] = useState('')
+  const [inputRevision, setInputRevision] = useState(0)
+  const [followupRevision, setFollowupRevision] = useState(0)
+  const refreshFollowups = useCallback(() => setFollowupRevision((n) => n + 1), [])
   const [localResourceRefreshRevision, setLocalResourceRefreshRevision] = useState(0)
   const [sharedOpenTarget, setSharedOpenTarget] = useState<SharedOpenTarget | null>(null)
   const [sharedResourceError, setSharedResourceError] = useState<string | null>(null)
@@ -390,12 +406,12 @@ export function ResearchDesk({
   const handleImportedRun = useCallback((sourceRunId: string, summary: ResearchRunSummary) => {
     dispatch({ sourceRunId, summary, type: 'adoptImportedApiRun' })
   }, [])
-  // Live events go through ONE coalescer: contiguous answer deltas of a
-  // publication (a live answer arrives token by token) become one dispatch
-  // per animation frame; every other event flushes first so nothing
-  // reorders.
+  // Live events go through ONE coalescer: the live text frames of an attempt
+  // (a reconnect replays the attempt from its first frame on) become one
+  // dispatch per animation frame; every other event flushes first, so
+  // nothing reorders.
   const liveEventCoalescer = useRef(
-    createRunEventCoalescer((event) => dispatch({
+    createRunEventCoalescer(ANSWER_DELTA_TYPE, (event) => dispatch({
       event,
       // Arrival time for the run clock's server offset (a frame of
       // coalescing is far below its one-second resolution).
@@ -405,12 +421,12 @@ export function ResearchDesk({
   ).current
   const handleApiEvent = useCallback((event: ResearchRunEvent) => {
     liveEventCoalescer.push(event)
+    if (event.type === 'inqtrix.agent.input.consumed') setInputRevision((n) => n + 1)
   }, [liveEventCoalescer])
   // Catch-up batches (SSE replay after a reload/reconnect, first polling
   // page): one dispatch, one commit, no arrivedLive — history renders in
-  // place instead of replaying itself row by row. The batch continues
-  // after the channel's replay cursor, which already counts any delta the
-  // coalescer still holds, so that delta must land first.
+  // place instead of replaying itself row by row. A live text frame the
+  // coalescer still holds came before the batch, so it lands first.
   const handleApiHistory = useCallback((events: ResearchRunEvent[]) => {
     liveEventCoalescer.flush()
     dispatch({ events, type: 'appendApiRunEvents' })
@@ -449,6 +465,20 @@ export function ResearchDesk({
   useLayoutEffect(() => {
     registerOperationDescriptors(operationDescriptors)
   }, [operationDescriptors])
+  // The run event types the server's catalog names arrive the same way: a
+  // type the reducer has no handler for shows as its entry presents it,
+  // and one the catalog does not name is not applied. The demo sends only
+  // types the reducer handles itself.
+  const eventCatalog = isDemoMode ? undefined : capabilities?.events
+  useLayoutEffect(() => {
+    registerEventCatalog(eventCatalog)
+  }, [eventCatalog])
+  // The phases each workflow declares arrive with its entry: a run's phase
+  // list shows them. The demo's runs report none.
+  const workflows = isDemoMode ? undefined : capabilities?.algorithms
+  useLayoutEffect(() => {
+    registerWorkflowPhases(workflows)
+  }, [workflows])
   // No Silent Fallbacks: warn once when a real backend exposes no timeouts block
   // (older server) so the editor's fixed-fallback aborts are never silent.
   const clientTimeoutsWarnedRef = useRef(false)
@@ -518,7 +548,7 @@ export function ResearchDesk({
   }, [authSession.status, authSession.user?.id, isCookieMode])
   const handleLogout = useCallback(async (returnFocusTo: HTMLElement | null = null) => {
     const succeeded = await ssoLogout()
-    if (succeeded) return
+    if (succeeded) { clearPendingInputs(); return }
     // The settings tell why, where the sign-in is shown. Already open, they
     // keep the control their closing returns the focus to.
     setSettingsRequest((current) => ({
@@ -558,10 +588,50 @@ export function ResearchDesk({
     && authSession.projectNamespace
       ? authSession.projectNamespace
       : state.workspaceId
+  // The server keeps no selection: the agent session opened last is
+  // remembered in this browser for each user and workspace, and a reload
+  // writes it back as the remembered choice that every restore reads. Known
+  // only once the server named its sign-in, and the session its user.
+  const lastAgentSessionUser = !discoveryReady || isDemoMode
+    ? null
+    : isCookieMode
+      ? (authSession.status === 'authenticated' ? authSession.user?.id ?? null : null)
+      : authMode
+  useEffect(() => {
+    // Discovery starts with a provisional anonymous session. It cannot
+    // establish a sign-out or authorize discarding an unconfirmed send.
+    if (health && lastAgentSessionUser) clearPendingInputs(lastAgentSessionUser)
+  }, [health, lastAgentSessionUser])
+  const lastAgentSessionScope = useMemo(
+    () => (lastAgentSessionUser === null
+      ? null
+      : { userId: lastAgentSessionUser, workspaceId: effectiveWorkspaceId }),
+    [effectiveWorkspaceId, lastAgentSessionUser],
+  )
+  useEffect(() => {
+    if (!lastAgentSessionScope) return
+    const sessionId = readLastAgentSession(browserStorage(), lastAgentSessionScope)
+    if (sessionId) dispatch({ sessionId, type: 'restoreAgentSessionChoice' })
+  }, [lastAgentSessionScope])
+  useEffect(() => {
+    if (!lastAgentSessionScope || !state.selectedAgentSessionId) return
+    rememberLastAgentSession(browserStorage(), lastAgentSessionScope, state.selectedAgentSessionId)
+  }, [lastAgentSessionScope, state.selectedAgentSessionId])
+  // One event stream per browser and user: the runs, indexing jobs and
+  // invalidations of every tab of this user come through the one tab that
+  // holds it. Mounted here and nowhere else.
+  const browserEvents = useBrowserEventStream({
+    enabled: !isDemoMode
+      && isCookieMode
+      && authSession.status === 'authenticated',
+    userId: authSession.user?.id ?? null,
+    workspaceId: effectiveWorkspaceId,
+  })
   const userInvalidation = useUserInvalidationEvents({
     enabled: !isDemoMode
       && isCookieMode
       && authSession.status === 'authenticated',
+    events: browserEvents,
     gateway: isGateway,
     userId: authSession.user?.id ?? null,
   })
@@ -570,7 +640,7 @@ export function ResearchDesk({
   // reset or an unknown scope refreshes every list.
   const scopedRefreshToken = (scopes: readonly string[]) =>
     refreshTokenFor(userInvalidation.refresh, scopes) + localResourceRefreshRevision
-  const runsRefreshToken = scopedRefreshToken(['runs', 'sharing'])
+  const runsRefreshToken = scopedRefreshToken(['runs', 'sharing']) + followupRevision
   const skillsRefreshToken = scopedRefreshToken(['skills'])
   const knowledgeRefreshToken = scopedRefreshToken(['knowledge_collections', 'indexing', 'sharing'])
   const editorRefreshToken = scopedRefreshToken(['editor_documents', 'sharing', 'collaboration_guest_policy'])
@@ -610,6 +680,15 @@ export function ResearchDesk({
     enabled: skillsEnabled,
     refreshToken: skillsRefreshToken,
   })
+  // From the first server that names another run event contract no run
+  // frame is applied, and the page reloads itself once no unsent agent draft
+  // would be lost; the capabilities and the draft feed it below.
+  const agentDraftOpenRef = useRef(false)
+  const [eventContract] = useState(() => createEventContractGate({
+    hasUnsentDraft: () => agentDraftOpenRef.current,
+    reload: reloadApplication,
+    storage: () => window.sessionStorage,
+  }))
   const {
     cancelRun,
     deleteRun,
@@ -626,6 +705,8 @@ export function ResearchDesk({
     // list prematurely under the browser id before the namespace resolves.
     canList: discoveryReady && authUnlocked,
     enabled: !isDemoMode,
+    events: browserEvents,
+    eventContract,
     onEvent: handleApiEvent,
     onHistory: handleApiHistory,
     onResult: handleApiResult,
@@ -685,11 +766,12 @@ export function ResearchDesk({
     () => (knowledgeAvailable
       ? {
           apiKey: apiKey.trim() || undefined,
+          events: browserEvents,
           useFileIngestion: serverParserAvailable,
           workspaceId: effectiveWorkspaceId,
         }
       : null),
-    [apiKey, knowledgeAvailable, serverParserAvailable, effectiveWorkspaceId],
+    [apiKey, browserEvents, knowledgeAvailable, serverParserAvailable, effectiveWorkspaceId],
   )
   // Without a knowledge server an index is built by a simulation, on every
   // page and not only where the resources show.
@@ -880,11 +962,18 @@ export function ResearchDesk({
   }), [])
   const editorListDocuments = useMemo(() => projectEditorDocuments(state), [state.editorDocumentOrder, state.editorDocuments])
   const editorListFolders = useMemo(() => projectEditorFolders(state), [state.editorFolderOrder, state.editorFolders])
+  const tabSends = useMemo<TabSends>(() => new Map(), [
+    lastAgentSessionUser, effectiveWorkspaceId, state.projectEpoch, isDemoMode,
+  ])
   const agentSessionSync = useAgentSessionsApi({
     apiKey: apiKey.trim() || undefined,
     dispatch,
     projectEpoch: state.projectEpoch,
-    refreshKey: agentListRefresh,
+    tabSends,
+    inputUser: lastAgentSessionUser,
+    // A verified return to this tab refreshes the session list too.
+    // Individual run frames do not invalidate the entire sidebar.
+    refreshKey: agentListRefresh + userInvalidation.refresh.all,
     sessionGroups: state.agentSessionGroups,
     sessionOrder: state.agentSessionOrder,
     selectedSessionId: state.selectedAgentSessionId,
@@ -1063,19 +1152,50 @@ export function ResearchDesk({
   // the run setup.
   const [agentDraftQuestion, setAgentDraftQuestion] = useState('')
   const [agentComposerDraft, setAgentComposerDraft] = useState(emptyAgentComposerDraft)
-  const [agentAutonomy, setAgentAutonomy] = useState<string | null>(null)
-  // Thoroughness: lifted like autonomy, so Deep genuinely
-  // stays on across view switches until the user toggles it off.
-  const [agentDepth, setAgentDepth] = useState<'normal' | 'deep' | null>(null)
-  // Stufe (speed/depth ladder) picked on this page; lifted like depth so it
-  // survives view switches. null = no pick on this page: the workspace then
-  // starts on the user's last pick or the server default.
+  const [agentDocumentId, setAgentDocumentId] = useState<string | null>(null)
+  const [draftOrigin, setDraftOrigin] = useState<{ id: string | null; title: string } | null>(null)
+  const agentDraftOpen = agentDocumentId !== null || hasUnsentAgentDraft(agentDraftQuestion, agentComposerDraft)
+  // The target belongs to the first edit, not to the current rail highlight.
+  // A null id is a first question, distinct from an absent draft.
+  if (agentDraftOpen && !draftOrigin) {
+    const id = state.selectedAgentSessionId
+    setDraftOrigin({ id, title: id ? state.agentSessions[id]?.title ?? '' : '' })
+  } else if (!agentDraftOpen && draftOrigin) {
+    setDraftOrigin(null)
+  }
+  const awayFromDraft = draftOrigin && draftOrigin.id !== state.selectedAgentSessionId ? draftOrigin : null
+  useEffect(() => {
+    agentDraftOpenRef.current = agentDraftOpen
+    eventContract.draftChanged()
+  }, [agentDraftOpen, eventContract])
+  // Compared before any run replays: the run list waits for the discovery
+  // that brings the capabilities, and the streams wait for the run list.
+  useEffect(() => {
+    eventContract.compare(capabilities?.event_contract_version)
+  }, [capabilities, eventContract])
+  // A receipt may arrive after the editor has unmounted. Only the exact
+  // revision that was submitted may consume text or attachments.
+  const agentDraftVersion = useRef(0)
+  useLayoutEffect(() => {
+    agentDraftVersion.current += 1
+  }, [
+    agentDraftQuestion, agentDocumentId, agentComposerDraft.doc, agentComposerDraft.checkpoint, agentComposerDraft.canvasCommentQueue,
+    agentComposerDraft.reportIds, agentComposerDraft.ruleIds, agentComposerDraft.skillIds,
+    agentComposerDraft.pinnedCanvasArtifactId, agentComposerDraft.inputTarget, state.projectEpoch, effectiveWorkspaceId, lastAgentSessionUser,
+  ])
+  const readDraftVersion = useCallback(() => agentDraftVersion.current, [])
+  // Permission is local to this conversation and is never restored from disk.
+  const [autonomyBySession, setAutonomyBySession] = useState<Record<string, string>>({})
+  const sessionKey = state.selectedAgentSessionId ?? ''
+  const setAgentAutonomy = useCallback((mode: string) => {
+    setAutonomyBySession(current => ({ ...current, [sessionKey]: mode }))
+  }, [sessionKey])
   const [agentTier, setAgentTier] = useState<
-    import('@/features/researchRuns/types').AgentTierId | null
+    import('@/features/researchRuns/types').TierId | null
   >(null)
   // Only a real pick in the menu becomes the user's last pick.
   const handleAgentTierChange = useCallback((
-    tier: import('@/features/researchRuns/types').AgentTierId | null,
+    tier: import('@/features/researchRuns/types').TierId | null,
   ) => {
     setAgentTier(tier)
     if (tier) setLastAgentTier(tier)
@@ -1096,30 +1216,42 @@ export function ResearchDesk({
       collectionIds,
     ))
   }, [state.selectedAgentSessionId])
-  const previousAgentSessionIdRef = useRef(state.selectedAgentSessionId)
+  const discardAgentDraft = useCallback(() => {
+    setDraftOrigin(null)
+    setAgentComposerDraft(emptyAgentComposerDraft())
+    setAgentDraftQuestion('')
+    setAgentDocumentId(null)
+  }, [])
+  // Never project another account's draft, even for one paint.
+  const scope = JSON.stringify([isDemoMode, lastAgentSessionUser, effectiveWorkspaceId, state.projectEpoch])
+  const [draftScope, setDraftScope] = useState(scope)
+  const [canvasSaves, setCanvasSaves] = useState(createCanvasSaveRegistry)
+  const unsavedCanvas = useSyncExternalStore(canvasSaves.subscribe, canvasSaves.hasDrafts)
   useEffect(() => {
-    const previous = previousAgentSessionIdRef.current
-    previousAgentSessionIdRef.current = state.selectedAgentSessionId
-    // Switching sessions ends the draft's knowledge switch: a session that
-    // never asked shows no glyph, whatever the previous session switched.
-    // Held here, not in the workspace: there it ran on every remount too.
-    setAgentComposerDraft((draft) => (
-      draft.knowledgeSwitch === undefined ? draft : { ...draft, knowledgeSwitch: undefined }
-    ))
-    if (previous === null && state.selectedAgentSessionId !== null) {
-      setAgentCollectionIdsBySession((current) => carryCollectionsToNewSession(
-        current,
-        previous,
-        state.selectedAgentSessionId,
-      ))
+    if (!unsavedCanvas) return
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
     }
-  }, [state.selectedAgentSessionId])
-  const [agentDocumentId, setAgentDocumentId] = useState<string | null>(null)
-  const agentRunAutonomy = effectiveAgentAutonomy(agentAutonomy, capabilities?.agent)
-  const effectiveDepth = effectiveAgentDepth(
-    agentDepth,
-    capabilities?.agent?.default_depth,
-  )
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [unsavedCanvas])
+  if (scope !== draftScope) {
+    setDraftScope(scope)
+    setCanvasSaves(createCanvasSaveRegistry)
+    discardAgentDraft()
+    setAgentCollectionIdsBySession({})
+    setAutonomyBySession({})
+  }
+  // Only a session created by submitting this first question inherits its
+  // chips. Choosing an existing session is not an implicit creation.
+  const bindFirstQuestion = useCallback((session: AgentSessionRecord) => {
+    setDraftOrigin({ id: session.id, title: session.title })
+    setAutonomyBySession(current => carryToNewSession(current, null, session.id))
+    setAgentCollectionIdsBySession((current) => carryToNewSession(current, null, session.id))
+    setAgentComposerDraft((draft) => ({ ...draft, knowledgeSwitch: undefined }))
+  }, [])
+  const agentRunAutonomy = effectiveAgentAutonomy(autonomyBySession[sessionKey], capabilities?.agent)
   const projectStateRef = useRef(state)
   projectStateRef.current = state
   const agentDemo = useMemo(
@@ -1203,11 +1335,8 @@ export function ResearchDesk({
     if (!chatModelTier) return
     dispatch({ tier: chatModelTier, type: 'seedChatModelTierFromPreference' })
   }, [chatModelTier, chatSeedReady, chatSelectionUntouched])
-  // Agent seeding waits for the active session's DETAIL: the session list is
-  // deliberately metadata-only, so before the items_json fetch lands, "no
-  // pick stored" and "pick not loaded yet" are indistinguishable. Seeding in
-  // that gap — and worse, writing the seed into the session — is exactly what
-  // broke the first attempt at session stickiness.
+  // The list contains only metadata. Wait for items_json before seeding
+  // the model preference to avoid overwriting a saved session choice.
   const activeAgentSession = state.ui.selectedAgentSessionId
     ? state.agentSessions[state.ui.selectedAgentSessionId] ?? null
     : null
@@ -1898,9 +2027,9 @@ export function ResearchDesk({
           // The count on the entry stands for waiting invitations: the
           // settings then open where they are. The key and the search show
           // no count and open the settings at their start.
-          onOpenSettings: (returnFocusTo) => setSettingsRequest({
+          onOpenSettings: (returnFocusTo, section) => setSettingsRequest({
             returnFocusTo,
-            section: sharingEnabled && sharingInbox.pendingCount > 0 ? 'sharing' : null,
+            section: section ?? (sharingEnabled && sharingInbox.pendingCount > 0 ? 'sharing' : null),
             window: 'settings',
           }),
           onSaveProject: () => void handleSaveProject(),
@@ -1977,6 +2106,7 @@ export function ResearchDesk({
           <div
             className="flex h-full min-h-0 w-full min-w-0 flex-col"
             key={deferredActiveView}
+            data-workspace-view={deferredActiveView}
           >
           {deferredActiveView === 'editor' ? (
             <FrameSurfaceContext.Provider value="editor">
@@ -2003,6 +2133,7 @@ export function ResearchDesk({
                 reportOptions={reportOptions}
                 selectedModelTier={state.ui.selectedChatModelTier}
                 serverFileUpload={serverFileUpload}
+                uploadLimitBytes={capabilities?.files?.max_file_bytes}
                 serverParserAvailable={serverParserAvailable}
                 onRetryAttachment={retryAttachmentUpload}
                 state={state}
@@ -2030,13 +2161,19 @@ export function ResearchDesk({
                 dispatch={dispatch}
                 knowledgeDataSource={knowledgeDataSource}
                 documents={agentDocumentOptions}
+                key={draftScope}
+                saveRegistry={canvasSaves}
+                readDraftVersion={readDraftVersion}
+                awayFromDraft={awayFromDraft}
+                onDiscardDraft={discardAgentDraft}
+                onFirstQuestionBound={bindFirstQuestion}
                 composerDraft={agentComposerDraft}
                 onComposerDraftChange={setAgentComposerDraft}
                 draftQuestion={agentDraftQuestion}
                 memoryEnabled={agentMemoryEnabled}
                 skillsApi={skillsEnabled ? skillsApi : null}
                 onAutonomyChange={setAgentAutonomy}
-                onDepthChange={setAgentDepth}
+                defaultAgentModel={chosenStackModels?.node_models?.agent_kernel?.model}
                 modelCatalog={chatModelCatalog}
                 modelOptions={chatModelOptions}
                 modelOptionsStatus={chatModelOptionsState.status}
@@ -2048,13 +2185,16 @@ export function ResearchDesk({
                 onSelectedCollectionIdsChange={setAgentCollectionIds}
                 onSelectedDocumentIdChange={setAgentDocumentId}
                 selectedAutonomy={agentRunAutonomy}
-                selectedDepth={effectiveDepth}
                 selectedTier={agentTier}
                 lastTier={lastAgentTier}
                 onTierChange={handleAgentTierChange}
                 selectedCollectionIds={agentCollectionIds}
                 selectedDocumentId={agentDocumentId}
                 serverEnabled={!isDemoMode}
+                tabSends={tabSends}
+                inputUser={lastAgentSessionUser}
+                inputRefresh={scopedRefreshToken(['agent_inputs']) + inputRevision}
+                refreshRuns={refreshFollowups}
                 sessionSync={agentSessionSync}
                 chosenStack={stackDiscoveryStatus === 'available' ? state.ui.selectedStack : undefined}
                 demo={agentDemo}
@@ -2108,12 +2248,20 @@ export function ResearchDesk({
             />
           ) : deferredActiveView === 'deep-research' ? (
             <DeepResearchWorkspace
+              key={draftScope}
               agent={{
+                active: state.ui.activeView === 'deep-research',
+                readDraftVersion,
+                canStart: isDemoMode || (capabilities?.agent?.tiers
+                  ? !!researchTiers(capabilities.agent.tiers)?.length
+                  : undefined),
+                saveRegistry: canvasSaves,
                 apiKey: apiKey.trim() || undefined,
                 demo: isDemoMode,
                 demoActions: agentDemo,
                 dispatch,
                 draftQuestion: agentDraftQuestion,
+                hasDraft: agentDraftOpen,
                 // Stopped as the Agent Desk stops a run: the demo's twin, or
                 // the server for a run one may change.
                 onCancelRun: (runId) => {
@@ -2127,7 +2275,8 @@ export function ResearchDesk({
                 },
                 // "Erneut starten": the question alone in the input of a new session.
                 onRestart: (question) => {
-                  setAgentComposerDraft(emptyAgentComposerDraft())
+                  discardAgentDraft()
+                  setDraftOrigin({ id: null, title: '' })
                   setAgentDraftQuestion(question)
                 },
                 onDeleteSession: (sessionId) => {
@@ -2143,6 +2292,7 @@ export function ResearchDesk({
               }}
               // "Dazu fragen": a new session of the Agent Desk with the report attached.
               onAsk={(runId) => {
+                discardAgentDraft()
                 setAgentComposerDraft({ ...emptyAgentComposerDraft(), reportIds: [runId] })
                 dispatch({ sessionId: null, type: 'selectAgentSession' })
                 dispatch({ type: 'setActiveView', view: 'agent' })
@@ -2196,6 +2346,7 @@ export function ResearchDesk({
               }
               serverFeatureLabels={serverFeatureLabels}
               serverFileUpload={serverFileUpload}
+              uploadLimitBytes={capabilities?.files?.max_file_bytes}
               serverParserAvailable={serverParserAvailable}
               retryServerUpload={retryServerAssetUpload}
               uploadRegistry={uploadRegistry}

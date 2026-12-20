@@ -1009,10 +1009,14 @@ def execute_indexing_operation(
     indexing books quota but no ledger rows).
     """
 
+    from inqtrix.auth.principal import ANONYMOUS_PRINCIPAL
+    from inqtrix.harness.contracts.budget import BudgetPurpose
+    from inqtrix.services.provider_budget import standalone_budget
     from inqtrix.observability.context import (
         bind_feature,
         bind_usage_subject,
         clear_usage_subject,
+        current_usage_subject,
         reset_feature,
     )
 
@@ -1030,20 +1034,22 @@ def execute_indexing_operation(
     )
     bind_usage_subject(ledger_tenant, ledger_user, workspace_id)
     try:
-        _dispatch_indexing_operation(
-            handle,
-            knowledge_service=knowledge_service,
-            operation_kind=operation_kind,
-            collection_id=collection_id,
-            embedding_model=embedding_model,
-            generation_id=generation_id,
-            document_id=document_id,
-            revision_id=revision_id,
-            quota_service=quota_service,
-            quota_subject=quota_subject,
-            authority_check=authority_check,
-            actor_user_id=actor_user_id,
-        )
+        actor = current_usage_subject() or ANONYMOUS_PRINCIPAL
+        with _run_dependency_boundary(standalone_budget(actor, BudgetPurpose.EMBEDDING, indexing=True)):
+            _dispatch_indexing_operation(
+                handle,
+                knowledge_service=knowledge_service,
+                operation_kind=operation_kind,
+                collection_id=collection_id,
+                embedding_model=embedding_model,
+                generation_id=generation_id,
+                document_id=document_id,
+                revision_id=revision_id,
+                quota_service=quota_service,
+                quota_subject=quota_subject,
+                authority_check=authority_check,
+                actor_user_id=actor_user_id,
+            )
     finally:
         reset_feature(feature_token)
         clear_usage_subject()

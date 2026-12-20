@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from inqtrix.markdown_text import normalize_agent_markdown, normalize_agent_markdown_at
+from inqtrix.markdown_text import (
+    normalize_agent_markdown,
+    normalize_agent_markdown_at,
+    normalize_writer_markdown,
+)
 from inqtrix.agents.scheduler import TASK_SUMMARY_CUT_MARK, task_result_summary
 
 
@@ -29,6 +33,32 @@ def test_genuine_inline_and_block_math_are_preserved() -> None:
     )
 
     assert normalize_agent_markdown(markdown) == markdown
+
+
+def test_spaced_arithmetic_survives_publication_beside_currency() -> None:
+    expressions = (
+        "(8 + 6 + 4 + 2) / 4 = 5",
+        "x - y - z - w",
+        "a + (b * (c - d)) = 1.5",
+        "α + β + γ < 7,5",
+        "2 × 3 × 4 × 5",
+        "α - β - γ - δ",
+        "a ÷ b ÷ c ÷ d",
+    )
+    for expression in expressions:
+        for form in (expression, expression.replace(" ", "")):
+            source = f"Cost: $12 per unit. Result: ${form}$."
+            expected = rf"Cost: \$12 per unit. Result: ${form}$."
+            assert normalize_writer_markdown(source) == expected
+            assert normalize_writer_markdown(expected) == expected
+            start = source.index("Result:")
+            assert normalize_agent_markdown_at(source, [(start, len(source))]) == source
+
+    # Long candidates need a complete expression, even with an operator.
+    for other in ("1 + 2 + 3 + (4", "1 + 2 + 3 + 4)", "1 + 2 + 3 + tax", "1 + 2 + 3 + 4 +"):
+        assert normalize_agent_markdown(f"${other}$") == rf"\${other}\$"
+    assert normalize_agent_markdown("$a + b = c$") == "$a + b = c$"
+    assert normalize_agent_markdown("$4 + 5 + 6 + 7 = $22") == r"\$4 + 5 + 6 + 7 = \$22"
 
 
 def test_code_spans_and_fences_are_preserved_while_prose_is_normalized() -> None:

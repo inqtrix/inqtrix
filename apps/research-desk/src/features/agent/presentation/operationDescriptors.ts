@@ -19,6 +19,8 @@ import { useSyncExternalStore } from 'react'
 import type { AgentToolManifestEntry } from '@/features/researchRuns'
 import type { TranslationDictionary } from '@/i18n/translations'
 
+import { MODEL_TURN_SCOPE_ID } from '../progress'
+
 /** The glyphs the interface draws: the server's `IconKey`, a closed set. */
 export const ICON_KEYS = ['web', 'knowledge', 'document', 'canvas', 'generic'] as const
 export type IconKey = (typeof ICON_KEYS)[number]
@@ -52,8 +54,13 @@ export type OperationDescriptor = {
   failedLabelKey?: string
   /** The wording of a row that failed after reading part of its work (kernel rows only). */
   partialLabelKey?: string
-  /** What the run's headline says while its row runs (kernel rows only). */
-  headlineKey?: string
+  /** The scope of the run's own progress that says whether its row runs (kernel rows only): the
+   * row's own status no longer does. */
+  progressScope?: string
+  /** The stages its progress declares, by stage id: the translation key of each stage's words. */
+  progressStages: Readonly<Record<string, string>>
+  /** What its progress counts, where it declares that. */
+  progressUnit?: string
   iconKey: IconKey
   /** The group whose consecutive rows fold into one; '' for none. */
   groupKey: string
@@ -80,11 +87,18 @@ type KernelRow = Pick<OperationDescriptor, 'labelKey'> & Partial<OperationDescri
 const KERNEL_ROWS: Record<string, KernelRow> = {
   // The planner's own tool: its list renders as the run's checklist.
   write_todos: { labelKey: '', hidden: true },
-  // Every model turn of a run rides one row: one word whether it runs or
-  // settled, the glyph carries the state.
+  // The row of the run's model turn while it runs: one word. Whether a turn
+  // runs, at which stage and how alive, says the run's progress of its
+  // model turn; no stored row marks a turn.
   'agent.model.turn': {
     labelKey: 'agent.activityOperations.modelTurnSummary',
-    headlineKey: 'agent.activity.thinking',
+    progressScope: MODEL_TURN_SCOPE_ID,
+    progressStages: {
+      thinking: 'agent.activity.thinking',
+      compacting: 'agent.activity.compacting',
+      // From the first part of a call that writes a document; the frame names no tool.
+      writing_document: 'agent.activity.writingDocument',
+    },
   },
   // One row per document an analysis reads, counted against its planned windows.
   document_analysis: {
@@ -119,6 +133,7 @@ const KERNEL_ROWS: Record<string, KernelRow> = {
 export const KERNEL_ROW_NAMES: readonly string[] = Object.keys(KERNEL_ROWS)
 
 const PLAIN: Omit<OperationDescriptor, 'id' | 'tool' | 'labelKey'> = {
+  progressStages: {},
   iconKey: 'generic',
   groupKey: '',
   gateTitleKey: '',
@@ -150,6 +165,10 @@ function descriptorOf(entry: AgentToolManifestEntry): OperationDescriptor & { id
     id: entry.id,
     tool: entry.tool,
     labelKey: entry.label_key,
+    progressStages: Object.fromEntries(
+      (entry.progress?.stages ?? []).map((stage) => [stage.stage_id, stage.label_key]),
+    ),
+    ...(entry.progress?.unit ? { progressUnit: entry.progress.unit } : {}),
     iconKey: iconKey(entry.icon_key, name),
     groupKey: entry.group_key,
     gateTitleKey: entry.gate_title_key,
@@ -199,6 +218,13 @@ export function describeOperation(name: string | null | undefined): OperationDes
   // Own rows only: a tool named `constructor` must not read a member of every object.
   const kernel = Object.hasOwn(KERNEL_ROWS, name) ? KERNEL_ROWS[name] : undefined
   return kernel ? { id: null, tool: null, ...PLAIN, ...kernel } : undefined
+}
+
+/** The descriptor of the kernel row whose live state a scope of the run's own progress carries,
+ * such as the model turn; undefined for a scope no row names. */
+export function describeProgressScope(scopeId: string): OperationDescriptor | undefined {
+  const name = KERNEL_ROW_NAMES.find((row) => KERNEL_ROWS[row].progressScope === scopeId)
+  return name ? describeOperation(name) : undefined
 }
 
 /** Re-render a component when the register changes (the capabilities arrive). */

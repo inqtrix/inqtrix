@@ -24,12 +24,12 @@ import {
   translationAt,
 } from './operationDescriptors'
 
-const SNAPSHOT: AgentToolManifestEntry[] = JSON.parse(
+const SNAPSHOT: AgentToolManifestEntry[] = (JSON.parse(
   readFileSync(
     fileURLToPath(new URL('../../../../../../tests/fixtures/registry_manifest.json', import.meta.url)),
     'utf-8',
   ),
-)
+) as { tools: AgentToolManifestEntry[] }).tools
 
 const KEYS = ['label_key', 'gate_title_key', 'gate_hint_key'] as const
 
@@ -42,8 +42,9 @@ describe('operation descriptors', () => {
   it('names every published key in German and English', () => {
     const missing: string[] = []
     for (const entry of SNAPSHOT) {
-      for (const field of KEYS) {
-        const key = entry[field]
+      // The words of the stages a call's progress declares, too.
+      const stages = (entry.progress?.stages ?? []).map((stage) => stage.label_key)
+      for (const key of [...KEYS.map((field) => entry[field]), ...stages]) {
         if (!key) continue
         for (const locale of ['de', 'en'] as const) {
           if (!translationAt(translations[locale], key)) missing.push(`${locale} ${key}`)
@@ -51,6 +52,7 @@ describe('operation descriptors', () => {
       }
     }
     expect(missing).toEqual([])
+    expect(SNAPSHOT.some((entry) => (entry.progress?.stages.length ?? 0) > 0)).toBe(true)
   })
 
   it('draws every published glyph', () => {
@@ -98,7 +100,7 @@ describe('operation descriptors', () => {
       const descriptor = describeOperation(name)!
       if (!descriptor.hidden) expect(descriptor.labelKey, name).toBeTruthy()
       for (const locale of ['de', 'en'] as const) {
-        for (const key of [descriptor.labelKey, descriptor.activeLabelKey, descriptor.failedLabelKey, descriptor.partialLabelKey, descriptor.headlineKey]) {
+        for (const key of [descriptor.labelKey, descriptor.activeLabelKey, descriptor.failedLabelKey, descriptor.partialLabelKey, ...Object.values(descriptor.progressStages)]) {
           if (key) expect(translationAt(translations[locale], key), `${locale} ${key}`).toBeTruthy()
         }
       }

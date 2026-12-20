@@ -13,7 +13,7 @@ import pytest
 from inqtrix.exceptions import AgentRateLimited, AzureOpenAIAPIError
 from inqtrix.providers.azure import AzureOpenAILLM
 
-pytestmark = pytest.mark.replay
+pytestmark = [pytest.mark.replay, pytest.mark.usefixtures("standalone_provider_calls")]
 
 
 @pytest.fixture(scope="module")
@@ -44,30 +44,20 @@ def test_complete_success_api_key_replay() -> None:
     """API-key auth + happy-path completion."""
     provider = _build_with_api_key()
 
-    state: dict = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
-    response = provider.complete_with_metadata("Test", state=state)
+    response = provider.complete_with_metadata("Test")
 
     assert "Azure OpenAI" in response.content
     assert response.prompt_tokens == 9
     assert response.completion_tokens == 16
-    assert state["total_prompt_tokens"] == 9
 
 
 @pytest.mark.vcr
-def test_rate_limit_replay(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An EXHAUSTED 429 budget raises ``AgentRateLimited``.
-
-    A 429 is retried with backoff; the single-429 cassette covers the
-    escalation path, so the rate-limit retry budget is set to 0 here to
-    exhaust it on the first hit.
-    """
-    monkeypatch.setattr(
-        "inqtrix.providers.base._SDK_RATE_LIMIT_MAX_RETRIES", 0
-    )
+def test_rate_limit_replay() -> None:
+    """The recorded pause exceeds the call's waiting allowance."""
     provider = _build_with_api_key()
 
     with pytest.raises(AgentRateLimited):
-        provider.complete("Triggert Rate-Limit")
+        provider.complete("Triggert Rate-Limit", timeout=2)
 
 
 @pytest.mark.vcr

@@ -17,7 +17,8 @@ from inqtrix.observability.otel import add_span_event, span_is_recording
 from inqtrix.search_result import GroundedSearchResult, GroundedSource
 from inqtrix.settings import AgentSettings
 from inqtrix.scoring import claim_assessments
-from inqtrix.text import LOG_CUT_MARKER, shorten_visibly
+from inqtrix.harness.contracts.shortening import shorten_visibly
+from inqtrix.text import LOG_CUT_MARKER
 from inqtrix.urls import (
     CredentialBearingUrlError,
     domain_from_url,
@@ -34,6 +35,7 @@ from inqtrix.harness.contracts.events import (
     RESEARCH_QUERY_FINISHED_EVENT,
     RESEARCH_QUERY_STARTED_EVENT,
 )
+from inqtrix.harness.contracts.narration import NARRATION_PARAM_MAX, NARRATION_TEXT_MAX
 
 log = logging.getLogger(__name__)
 
@@ -62,7 +64,6 @@ _SENSITIVE_EVENT_KEYS = frozenset({
 
 # Persistence bound for evidence-content fields in protected iteration logs.
 _LOG_CONTENT_CAP = 20000
-_NARRATION_TEXT_CAP = 400
 
 _TEXT_CAPS = {
     "answer_segment_preview": 500,
@@ -324,23 +325,27 @@ _EVENT_SCHEMAS: dict[str, frozenset[str]] = {
         "quotes_total",
         "quotes_unverified",
     }),
-    # Agent-Desk narration: a strict allowlist so the prose channel can
-    # never grow surprise fields — the transcript renders the payload
-    # verbatim.
+    # Agent-Desk narration: a strict allowlist so the transcript channel can
+    # never grow surprise fields — the desk words a template from its
+    # parameters, and renders a model's prose verbatim.
     NARRATION_EVENT: frozenset({
         "narration_id",
         "kind",
         "text",
-        "phase",
+        "template_key",
+        "params",
+        "language",
+        "phase_id",
+        "related",
         "final",
     }),
-    # The draft of a reviewed answer, rendered verbatim like the answer it
-    # precedes: a strict allowlist, and its Markdown under a key no audit
-    # bound in ``_TEXT_CAPS`` names, because a draft is shown whole.
+    # The draft of a reviewed answer: a strict allowlist. Its text is a
+    # revision of the answer, stored whole there; the event names that
+    # revision and carries no text.
     ANSWER_DRAFT_EVENT: frozenset({
         "artifact_id",
         "draft_id",
-        "markdown",
+        "revision",
         "reference_labels",
     }),
     # An agent run's outcome record: it stays in the run's own stream (no
@@ -851,17 +856,21 @@ def sanitize_event_payload(event: str, payload: dict[str, Any]) -> dict[str, Any
     if schema is not None:
         allowed = schema | _COMMON_EVENT_KEYS
         payload = {k: v for k, v in payload.items() if k in allowed}
-    if event == NARRATION_EVENT and isinstance(payload.get("text"), str):
-        # Narration is rendered verbatim as plain text.  It is a compact
-        # process-status channel, never storage for an answer body.  Keep the
-        # bound event-specific instead of weakening evidence/audit fields that
+    if event == NARRATION_EVENT:
+        # Narration is a compact process-status channel, never storage for an
+        # answer body: its prose and every string a template fills are bound
+        # event-specifically, instead of weakening evidence/audit fields that
         # legitimately use the general 20k protected-log cap.
         payload = dict(payload)
-        payload["text"] = shorten_visibly(
-            payload["text"],
-            _NARRATION_TEXT_CAP,
-            marker=LOG_CUT_MARKER,
-        )
+        if isinstance(payload.get("text"), str):
+            payload["text"] = shorten_visibly(payload["text"], NARRATION_TEXT_MAX, marker=LOG_CUT_MARKER)
+        if isinstance(payload.get("params"), dict):
+            payload["params"] = {
+                name: shorten_visibly(value, NARRATION_PARAM_MAX, marker=LOG_CUT_MARKER)
+                if isinstance(value, str)
+                else value
+                for name, value in payload["params"].items()
+            }
     sanitized = _sanitize_value(payload)
     return sanitized if isinstance(sanitized, dict) else {}
 
@@ -1233,8 +1242,7 @@ def forensic_enabled(settings: AgentSettings) -> bool:
 def unwrap_provider(provider: object) -> object:
     """Return the innermost provider behind adapter/tracing shells.
 
-    Follows the ``_provider`` chain (ConfiguredLLMProvider, the tracing
-    wrappers) to a fixed point so run-start metadata names the real
+    Follows the ``_provider`` chain to a fixed point so run-start metadata names the real
     backend class, never a wrapper.
     """
     seen: set[int] = set()

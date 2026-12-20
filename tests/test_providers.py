@@ -12,7 +12,7 @@ import pytest
 from perplexity import APIError, APIStatusError, APITimeoutError, RateLimitError
 
 from inqtrix.providers.attempts import observe_retries
-from inqtrix.exceptions import AgentRateLimited
+from inqtrix.exceptions import AgentRateLimited, AzureOpenAIAPIError
 from inqtrix.providers.base import (
     DEFAULT_LLM_FANOUT,
     get_llm_provider_capabilities,
@@ -24,6 +24,9 @@ from inqtrix.providers.base import _bounded_timeout
 from tests._sdk_doubles import async_responses_sdk, serve_sdk_calls
 
 
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
+
 def _openai_adapter() -> AzureOpenAILLM:
     """The OpenAI-SDK adapter whose shared request, parsing and retry rules these tests pin."""
     return AzureOpenAILLM(api_key="test-key", base_url="http://localhost:4000/openai/v1/", default_model="gpt-4o")
@@ -33,7 +36,7 @@ def test_the_openai_adapter_passes_max_output_tokens() -> None:
     client = MagicMock()
     client.chat.completions.create.return_value = MagicMock(
         choices=[MagicMock(message=MagicMock(content="ok"))],
-        usage=MagicMock(prompt_tokens=1, completion_tokens=1),
+        model="gpt-4o", usage=MagicMock(prompt_tokens=1, completion_tokens=1),
         model_dump=MagicMock(return_value={
             "choices": [{"message": {"content": "ok"}}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1},
@@ -52,7 +55,7 @@ def test_the_openai_adapter_propagates_finish_reason() -> None:
     client = MagicMock()
     client.chat.completions.create.return_value = MagicMock(
         choices=[MagicMock(message=MagicMock(content="ok"), finish_reason="length")],
-        usage=MagicMock(prompt_tokens=1, completion_tokens=1),
+        model="gpt-4o", usage=MagicMock(prompt_tokens=1, completion_tokens=1),
         model_dump=MagicMock(return_value={
             "choices": [{"message": {"content": "ok"}, "finish_reason": "length"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1},
@@ -74,7 +77,7 @@ def test_the_openai_adapter_retries_a_transient_status_with_visible_notice() -> 
 
     response = MagicMock(
         choices=[MagicMock(message=MagicMock(content="ok"), finish_reason="stop")],
-        usage=MagicMock(prompt_tokens=1, completion_tokens=1),
+        model="gpt-4o", usage=MagicMock(prompt_tokens=1, completion_tokens=1),
         model_dump=MagicMock(return_value={
             "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1},
@@ -316,7 +319,7 @@ def test_a_cached_perplexity_result_does_not_repeat_its_empty_answer_notice() ->
 
 def test_perplexity_agent_rate_limit_escalates() -> None:
     req = httpx.Request("POST", "https://api.perplexity.ai/responses")
-    resp = httpx.Response(429, request=req)
+    resp = httpx.Response(429, request=req, headers={"retry-after": "3600"})
     search, _ = _agent_search(side_effect=RateLimitError("rate", response=resp, body=None))
     with pytest.raises(AgentRateLimited):
         search.search("frage")
@@ -438,15 +441,30 @@ def test_llm_capabilities_ignore_garbage_values() -> None:
     assert get_llm_provider_capabilities(_BadLLM()).max_concurrency == 0
 
 
-def test_configured_llm_provider_forwards_concurrency_cap() -> None:
+def test_instrumenting_a_custom_model_keeps_its_window_and_selectable_models():
+    from inqtrix.providers import instrument_providers
+    from inqtrix.providers.base import ProviderContext
+    from inqtrix.settings import Settings
+
+    class Custom:
+        _context_window_tokens = 4096
+        selectable_models = ("a", "b")
+
+    served = instrument_providers(ProviderContext(llm=Custom(), search=None), Settings()).llm
+    assert served.context_window_tokens == 4096
+    assert served.selectable_models == ["a", "b"]
+
+
+def test_instrumented_provider_forwards_concurrency_cap() -> None:
     """3.3: wrapping a capped provider must not lose its declared cap.
 
     Without forwarding, get_llm_provider_capabilities probes the WRAPPER
     (which declares nothing) and silently falls back to DEFAULT_LLM_FANOUT,
     defeating a custom provider's constructor-first cap.
     """
-    from inqtrix.providers.base import ConfiguredLLMProvider
-    from inqtrix.settings import ModelSettings
+    from inqtrix.providers import instrument_providers
+    from inqtrix.providers.base import ProviderContext
+    from inqtrix.settings import Settings
 
     class _CappedLLM:
         max_llm_concurrency = 2
@@ -454,7 +472,7 @@ def test_configured_llm_provider_forwards_concurrency_cap() -> None:
         def complete(self, *a, **k):  # pragma: no cover - not called here
             return ""
 
-    wrapped = ConfiguredLLMProvider(_CappedLLM(), ModelSettings())
+    wrapped = instrument_providers(ProviderContext(llm=_CappedLLM(), search=None), Settings()).llm
     assert get_llm_provider_capabilities(wrapped).max_concurrency == 2
 
 
@@ -484,7 +502,7 @@ def test_the_openai_adapter_retries_a_rate_limit_then_succeeds() -> None:
 
     ok = MagicMock(
         choices=[MagicMock(message=MagicMock(content="ok"), finish_reason="stop")],
-        usage=MagicMock(prompt_tokens=1, completion_tokens=1),
+        model="gpt-4o", usage=MagicMock(prompt_tokens=1, completion_tokens=1),
         model_dump=MagicMock(return_value={
             "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1},
@@ -508,8 +526,8 @@ def test_the_openai_adapter_retries_a_rate_limit_then_succeeds() -> None:
 
     assert result.content == "ok"
     assert client.chat.completions.create.call_count == 3  # 2 x 429 + success
-    assert sleep.call_count == 2
-    assert all(n["status_code"] == 429 for n in observed)
+    sleep.assert_not_called()
+    assert [n["status_code"] for n in observed] == [429, 429]
     # Server Retry-After is honoured as a FLOOR over exponential backoff, plus a
     # small additive jitter so concurrent callers do not wake in lockstep.
     assert 2.0 <= observed[0]["delay_seconds"] < 3.0
@@ -529,20 +547,14 @@ def test_the_openai_adapter_escalates_a_rate_limit_when_the_budget_is_spent() ->
     provider = _openai_adapter()
     serve_sdk_calls(provider, client)
 
-    with patch("inqtrix.providers.attempts._sleep_before_retry"):
+    with patch("inqtrix.providers.base._retry_delay_seconds", side_effect=[0, 0, 3600]):
         with pytest.raises(AgentRateLimited):
             provider.complete("Hello")
-    # initial + _SDK_RATE_LIMIT_MAX_RETRIES retries.
-    from inqtrix.providers.base import _SDK_RATE_LIMIT_MAX_RETRIES
-
-    assert (
-        client.chat.completions.create.call_count
-        == _SDK_RATE_LIMIT_MAX_RETRIES + 1
-    )
+    assert client.chat.completions.create.call_count == 3
 
 
-def test_rate_limit_and_transient_failures_share_three_attempts() -> None:
-    """Mixed provider failures must not stack independent retry budgets."""
+def test_rate_limit_preserves_the_three_ordinary_attempts() -> None:
+    """A temporary refusal cannot exhaust the remaining attempts for transport failures."""
     from openai import APIStatusError
 
     def _status(code: int) -> APIStatusError:
@@ -553,22 +565,20 @@ def test_rate_limit_and_transient_failures_share_three_attempts() -> None:
 
     ok = MagicMock(
         choices=[MagicMock(message=MagicMock(content="ok"), finish_reason="stop")],
-        usage=MagicMock(prompt_tokens=1, completion_tokens=1),
+        model="gpt-4o", usage=MagicMock(prompt_tokens=1, completion_tokens=1),
         model_dump=MagicMock(return_value={
             "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1},
         }),
     )
     client = MagicMock()
-    # The fourth response must never be reached: all failure categories share
-    # the same three-attempt logical operation.
     client.chat.completions.create.side_effect = [
-        _status(429), _status(503), _status(429), _status(503), _status(429), ok,
+        _status(429), _status(503), _status(429), _status(503), _status(429), _status(503), ok,
     ]
     provider = _openai_adapter()
     serve_sdk_calls(provider, client)
 
-    with patch("inqtrix.providers.attempts._sleep_before_retry"):
-        with pytest.raises(AgentRateLimited):
+    with patch("inqtrix.providers.base._retry_delay_seconds", return_value=0):
+        with pytest.raises(AzureOpenAIAPIError):
             provider.complete_with_metadata("Hello")
-    assert client.chat.completions.create.call_count == 3
+    assert client.chat.completions.create.call_count == 6

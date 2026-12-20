@@ -70,3 +70,11 @@ def costing_group_by(display_keys: tuple[str, ...]) -> tuple[str, ...]:
     """
     missing = tuple(k for k in USAGE_PRICING_KEYS if k not in display_keys)
     return display_keys + missing
+
+
+def usage_bucket_keys(group_by: str | tuple[str, ...]) -> tuple[str, ...]:
+    """Keep distinct tariff and measurement facts until pricing, never as public grouping choices."""
+    keys = normalize_usage_group_by(group_by)
+    if all(key in keys for key in USAGE_PRICING_KEYS):
+        return (*keys, "usage_status", "search_tool")
+    return keys

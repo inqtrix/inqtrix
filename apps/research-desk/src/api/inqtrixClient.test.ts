@@ -40,6 +40,7 @@ import {
   setExpectedUserIdentity,
   setUnauthorizedReload,
   submitAgentRunFeedback,
+  streamIndexingJobEvents,
   streamServerSentEvents,
   streamUserEvents,
   updateAgentMemory,
@@ -1556,6 +1557,40 @@ describe('SSE liveness', () => {
     const request = fetchMock.mock.calls[0]?.[1] as RequestInit
     expect((request.headers as Headers).get('Last-Event-ID')).toBe('40')
   })
+
+  // A viewer that falls too far behind its job gets a gap frame and its
+  // stream ends: it resumes from its last sequence at once and quietly, the
+  // way the run channel does, and the gap frame never reaches the reader.
+  it('resumes an indexing job stream quietly from the last sequence after a gap frame', async () => {
+    const frame = (event: Record<string, unknown>) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`
+    const progress = (sequence: number, type = 'inqtrix.index.progress') =>
+      frame({ type, job_id: 'ix_1', sequence, created_at: 0, data: {} })
+    const bodies = [
+      progress(4) + progress(5) + frame({ type: 'inqtrix.stream.gap', job_id: 'ix_1', durable: false, after: 5 }),
+      progress(6, 'inqtrix.index.completed'),
+    ]
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void input
+      void init
+      return new Response(bodies.shift() ?? '', {
+        headers: { 'Content-Type': 'text/event-stream' },
+        status: 200,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const seen: string[] = []
+
+    await streamIndexingJobEvents('/v1/knowledge/indexing-jobs/ix_1/events', {
+      baseUrl: 'http://api.test',
+      lastEventId: '3',
+      onEvent: (event) => seen.push(`${event.sequence}:${event.type}`),
+    })
+
+    expect(seen).toEqual(['4:inqtrix.index.progress', '5:inqtrix.index.progress', '6:inqtrix.index.completed'])
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const cursors = fetchMock.mock.calls.map((call) => (call[1]?.headers as Headers).get('Last-Event-ID'))
+    expect(cursors).toEqual(['3', '5'])
+  })
 })
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -1651,33 +1686,28 @@ describe('attaching rules to an agent run', () => {
   })
 })
 
-describe('incognito flag on outgoing requests', () => {
+describe('run fields on outgoing requests', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
   })
 
-  it('asks the server to keep an incognito knowledge run private', async () => {
+  it('sends the session that owns a run', async () => {
     const fetchMock = vi.fn(async () => jsonResponse({ run_id: 'run_x', status: 'queued' }, 202))
     vi.stubGlobal('fetch', fetchMock)
-    const question = 'Wie ist die Haftung geregelt?'
 
-    await createResearchRun({ incognito: true, mode: 'knowledge', question }, { baseUrl: 'http://api.test' })
     await createResearchRun(
-      { mode: 'knowledge', question, sessionId: 'ks_1' },
+      { mode: 'agent_kernel', question: 'Wie ist die Haftung geregelt?', sessionId: 'as_1' },
       { baseUrl: 'http://api.test' },
     )
 
-    const [incognito, ordinary] = fetchMock.mock.calls.map(
+    const [run] = fetchMock.mock.calls.map(
       (call) =>
         JSON.parse(String((call as unknown as [string, { body?: string }])[1]?.body)) as Record<
           string,
           unknown
         >,
     )
-    expect(incognito).toMatchObject({ incognito: true, mode: 'knowledge' })
-    expect(incognito).not.toHaveProperty('session_id')
-    expect(ordinary).toMatchObject({ session_id: 'ks_1' })
-    expect(ordinary).not.toHaveProperty('incognito')
+    expect(run).toMatchObject({ mode: 'agent_kernel', session_id: 'as_1' })
   })
 
   it('sends the interface language of a knowledge ask', async () => {

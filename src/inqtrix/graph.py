@@ -19,6 +19,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from queue import Queue
@@ -27,11 +28,9 @@ from typing import Any, Callable
 from langgraph.graph import END, StateGraph
 
 from inqtrix.harness.contracts.evidence import WebRecency
-from inqtrix.exceptions import (
-    AgentCancelled,
-    AgentRateLimited,
-    AgentTokenBudgetExceeded,
-)
+from inqtrix.harness.contracts.workflows import PhaseReporter
+from inqtrix.exceptions import AgentRateLimited
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.i18n import t
 from inqtrix.observability import semconv
 from inqtrix.markdown_text import normalize_agent_markdown
@@ -56,8 +55,8 @@ from inqtrix.state import (
     build_run_snapshot,
     check_cancel_event,
     emit_progress,
-    emit_run_event,
     initial_state,
+    research_counts,
 )
 from inqtrix.strategies import StrategyContext
 
@@ -191,66 +190,53 @@ def default_graph_config(
 
     def _bind(node_name: str, fn: Callable, s: AgentState) -> AgentState:
         s["_current_node"] = node_name
-        emit_run_event(
-            s,
-            "inqtrix.node.started",
-            {
-                "node": node_name,
-                "snapshot": build_run_snapshot(s, current_node=node_name),
-            },
-        )
-        # One span per graph node: the LLM/search call spans (provider
-        # wrappers) and the forensic span events (stop cascade, answer
-        # sections, failures) nest under it — the trace waterfall shows
-        # the round structure without touching the run_events surface.
-        with operation_span(
-            node_name,
-            {
-                semconv.INQTRIX_NODE: node_name,
-                semconv.INQTRIX_ROUND: int(s.get("round", 0) or 0),
-            },
-        ) as node_span:
-            try:
-                # The node name is the purpose of every provider call the
-                # node makes (classify, plan, search, evaluate, answer): the
-                # research nodes call providers directly, not through the
-                # structured-call helper, so this is their one binding.
-                with bind_purpose(node_name):
-                    result = fn(
-                        s,
-                        providers=providers,
-                        strategies=strategies,
-                        settings=settings,
+        # Where the host reports the run's phases, the node runs as one block of its phase: a row
+        # when it begins and when it ends, each carrying the run's counts and its snapshot; a node that
+        # fails or stops ends its phase (``failed``, ``stopped``) with the state the run reached.
+        phases = s.get("_phases")
+        if phases is not None:
+            started_snapshot = build_run_snapshot(s, current_node=node_name)
+            phases.note(node_name, counts=research_counts(started_snapshot), snapshot=started_snapshot)
+        with phases.phase(node_name) if phases is not None else nullcontext():
+            # One span per graph node: the LLM/search call spans (provider
+            # wrappers) and the forensic span events (stop cascade, answer
+            # sections, failures) nest under it — the trace waterfall shows
+            # the round structure without touching the run_events surface.
+            with operation_span(
+                node_name,
+                {
+                    semconv.INQTRIX_NODE: node_name,
+                    semconv.INQTRIX_ROUND: int(s.get("round", 0) or 0),
+                },
+            ) as node_span:
+                try:
+                    # The node name is the purpose of every provider call the
+                    # node makes (classify, plan, search, evaluate, answer): the
+                    # research nodes call providers directly, not through the
+                    # structured-call helper, so this is their one binding.
+                    with bind_purpose(node_name):
+                        result = fn(
+                            s,
+                            providers=providers,
+                            strategies=strategies,
+                            settings=settings,
+                        )
+                except Exception as exc:
+                    _attach_reached_state(exc, s, node_name)
+                    if phases is not None:
+                        failed_snapshot = build_run_snapshot(s, current_node=node_name)
+                        phases.note(node_name, counts=research_counts(failed_snapshot), snapshot=failed_snapshot)
+                    raise
+                result["_current_node"] = node_name
+                finished_snapshot = build_run_snapshot(
+                    result, current_node=node_name
+                )
+                if node_span is not None:
+                    _set_node_span_attributes(
+                        node_span, node_name, result, finished_snapshot
                     )
-            except Exception as exc:
-                _attach_reached_state(exc, s, node_name)
-                emit_run_event(
-                    s,
-                    "inqtrix.node.failed",
-                    {
-                        "node": node_name,
-                        "snapshot": build_run_snapshot(
-                            s, current_node=node_name
-                        ),
-                    },
-                )
-                raise
-            result["_current_node"] = node_name
-            finished_snapshot = build_run_snapshot(
-                result, current_node=node_name
-            )
-            if node_span is not None:
-                _set_node_span_attributes(
-                    node_span, node_name, result, finished_snapshot
-                )
-        emit_run_event(
-            result,
-            "inqtrix.node.finished",
-            {
-                "node": node_name,
-                "snapshot": finished_snapshot,
-            },
-        )
+            if phases is not None:
+                phases.note(node_name, counts=research_counts(finished_snapshot), snapshot=finished_snapshot)
         return result
 
     return GraphConfig(
@@ -399,7 +385,6 @@ def _run_direct_chat(
     cancel_event: threading.Event | None,
     run_id: str | None = None,
     run_event_sink: Callable[[str, dict[str, Any]], None] | None = None,
-    token_budget: int = 0,
 ) -> dict[str, Any]:
     """Execute the skip-search short-circuit: LLM-only, no graph.
 
@@ -419,7 +404,6 @@ def _run_direct_chat(
         max_rounds=settings.max_rounds,
         run_id=run_id,
         run_event_sink=run_event_sink,
-        token_budget=token_budget,
     )
     log_run_start(
         question=question,
@@ -441,28 +425,18 @@ def _run_direct_chat(
         answer_language.source,
     )
     prompt = _format_direct_chat_prompt(question, history, answer_language)
-    from inqtrix.nodes import _resolve_node_llm
+    from inqtrix.nodes import _llm_complete_with_metadata, _resolve_node_llm
 
     direct_chat_model, direct_chat_effort = _resolve_node_llm(
         state, settings, providers, "direct_chat"
     )
     try:
-        # The direct path bypasses the node loop that binds every research
-        # node's purpose, so the one provider call here binds its own:
-        # without it the chat generation is an anonymous row in the trace.
-        with bind_purpose("direct_chat"):
-            llm_response = providers.llm.complete_with_metadata(
-                prompt,
-                system=_DIRECT_CHAT_SYSTEM_PROMPT,
-                model=direct_chat_model,
-                reasoning_effort=direct_chat_effort,
-                timeout=settings.reasoning_timeout,
-                state=state,
-                deadline=state.get("deadline"),
-            )
-        # The provider records usage on the shared state. Direct mode has no
-        # next graph node, so this explicit terminal boundary is what enforces
-        # both a late client cancel and the server-owned token ceiling.
+        llm_response = _llm_complete_with_metadata(
+            providers.llm, "direct_chat", prompt, system=_DIRECT_CHAT_SYSTEM_PROMPT,
+            model=direct_chat_model, reasoning_effort=direct_chat_effort, timeout=settings.reasoning_timeout,
+            state=state,
+        )
+        # The direct answer has no subsequent graph node to check for cancellation.
         check_cancel_event(state)
     except AgentCancelled as exc:
         state = _reached_state(state, exc)
@@ -471,11 +445,7 @@ def _run_direct_chat(
             type(exc).__name__,
         )
         state["cancelled"] = True
-        state["cancel_reason"] = (
-            "token_budget_exceeded"
-            if isinstance(exc, AgentTokenBudgetExceeded)
-            else "client_requested_cancel"
-        )
+        state["cancel_reason"] = "client_requested_cancel"
         log_run_end(
             run_id=state.get("_run_id"),
             run_mode="run_chat_only",
@@ -576,9 +546,9 @@ def run(
     cancel_event: threading.Event | None = None,
     run_id: str | None = None,
     run_event_sink: Callable[[str, dict[str, Any]], None] | None = None,
-    token_budget: int = 0,
     web_recency: WebRecency | None = None,
     time_zone: str = "",
+    phases: PhaseReporter | None = None,
 ) -> dict[str, Any]:
     """Execute the research agent and return answer + usage + state.
 
@@ -602,6 +572,10 @@ def run(
     time_zone:
         IANA zone of the run's user. The run's date, built once in its
         state, follows it; empty takes ``settings.time_zone``.
+    phases:
+        The run's phase reporter over ``state.RESEARCH_PHASES``, which the
+        host builds where the run's events go somewhere: each node then
+        runs as one block of its phase.
 
     Returns
     -------
@@ -623,9 +597,9 @@ def run(
             cancel_event=cancel_event,
             run_id=run_id,
             run_event_sink=run_event_sink,
-            token_budget=token_budget,
             web_recency=web_recency,
             time_zone=time_zone,
+            phases=phases,
         )
 
 
@@ -640,9 +614,9 @@ def _run(
     cancel_event: threading.Event | None,
     run_id: str | None,
     run_event_sink: Callable[[str, dict[str, Any]], None] | None,
-    token_budget: int,
     web_recency: WebRecency | None,
     time_zone: str,
+    phases: PhaseReporter | None,
 ) -> dict[str, Any]:
     """The research run behind :func:`run`, inside the run's cancel scope."""
     if len(question) > settings.max_question_length:
@@ -673,7 +647,6 @@ def _run(
             cancel_event=cancel_event,
             run_id=run_id,
             run_event_sink=run_event_sink,
-            token_budget=token_budget,
         )
 
     agent = get_agent(providers, strategies, settings)
@@ -687,9 +660,9 @@ def _run(
         max_rounds=settings.max_rounds,
         run_id=run_id,
         run_event_sink=run_event_sink,
-        token_budget=token_budget,
         web_recency=web_recency,
         time_zone=time_zone or settings.time_zone,
+        phases=phases,
     )
     log_run_start(
         question=question,
@@ -704,8 +677,7 @@ def _run(
     try:
         result = agent.invoke(state)
         state = result
-        # The answer node is terminal and therefore has no successor whose
-        # entry check could observe usage added by the final model call.
+        # A stop during the final call has no later node to observe it.
         check_cancel_event(state)
     except AgentCancelled as exc:
         # Implicit-cancel-on-disconnect path: the SSE client went away,
@@ -715,11 +687,7 @@ def _run(
         state = _reached_state(state, exc)
         log.info("Run stopped (error_type=%s)", type(exc).__name__)
         state["cancelled"] = True
-        state["cancel_reason"] = (
-            "token_budget_exceeded"
-            if isinstance(exc, AgentTokenBudgetExceeded)
-            else "client_requested_cancel"
-        )
+        state["cancel_reason"] = "client_requested_cancel"
         log_run_end(
             run_id=state.get("_run_id"),
             run_mode="run",

@@ -7,15 +7,21 @@ import {
   useState,
 } from 'react'
 import type { KnowledgeDataSource } from '@/features/knowledge/types'
+import { ComposerDisclosureHint, composerTextFromDoc } from '@/features/composer'
 import { createReadyGate } from '@/features/composer/readyGate'
 import type { Dispatch, SetStateAction } from 'react'
 import { useReducedMotion } from 'motion/react'
 
-import { fetchResearchRun, type ClientOptions } from '@/api/inqtrixClient'
+import { fetchResearchRun, fetchRunEventsPage, type ClientOptions } from '@/api/inqtrixClient'
 import { createProjectEntityId } from '@/features/project/entityId'
 import { shouldRequestAgentTitle } from '@/features/sessionTitle/model'
 import { slashSkill } from '@/features/skills/skillLibrary'
-import { agentRunRequest } from './agentRunRequest'
+import { InputReceipt, InputRecovery } from './SessionInputControls'
+import { demoInputLimits } from './demoInputs'
+import { useSessionInputs } from './useSessionInputs'
+import { inputIssue, inputKey, matchesTarget, type InputTarget, type TabSends } from './sessionInputs'
+import type { AgentInputReceipt, SendAgentInput } from './types'
+import { agentRunOptions, agentRunRequest } from './agentRunRequest'
 import {
   chatRuleOptions,
   completedReportOptions,
@@ -35,6 +41,7 @@ import { sendThenSettle } from './submitSettlement'
 import { decideConversationAppend } from '@/features/scroll/conversationAppend'
 import { useScrollRestoration } from '@/features/scroll/useScrollRestoration'
 import {
+  ArrowDown,
   BookOpen,
   FileText,
   Folder,
@@ -68,7 +75,7 @@ import {
 import { ResponsiveSidePanel } from '@/components/ui/responsive-side-panel'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { ConversationSkeleton } from '@/components/ui/conversation-skeleton'
-import { WelcomeState } from '@/components/ui/welcome-state'
+import { BrandMark } from '@/components/BrandMark'
 import { CanvasHost } from '@/features/canvas/CanvasHost'
 import { useCanvasFollow } from '@/features/canvas/useCanvasFollow'
 import {
@@ -83,6 +90,7 @@ import type {
 import type { ResearchDeskAction } from '@/features/researchDesk/state'
 import { useMediaQuery } from '@/features/researchDesk/hooks/useMediaQuery'
 import { fromWidth } from '@/styles/breakpoints'
+import { countLabel } from '@/i18n/plural'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { cn } from '@/lib/utils'
 import { StructuralLoadBoundary } from '@/motion/StructuralLoadBoundary'
@@ -94,10 +102,10 @@ import {
   type AgentDocumentOption,
 } from './AgentComposer'
 import { questionToAskAgain, restartChoice, type AgentRestartNotice } from './bindingEnd'
-import { useDraftField, type AgentComposerDraft } from './composerDraft'
+import { hasUnsentAgentDraft, useDraftField, type AgentComposerDraft } from './composerDraft'
 import { ComposerGateTray, pendingGate } from './ComposerGateTray'
 import { AGENT_CANVAS_REGISTRY } from './canvas/views'
-import { createCanvasSaveRegistry } from './canvas/saveRegistry'
+import type { CanvasSaveRegistry } from './canvas/saveRegistry'
 import {
   AGENT_CANVAS_COMMENT_LIMIT,
   canvasContextFromSelection,
@@ -132,16 +140,21 @@ import {
 import { useOperationDescriptors } from './presentation/operationDescriptors'
 import {
   sourceAvailabilityFromOverviewSource,
-  agentRunsAvailable,
+  agentRunsState,
   buildAgentOverview,
+  reviewOwed,
 } from './agentStatusOverview'
 import { retainHydratedAgentRunIds } from './runPresentation'
-import { effectiveAgentTier } from './runSetupLabels'
+import { Checkpoint, checkpointValue } from './budget/Checkpoint'
+import { effectiveAgentTier, offeredAgentModel, researchTiers } from './runSetupLabels'
 import {
   DEFAULT_AGENT_SOURCE_POLICY,
+  knowledgeScopeForSubmit,
+  knowledgePolicyForScope,
   type AgentKnowledgeSwitch,
   normalizeAgentExecutionSnapshot,
   type AgentSourcePolicy,
+  normalizeAgentModelSelection,
 } from './executionPolicy'
 import { AgentRunTurn, type AgentTimelineActions } from './timeline/AgentTimeline'
 import { useAgentControlApi } from './useAgentControlApi'
@@ -172,7 +185,16 @@ export function AgentWorkspace({
   runsHydrated = true,
   documents = [],
   composerDraft,
+  saveRegistry,
+  readDraftVersion,
+  awayFromDraft,
+  onDiscardDraft,
+  onFirstQuestionBound,
   draftQuestion,
+  tabSends,
+  inputUser,
+  inputRefresh,
+  refreshRuns,
   memoryEnabled = false,
   skillsApi = null,
   onCanvasPanelSizeChange,
@@ -183,11 +205,10 @@ export function AgentWorkspace({
   onSelectedDocumentIdChange,
   selectedAutonomy,
   onAutonomyChange,
-  selectedDepth = 'normal',
-  onDepthChange,
   selectedTier = null,
   lastTier = '',
   onTierChange,
+  defaultAgentModel,
   modelCatalog = [],
   modelOptions = [],
   modelOptionsStatus = 'missing',
@@ -226,8 +247,17 @@ export function AgentWorkspace({
   /** The draft's document, attachments and run setup, held by the desk so
    * a view switch (which unmounts this workspace) brings them back. */
   composerDraft: AgentComposerDraft
+  saveRegistry: CanvasSaveRegistry
+  readDraftVersion: () => number
+  awayFromDraft: { id: string | null; title: string } | null
+  onDiscardDraft: () => void
+  onFirstQuestionBound: (session: AgentSessionRecord) => void
   draftQuestion: string
   /** Account preference `enable_agent_memory` — the run overview shows it. */
+  tabSends: TabSends
+  inputUser: string | null
+  inputRefresh: number
+  refreshRuns: () => void
   memoryEnabled?: boolean
   /** Skill library handle; null = feature off. */
   skillsApi?: import('@/features/skills/useSkillsApi').SkillsApiHandle | null
@@ -241,19 +271,18 @@ export function AgentWorkspace({
   onAutonomyChange: (autonomy: string) => void
   /** Stufe picked on this page; null = none, then `lastTier` or the server
    * default (capabilities). */
-  selectedTier?: import('@/features/researchRuns/types').AgentTierId | null
+  selectedTier?: import('@/features/researchRuns/types').TierId | null
   /** The user's last pick (account preference); `''` = none yet. */
   lastTier?: import('@/features/researchRuns/types').LastAgentTier
   onTierChange?: (
-    tier: import('@/features/researchRuns/types').AgentTierId | null,
+    tier: import('@/features/researchRuns/types').TierId | null,
   ) => void
   /** Thoroughness, lifted like autonomy — genuinely sticky
    * across view switches. */
-  selectedDepth?: 'normal' | 'deep'
-  onDepthChange?: (mode: 'normal' | 'deep') => void
   /** Model catalog for the agent's model override picker
    * (health-derived, same source as the chat picker; empty catalog ->
    * tier fallback). */
+  defaultAgentModel?: string
   modelCatalog?: import('@/features/researchRuns/types').ModelCatalogEntry[]
   modelOptions?: import('@/features/researchRuns/types').ChatModelOption[]
   modelOptionsStatus?: 'available' | 'missing' | 'unresolved'
@@ -285,6 +314,12 @@ export function AgentWorkspace({
   // What the last "start again" left to say next to its button, and a count
   // the composer focuses on: a restart that filled the input moves the focus
   // there, so the filled question is read out and can be sent.
+  const destination = state.selectedAgentSessionId
+  const destinationRef = useRef<string | null | undefined>(destination)
+  useLayoutEffect(() => {
+    destinationRef.current = awayFromDraft ? undefined : destination
+    return () => { destinationRef.current = undefined }
+  }, [awayFromDraft, destination])
   const [restartNotice, setRestartNotice] = useState<AgentRestartNotice | null>(null)
   const [composerFocusRequest, setComposerFocusRequest] = useState(0)
   // The draft's document, attachments and run setup are held by the desk
@@ -314,7 +349,7 @@ export function AgentWorkspace({
   >(null)
   const queueCanvasComment = useCallback(
     (draft: AgentCanvasCommentDraft) => {
-      if (canvasCommentQueue.length >= AGENT_CANVAS_COMMENT_LIMIT) {
+      if (awayFromDraft || canvasCommentQueue.length >= AGENT_CANVAS_COMMENT_LIMIT) {
         return false
       }
       setCanvasCommentQueue((current) =>
@@ -325,7 +360,7 @@ export function AgentWorkspace({
       setPinnedCanvasArtifactId((pinned) => pinAfterComment(pinned, draft.artifactId))
       return true
     },
-    [canvasCommentQueue.length, setCanvasCommentQueue, setPinnedCanvasArtifactId],
+    [awayFromDraft, canvasCommentQueue.length, setCanvasCommentQueue, setPinnedCanvasArtifactId],
   )
   // Attached skills; they go with an accepted submission.
   const [selectedSkillIds, setSelectedSkillIds] =
@@ -339,27 +374,6 @@ export function AgentWorkspace({
   // submission (`settleSubmittedAttachments`).
   const [selectedRuleIds, setSelectedRuleIds] =
     useDraftField(composerDraft, onComposerDraftChange, 'ruleIds')
-  /**
-   * What a submission leaves attached — the one place the draft's
-   * attachments settle. The canvas queue and the rules empty only on an
-   * ACCEPTED submission and stay for the retry of a refused one; skills,
-   * the canvas pin and the reports go with an accepted one. The server
-   * path calls this through `sendThenSettle`, after the server answered.
-   */
-  const settleSubmittedAttachments = useCallback((accepted: boolean) => {
-    setCanvasCommentQueue((current) => settleCanvasQueueAfterSubmit(current, accepted))
-    setSelectedRuleIds((current) => settleRuleIdsAfterSubmit(current, accepted))
-    if (!accepted) return
-    setSelectedSkillIds([])
-    setPinnedCanvasArtifactId(null)
-    setReportIds([])
-  }, [
-    setCanvasCommentQueue,
-    setPinnedCanvasArtifactId,
-    setReportIds,
-    setSelectedRuleIds,
-    setSelectedSkillIds,
-  ])
   // The source policy of a session that does not exist yet (first
   // message); a saved session carries its own value.
   const [draftSourcePolicy, setDraftSourcePolicy] =
@@ -368,7 +382,7 @@ export function AgentWorkspace({
   // message); a saved session carries its own value.
   const [draftKnowledgeSwitch, setDraftKnowledgeSwitch] =
     useDraftField(composerDraft, onComposerDraftChange, 'knowledgeSwitch')
-  const saveRegistry = useRef(createCanvasSaveRegistry()).current
+  const [blockedDocument, setBlockedDocument] = useState<string | null>(null)
   const canvas = state.agentCanvas
   const agentBlock = capabilities?.agent ?? null
   // The desk's rows, cards and overview read the descriptor register; it
@@ -396,7 +410,7 @@ export function AgentWorkspace({
     'autonomous',
   ]
   // Two-mode UI: servers publishing
-  // mode_presets narrow the composer to Standard/Auto; the legacy
+  // mode_presets narrow the composer to Ask/Auto; the legacy
   // three-way control stays for older servers and when the operator
   // republishes it (advanced_autonomy). Wire vocabulary is unchanged.
   // The demo simulates a CURRENT server, so it presets too (the new UI
@@ -405,7 +419,7 @@ export function AgentWorkspace({
     agentBlock?.mode_presets
     ?? (demo
       ? [
-        { autonomy: 'balanced', id: 'standard' },
+        { autonomy: 'balanced', id: 'ask' },
         { autonomy: 'autonomous', id: 'auto' },
       ]
       : undefined)
@@ -415,7 +429,8 @@ export function AgentWorkspace({
         .map((preset) => preset.autonomy)
         .filter((mode) => allAutonomyModes.includes(mode))
       : allAutonomyModes
-  const agentAvailable = agentRunsAvailable(capabilities?.features, serverEnabled)
+  const agentRuns = agentRunsState(capabilities?.features, serverEnabled)
+  const agentAvailable = agentRuns === 'available'
   const kernelReason = capabilities?.feature_status?.agent_kernel?.reason_code ?? null
   // Run overview (composer status menu): server facts, or the demo's
   // current-server mirror — new UI must be demo-visible. Recomputed on
@@ -430,24 +445,23 @@ export function AgentWorkspace({
   const overviewSource = agentBlock ?? (demo ? DEMO_AGENT_OVERVIEW_SOURCE : null)
   const kernelSelectable =
     capabilities?.features.agent_kernel === true || Boolean(demo)
-  // Deep toggle only when the server publishes it (feature detection);
-  // the demo simulates a current server.
-  const depthSelectable =
-    Boolean(
-      agentBlock?.depth_modes?.some((mode) => mode.id === 'deep'),
-    ) || Boolean(demo)
-  // Stufen (feature detection): published tiers replace the depth
-  // toggle; the demo simulates a current server.
   const tiers = agentBlock?.tiers?.length
     ? agentBlock.tiers
     : demo
       ? DEMO_AGENT_TIERS
       : null
+  const selectedSession = state.selectedAgentSessionId
+    ? state.agentSessions[state.selectedAgentSessionId]
+    : undefined
+  const startsResearch = useStartMode() === 'research' && !selectedSession?.runIds.length
+  // A research suggestion belongs to this first question. Only an explicit pick changes the account.
+  const researchOptions = researchTiers(tiers)
+  const offeredTiers = startsResearch ? researchOptions : tiers
   const effectiveTier = effectiveAgentTier({
-    defaultTier: agentBlock?.default_tier,
+    defaultTier: startsResearch ? researchOptions?.[0]?.id : demo ? 'standard' : agentBlock?.default_tier,
     last: lastTier,
     selected: selectedTier,
-    tiers,
+    tiers: offeredTiers,
   })
   const sourceAvailability = useMemo(
     () => sourceAvailabilityFromOverviewSource(overviewSource),
@@ -456,11 +470,30 @@ export function AgentWorkspace({
   // Model override picker: agent-OWN selection (never the chat
   // fields — different cost profile), catalog from the same health
   // source the chat picker reads. Hidden without any catalog/options.
-  const agentModelSelection = {
+  const selectedModel = offeredAgentModel(
+    state.ui.selectedAgentModel, modelCatalog, modelOptions, defaultChatModel?.model,
+  )
+  const [resetIn, setResetIn] = useState<string | null>(null)
+  useEffect(() => {
+    if (state.ui.selectedAgentModel && !selectedModel) {
+      dispatch({ type: 'setSelectedAgentModel', model: null })
+      setResetIn(destination ?? '')
+    }
+  }, [dispatch, state.ui.selectedAgentModel, selectedModel, destination])
+  const agentModelSelection = useMemo(() => ({
     tier: state.ui.selectedAgentModelTier,
-    model: state.ui.selectedAgentModel,
-    effort: state.ui.selectedAgentEffort,
-  }
+    model: selectedModel,
+    effort: tiers?.find(item => item.id === effectiveTier)?.default_effort ?? null,
+  }), [state.ui.selectedAgentModelTier, selectedModel, tiers, effectiveTier])
+  const [checkpoint, setCheckpoint] = useDraftField(composerDraft, onComposerDraftChange, 'checkpoint')
+  const tierLimits = tiers?.find(item => item.id === effectiveTier)?.limits.limits
+  const chosenModel = selectedModel ?? (agentModelSelection.tier
+    ? modelOptions.find(option => option.tier === agentModelSelection.tier)?.model
+    : defaultAgentModel)
+  const priced = !!tierLimits?.cost_micros && modelCatalog.some(entry => entry.model_id === chosenModel && entry.card)
+  const maximum = checkpoint?.meter === 'cost_micros' && !priced
+    ? undefined : checkpoint && tierLimits?.[checkpoint.meter]
+  const budgetCheckpoint = checkpointValue(checkpoint, maximum)
   const modelPicker =
     modelCatalog.length > 0 || modelOptions.length > 0
       ? {
@@ -470,13 +503,12 @@ export function AgentWorkspace({
         defaultModel: defaultChatModel,
         selectedTier: agentModelSelection.tier,
         selectedModel: agentModelSelection.model,
-        selectedEffort: agentModelSelection.effort,
         onTierChange: (tier: import('@/features/researchRuns/types').ChatModelTier | null) =>
           dispatch({ tier, type: 'setSelectedAgentModelTier' }),
-        onModelChange: (model: string | null) =>
-          dispatch({ model, type: 'setSelectedAgentModel' }),
-        onEffortChange: (effort: string | null) =>
-          dispatch({ effort, type: 'setSelectedAgentEffort' }),
+        onModelChange: (model: string | null) => {
+          setResetIn(null)
+          dispatch({ model, type: 'setSelectedAgentModel' })
+        },
       }
       : null
   const overview = useMemo(
@@ -540,7 +572,7 @@ export function AgentWorkspace({
     if (!sessionsSettled) return
     if (restoredForRef.current === hydrationIdentity) return
     restoredForRef.current = hydrationIdentity
-    if (state.selectedAgentSessionId) return
+    if (state.selectedAgentSessionId || hasUnsentAgentDraft(draftQuestion, composerDraft)) return
     // Never a Deep Research, and none while one is about to start.
     const sessionId = conversationToRestore(
       startMode() === 'research',
@@ -551,7 +583,9 @@ export function AgentWorkspace({
     )
     if (sessionId) dispatch({ sessionId, type: 'selectAgentSession' })
   }, [
+    composerDraft,
     dispatch,
+    draftQuestion,
     hydrationIdentity,
     sessionsSettled,
     state.agentRuns,
@@ -561,9 +595,6 @@ export function AgentWorkspace({
     state.ui.selectedAgentSessionId,
   ])
 
-  const selectedSession = state.selectedAgentSessionId
-    ? state.agentSessions[state.selectedAgentSessionId]
-    : undefined
   const sourcePolicy = selectedSession?.sourcePolicy ?? draftSourcePolicy
   const knowledgeSwitch = selectedSession
     ? selectedSession.knowledgeSwitch
@@ -604,13 +635,6 @@ export function AgentWorkspace({
       .filter((run): run is AgentRunRecord => Boolean(run))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
   }, [selectedSession, state.agentRuns])
-  // A session without a question may start a Deep Research instead of a
-  // conversation; the switch above the input says which.
-  const startsResearch = useStartMode() === 'research' && sessionRuns.length === 0
-  useEffect(() => {
-    // A Deep Research goes at least "Gründlich"; "Schnell" starts none.
-    if (startsResearch && effectiveTier !== 'gruendlich' && effectiveTier !== 'tief') onTierChange?.('gruendlich')
-  }, [effectiveTier, onTierChange, startsResearch])
   const centerScreen = agentCenterScreen({
     hasRuns: sessionRuns.length > 0,
     hasSelectedSession: Boolean(selectedSession),
@@ -697,6 +721,95 @@ export function AgentWorkspace({
         : 'empty'
   const latestRun = sessionRuns.at(-1)
   const runningRun = sessionRuns.find((run) => isActiveAgentRun(run.status))
+  const activeGate = runningRun ? pendingGate(runningRun) : null
+  const answerKey = activeGate?.kind === 'child_clarification'
+    ? JSON.stringify([activeGate.childRunId, activeGate.clarification.clarificationId])
+    : activeGate?.kind === 'clarification' ? activeGate.clarification.clarificationId : undefined
+  const limits = demo ? demoInputLimits : agentBlock?.inputs
+  const inboxSession = limits && selectedSession && !selectedSession.deletion && selectedSession.persistable !== false
+    && (demo || inputUser) && (!sessionRuns.length || sessionRuns.some((run) => run.mode === 'agent_kernel' && run.access?.mode !== 'shared'))
+    ? selectedSession.id : undefined
+  const activeRoot = runningRun && inboxSession && runningRun.mode === 'agent_kernel'
+    && runningRun.access?.mode !== 'shared' ? runningRun.runId : undefined
+  const inbox = useSessionInputs(tabSends, inboxSession, inputUser, clientOptions, demo, inputRefresh,
+    JSON.stringify([latestRun?.runId, latestRun?.status, runningRun?.runId, runningRun?.status]))
+  const requestedFollowup = useRef<string | null>(null)
+  useEffect(() => {
+    if (demo || !inbox.ready) return
+    const next = inbox.rows.find((row) => row.followup_run_id && !state.agentRuns[row.followup_run_id])
+    if (!next?.followup_run_id || requestedFollowup.current === next.followup_run_id) return
+    requestedFollowup.current = next.followup_run_id
+    refreshRuns()
+  }, [demo, inbox.ready, inbox.rows, refreshRuns, state.agentRuns])
+  const [chosenTarget, setTarget] = useDraftField(composerDraft, onComposerDraftChange, 'inputTarget')
+  useEffect(() => {
+    if (!inboxSession) return
+    const sent = tabSends.get(inboxSession)
+    if (!sent || !inbox.rows.some((row) => row.client_key === sent.message.client_key)) return
+    tabSends.delete(inboxSession)
+    if (sent.version !== readDraftVersion() || awayFromDraft) return
+    if (sent.message.delivery === 'next_turn') setCheckpoint(undefined)
+    setTarget(undefined)
+    setPinnedCanvasArtifactId(null)
+    setDraftDoc(null)
+    onDraftQuestionChange('')
+  }, [inbox.rows, inboxSession, tabSends, readDraftVersion, awayFromDraft, onDraftQuestionChange,
+    setCheckpoint, setDraftDoc, setPinnedCanvasArtifactId, setTarget])
+  const bound = chosenTarget && (chosenTarget.kind === 'next_turn' || draftQuestion.trim())
+    ? chosenTarget : undefined
+  const target: InputTarget = bound ?? (answerKey
+    ? { run: runningRun?.runId, kind: 'answer', question: answerKey }
+    : activeRoot ? { kind: 'next_step', run: activeRoot } : { kind: 'manual' })
+  const heldForAnswer = !!answerKey && target.kind !== 'answer'
+  const stale = heldForAnswer || !matchesTarget(target, runningRun?.runId, answerKey) || (
+    (target.kind === 'next_step' || target.kind === 'next_turn') && target.run !== activeRoot
+  )
+  useEffect(() => {
+    if (chosenTarget && !bound && !awayFromDraft) setTarget(undefined)
+  }, [bound, chosenTarget, awayFromDraft, setTarget])
+  const targetKey = JSON.stringify([target.kind, target.run, target.question])
+  const latestTarget = useRef(targetKey)
+  latestTarget.current = stale ? '' : targetKey
+  const delivery = target.kind === 'next_step' || target.kind === 'next_turn' ? target.kind : undefined
+  const answerMode = target.kind === 'answer' && !stale
+  const inputLabels = t.agent.inputs
+  const remaining = useMemo(() => {
+    if (!activeRoot || !limits) return null
+    const used = inbox.rows.filter((row) => row.target_run_id === activeRoot && row.state !== 'cancelled')
+    return {
+      messages: Math.max(0, limits.max_messages - used.length),
+      bytes: Math.max(0, limits.max_total_bytes - used.reduce((sum, row) => sum + new TextEncoder().encode(row.text).length, 0)),
+    }
+  }, [activeRoot, limits, inbox.rows])
+
+  function inputReason(text: string) {
+    if (!delivery || !activeRoot || !limits || !remaining) return null
+    if (selectedDocumentId) return inputLabels.editHeld
+    if (canvasCommentQueue.length || selectedSkillIds.length || selectedRuleIds.length || reportIds.length) {
+      return inputLabels.attachments
+    }
+    if (pinnedCanvasArtifactId && (limits.max_sources < 1
+      || !state.agentSessionArtifacts[inboxSession!]?.byId[pinnedCanvasArtifactId])) return inputLabels.source
+    if (!inbox.ready) return inbox.error ? inputLabels.readError : inputLabels.check
+    const issue = inputIssue({ delivery, text }, limits, remaining)
+    if (!issue) return null
+    const max = issue === 'bytes' ? Math.min(limits.max_message_bytes, remaining.bytes)
+      : issue === 'count' ? limits.max_messages : limits.max_followup_characters
+    if (issue === 'count') return inputLabels.count.replace('{max}', () => max.toLocaleString(locale))
+    return countLabel(max, inputLabels[`${issue}One`], inputLabels[issue], max.toLocaleString(locale))
+  }
+  const inputReasonText = inputReason((draftDoc ? composerTextFromDoc(
+    draftDoc, true, [], (label) => t.agent.composer.documentQuote.replace('{label}', () => label),
+  ) : draftQuestion).trim())
+  function changeFollowup(selected: boolean) {
+    if (selected) {
+      if (!stale && activeRoot && !answerKey && runningRun && canEditAgentRun(runningRun)) {
+        setTarget({ kind: 'next_turn', run: activeRoot })
+      }
+    } else if (target.kind === 'next_turn') {
+      setTarget({ kind: 'next_step', run: target.run })
+    }
+  }
   const transcriptReady = !centerLoading && !surfaceTransitioning
   const composerAvailability = agentComposerAvailability({
     agentAvailable,
@@ -704,8 +817,8 @@ export function AgentWorkspace({
     surfaceTransitioning,
   })
   const transcriptVersion = useMemo(
-    () => agentTranscriptVersion(sessionRuns),
-    [sessionRuns],
+    () => agentTranscriptVersion(sessionRuns) + inbox.rows.map((row) => `:${row.sequence}-${row.state}`).join(''),
+    [sessionRuns, inbox.rows],
   )
   const transcriptScroll = useScrollRestoration({
     contentReady: transcriptReady,
@@ -718,10 +831,13 @@ export function AgentWorkspace({
     // token.
     isStreaming: Boolean(runningRun),
     memoryKey: agentScrollMemoryKey,
+    // Even a single line of backscroll means the reader left the end.
+    // Allow only the rounding of the browser's fractional scroll position.
+    nearBottomThresholdPx: 1,
     reduceMotion,
   })
   const previousRunsRef = useRef<readonly AgentRunRecord[] | null>(null)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const decision = decideConversationAppend(
       transcriptAppendSnapshotRef.current,
       {
@@ -746,9 +862,11 @@ export function AgentWorkspace({
     transcriptScroll,
     transcriptVersion,
   ])
+  const configuringRun = !runningRun || delivery === 'next_turn'
+  const invalidCheckpoint = configuringRun && checkpoint && !budgetCheckpoint
   const statusExecution = useMemo(
-    () => normalizeAgentExecutionSnapshot(latestRun?.snapshot),
-    [latestRun?.snapshot],
+    () => normalizeAgentExecutionSnapshot(runningRun?.snapshot),
+    [runningRun?.snapshot],
   )
 
   const openCanvasView = useCallback(
@@ -843,7 +961,7 @@ export function AgentWorkspace({
 
   const canvasContext = useMemo<AgentCanvasContextValue>(
     () => ({
-      clientOptions,
+      clientOptions: demo ? null : clientOptions,
       collections,
       knowledgeDataSource,
       exportArtifact: control.exportArtifact,
@@ -862,6 +980,7 @@ export function AgentWorkspace({
             draft.id === id ? { ...draft, comment } : draft,
           )),
       renameArtifact: control.renameArtifact,
+      adjacentTurns: isDesktop && transcriptReady ? sessionRuns : undefined,
       runs: state.agentRuns,
       saveArtifact: control.saveArtifact,
       sessionArtifacts: state.agentSessionArtifacts,
@@ -871,12 +990,17 @@ export function AgentWorkspace({
     [
       canvasCommentEdit,
       canvasCommentQueue,
+      demo,
       clientOptions,
       collections,
       control,
+      isDesktop,
       knowledgeDataSource,
       openCanvasView,
+      sessionRuns,
+      transcriptReady,
       pollingRunIds,
+      saveRegistry,
       queueCanvasComment,
       sessionFileNames,
       state.agentRuns,
@@ -915,14 +1039,27 @@ export function AgentWorkspace({
     return () => window.removeEventListener('keydown', onKey)
   }, [canvas.focus, dispatch])
 
+  // One read of a single run, with the desk's key and workspace: the restart
+  // and the transcript's whole question read it alike.
+  const readRun = useCallback(
+    (runId: string) => fetchResearchRun(runId, clientOptions ?? {}),
+    [clientOptions],
+  )
+
   const timelineActions = useMemo<AgentTimelineActions>(
     () => ({
+      saveRegistry,
+      exportOptions: demo ? null : clientOptions,
       answerClarification: demo
         ? demo.answerClarification
         : control.answerClarification,
-      // Demo runs never delegate, so the child-gate twins have no demo
-      // variant — the control path is the only producer of childGates.
+      // Demo children never open gates. Their stop stays inside the demo runtime.
       answerChildClarification: control.answerChildClarification,
+      cancelChildRun: demo ? demo.cancelChild : (parentRunId, childRunId) => {
+        void control.cancelChildRun(parentRunId, childRunId).catch((error: unknown) => {
+          console.error('Inqtrix: a subtask could not be stopped.', error)
+        })
+      },
       decideApproval: demo ? demo.decideApproval : control.decideApproval,
       decideChildApproval: control.decideChildApproval,
       onCancelRun: demo
@@ -934,12 +1071,11 @@ export function AgentWorkspace({
       // question that cannot be read in full is not put back cut, and a draft
       // in the input is only replaced on the user's word.
       onRestartRun: (run) => {
-        void questionToAskAgain(
-          run,
-          (runId) => fetchResearchRun(runId, clientOptions ?? {}),
-        ).then(
+        const version = readDraftVersion()
+        void questionToAskAgain(run, readRun).then(
           (question) => {
-            if (restartChoice(draftQuestion, question) === 'ask') {
+            if (destinationRef.current !== destination) return
+            if (version !== readDraftVersion() || hasUnsentAgentDraft(draftQuestion, composerDraft) || restartChoice(draftQuestion, question) === 'ask') {
               setRestartNotice({ kind: 'replace', question, runId: run.runId })
               return
             }
@@ -950,9 +1086,17 @@ export function AgentWorkspace({
           () => setRestartNotice({ kind: 'read_failed', runId: run.runId }),
         )
       },
+      readRun,
+      // The run's own event route, one keyset page after a sequence: the
+      // steps the bound of the log hid.
+      readRunEvents: (runId, after) => fetchRunEventsPage(
+        `/v1/runs/${encodeURIComponent(runId)}/events`,
+        after,
+        clientOptions ?? {},
+      ),
       restartNotice,
       onConfirmRestart: () => {
-        if (restartNotice?.kind !== 'replace') return
+        if (restartNotice?.kind !== 'replace' || destinationRef.current !== destination) return
         setRestartNotice(null)
         onDraftQuestionChange(restartNotice.question)
         setComposerFocusRequest((count) => count + 1)
@@ -974,12 +1118,17 @@ export function AgentWorkspace({
     }),
     [
       cancelRun,
+      saveRegistry,
       clientOptions,
       control,
       demo,
+      readDraftVersion,
+      composerDraft,
+      destination,
       draftQuestion,
       onDraftQuestionChange,
       openCanvasView,
+      readRun,
       restartNotice,
       state.agentRuns,
       state.agentSessionArtifacts,
@@ -990,7 +1139,6 @@ export function AgentWorkspace({
     async ({
       autonomy,
       collectionIds,
-      depth,
       tier,
       documentId,
       knowledgeScope,
@@ -999,23 +1147,25 @@ export function AgentWorkspace({
       responseForm,
       skillIds,
       sourcePolicy: submitSourcePolicy,
-    }: AgentComposerSubmit) => {
+    }: AgentComposerSubmit, current: () => boolean) => {
       if (runningRun && !canEditAgentRun(runningRun)) return false
-      // Pending canvas edits flush BEFORE anything else — also when this
-      // send answers a gate: the answer may reference exactly that edit,
-      // and the agent reads the LATEST revision. flushSave handles
-      // its own errors (restore + notice), so the submit never dies here.
-      await saveRegistry.flushAll()
-      // A pending clarification absorbs the send (ONE input locus):
-      // free text answers the gate instead of racing a new run.
-      const gate = runningRun ? pendingGate(runningRun) : null
+      const attached = canvasCommentQueue[0]?.artifactId ?? pinnedCanvasArtifactId
+      const revisions = await saveRegistry.flushAll()
+      if (attached && saveRegistry.hasDraft(attached)) {
+        setBlockedDocument(attached)
+        return false
+      }
+      setBlockedDocument(null)
+      if (destinationRef.current !== destination || !current()) return false
+      if (latestTarget.current !== targetKey) return false
+      const gate = answerMode && runningRun ? pendingGate(runningRun) : null
       if (gate?.kind === 'clarification') {
         await timelineActions.answerClarification(
           runningRun!.runId,
           gate.clarification.clarificationId,
           { answer: question },
         )
-        return true
+        return current()
       }
       // A child's clarification absorbs the send the same way — the
       // answer routes to the child run, the echo to the parent record.
@@ -1026,8 +1176,9 @@ export function AgentWorkspace({
           gate.clarification.clarificationId,
           { answer: question },
         )
-        return true
+        return current()
       }
+      if (runningRun && (!delivery || !activeRoot || !inboxSession || inputReason(question))) return false
       let sessionId = state.selectedAgentSessionId
       const selectedSession = sessionId
         ? state.agentSessions[sessionId]
@@ -1036,7 +1187,7 @@ export function AgentWorkspace({
       // goes at least "Gründlich", searches the web and writes its report as
       // a document.
       const research = startMode() === 'research' && (selectedSession?.runIds.length ?? 0) === 0
-      const runTier = research ? (tier === 'tief' ? 'tief' : 'gruendlich') : tier
+      if ((research && !tier) || (checkpoint && !budgetCheckpoint && (!delivery || delivery === 'next_turn'))) return false
       const runSourcePolicy = research ? { ...submitSourcePolicy, web: 'available' as const } : submitSourcePolicy
       const runResponseForm = research ? 'canvas' : responseForm
       if (!sessionId || !selectedSession || selectedSession.persistable === false) {
@@ -1053,8 +1204,9 @@ export function AgentWorkspace({
           updatedAt: now,
           runIds: [],
           sourcePolicy: runSourcePolicy,
+          modelSelection: normalizeAgentModelSelection({ ...agentModelSelection, effort: null }) ?? undefined,
           ...(research ? { kind: 'deep-research' as const } : {}),
-          // The switch as the message leaves it (a trailing `/wissen`
+          // The switch as the message leaves it (a trailing `/knowledge`
           // included) rides the submission, so no stale draft is read here.
           knowledgeSwitch: submitKnowledgeSwitch,
         }
@@ -1066,43 +1218,66 @@ export function AgentWorkspace({
           // local session and no run carrying an unconfirmed id exist.
           return false
         }
+        if (!current() || (destinationRef.current !== destination && destinationRef.current !== sessionId)) return false
+        onFirstQuestionBound(candidate)
       } else if (research) {
         dispatch({ sessionId, type: 'markAgentSessionDeepResearch' })
       }
       // Single-document channel: comments bind it; a mention pin
       // travels only with an empty queue. The pin's revision is the
       // index's CURRENT one at submission (snapshot semantics).
-      const pinnedMeta = pinnedCanvasArtifactId
-        ? state.agentSessionArtifacts[sessionId]?.byId[
-          pinnedCanvasArtifactId
-        ] ?? null
-        : null
-      const canvasSubmitContext = canvasContextFromSelection(
-        canvasCommentQueue,
-        pinnedMeta
-          ? {
-            artifactId: pinnedMeta.artifactId,
-            revision: pinnedMeta.revision,
-          }
-          : null,
-      )
+      const pinnedMeta = attached ? state.agentSessionArtifacts[sessionId]?.byId[attached] : null
+      const confirmed = attached ? revisions.get(attached) : undefined
+      const pin = pinnedMeta ? {
+        artifactId: pinnedMeta.artifactId,
+        revision: Math.max(pinnedMeta.revision, confirmed ?? 0),
+      } : null
+      const canvasSubmitContext = canvasContextFromSelection(canvasCommentQueue, pin, confirmed)
+      // A receipt consumes only what this version of the draft carried.
+      // An edit while awaiting the server belongs to a later submission.
+      const settleSubmittedAttachments = (accepted: boolean) => {
+        if (!current()) return
+        setCanvasCommentQueue((current) => settleCanvasQueueAfterSubmit(current, accepted))
+        setSelectedRuleIds((current) => settleRuleIdsAfterSubmit(current, accepted))
+        if (!accepted) return
+        setCheckpoint(undefined)
+        setSelectedSkillIds([])
+        setPinnedCanvasArtifactId(null)
+        setReportIds([])
+      }
+      const overrides = {
+        ...agentOverridesFromSelection(tier, agentModelSelection.tier, agentModelSelection.model),
+        budgetCheckpoint,
+      }
+      if (delivery && activeRoot && inboxSession) {
+        const message: SendAgentInput = {
+          client_key: inputKey(), target_run_id: activeRoot, delivery, text: question,
+          source_refs: pin ? [{ kind: 'canvas', id: pin.artifactId, revision: pin.revision }] : [],
+          options: delivery === 'next_turn' ? agentRunOptions({
+            agentOverrides: overrides, autonomy, collectionIds, knowledgeScope, locale,
+            responseForm: runResponseForm, sourcePolicy: runSourcePolicy, stack: chosenStack,
+          }) : undefined,
+        }
+        const accepted = await inbox.send(message, readDraftVersion())
+        if (!accepted || !current() || destinationRef.current !== destination) return false
+        if (delivery === 'next_turn') setCheckpoint(undefined)
+        if (pinnedMeta) setPinnedCanvasArtifactId(null)
+        transcriptScroll.scrollToBottom()
+        return true
+      }
       const ruleIds = ruleIdsForSubmit(selectedRuleIds)
       if (demo) {
         demo.submit({
-          agentTier: runTier ?? '',
+          agentTier: tier ?? 'standard',
+          budgetCheckpoint,
           autonomy,
-          depth,
           question,
           research,
           responseForm: runResponseForm,
           ruleIds,
           sessionId,
           sourcePolicy: runSourcePolicy,
-          modelSelection: {
-            model: state.ui.selectedAgentModel,
-            effort: state.ui.selectedAgentEffort,
-            tier: state.ui.selectedAgentModelTier,
-          },
+          modelSelection: agentModelSelection,
         })
         if (shouldRequestAgentTitle(selectedSession)) {
           dispatch({ type: 'requestSessionTitle', kind: 'agent', id: sessionId, question, language: locale, stack: chosenStack ?? null })
@@ -1112,13 +1287,6 @@ export function AgentWorkspace({
         if (research) leaveForResearch(dispatch, sessionId)
         return true
       }
-      const overrides = agentOverridesFromSelection(
-        depth,
-        state.ui.selectedAgentModelTier,
-        state.ui.selectedAgentModel,
-        state.ui.selectedAgentEffort,
-        runTier,
-      )
       // ONE consumption policy (tested): settled after the server answered
       // — a refused send keeps every comment and every rule for the retry.
       const summary = await sendThenSettle(
@@ -1141,10 +1309,11 @@ export function AgentWorkspace({
         })),
         settleSubmittedAttachments,
       )
-      if (!summary) return false
+      if (!summary || !current()) return false
       if (shouldRequestAgentTitle(selectedSession)) {
         dispatch({ type: 'requestSessionTitle', kind: 'agent', id: sessionId, question, language: locale, stack: chosenStack ?? null })
       }
+      setResetIn(null)
       if (research) {
         leaveForResearch(dispatch, sessionId)
         return true
@@ -1157,6 +1326,8 @@ export function AgentWorkspace({
       return true
     },
     [
+      checkpoint, setCheckpoint, budgetCheckpoint,
+      activeRoot, answerMode, delivery, inbox, inboxSession, inputReason, readDraftVersion, saveRegistry, targetKey,
       // canvasCommentQueue belongs in these deps: without it the submit
       // closes over a pre-add queue snapshot. The attachment reads are
       // inputs like every other value this callback reads.
@@ -1165,19 +1336,23 @@ export function AgentWorkspace({
       chosenStack,
       demo,
       dispatch,
+      destination,
+      onFirstQuestionBound,
       persistAgentSession,
       pinnedCanvasArtifactId,
       reportIds,
       runningRun,
       selectedRuleIds,
-      settleSubmittedAttachments,
+      setCanvasCommentQueue,
+      setPinnedCanvasArtifactId,
+      setReportIds,
+      setSelectedRuleIds,
+      setSelectedSkillIds,
       transcriptScroll,
       state.agentSessionArtifacts,
       state.agentSessions,
       state.selectedAgentSessionId,
-      state.ui.selectedAgentEffort,
-      state.ui.selectedAgentModel,
-      state.ui.selectedAgentModelTier,
+      agentModelSelection,
       submitRun,
       timelineActions,
     ],
@@ -1186,6 +1361,7 @@ export function AgentWorkspace({
   // Sending waits until the selected session is the one on screen; typing
   // never waits. The send then runs with the handler of that render.
   const [sendGate] = useState(createReadyGate)
+  useLayoutEffect(() => () => sendGate.update({ key: null, pending: false, failed: true }), [sendGate])
   useEffect(() => {
     sendGate.update({
       failed: false,
@@ -1196,9 +1372,13 @@ export function AgentWorkspace({
   const handleSubmitRef = useRef(handleSubmit)
   handleSubmitRef.current = handleSubmit
   const submitWhenShown = useCallback(async (submission: AgentComposerSubmit) => {
-    if (await sendGate.wait() !== 'ready') return false
-    return handleSubmitRef.current(submission)
-  }, [sendGate])
+    const version = readDraftVersion()
+    const intended = latestTarget.current
+    const current = () => readDraftVersion() === version
+    if (!intended || await sendGate.wait() !== 'ready' || destinationRef.current !== destination
+      || !current() || latestTarget.current !== intended) return false
+    return handleSubmitRef.current(submission, current)
+  }, [destination, readDraftVersion, sendGate])
 
   // A new session appears once the server confirmed it (no phantom session
   // id can reach a run); until then the button shows that it is on its way.
@@ -1278,7 +1458,6 @@ export function AgentWorkspace({
   // "+ New session" sits in the frame's sidebar and corner.
   useFrameNewAction({ pending: creatingSession, run: createSession })
 
-  const activeGate = runningRun ? pendingGate(runningRun) : null
   // The report pill surfaces the run's document artifact — a stored
   // mission run's `memo` OR a kernel `deliverable` (a kernel run writes
   // the latter, so a memo-only check would leave a finished kernel
@@ -1342,19 +1521,106 @@ export function AgentWorkspace({
     </div>
   )
 
-  const composer = (
+  function sendHeldOrder(row: AgentInputReceipt) {
+    if (!row.target_run_id || !limits) return
+    const knowledgeScope = knowledgeScopeForSubmit({ collectionIds: selectedCollectionIds, knowledgeSwitch })
+    return inbox.send({
+      client_key: inputKey(), delivery: 'next_turn', target_run_id: row.target_run_id,
+      text: row.text, replaces_input_id: row.input_id,
+      source_refs: row.source_refs.map(({ artifact_id, revision }) => ({ kind: 'canvas', id: artifact_id, revision })),
+      options: agentRunOptions({
+        autonomy: selectedAutonomy, stack: chosenStack, locale, responseForm, knowledgeScope,
+        collectionIds: selectedCollectionIds,
+        agentOverrides: agentOverridesFromSelection(effectiveTier, agentModelSelection.tier, agentModelSelection.model),
+        sourcePolicy: { ...sourcePolicy, knowledge: knowledgePolicyForScope(knowledgeScope) },
+      }),
+    })
+  }
+
+  const receipts = useMemo(() => {
+    const groups = new Map<string | null, AgentInputReceipt[]>()
+    const visible = new Set(sessionRuns.map((run) => run.runId))
+    for (const row of inbox.rows) {
+      if (row.state === 'cancelled') continue
+      // The new run already shows its own assignment. Keep unresolved deliveries visible.
+      if (row.followup_run_id && visible.has(row.followup_run_id) && !row.hold_reason) continue
+      const id = row.target_run_id && visible.has(row.target_run_id) ? row.target_run_id : null
+      if (!groups.has(id)) groups.set(id, [])
+      groups.get(id)!.push(row)
+    }
+    return groups
+  }, [inbox.rows, sessionRuns])
+  const detached = receipts.get(null)
+  const detachedInputs = detached && (
+    <section className="mx-auto mb-2 grid max-h-48 w-full max-w-5xl gap-2 overflow-auto" aria-label={inputLabels.detached}>
+      <p className="t-meta-sm text-muted-foreground">{inputLabels.detached}</p>
+      {detached.map((row) => <InputReceipt key={row.input_id} row={row} inbox={inbox} />)}
+    </section>
+  )
+  const starting = sessionRuns.length === 0 && !centerLoading
+  const suggestions = [
+    { example: t.agent.empty.exampleWeb, Icon: Globe2, label: t.agent.empty.suggestWeb },
+    { example: t.agent.empty.exampleKnowledge, Icon: BookOpen, label: t.agent.empty.suggestKnowledge },
+    { example: t.agent.empty.exampleDocument, Icon: FileText, label: t.agent.empty.suggestDocument },
+  ]
+  const origin = awayFromDraft?.id ? state.agentSessions[awayFromDraft.id] : null
+  const composer = awayFromDraft ? (
+    <div className="mx-auto grid max-w-3xl gap-2 rounded-xl border border-border bg-card p-3">
+      <p className="t-list" role="status">
+        {t.agent.composer.heldDraft.replace('{title}', () => awayFromDraft.title || t.navigation.agent)}
+      </p>
+      <div className="max-h-40 select-text overflow-y-auto whitespace-pre-wrap break-words text-sm">
+        {(draftDoc && composerTextFromDoc(draftDoc, true)) || draftQuestion}
+        {canvasCommentQueue.map((entry) => <p key={entry.id}>{entry.comment}</p>)}
+      </div>
+      <div className="flex flex-wrap gap-1">
+        {(!awayFromDraft.id || (origin && !origin.deletion)) && (
+          <Button onClick={() => dispatch({ sessionId: awayFromDraft.id, type: 'selectAgentSession' })} size="sm" type="button" variant="outline">
+            {t.agent.composer.resumeDraft}
+          </Button>
+        )}
+        <Button onClick={onDiscardDraft} size="sm" type="button" variant="ghost">
+          {t.agent.composer.discardDraft}
+        </Button>
+      </div>
+    </div>
+  ) : (
     <>
-      {/* Pills ABOVE the gate tray: a pending gate docks directly onto
-          the composer (one decision surface), the follow/report pills
-          float above it. */}
-      {sessionRuns.length === 0 ? <StartSwitch /> : null}
-      {pills}
-      <ComposerGateTray actions={timelineActions} run={runningRun} />
+      {starting && (
+        <div className="mb-4 flex flex-col items-center gap-3 text-center">
+          <BrandMark className="h-control w-control text-brand" />
+          <h2 className="t-display text-pretty text-foreground">
+            {startsResearch ? t.deepResearch.startTitle : t.agent.empty.title}
+          </h2>
+          {startsResearch && <p className="max-w-md t-meta text-muted-foreground">{t.deepResearch.startSubtitle}</p>}
+          <StartSwitch available={researchOptions ? researchOptions.length > 0 : undefined} />
+        </div>
+      )}
       <AgentComposer
-        answerMode={
-          activeGate?.kind === 'clarification'
-          || activeGate?.kind === 'child_clarification'
-        }
+        starting={starting}
+        answerMode={answerMode}
+        questionOpen={!!answerKey}
+        delivery={delivery}
+        onFollowupChange={changeFollowup}
+        canFollowup={!!activeRoot && !stale && !answerKey && !!runningRun && canEditAgentRun(runningRun)}
+        sendBlocked={!!invalidCheckpoint || (startsResearch && !effectiveTier) || stale || !!inputReasonText || !!inbox.pending || inbox.busy}
+        sendLabel={answerMode ? inputLabels.sendAnswer : delivery === 'next_step' ? inputLabels.sendHint
+          : delivery === 'next_turn' ? inputLabels.sendOrder : undefined}
+        inputNotice={stale && bound ? (
+          <div className="mb-1 flex flex-wrap items-center gap-2 t-hint text-muted-foreground" role="status">
+            {heldForAnswer ? inputLabels.heldForAnswer : inputLabels.stale}
+            <button type="button" className="inqtrix-focus text-brand hover:underline"
+              onClick={() => setTarget(answerKey ? { run: runningRun?.runId, question: answerKey, kind: 'answer' }
+                : activeRoot ? { kind: 'next_step', run: activeRoot } : { kind: 'manual' })}>
+              {answerKey ? inputLabels.useAnswer : runningRun ? inputLabels.choose : inputLabels.retarget}
+            </button>
+          </div>
+        ) : delivery && (inputReasonText || !inbox.writable) ? (
+          <div className="mb-1 t-hint text-warning" data-testid="agent-input-guidance" role="status">
+            {inputReasonText && <p>{inputReasonText}</p>}
+            {!inbox.writable && <p>{inputLabels.storage}</p>}
+          </div>
+        ) : null}
         autonomy={selectedAutonomy}
         autonomyModes={autonomyModes}
         canvasComments={canvasCommentQueue}
@@ -1379,26 +1645,28 @@ export function AgentWorkspace({
         draftQuestion={draftQuestion}
         focusRequest={composerFocusRequest}
         onDraftDocChange={setDraftDoc}
-        depthMode={selectedDepth}
-        depthSelectable={depthSelectable}
+        tierTitle={startsResearch ? t.deepResearch.depthLabel : undefined}
         tierMode={effectiveTier}
-        tiers={tiers}
+        tiers={offeredTiers}
         onTierModeChange={onTierChange}
-        kernelSelectable={kernelSelectable}
         memoryEnabled={memoryEnabled}
         modelPicker={modelPicker}
         notice={
-          !agentAvailable
+          agentRuns === 'unavailable'
             ? (kernelReason
               ? (t.agent.overview.kernelReasons as Record<string, string>)[kernelReason]
               : undefined) ?? t.agent.composer.notAvailable
             : runningRun && !canEditAgentRun(runningRun)
               ? t.sharing.sharedViewOnly
-              : null
+              : invalidCheckpoint ? t.agent.overview.checkpointInvalid
+                : resetIn === (destination ?? '') ? t.agent.composer.modelReset : null
         }
         onAutonomyChange={onAutonomyChange}
-        onDepthModeChange={onDepthChange}
-        onDraftQuestionChange={onDraftQuestionChange}
+        onDraftQuestionChange={(text) => {
+          if (!text.trim() && target.kind !== 'next_turn') setTarget(undefined)
+          else if (!bound && (activeRoot || answerMode || (!runningRun && selectedSession))) setTarget(target)
+          onDraftQuestionChange(text)
+        }}
         onEditCanvasComment={(id) => {
           const draft = canvasCommentQueue.find((item) => item.id === id)
           if (!draft) return
@@ -1429,26 +1697,55 @@ export function AgentWorkspace({
         onSourcePolicyChange={handleSourcePolicyChange}
         knowledgeSwitch={knowledgeSwitch}
         onKnowledgeSwitchChange={handleKnowledgeSwitchChange}
-        submitError={submitError}
+        submitError={blockedDocument && blockedDocument === (canvasCommentQueue[0]?.artifactId ?? pinnedCanvasArtifactId)
+          && saveRegistry.hasDraft(blockedDocument) ? t.agent.canvas.saveBeforeSend : submitError}
         onSubmit={submitWhenShown}
+        checkpoint={configuringRun && tierLimits ? close => (
+          <Checkpoint draft={checkpoint} limits={tierLimits} priced={priced} onChange={setCheckpoint} onClose={close} />
+        ) : undefined}
         overview={overview}
         responseForm={responseForm}
         running={Boolean(runningRun)}
-        selectedCollectionIds={selectedCollectionIds}
+        selectedCollectionIds={delivery === 'next_step' ? [] : selectedCollectionIds}
         selectedDocumentId={selectedDocumentId}
         selectedSkillIds={selectedSkillIds}
-        statusExecution={statusExecution}
-        statusChildRuns={latestRun?.children}
+        statusExecution={delivery === 'next_turn' ? null : statusExecution}
+        statusChildRuns={runningRun?.children}
         sourcePolicy={sourcePolicy}
         sourceAvailability={sourceAvailability}
         maxAttachedSkills={agentBlock?.skills?.max_attached ?? 3}
         slashSkills={slashSkills}
       />
+      {starting && (
+        <>
+          {!startsResearch && (
+            <div className={cn('mt-4 flex flex-wrap justify-center gap-1', draftQuestion.trim() && 'invisible')}>
+              {suggestions.map(({ example, Icon, label }) => (
+                <button
+                  aria-label={`${label} · ${example}`}
+                  className="inline-flex min-h-control items-center gap-1.5 rounded-full px-3 py-1.5 t-meta text-muted-foreground transition-colors hover:bg-accent hover:text-foreground inqtrix-focus"
+                  key={example}
+                  title={example}
+                  onClick={() => {
+                    onDraftQuestionChange(example)
+                    setComposerFocusRequest((count) => count + 1)
+                  }}
+                  type="button"
+                >
+                  <Icon aria-hidden className="icon-sm" />
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          <ComposerDisclosureHint className="mt-4 text-center" />
+        </>
+      )}
     </>
   )
 
   const timeline = (
-    <div className="inqtrix-contained-panel flex h-full min-h-0 min-w-0 flex-1 flex-col">
+    <div data-command-boundary className="inqtrix-contained-panel flex h-full min-h-0 min-w-0 flex-1 flex-col">
       <header
         aria-busy={surfaceTransitioning || undefined}
         className="inqtrix-frame-lead z-10 flex inqtrix-panel-header shrink-0 items-center justify-between gap-2 border-b border-border bg-background pe-3"
@@ -1459,6 +1756,11 @@ export function AgentWorkspace({
             {committedSessionTitle}
           </h1>
         </div>
+        {sessionRuns.length > 0 && (
+          <span className="me-2 shrink-0 t-meta text-muted-foreground" title={t.aiTransparency.firstInteraction}>
+            {t.agent.composer.aiReminder}
+          </span>
+        )}
         <span inert={surfaceTransitioning || undefined}>
           <PanelToggle
             collapseLabel={t.agent.canvas.title}
@@ -1474,7 +1776,7 @@ export function AgentWorkspace({
         </span>
       </header>
       <StructuralLoadBoundary
-        className="min-h-0 flex-1"
+        className={starting ? 'h-0 shrink-0 overflow-hidden' : 'min-h-0 flex-1'}
         fallback={(
           <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col px-4 py-4 md:px-8">
             <ConversationSkeleton anchor="top" fill />
@@ -1505,41 +1807,27 @@ export function AgentWorkspace({
             so questions and answers read at the SAME measure across
             desks — and flush with the composer below. */}
         <div className="mx-auto w-full max-w-5xl px-4 py-4 md:px-8">
-          {centerLoading ? (
-            null
-          ) : sessionRuns.length === 0 ? (
-            <div className="flex min-h-[40vh] items-center justify-center">
-              <WelcomeState
-                actions={startsResearch ? undefined : (
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    {[
-                      t.agent.empty.exampleWeb,
-                      t.agent.empty.exampleKnowledge,
-                      t.agent.empty.exampleDocument,
-                    ].map((example) => (
-                      <button
-                        className="inline-flex min-h-control max-w-full items-center justify-center rounded-md border border-border bg-background px-3 py-1.5 text-center text-xs font-medium leading-snug text-muted-foreground transition-colors hover:bg-surface hover:text-foreground sm:max-w-56 inqtrix-focus"
-                        key={example}
-                        onClick={() => onDraftQuestionChange(example)}
-                        type="button"
-                      >
-                        <span className="whitespace-normal break-words">{example}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-                subtitle={startsResearch ? t.deepResearch.startSubtitle : t.agent.empty.subtitle}
-                title={startsResearch ? t.deepResearch.startTitle : t.agent.empty.title}
-              />
-            </div>
-          ) : (
+          {centerLoading || starting ? null : (
             <div className="space-y-6">
+              {detachedInputs}
               {sessionRuns.map((run) => (
                 <AgentRunTurn
                   actions={timelineActions}
                   artifactNames={sessionFileNames}
+                  inputs={receipts.get(run.runId)?.map((row) => (
+                    <InputReceipt key={row.input_id} row={row} inbox={inbox}
+                      waiting={run.status === 'waiting_for_children' ? inputLabels.waitingChild
+                        : run.status === 'waiting_for_input' || run.status === 'waiting_for_approval' ? inputLabels.waiting : undefined}
+                      replaceLimit={limits?.max_followup_characters}
+                      replace={row.hold_reason === 'too_late' && run === latestRun && run.status === 'completed'
+                        && !run.partialResult ? () => void sendHeldOrder(row) : undefined}
+                    />
+                  ))}
                   historical={runHistoryRef.current.runIds.has(run.runId)}
                   key={run.runId}
+                  liveTextOff={run.snapshot?.execution?.live_text === false}
+                  onHistoryOpen={transcriptScroll.pauseFollowing}
+                  reviewOwed={reviewOwed(run.agentTier, tiers)}
                   ruleTitles={ruleTitles}
                   run={run}
                   transportDegraded={pollingRunIds?.includes(run.runId)}
@@ -1551,10 +1839,34 @@ export function AgentWorkspace({
         </ScrollArea>
       </StructuralLoadBoundary>
       <div
+        data-command-boundary={starting || undefined}
         aria-busy={surfaceTransitioning || undefined}
-        className="z-10 shrink-0 px-3 pb-2 pt-2 md:px-6"
+        className={cn(
+          'relative z-10 px-3 py-2 md:px-6',
+          starting ? 'flex min-h-0 flex-1 flex-col overflow-y-auto' : 'flex max-h-[80%] min-h-0 flex-col',
+        )}
       >
-        {composer}
+        {transcriptReady && sessionRuns.length > 0 && !transcriptScroll.following && (
+          <Button
+            aria-label={t.agent.timeline.toEnd}
+            className="absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-full shadow-float agent-to-end"
+            onClick={(event) => transcriptScroll.scrollToBottom(event.detail === 0)}
+            size="icon"
+            type="button"
+            variant="outline"
+          >
+            <ArrowDown aria-hidden className="icon-md" />
+          </Button>
+        )}
+        <div className={starting ? 'mx-auto my-auto w-full max-w-3xl py-5' : 'flex min-h-0 flex-col'}>
+          <div className={starting ? undefined : 'min-h-0 overflow-y-auto'}>
+            {pills}
+            {starting && detachedInputs}
+            <InputRecovery inbox={inbox} />
+            <ComposerGateTray actions={timelineActions} run={runningRun} />
+          </div>
+          {composer}
+        </div>
       </div>
     </div>
   )

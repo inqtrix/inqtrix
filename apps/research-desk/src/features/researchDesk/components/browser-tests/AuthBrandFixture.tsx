@@ -1,6 +1,5 @@
 import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import '@fontsource-variable/inter/index.css'
 
 import { AuthLockScreen } from '../AuthLockScreen'
 import type { GatewayState } from '@/features/auth/authMode'

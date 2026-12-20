@@ -47,6 +47,7 @@ from __future__ import annotations
 # The kernel cannot import this module, so the names one operation call writes on
 # its span live in the operation contract; this catalog takes them from there.
 from inqtrix.harness.contracts.telemetry import (
+    INQTRIX_PROGRESS_PREFIX as INQTRIX_PROGRESS_PREFIX,
     INQTRIX_TOOL_CAPABILITY as INQTRIX_TOOL_CAPABILITY,
     INQTRIX_TOOL_FAILURE_CODE as INQTRIX_TOOL_FAILURE_CODE,
 )
@@ -54,6 +55,9 @@ from inqtrix.harness.contracts.telemetry import (
 INQTRIX_MODEL_FAILURE_REASON = "inqtrix.model.failure_reason"
 """Stable execution failure reason on a rejected model generation."""
 
+INQTRIX_CAPACITY_CLASS = "inqtrix.capacity.class"
+INQTRIX_CAPACITY_WAIT_COUNT = "inqtrix.capacity.wait_count"
+INQTRIX_CAPACITY_WAIT_SECONDS = "inqtrix.capacity.wait_seconds"
 INQTRIX_PROVIDER_ATTEMPTS = "inqtrix.provider.attempts"
 """Physical requests one logical provider call made, its retries included."""
 
@@ -118,6 +122,11 @@ LANGFUSE_TRACE_INPUT = "langfuse.trace.input"
 LANGFUSE_TRACE_OUTPUT = "langfuse.trace.output"
 LANGFUSE_OBSERVATION_LEVEL = "langfuse.observation.level"
 LANGFUSE_OBSERVATION_STATUS_MESSAGE = "langfuse.observation.status_message"
+LANGFUSE_OBSERVATION_COMPLETION_START_TIME = "langfuse.observation.completion_start_time"
+"""When a streamed generation's first content arrived: the first part with text, a tool call or a
+finished thinking block of the attempt that delivered the turn, never an attempt that failed before
+it. ISO 8601 in UTC with microseconds, as a JSON string, the form the Langfuse SDK writes. A call
+that answers as a whole has none."""
 LANGFUSE_OBSERVATION_METADATA_PREFIX = "langfuse.observation.metadata."
 LANGFUSE_TRACE_METADATA_PREFIX = "langfuse.trace.metadata."
 OBSERVATION_TYPE_GENERATION = "generation"
@@ -175,7 +184,7 @@ INQTRIX_APPROVAL_TOOLS = "inqtrix.approval.tools"
 INQTRIX_APPROVAL_DECIDED_AT = "inqtrix.approval.decided_at"
 """On the run span of a resumed segment: when the approval was decided, ISO 8601 in UTC
 to the second."""
-STATUS_MESSAGE_TOKEN_BUDGET_EXCEEDED = "token_budget_exceeded"
+STATUS_MESSAGE_BUDGET_EXHAUSTED = "budget_exhausted"
 INQTRIX_STREAMED = "inqtrix.streamed"
 INQTRIX_INCOGNITO = "inqtrix.incognito"
 """Set on the root span of an incognito request: its spans carry no content
@@ -256,13 +265,14 @@ both carry the logs' projection of the exception (type, stable code, frame
 locations) instead."""
 INQTRIX_REQUEST_ID = "inqtrix.request_id"
 INQTRIX_NODE = "inqtrix.node"
+INQTRIX_PHASE = "inqtrix.phase"
+"""On the span of one block of a workflow phase (``phase.<phase_id>``): the declared phase it runs."""
 INQTRIX_RAW_UNAVAILABLE = "inqtrix.raw_unavailable"
 """Set when a call path structurally cannot expose the provider's
 raw payload (bare-text complete()) — so an absent raw response is
 distinguishable from a provider that returned nothing."""
 INQTRIX_USAGE_UNAVAILABLE = "inqtrix.usage_unavailable"
-"""Set when a bare-text complete() runs without a state accumulator, the
-only channel through which that path learns its token usage. Absent usage
+"""Set when a text-only completion has no measured usage. Absent usage
 attributes let the trace backend infer token counts from the message text,
 which then disagrees with the ledger; this marker keeps the gap visible
 instead of exporting a fabricated zero."""

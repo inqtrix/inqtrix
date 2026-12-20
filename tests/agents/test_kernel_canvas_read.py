@@ -14,11 +14,10 @@ from typing import Any
 
 import pytest
 
-from inqtrix.agents.context_sources import SOURCE_COVERAGE, SOURCE_RECEIPT
+from inqtrix.harness.contracts.sources import SOURCE_COVERAGE, SOURCE_RECEIPT, ArchiveWindow
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.work_profiles import resolve_work_profile
-from inqtrix.harness.contracts.sources import ArchiveWindow
 from inqtrix.settings import AgentPlatformSettings
 from tests._catalog import bound_kernel_tools, kernel_segment
 from tests.agents._agent_helpers import VisibleRuns
@@ -44,12 +43,9 @@ def _store_memo(deps: KernelDeps) -> None:
 
 
 def _read(deps: KernelDeps, arguments: dict[str, Any], call_id: str = "call_read") -> Any:
-    set_kernel_deps(kernel_segment(deps))
-    try:
-        tool = next(tool for tool in bound_kernel_tools() if tool.name == "read_canvas")
-        return tool.invoke({"type": "tool_call", "name": "read_canvas", "id": call_id, "args": arguments})
-    finally:
-        set_kernel_deps(None)
+    kernel_segment(deps)
+    tool = next(tool for tool in bound_kernel_tools(deps) if tool.name == "read_canvas")
+    return tool.invoke({"type": "tool_call", "name": "read_canvas", "id": call_id, "args": arguments})
 
 
 def test_a_document_read_hands_its_evidence_to_the_run_without_gathering_it() -> None:
@@ -61,6 +57,7 @@ def test_a_document_read_hands_its_evidence_to_the_run_without_gathering_it() ->
 
     assert message.status == "success"
     assert "Die Frist endet am 9. Dezember [W1]." in message.content
+    assert "Displayed source 1: W1" in message.content
     (reference,) = deps.evidence_refs.values()
     assert reference["url"] == "https://example.org/frist"
     assert reference["reference_id"] not in deps.gathered_reference_ids

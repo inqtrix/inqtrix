@@ -360,6 +360,7 @@ describe('attachmentContextReadiness', () => {
     const ref = [{ fileId: 'f1', kind: 'file-asset' }] as const
 
     expect(attachmentContextReadiness(state, ref)).toMatchObject({
+      error: null,
       reason: 'server_preparation_missing',
       status: 'failed',
     })
@@ -372,7 +373,7 @@ describe('attachmentContextReadiness', () => {
     })
   })
 
-  it('allows local attachment bodies only for the explicit incognito path', () => {
+  it('never admits a local attachment body without a bound upload', () => {
     const state = stateWith([makeAsset('f1', 'alpha')])
     const ref = [{ fileId: 'f1', kind: 'file-asset' }] as const
 
@@ -381,9 +382,9 @@ describe('attachmentContextReadiness', () => {
       status: 'failed',
     })
     expect(attachmentContextReadiness(state, ref, {
-      allowLocalFiles: true,
+      assetBodyOverride: new Map([['f1', 'alpha content']]),
       requireContent: true,
-    })).toMatchObject({ reason: null, status: 'ready' })
+    })).toMatchObject({ reason: 'upload_not_bound', status: 'failed' })
   })
 })
 

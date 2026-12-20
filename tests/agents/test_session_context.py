@@ -50,9 +50,7 @@ class FakeRunStore(AwaitedRunReads):
         self._summaries = summaries
         self._broken_reads = set(broken_reads)
         self._results = results or {}
-        # The real store clips the question on LIST rows and hands the full
-        # text back only on the single-run read. A double that omits this
-        # surface cannot see the bug that lived in the gap between them.
+        # Match the store's clipped list rows and full single-run responses.
         self._full_questions = full_questions or {}
         self.get_calls: list[str] = []
 
@@ -154,6 +152,36 @@ def test_follow_up_history_contains_question_qa_and_answer():
         "Clarification: Welcher Markt? — Answer: Europa" in pack.history_block
     )
     assert "Agent: Die Marktlage ist stabil [W1]." in pack.history_block
+
+
+def test_display_numbers_use_the_full_published_answer_and_the_registered_labels():
+    from inqtrix.runs.shared import answer_artifact_id
+
+    control = MemoryAgentControlStore()
+    refs = [
+        {"url": "https://example.test/a", "label": "W3"},
+        {"url": "https://example.test/b", "label": "W5"},
+    ]
+    text = "First [W5]. " + "word " * 600 + "Second [W3]."
+    for kind, key in (("answer", answer_artifact_id("run_1")), ("evidence_bundle", "art_evidence")):
+        asyncio.run(control.upsert_artifact(
+            run_id="run_1", artifact_id=key, kind=kind, session_id=None,
+            title=kind, status="ready", content_markdown=text, payload={}, refs=refs,
+            updated_by="agent",
+        ))
+    def history():
+        pack = _pack([_summary("run_1", "Question")], results={"run_1": {"answer": text}}, control=control)
+        return pack.with_displayed_sources([{**refs[0], "label": "W7"}, refs[1]])
+
+    data = history()
+    assert "Displayed source 1: W5" in data and "Displayed source 2: W7" in data
+    assert "Second [W3]" not in data
+    asyncio.run(control.upsert_artifact(
+        run_id="run_1", artifact_id=answer_artifact_id("run_1"), kind="answer", session_id=None,
+        title="answer", status="ready", content_markdown="Other [W3]", payload={}, refs=refs,
+        updated_by="user",
+    ))
+    assert "Displayed source" not in history()
 
 
 def test_current_run_and_children_are_excluded():
@@ -810,7 +838,7 @@ def test_the_kernel_cites_questions_exactly_where_it_can_read_conversation_sourc
         deps = SimpleNamespace(
             session_id="sess-1", run_id="run_current", execution=None, visible_to=None,
             artifact_registry=(), last_response_form="", prior_evidence_count=0,
-            context_sources_available=available, owner_visible_to=SAME_AS_ACTOR,
+            context_sources_available=available, owner_visible_to=SAME_AS_ACTOR, inbox=None,
             tool_names=declared_tool_names(),
         )
         run_on_configured_loop(algorithm._hydrate_session_context(SimpleNamespace(history=""), deps))

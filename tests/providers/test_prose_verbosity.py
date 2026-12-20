@@ -33,21 +33,22 @@ from inqtrix.providers import base as provider_base
 from inqtrix.providers.azure import AzureOpenAILLM
 from inqtrix.providers.base import (
     ChatTurn,
-    ConfiguredLLMProvider,
     LLMProvider,
     UntrustedContentRuleProvider,
     reported_capability,
     verbosity_kwargs,
 )
 from inqtrix.providers.tracing import TracingLLMProvider
-from inqtrix.settings import ModelSettings
 
 from tests.providers.test_openai_responses import _FakeClient, _failed, _text_response
 
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
+
 _RULED = "gpt-6.1-terra"
 """On the Responses API; its card names a prose verbosity."""
-_CHAT = "gpt-5.4"
-"""On Chat Completions; its card names none."""
+_CHAT = "gpt-4o"
+"""Without a card, so on Chat Completions."""
 _TEXT_CALLS = ("complete", "complete_with_metadata", "chat")
 _POLICY = ContentCapturePolicy(configured_capture=False, max_attr_bytes=32_768)
 
@@ -117,7 +118,7 @@ def _stack(provider: LLMProvider) -> LLMProvider:
     return AuthorizationGuardedLLM(
         UntrustedContentRuleProvider(
             TracingLLMProvider(
-                ConfiguredLLMProvider(provider, ModelSettings(reasoning_model=_RULED)),
+                provider,
                 provider_name="azure",
                 policy=_POLICY,
             )
@@ -151,7 +152,7 @@ def _stack(provider: LLMProvider) -> LLMProvider:
         # A writing node asks only where the card of its model names a level.
         ("answer", "gpt-6-luna", ""),
         ("answer", "gpt-6.1-sol", ""),
-        ("answer", _CHAT, ""),
+        ("answer", "gpt-5.4-mini", ""),
         ("answer", "claude-opus-4-8", ""),
         ("answer", "a-model-without-a-card", ""),
         ("answer", "", ""),
@@ -270,7 +271,7 @@ def test_the_value_of_the_call_wins_over_the_adapters_own_request_parameters(cal
         assert client.chat_calls == []
 
 
-@pytest.mark.parametrize("provider", [LLMProvider, AzureOpenAILLM, TracingLLMProvider, ConfiguredLLMProvider])
+@pytest.mark.parametrize("provider", [LLMProvider, AzureOpenAILLM, TracingLLMProvider])
 def test_the_text_calls_take_it_and_a_structured_call_does_not(provider) -> None:
     """A structured answer has the form of its schema; nothing about its wording is asked for."""
     for name in ("complete", "complete_with_metadata", "chat", "acomplete", "acomplete_with_metadata", "achat"):
@@ -309,7 +310,7 @@ def test_the_async_calls_carry_it_through_the_wrappers_to_a_built_in_adapter() -
     client = _FakeClient(responses=[_text_response("Hi") for _ in range(9)])
     inner = UntrustedContentRuleProvider(
         TracingLLMProvider(
-            ConfiguredLLMProvider(_azure(client), ModelSettings(reasoning_model=_RULED)),
+            _azure(client),
             provider_name="azure",
             policy=_POLICY,
         )
@@ -320,7 +321,7 @@ def test_the_async_calls_carry_it_through_the_wrappers_to_a_built_in_adapter() -
 
     awaited = AuthorizationGuardedLLM(inner, lambda: None, probe)
     sync_only = AuthorizationGuardedLLM(inner, lambda: None)
-    for wrapper in (UntrustedContentRuleProvider, TracingLLMProvider, ConfiguredLLMProvider, AuthorizationGuardedLLM):
+    for wrapper in (UntrustedContentRuleProvider, TracingLLMProvider, AuthorizationGuardedLLM):
         assert "achat" in vars(wrapper), wrapper
 
     async def calls(provider: LLMProvider) -> None:
@@ -341,7 +342,7 @@ def test_a_custom_provider_that_sends_it_gets_it_through_every_wrapper() -> None
     stack = _stack(wordy)
     inner = UntrustedContentRuleProvider(
         TracingLLMProvider(
-            ConfiguredLLMProvider(wordy, ModelSettings(reasoning_model=_RULED)),
+            wordy,
             provider_name="custom",
             policy=_POLICY,
         )

@@ -13,8 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from inqtrix.harness.contracts.model import StructuredOutcome
-from inqtrix.providers.gateway import structured_call
+from inqtrix.harness.contracts.model import ModelRoute, StructuredOutcome
 from inqtrix.agents.phase_models import (
     SufficiencyJudgement,
 )
@@ -23,16 +22,13 @@ from inqtrix.agents.evidence_context import (
     internal_reference_name,
     is_internal_reference,
 )
-from inqtrix.text import (
-    LOG_CUT_MARKER,
-    PASSAGE_CUT_MARKER,
-    shorten_visibly,
-)
+from inqtrix.harness.contracts.shortening import shorten_visibly
+from inqtrix.text import LOG_CUT_MARKER, PASSAGE_CUT_MARKER
 from inqtrix.urls import normalize_url
-from inqtrix.untrusted_content import untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence
 
 if TYPE_CHECKING:
-    from inqtrix.providers.base import LLMProvider
+    from inqtrix.providers.gateway import ModelGateway
 
 GROUNDED_SUPPORT_MAX_CHARS = 600
 """Maximum persisted provider-answer support per cited URL.
@@ -58,7 +54,7 @@ def shorten_grounded_support(
     The one cut every writer of the field uses (the search ledger for the
     text of a citation, the kernel for a provider answer without sources):
     one line of at most *limit* characters, cut at a word boundary and never
-    inside a number by :func:`~inqtrix.text.shorten_visibly`, with the
+    inside a number by :func:`~inqtrix.harness.contracts.shortening.shorten_visibly`, with the
     grounded cut marker at the cut.
     """
     return shorten_visibly(text, limit, marker=_GROUNDED_CUT_MARKER)
@@ -100,14 +96,12 @@ def _missing_evidence_value(value: Any) -> bool:
     return value == [] or value == {}
 
 
-def run_sufficiency_judgement(
-    llm: "LLMProvider",
+async def run_sufficiency_judgement(
+    gateway: "ModelGateway",
+    route: ModelRoute,
     *,
     success_criteria: list[str],
     evidence_digest: str,
-    model: str | None,
-    reasoning_effort: str | None,
-    timeout: float,
     clarified_context: str = "",
     source_coverage: str = "",
 ) -> StructuredOutcome:
@@ -136,8 +130,8 @@ def run_sufficiency_judgement(
         if source_coverage.strip()
         else ""
     )
-    return structured_call(
-        llm,
+    return await gateway.complete_structured(
+        route,
         prompt=(
             f"Success criteria:\n{criteria}\n\n"
             f"{clarified}"
@@ -148,11 +142,7 @@ def run_sufficiency_judgement(
             "already specified counts as given and must NOT be reported "
             "as missing."
         ),
-        model_cls=SufficiencyJudgement,
-        node="agent_sufficiency",
-        model=model,
-        reasoning_effort=reasoning_effort,
-        timeout=timeout,
+        schema=SufficiencyJudgement,
     )
 
 
@@ -160,7 +150,7 @@ def evidence_digest(references: list[dict[str, Any]]) -> str:
     """Label -> compact prompt digest of *references*.
 
     Every line is one line: its body is cut visibly within
-    :data:`REGISTER_EXCERPT_CHARS` by :func:`~inqtrix.text.shorten_visibly`
+    :data:`REGISTER_EXCERPT_CHARS` by :func:`~inqtrix.harness.contracts.shortening.shorten_visibly`
     (a word boundary, never inside a number), so a reader never takes a
     shortened passage for the whole one. A passage or grounded support
     closes with the passage marker; a title or address, which carries no

@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
-import { enableDemoMode, installBackendFreeDiscoveryRoutes } from './demoApp'
+import { enableDemoMode, installBackendFreeDiscoveryRoutes, installEmptyDeletionFeed } from './demoApp'
 
 // The question: does the search window find what a person means by a few
 // letters (a session, a research, a document), whatever the case, accents
@@ -494,6 +494,10 @@ test('a file, an index, a template and a section of the settings open where they
 })
 
 test('a collection of the server is found under the knowledge and opens in its sheet, as its card opens it', async ({ page }) => {
+  await installEmptyDeletionFeed(page)
+  await page.route('**/v1/knowledge/indexing-jobs', route => (
+    route.request().method() === 'GET' ? route.fulfill({ json: { data: [] } }) : route.fallback()
+  ))
   // A server with knowledge and one collection of its own. The demo has no
   // knowledge, and loading the page again ends the demo.
   await page.route('**/v1/capabilities', (route) => route.fulfill({

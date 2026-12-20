@@ -21,7 +21,7 @@ from typing import Any
 
 from inqtrix.harness.contracts.operations import render_tool_names
 from inqtrix.knowledge.reading import document_complete, reading_blockers
-from inqtrix.untrusted_content import neutralize_fence_delimiters, untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters, untrusted_fence
 
 ANALYSIS_TOOL_NAME = "analyze_document"
 """The tool whose stored messages carry the reading records."""
@@ -49,6 +49,7 @@ no field: such a passage may answer the field, so the cell claims no
 absence."""
 
 REASON_WORDS: dict[str, str] = {
+    "budget_exhausted": "the analysis reached its budget before reading this window",
     "window_limit": "the window limit stopped the reading",
     "provider_error": "the model provider failed",
     "not_called_after_failure": "not analysed after a provider failure",

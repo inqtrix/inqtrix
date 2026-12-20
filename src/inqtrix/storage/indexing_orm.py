@@ -101,6 +101,9 @@ indexing_jobs = Table(
     ),
     Column("claimed_by", Text, nullable=True),
     Column("attempt", Integer, nullable=False, server_default=text("0")),
+    # The claim's lease (0109), as on ``runs``: renewed by the holding worker,
+    # NULL for a claim of a process that renews nothing; no index.
+    Column("lease_until", Float, nullable=True),
     Column("event_seq", Integer, nullable=False, server_default=text("0")),
     Column("created_at", Float, nullable=False),
     Column("started_at", Float, nullable=True),

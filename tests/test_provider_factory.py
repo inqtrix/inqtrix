@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from inqtrix.model_routing import resolve_model
+from inqtrix.model_routing import describe_resolution
 from inqtrix.providers import NO_LLM_PROVIDER, create_profile_providers, create_providers
 from inqtrix.runtime_logging import unwrap_provider
 from inqtrix.settings import (
@@ -148,21 +148,20 @@ def test_any_profile_pairs_with_any_search_provider() -> None:
     assert _label(ctx.search) == "AzureFoundryWebSearch"
 
 
-def test_search_timeout_and_foundry_concurrency_reach_provider() -> None:
+def test_search_timeout_reaches_foundry() -> None:
     """The env/settings bridge must not fall back to provider literals."""
     settings = _settings(
         search_provider="azure_foundry",
         azure_ai_project_endpoint="https://p.services.ai.azure.com/api/projects/p",
         web_search_agent_name="web-search",
         azure_ai_project_api_key="k",
-        azure_foundry_max_concurrency=7,
         agent=AgentSettings(search_timeout=777),
     )
 
     ctx = create_providers(settings)
 
     assert ctx.search._timeout == 777
-    assert ctx.search.max_search_concurrency == 7
+    assert not hasattr(ctx.search, "max_search_concurrency")
 
 
 def test_the_search_model_reaches_perplexity() -> None:
@@ -216,8 +215,8 @@ def test_profile_knobs_reach_the_provider() -> None:
             picker=["claude-opus-4-8", "claude-sonnet-4-6"],
         )
     )
-    assert resolve_model("answer", ctx.llm.models) == "claude-opus-4-8"
-    assert resolve_model("classify", ctx.llm.models) == "claude-haiku-4-5"
+    assert describe_resolution("answer", ctx.llm.models)["model"] == "claude-opus-4-8"
+    assert describe_resolution("classify", ctx.llm.models)["model"] == "claude-haiku-4-5"
     assert ctx.llm.selectable_models == ["claude-opus-4-8", "claude-sonnet-4-6"]
 
 
@@ -245,50 +244,11 @@ def test_an_inapplicable_knob_is_named_not_dropped(caplog: pytest.LogCaptureFixt
     assert any("INQTRIX_TOKEN_BUDGET_PARAMETER" in r.message for r in caplog.records)
 
 
-def test_absent_provider_group_falls_back_to_the_field_default() -> None:
-    """The no-group fallback must BE the field's default, not equal it.
-
-    Checked at the call site, because value equality proves nothing here:
-    a literal ``6`` restored at the call site still equals the field's
-    current default, so an assertion on the value alone goes green on
-    exactly the regression it names. What must hold is that the fallback
-    is derived, so it follows the field the day the field changes.
-    """
-    import ast
-    import inspect
-
-    from inqtrix import providers as module
-
-    tree = ast.parse(inspect.getsource(module._make_azure_foundry))
-    fallbacks = [
-        node.args[2]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "_sel"
-        and len(node.args) == 3
-        and isinstance(node.args[1], ast.Constant)
-        and node.args[1].value == "azure_foundry_max_concurrency"
-    ]
-    assert len(fallbacks) == 1, "expected exactly one concurrency lookup"
-    fallback = fallbacks[0]
-    assert not isinstance(fallback, ast.Constant), (
-        "the fallback is a literal again: it is a second default that keeps "
-        "the old number the day the field changes"
-    )
-    assert (
-        isinstance(fallback, ast.Call)
-        and isinstance(fallback.func, ast.Name)
-        and fallback.func.id == "_field_default"
-    )
-
-
-def test_the_derived_fallback_follows_the_field(monkeypatch) -> None:
-    """And it must follow a CHANGED default, which is the whole point."""
-    from inqtrix.providers import _field_default
-    from inqtrix.settings import ProviderSettings
-
-    attr = "azure_foundry_max_concurrency"
-    field = ProviderSettings.model_fields[attr]
-    monkeypatch.setattr(field, "default", 4321)
-    assert _field_default(attr) == 4321
+def test_deployment_limits_are_opt_in_and_reject_invalid_settings(monkeypatch):
+    assert not _settings().providers.provider_limits
+    monkeypatch.setenv("INQTRIX_PROVIDER_LIMITS", '{"AzureOpenAI":{"fast":{"requests_per_minute":60}}}')
+    assert ProviderSettings().provider_limits["AzureOpenAI"]["fast"] == {"requests_per_minute": 60}
+    monkeypatch.delenv("INQTRIX_PROVIDER_LIMITS")
+    for invalid in ({"max_concurrent": 0}, {"max_concurrent": True}, {"slots": 2}, {}):
+        with pytest.raises(ValidationError):
+            ProviderSettings(provider_limits={"AzureOpenAI": {"fast": invalid}})

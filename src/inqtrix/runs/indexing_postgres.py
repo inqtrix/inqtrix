@@ -27,10 +27,12 @@ threads reach it through its sync name. Sequence numbers are allocated via
 with the in-memory store.
 
 The schema-agnostic plumbing — ``_call``, ``aclose``, ``_session``, the
-no-queue in-process dispatch, and the DB-polling SSE subscription — lives
-once in :class:`~inqtrix.runs.durable_store.DurableJobStoreBase` and
-:class:`~inqtrix.runs.durable_store.PollingJobSubscription`, shared with
-the run store. Only the schema-bearing bodies stay here: the SQL, the
+no-queue in-process dispatch, and the lifecycle of the store's tail — lives
+once in :class:`~inqtrix.runs.durable_store.DurableJobStoreBase`, shared with
+the run store. The live events of a job reach its viewers through the tail
+(``runs/event_tail.py``): the store reads a job's rows after a sequence, and
+the one place that writes them wakes the tail once the transaction
+committed. Only the schema-bearing bodies stay here: the SQL, the
 visibility predicate, and this store's history-cap / active-collection /
 progress semantics.
 """
@@ -41,9 +43,8 @@ import logging
 import random
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from queue import Queue
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import case, delete, func, insert, select, update
@@ -75,13 +76,16 @@ from inqtrix.runs.shared import bridge_to_loop
 from inqtrix.runs.durable_store import (
     DEFAULT_TENANT,
     DurableJobStoreBase,
-    PollingJobSubscription,
     _LocalJob,
+    claim_condition,
 )
+from inqtrix.runs.event_tail import TailHub, TailKey, TailSubscription, TailViewer
+from inqtrix.runs.live_channel import Wake, wake_after_commit
 from inqtrix.runs.indexing_records import (
     ACTIVE_INDEXING_STATUS_VALUES,
     INDEXING_INVALIDATION_SCOPE,
     FencedIndexingJobHandle,
+    STREAM_ENDING_INDEXING_STATUSES,
     TERMINAL_INDEXING_EVENTS,
     TERMINAL_INDEXING_STATUSES,
     IndexingExecutionSpec,
@@ -129,6 +133,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _TERMINAL_VALUES = tuple(status.value for status in TERMINAL_INDEXING_STATUSES)
+_STREAM_ENDING_VALUES = tuple(status.value for status in STREAM_ENDING_INDEXING_STATUSES)
 _ACTIVE_VALUES = ACTIVE_INDEXING_STATUS_VALUES
 
 _RESTART_ORPHAN_VALUES = (
@@ -146,6 +151,9 @@ and claim fencing instead of enabling the in-process orphan sweep.
 
 _ACTIVE_GENERATION_CONSTRAINT = "uq_indexing_jobs_active_collection"
 _ACTIVE_REVISION_CONSTRAINT = "uq_indexing_jobs_active_revision"
+
+_HELD_STATUSES = (IndexingJobStatus.RUNNING.value, IndexingJobStatus.CANCELLING.value)
+"""The statuses of a job a worker holds: its claim's lease covers both, and a takeover takes either."""
 
 
 @dataclass(frozen=True)
@@ -191,7 +199,7 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             part of the queue-saturation formula.
         max_queue_size: Waiting-job bound; exceeding it with all slots
             busy rejects submissions (HTTP 429 upstream).
-        completed_ttl_seconds: Retention for terminal jobs; lazy cleanup
+        completed_ttl_seconds: Retention for terminal jobs; the sweep
             deletes older rows (events cascade).
         history_limit: Maximum terminal jobs retained per collection
             (the inline "last N" history); older terminal rows for a
@@ -205,6 +213,9 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             queue mode never); the queue-backed WORKER passes an
             explicit ``False`` — its ``queue=None`` is claim-mode
             wiring, stream reclaim owns crash recovery there.
+        lease_seconds: How long a claim keeps its job alive without a
+            renewal; only the worker process, whose loop renews, sets it.
+            ``None`` (the API process): its claims hold no lease.
 
     Tenancy: job rows live in the single deployment tenant (``default``)
     at the RLS layer — per-user visibility is the
@@ -264,6 +275,7 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         auto_resume: AutoResumePolicy | None = None,
         clock: Callable[[], float] = time.time,
         random_source: Callable[[], float] = random.random,
+        lease_seconds: float | None = None,
     ) -> None:
         # The engine/session/dispatch plumbing lives in
         # DurableJobStoreBase; this store adds only its sizing and
@@ -274,6 +286,7 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             worker_id=worker_id,
             queue=queue,
             recover_orphans=recover_orphans,
+            lease_seconds=lease_seconds,
         )
         self._max_concurrent = max_concurrent
         self._max_queue_size = max_queue_size
@@ -285,27 +298,50 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         self._restrict_to_workspace_members = restrict_to_workspace_members
         self._sharing_enabled = sharing_enabled
         self._cleanup_callbacks: dict[str, Any] = {}
+        # The tail that feeds the live viewers of this store's jobs in this process.
+        self._tail = TailHub(self._read_events_after, job_kind=self._job_kind)
 
     async def astart(self) -> None:
         """Make orphans of the previous process terminal before the first client read.
 
         That includes the active-collection checks the deletion services
-        consult. A failure loses nothing: the flag clears only once a sweep
-        committed, so a later cleanup pass retries it, at most every
+        consult: the recovery step runs once, then the sweep. A failure loses
+        nothing: the flag clears only once a sweep committed, so the recovery
+        step retries it on its clock, at most every
         ``_RESTART_SWEEP_RETRY_SECONDS``; startup gains no new hard dependency.
         """
         if not self._sweep_orphans:
             return
         try:
-            await self._startup_cleanup_db()
-        except Exception as boot_exc:  # noqa: BLE001 — lazy cleanup remains
+            await self.arecover()
+            await self.asweep()
+        except Exception as boot_exc:  # noqa: BLE001 — the periodic sweep retries
             log.warning(
-                "Startup cleanup failed; a later database access retries it "
+                "Startup cleanup failed; the periodic sweep retries it "
                 "(error_type=%s).",
                 type(boot_exc).__name__,
             )
 
     start = bridge_to_loop(astart)
+
+    async def asweep(self) -> None:
+        """One pass of the store's maintenance; the API process runs it on a clock, no read runs any of it.
+
+        Retention and the per-collection history cap in one collection-locked
+        transaction. The recovery step is not part of it: it keeps a clock of
+        its own (:meth:`arecover`), so its failure never costs a pass its
+        retention.
+        """
+        async with self._session(DEFAULT_TENANT) as session:
+            await self._cleanup_db(session)
+
+    async def arecover(self) -> None:
+        """The recovery step, on a clock of its own and once at the start: a restart sweep still due, then lost executions.
+
+        Without a reader or an open stream a job no process executes ends
+        here within the interval and frees its collection.
+        """
+        await self._recover()
 
     # -- public surface (IndexingJobStore parity) ------------------------- #
 
@@ -392,8 +428,7 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         workspace_id: str | None = None,
         visible_to: "UserContext | None" = None,
     ) -> dict[str, Any]:
-        """Return a public summary for *job_id*."""
-        await self._expire_lost_executions()
+        """Return a public summary for *job_id*; like every read, it leaves recovery and retention to the sweep."""
         return await self._summary_db(job_id, workspace_id, visible_to)
 
     get = bridge_to_loop(aget)
@@ -413,42 +448,22 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         visible_to: "UserContext | None" = None,
     ) -> list[dict[str, Any]]:
         """Return summaries for visible jobs, newest first."""
-        await self._expire_lost_executions()
         return await self._list_db(collection_id, workspace_id, visible_to)
 
     list = bridge_to_loop(alist)
 
     async def ahas_active_job(self, collection_id: str) -> bool:
-        """Whether *collection_id* has a queued/running/cancelling job."""
-        # Best-effort fence first (bounded by grace + throttle): the
-        # deletion services consult this check, and a lost execution
-        # should stop vetoing collection maintenance within that window.
-        # The boolean itself must keep answering even when the
-        # maintenance transaction fails, so fence errors degrade loudly
-        # instead of failing the read.
-        try:
-            await self._expire_lost_executions()
-        except Exception as fence_exc:  # noqa: BLE001 — read must answer
-            log.warning(
-                "Lost-execution detection before the activity check failed; the check "
-                "continues without it (error_type=%s).",
-                type(fence_exc).__name__,
-            )
+        """Whether *collection_id* has a queued/running/cancelling job.
+
+        The deletion services consult this check; a lost execution stops
+        vetoing collection maintenance once the recovery step ended it.
+        """
         return await self._has_active_job_db(collection_id)
 
     has_active_job = bridge_to_loop(ahas_active_job)
 
     async def ahas_active_document_job(self, document_id: str) -> bool:
         """Whether a document-revision job can still publish this document."""
-
-        try:
-            await self._expire_lost_executions()
-        except Exception as fence_exc:  # noqa: BLE001 — read must answer
-            log.warning(
-                "Lost-execution detection before the activity check failed; the check "
-                "continues without it (error_type=%s).",
-                type(fence_exc).__name__,
-            )
         return await self._has_active_document_job_db(document_id)
 
     has_active_document_job = bridge_to_loop(ahas_active_document_job)
@@ -798,29 +813,44 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         after_sequence: int = 0,
         workspace_id: str | None = None,
         visible_to: "UserContext | None" = None,
-    ) -> PollingJobSubscription:
-        """Subscribe after a durable cursor, then tail new events."""
-        await self._expire_lost_executions()
-        tenant_id, replay = await self._replay_db(
+    ) -> TailSubscription:
+        """Subscribe after a durable cursor, then tail new events.
+
+        A stream of a job that may still send events joins the store's tail
+        on the running loop once its visibility is checked, under the tenant
+        of the row that passed the check, and before it reads its replay; its
+        live frames come from the tail.
+        """
+        after = max(0, int(after_sequence))
+        joined: list[TailViewer] = []
+
+        def join(row: Mapping[str, Any]) -> None:
+            if row["status"] not in _STREAM_ENDING_VALUES:
+                joined.append(self._tail.join(TailKey(row["tenant_id"], job_id), head=int(row["event_seq"])))
+
+        try:
+            ended, replay = await self._replay_db(
+                job_id, workspace_id, visible_to, after_sequence=after, on_visible=join
+            )
+        except BaseException:
+            for viewer in joined:
+                viewer.leave()
+            raise
+        if ended:
+            for viewer in joined:
+                viewer.leave()
+            joined.clear()
+        return TailSubscription(
             job_id,
-            workspace_id,
-            visible_to,
-            after_sequence=max(0, int(after_sequence)),
-        )
-        return PollingJobSubscription(
-            self,
-            job_id,
-            tenant_id,
-            replay,
-            after_sequence=after_sequence,
-            terminal_events=TERMINAL_INDEXING_EVENTS,
-            thread_label="inqtrix-index-events",
+            after=after,
+            replay=replay,
+            terminal=ended,
+            viewer=joined[0] if joined else None,
+            id_field="job_id",
+            chained=False,
         )
 
     subscribe = bridge_to_loop(asubscribe)
-
-    def unsubscribe(self, job_id: str, queue: Queue) -> None:
-        """Parity no-op: polling subscriptions detach via ``close()``."""
 
     async def aset_total(
         self, job_id: str, total_documents: int, *, fence_attempt: int | None = None
@@ -1137,10 +1167,27 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
     async def aclaim_for_execution(
         self, job_id: str, tenant_id: str, *, allow_takeover: bool
     ) -> ClaimedIndexingJob | None:
-        """Atomically claim one indexing operation for execution."""
+        """Atomically claim one indexing operation for execution.
+
+        A held job (``running``, ``cancelling``) is taken over only once its
+        lease ran out, by the database clock; a redelivery
+        (*allow_takeover*) also takes one that holds no lease.
+        """
         return await self._claim_db(job_id, tenant_id, allow_takeover=allow_takeover)
 
     claim_for_execution = bridge_to_loop(aclaim_for_execution)
+
+    async def arenew_leases(self, tenant_id: str, attempts: Mapping[str, int]) -> set[str]:
+        """Renew the leases of the jobs this worker holds, each at the attempt named in *attempts*; the ids renewed."""
+        return await self._renew_leases_db(
+            tenant_id, attempts, key=indexing_jobs.c.job_id, running=_HELD_STATUSES
+        )
+
+    async def astale_running(self, *, grace_seconds: float) -> list[tuple[str, str, int]]:
+        """Held ``(job_id, tenant_id, attempt)`` whose lease ran out longer than *grace_seconds* ago; the reconcile's feed."""
+        return await self._expired_leases_db(
+            key=indexing_jobs.c.job_id, running=_HELD_STATUSES, grace_seconds=grace_seconds
+        )
 
     async def acancel_requested_jobs(self, job_ids: dict[str, str]) -> set[str]:
         """Subset of ``job_ids`` (id -> tenant) with a pending cancel."""
@@ -1301,20 +1348,18 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             )
         )
 
-    # -- subscription poll bridge ----------------------------------------- #
+    # -- the tail's read --------------------------------------------------- #
 
-    def _events_after(
-        self, job_id: str, tenant_id: str, after_sequence: int
+    async def _read_events_after(
+        self, tenant_id: str, job_id: str, after: int, limit: int
     ) -> list[dict[str, Any]]:
-        return self._call(self._poll_events_db(job_id, tenant_id, after_sequence))
+        """The stored events of a job after *after*, at most *limit*: the read of the store's tail.
 
-    async def _poll_events_db(
-        self, job_id: str, tenant_id: str, after_sequence: int
-    ) -> list[dict[str, Any]]:
-        # Fence on the poll path: an already attached stream terminalizes
-        # a lost job on its next poll and receives the terminal event.
-        await self._expire_lost_executions()
-        return await self._events_after_db(job_id, tenant_id, after_sequence)
+        A lost job reaches an attached stream through the recovery step
+        (:meth:`arecover`): its terminal event wakes the tail.
+        """
+        async with self._session(tenant_id) as session:
+            return await self._fetch_events(session, job_id, after, limit)
 
     # -- lost-execution fence (no-queue mode) ----------------------------- #
 
@@ -1346,14 +1391,12 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             )
             return True
 
-    async def _startup_cleanup_db(self) -> None:
-        """Run the indexing store's lazy cleanup once in its own transaction.
-
-        Covers the restart sweep plus this store's collection-locked
-        retention and history eviction.
-        """
+    async def _restart_sweep_db(self) -> None:
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
+            # The flag clears once THIS transaction committed: a sweep that
+            # rolls back stays due for a later pass.
+            self._retire_restart_sweep_after_commit(session)
+            await self._cleanup_db(session, recover_orphans=True)
 
     # -- async database operations ---------------------------------------- #
 
@@ -1594,7 +1637,6 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
 
     async def _submit_db(self, **fields: Any) -> dict[str, Any]:
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             collection_id = fields["collection_id"]
             access = await lock_resource_access(
                 session,
@@ -1870,7 +1912,6 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         visible_to: "UserContext | None",
     ) -> dict[str, Any]:
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             row = await self._visible_row_db(session, job_id, workspace_id, visible_to)
             return await self._row_summary(session, row)
 
@@ -1878,7 +1919,6 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         """Read server-only execution identity from the canonical job row."""
 
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             row = await self._row_db(session, job_id)
             return IndexingExecutionSpec(
                 job_id=row["job_id"],
@@ -1899,7 +1939,6 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         visible_to: "UserContext | None",
     ) -> list[dict[str, Any]]:
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             query = select(indexing_jobs).order_by(indexing_jobs.c.created_at.desc())
             if collection_id is not None:
                 query = query.where(indexing_jobs.c.collection_id == collection_id)
@@ -1924,7 +1963,6 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         actor_user_id: uuid.UUID | None,
     ) -> dict[str, Any]:
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             locked = await self._lock_collection_access_for_job(
                 session,
                 job_id=job_id,
@@ -2148,41 +2186,44 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         workspace_id: str | None,
         visible_to: "UserContext | None",
         *,
-        after_sequence: int = 0,
-    ) -> tuple[str, list[dict[str, Any]]]:
-        async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
-            row = await self._visible_row_db(session, job_id, workspace_id, visible_to)
-            events = await self._fetch_events(
-                session,
-                job_id,
-                max(0, int(after_sequence)),
-            )
-            return row["tenant_id"], events
+        after_sequence: int,
+        on_visible: Callable[[Mapping[str, Any]], None],
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Whether the job's stream had sent its last event, and its stored events after *after_sequence*.
 
-    async def _events_after_db(
-        self, job_id: str, tenant_id: str, after_sequence: int
-    ) -> list[dict[str, Any]]:
-        async with self._session(tenant_id) as session:
-            return await self._fetch_events(session, job_id, after_sequence)
+        The job's row is read before its events, in the same transaction;
+        *on_visible* gets the row once it passed the visibility check, before
+        the events are read. An event that ends the stream and commits between
+        the two reads ends the replay just as well.
+        """
+        async with self._session(DEFAULT_TENANT) as session:
+            row = await self._visible_row_db(session, job_id, workspace_id, visible_to)
+            on_visible(row)
+            events = await self._fetch_events(session, job_id, after_sequence)
+            ended = row["status"] in _STREAM_ENDING_VALUES or bool(
+                events and events[-1]["type"] in TERMINAL_INDEXING_EVENTS
+            )
+            return ended, events
 
     async def _fetch_events(
-        self, session: "AsyncSession", job_id: str, after_sequence: int
+        self,
+        session: "AsyncSession",
+        job_id: str,
+        after_sequence: int,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        rows = (
-            (
-                await session.execute(
-                    select(indexing_job_events)
-                    .where(
-                        indexing_job_events.c.job_id == job_id,
-                        indexing_job_events.c.sequence > after_sequence,
-                    )
-                    .order_by(indexing_job_events.c.sequence)
-                )
+        """The job's stored events after *after_sequence* in order; at most *limit* of them when given."""
+        query = (
+            select(indexing_job_events)
+            .where(
+                indexing_job_events.c.job_id == job_id,
+                indexing_job_events.c.sequence > after_sequence,
             )
-            .mappings()
-            .all()
+            .order_by(indexing_job_events.c.sequence)
         )
+        if limit is not None:
+            query = query.limit(limit)
+        rows = (await session.execute(query)).mappings().all()
         return [
             build_indexing_event(
                 job_id=job_id,
@@ -2202,6 +2243,12 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         event_type: str,
         payload: dict[str, Any],
     ) -> None:
+        """Write one event of the job in the caller's transaction; its viewers wake once that committed.
+
+        Every transition of this store writes its events here, so each wakes
+        the job's tail alike, the terminal ones included; a rollback wakes
+        nobody.
+        """
         sequence = (
             await session.execute(
                 update(indexing_jobs)
@@ -2220,6 +2267,7 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
                 data=dict(payload),
             )
         )
+        wake_after_commit(session, Wake(tenant_id, job_id, sequence))
 
     async def _fence_ok(
         self,
@@ -2801,21 +2849,17 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
                     fence_attempt=None,
                 )
                 return None
-            allowed = [IndexingJobStatus.QUEUED.value]
-            if allow_takeover:
-                allowed.extend(
-                    (
-                        IndexingJobStatus.RUNNING.value,
-                        IndexingJobStatus.CANCELLING.value,
-                    )
-                )
+            claimable = claim_condition(
+                indexing_jobs.c.status,
+                indexing_jobs.c.lease_until,
+                queued=IndexingJobStatus.QUEUED.value,
+                running=_HELD_STATUSES,
+                allow_takeover=allow_takeover,
+            )
             row = (
                 await session.execute(
                     update(indexing_jobs)
-                    .where(
-                        indexing_jobs.c.job_id == job_id,
-                        indexing_jobs.c.status.in_(allowed),
-                    )
+                    .where(indexing_jobs.c.job_id == job_id, claimable)
                     .values(
                         status=case(
                             (
@@ -2830,6 +2874,7 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
                             indexing_jobs.c.started_at, time.time()
                         ),
                         phase="starting",
+                        lease_until=self._claimed_lease(),
                     )
                     .returning(
                         indexing_jobs.c.attempt,
@@ -3181,6 +3226,7 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         self,
         session: "AsyncSession",
         *,
+        recover_orphans: bool = False,
         execution_lost_ids: frozenset[str] = frozenset(),
     ) -> None:
         """Apply recovery and retention through one locked lifecycle path.
@@ -3188,20 +3234,14 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
         Collection rows are locked in canonical order before any job row.
         This is the same collection-to-job order used by normal lifecycle
         writes, so cleanup cannot deadlock with a claim, progress write, or
-        terminal transition. In-process execution orphans are failed visibly;
-        paused rows are neither retention candidates nor restart orphans.
-        Terminal history is invalidated and audited before deletion.
-        ``execution_lost_ids`` carries the lost-execution fence's
-        pre-filtered candidates through the same locked path; the status
-        re-check under lock absorbs races.
+        terminal transition. With ``recover_orphans`` (the restart sweep)
+        in-process execution orphans are failed visibly; paused rows are
+        neither retention candidates nor restart orphans. Terminal history
+        is invalidated and audited before deletion. ``execution_lost_ids``
+        carries the lost-execution fence's pre-filtered candidates through
+        the same locked path; the status re-check under lock absorbs races.
         """
         now = time.time()
-        recover_orphans = self._sweep_orphans and self._restart_sweep_due()
-        if recover_orphans:
-            # The flag clears once THIS transaction committed: a pass that
-            # rolls back (a failed statement, a failed commit, the caller's
-            # own error) leaves the sweep to a later cleanup pass.
-            self._retire_restart_sweep_after_commit(session)
         recovery_rows = []
         if recover_orphans:
             recovery_rows = (
@@ -3497,7 +3537,11 @@ class PostgresIndexingJobStore(DurableJobStoreBase):
             await session.execute(
                 delete(indexing_jobs).where(indexing_jobs.c.job_id == row["job_id"])
             )
-        log.warning(
+        # Deleting a finished job after its retention and evicting old
+        # history are routine; a job that a restart or a lost execution
+        # ended is a failure worth a warning.
+        log.log(
+            logging.WARNING if action.error is not None else logging.INFO,
             "Reindex lifecycle maintenance applied %s to job %s.",
             action.action,
             row["job_id"],

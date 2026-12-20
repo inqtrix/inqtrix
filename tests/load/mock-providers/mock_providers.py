@@ -40,6 +40,7 @@ Configuration (all optional):
 ``INQTRIX_MOCK_SEARCH_RESULTS``  synthesised results per search (default 8)
 ``INQTRIX_MOCK_SEED``            base seed for reproducible sampling
 ``INQTRIX_MOCK_LATENCY_SCALE``   multiplies every sampled latency (default 1.0)
+``INQTRIX_MOCK_STREAM_RATE``     deltas per second of a streamed answer (default 50)
 ``INQTRIX_MOCK_SELECT``          JSON: operation -> regex the reply must match
 
 ``INQTRIX_MOCK_SELECT`` exists because a captured corpus contains every shape a
@@ -65,11 +66,14 @@ import random
 import re
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
+from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, NonNegativeFloat, NonNegativeInt
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from prompt_routing import ROUTING_VERSION, assignment_of, request_schema_name, signature, system_prompt, tier_of
 
@@ -84,6 +88,11 @@ _EMBEDDING_DIM = int(os.environ.get("INQTRIX_MOCK_EMBEDDING_DIM", "3072"))
 _SEARCH_RESULTS = int(os.environ.get("INQTRIX_MOCK_SEARCH_RESULTS", "8"))
 _SEED = int(os.environ.get("INQTRIX_MOCK_SEED", "1"))
 _LATENCY_SCALE = float(os.environ.get("INQTRIX_MOCK_LATENCY_SCALE", "1.0"))
+_STREAM_RATE = float(os.environ.get("INQTRIX_MOCK_STREAM_RATE", "50"))
+if not _STREAM_RATE > 0:
+    raise SystemExit("INQTRIX_MOCK_STREAM_RATE must be a positive number of deltas per second.")
+# A provider streams about one token per delta.
+_STREAM_DELTA_CHARS = 4
 
 
 def _load_selectors() -> dict[str, str]:
@@ -348,8 +357,99 @@ class Stats:
 
 
 CATALOGUE = Catalogue(_PROFILE_PATH, _CORPUS_DIR)
+class LoadProfile(BaseModel):
+    """Zero leaves a limit disabled. The wave starts relative to the first call."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    places: NonNegativeInt = 0
+    rpm: NonNegativeInt = 0
+    tpm: NonNegativeInt = 0
+    wave_after: NonNegativeFloat = 0
+    wave_seconds: NonNegativeFloat = 0
+
+
+class ProviderWindow:
+    """One event loop admits calls before sending headers and holds slots through streaming."""
+
+    def __init__(self, profile: LoadProfile) -> None:
+        self.profile = profile
+        self.first: float | None = None
+        self.recent: deque[tuple[float, int]] = deque()
+        self.tokens = self.active = self.peak = 0
+        self.throttled: dict[str, int] = defaultdict(int)
+
+    def admit(self, now: float, tokens: int) -> str | None:
+        if self.first is None:
+            self.first = now
+        limits = self.profile
+        while self.recent and self.recent[0][0] <= now - 60:
+            self.tokens -= self.recent.popleft()[1]
+        if 0 <= now - self.first - limits.wave_after < limits.wave_seconds:
+            reason = "wave"
+        elif limits.places and self.active >= limits.places:
+            reason = "concurrency"
+        elif limits.rpm and len(self.recent) >= limits.rpm:
+            reason = "rpm"
+        elif limits.tpm and self.tokens + tokens > limits.tpm:
+            reason = "tpm"
+        else:
+            if limits.rpm or limits.tpm:
+                self.recent.append((now, tokens))
+                self.tokens += tokens
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            return None
+        self.throttled[reason] += 1
+        return reason
+
+    def leave(self) -> None:
+        self.active -= 1
+
+
 STATS = Stats()
+WINDOW: ProviderWindow | None = None
 app = FastAPI(title="Inqtrix load-measurement provider stand-in")
+
+
+class ProviderLimits:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        window = WINDOW
+        if not window or scope["type"] != "http" or scope["method"] != "POST" or scope["path"].startswith("/admin/"):
+            await self.app(scope, receive, send)
+            return
+        # The load clients send JSON with Content-Length. TPM is a wire-size estimate.
+        size = dict(scope["headers"]).get(b"content-length")
+        if window.profile.tpm and not size:
+            await JSONResponse({"error": "TPM measurement requires Content-Length."}, 411)(scope, receive, send)
+            return
+        reason = window.admit(time.monotonic(), math.ceil(int(size or 0) / 4))
+        if reason:
+            error = {"type": "rate_limit_error", "message": f"Provider capacity exceeded: {reason}."}
+            await JSONResponse({"error": error}, 429)(scope, receive, send)
+            return
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            window.leave()
+
+
+app.add_middleware(ProviderLimits)
+
+
+@app.post("/admin/window")
+async def start_window(request: Request, profile: LoadProfile) -> JSONResponse:
+    """Reset the isolated stand-in only between drained windows."""
+    global STATS, WINDOW
+    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "Window control requires loopback.")
+    if STATS.in_flight or (WINDOW and WINDOW.active):
+        raise HTTPException(409, "Provider calls are still active.")
+    STATS = Stats()
+    WINDOW = ProviderWindow(profile) if profile != LoadProfile() else None
+    return JSONResponse(STATS.snapshot())
 
 
 def _sample_latency(operation: str, ordinal: int) -> float:
@@ -389,15 +489,19 @@ async def _serve(operation: str, request: Request | None = None) -> float:
     STATS.enter(operation)
     disconnected = False
     try:
-        deadline = time.monotonic() + seconds
-        while (remaining := deadline - time.monotonic()) > 0:
-            await asyncio.sleep(min(remaining, 0.25))
-            if request is not None and await request.is_disconnected():
-                disconnected = True
-                break
+        disconnected = await _wait_until(time.monotonic() + seconds, request)
     finally:
         STATS.leave(operation, disconnected=disconnected)
     return seconds
+
+
+async def _wait_until(deadline: float, request: Request | None) -> bool:
+    """Wait until the monotonic *deadline*; report whether the client hung up first."""
+    while (remaining := deadline - time.monotonic()) > 0:
+        await asyncio.sleep(min(remaining, 0.25))
+        if request is not None and await request.is_disconnected():
+            return True
+    return False
 
 
 def _schema_instance(schema: Any, salt: str, depth: int = 0) -> Any:
@@ -704,6 +808,11 @@ async def _chat_answer(body: dict, request: Request) -> dict:
     operation, salt = _resolve(body)
     _note_refused_write(body.get("messages"))
     await _serve(operation, request)
+    return _chat_reply(body, operation, salt)
+
+
+def _chat_reply(body: dict, operation: str, salt: str) -> dict:
+    """The Chat Completions answer of *operation* to *body*, without its delay."""
     turn = _conversation_turn(operation, body, salt)
     # A structured request carries the shape its caller will validate. Pass it
     # through: some operations cannot be replayed at all because the reply
@@ -761,7 +870,7 @@ def _input_text(content: Any) -> str:
 def _chat_from_responses(body: dict) -> dict:
     """The Chat Completions request that asks what a Responses request asks.
 
-    The models whose cards name the Responses API (GPT-6, GPT-5.6) send their
+    Every OpenAI model with a card runs on the Responses API and sends its
     turns as input items. The stand-in answers both forms from one catalogue,
     so the operation, the recorded tool turns and the structured shapes are
     the same as on the Chat Completions path: a message item becomes a
@@ -873,13 +982,96 @@ def _response_from_chat(answer: dict, request: dict) -> dict:
     return response
 
 
+# Events a stream opens with at once; every later one waits for its turn.
+_STREAM_OPENING = ("response.created", "response.in_progress")
+
+
+def _pieces(text: str) -> list[str]:
+    """*text* in the deltas a provider streams it in."""
+    return [text[start:start + _STREAM_DELTA_CHARS] for start in range(0, len(text), _STREAM_DELTA_CHARS)]
+
+
+def _response_events(response: dict) -> list[dict]:
+    """The events in which the API streams the Responses answer *response*, in order.
+
+    The deltas of each text and of each call's arguments join to what the answer
+    holds, and the last event carries the answer itself, so a stream says what the
+    reply without one says.
+    """
+    opening = {key: value for key, value in response.items() if key not in ("usage", "incomplete_details")}
+    opening.update(status="in_progress", output=[])
+    events: list[dict] = [{"type": kind, "response": opening} for kind in _STREAM_OPENING]
+    for index, item in enumerate(response["output"]):
+        at = {"item_id": item["id"], "output_index": index}
+        if item["type"] == "message":
+            events.append({"type": "response.output_item.added", "output_index": index, "item": {**item, "status": "in_progress", "content": []}})
+            for part_index, part in enumerate(item["content"]):
+                part_at = {**at, "content_index": part_index}
+                events.append({"type": "response.content_part.added", **part_at, "part": {**part, "text": ""}})
+                events.extend(
+                    {"type": "response.output_text.delta", **part_at, "delta": piece, "logprobs": []}
+                    for piece in _pieces(part["text"])
+                )
+                events.append({"type": "response.output_text.done", **part_at, "text": part["text"], "logprobs": []})
+                events.append({"type": "response.content_part.done", **part_at, "part": part})
+        else:
+            events.append({"type": "response.output_item.added", "output_index": index, "item": {**item, "status": "in_progress", "arguments": ""}})
+            events.extend(
+                {"type": "response.function_call_arguments.delta", **at, "delta": piece}
+                for piece in _pieces(item["arguments"])
+            )
+            events.append({"type": "response.function_call_arguments.done", **at, "arguments": item["arguments"]})
+        events.append({"type": "response.output_item.done", "output_index": index, "item": item})
+    closing = "response.incomplete" if response["status"] == "incomplete" else "response.completed"
+    events.append({"type": closing, "response": response})
+    return [{**event, "sequence_number": number} for number, event in enumerate(events)]
+
+
+async def _stream(operation: str, events: list[dict], request: Request | None = None) -> AsyncIterator[bytes]:
+    """Send *events* as server-sent events at a provider's pace, and count the call.
+
+    The deltas follow each other at ``INQTRIX_MOCK_STREAM_RATE`` per second. The
+    first output waits until the rest still arrives within the call's sampled
+    latency, so a stream lasts as long as the same call in one piece, unless its
+    deltas need longer at that rate. A client that hangs up ends the stream and is
+    counted, as in ``_serve``.
+    """
+    ordinal = STATS.next_ordinal(operation)
+    seconds = _sample_latency(operation, ordinal)
+    streaming = sum(event["type"].endswith(".delta") for event in events) / _STREAM_RATE
+    STATS.record(operation, max(seconds, streaming))
+    STATS.enter(operation)
+    start = time.monotonic() + max(0.0, seconds - streaming)
+    sent = 0
+    disconnected = True
+    try:
+        for event in events:
+            if event["type"] not in _STREAM_OPENING and await _wait_until(start + sent / _STREAM_RATE, request):
+                return
+            sent += event["type"].endswith(".delta")
+            data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+            yield f"event: {event['type']}\ndata: {data}\n\n".encode()
+        disconnected = False
+    finally:
+        STATS.leave(operation, disconnected=disconnected)
+
+
 @app.post("/azure/openai/v1/responses")
 @app.post("/openai/v1/responses")
-async def responses(request: Request) -> JSONResponse:
-    """Answer an OpenAI Responses request (the GPT-6 and GPT-5.6 cards)."""
+async def responses(request: Request) -> Response:
+    """Answer an OpenAI Responses request (every OpenAI model with a card).
+
+    A request with ``stream`` gets the answer as the API streams it; any other gets
+    it in one piece, as always.
+    """
     body = await _read_json(request)
     chat = _chat_from_responses(body)
-    return JSONResponse(_response_from_chat(await _chat_answer(chat, request), body))
+    if not body.get("stream"):
+        return JSONResponse(_response_from_chat(await _chat_answer(chat, request), body))
+    operation, salt = _resolve(chat)
+    _note_refused_write(chat.get("messages"))
+    events = _response_events(_response_from_chat(_chat_reply(chat, operation, salt), body))
+    return StreamingResponse(_stream(operation, events, request), media_type="text/event-stream")
 
 
 @app.post("/azure-embeddings/openai/deployments/{deployment}/embeddings")
@@ -1072,6 +1264,7 @@ async def healthz() -> JSONResponse:
             "conversations": sum(len(v) for v in CATALOGUE.conversations.values()),
             "embedding_dim": _EMBEDDING_DIM,
             "latency_scale": _LATENCY_SCALE,
+            "stream_rate": _STREAM_RATE,
             # Run depth is a measurement input, so the active selection policy
             # is reported: a pinned run must never be mistaken for a
             # representative one.
@@ -1084,7 +1277,10 @@ async def healthz() -> JSONResponse:
 @app.get("/admin/stats")
 async def admin_stats() -> JSONResponse:
     """Return call counters — the proof that no real provider was reached."""
-    return JSONResponse(STATS.snapshot())
+    stats = STATS.snapshot()
+    if WINDOW:
+        stats.update(throttled=dict(WINDOW.throttled), peak_requests=WINDOW.peak)
+    return JSONResponse(stats)
 
 
 def main() -> None:
@@ -1098,12 +1294,13 @@ def main() -> None:
         log.warning("Degraded: %s", message)
     log.info(
         "Provider stand-in ready: %d operations, %d signatures, %d responses, "
-        "embedding_dim=%d, latency_scale=%.2f",
+        "embedding_dim=%d, latency_scale=%.2f, stream_rate=%g",
         len(CATALOGUE.operations),
         len(CATALOGUE.signatures),
         sum(len(v) for v in CATALOGUE.responses.values()),
         _EMBEDDING_DIM,
         _LATENCY_SCALE,
+        _STREAM_RATE,
     )
     uvicorn.run(
         app,

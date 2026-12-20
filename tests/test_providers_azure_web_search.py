@@ -36,6 +36,9 @@ from tests._sdk_doubles import async_responses_sdk
 # ---------------------------------------------------------------------------
 
 
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
+
 def _url_citation(
     url: str,
     title: str = "",
@@ -149,8 +152,8 @@ def test_is_available_when_configured():
     assert _provider(MagicMock()).is_available()
 
 
-def test_shared_provider_gate_caps_all_callers_and_leaves_the_loop_free() -> None:
-    """The instance gate, not each caller's thread pool, owns concurrency.
+def test_shared_provider_gate_caps_all_callers_and_leaves_the_loop_free(standalone_provider_calls) -> None:
+    """Independently constructed adapters for the same project share capacity.
 
     Four callers, two slots: two requests run, two callers wait for a slot,
     and the process loop keeps serving other work while they wait.
@@ -178,10 +181,18 @@ def test_shared_provider_gate_caps_all_callers_and_leaves_the_loop_free() -> Non
 
     client = MagicMock()
     client.responses.create.side_effect = _create
-    provider = _provider(client, max_concurrency=2)
+    from inqtrix.harness import InMemoryCapacityGate
+    from inqtrix.harness.contracts.capacity import CapacityKey, CapacityLimits
+
+    providers = [_provider(client), _provider(client)]
+    key = CapacityKey.foundry("https://test.ai.azure.com/api/projects/p/", providers[0].search_model)
+    assert key != CapacityKey.foundry("https://test.ai.azure.com/api/projects/q", providers[0].search_model)
+    standalone_provider_calls.capacity = InMemoryCapacityGate({key: CapacityLimits(max_concurrent=2)})
     loop = aio.default_loop()
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(provider.search, f"q{index}") for index in range(4)]
+        from contextvars import copy_context
+
+        futures = [pool.submit(copy_context().run, providers[index % 2].search, f"q{index}") for index in range(4)]
         try:
             assert two_started.wait(timeout=2)
             assert asyncio.run_coroutine_threadsafe(free(), loop).result(timeout=1) == "free"
@@ -324,6 +335,28 @@ def test_search_merges_citations_and_additional_answer_urls():
     ]
     assert result.sources[0].origin == "url_citation"
     assert result.sources[1].origin == "answer_url_fallback"
+
+
+def test_emphasized_source_keeps_citations_and_does_not_displace_another_source():
+    client = MagicMock()
+    url = "https://example.org/doc"
+    answer = f"One. Two. [Source]({url}) **{url}** and *https://example.org/other*."
+    client.responses.create.return_value = _response(
+        answer,
+        annotations=[
+            _url_citation(url, "Source", start_index=0, end_index=4),
+            _url_citation(url, "Source", start_index=5, end_index=9),
+        ],
+    )
+
+    result = _provider(client).search("Sources")
+
+    assert result.answer == answer
+    assert result.citation_urls == [url, "https://example.org/other"]
+    assert [(s.origin, s.rank) for s in result.sources] == [
+        ("url_citation", 1), ("answer_url_fallback", 2),
+    ]
+    assert [answer[s.start:s.end] for s in result.sources[0].spans] == ["One.", "Two."]
 
 
 def test_search_rejects_unsafe_sources_and_recovers_encoded_target():
@@ -620,7 +653,7 @@ def test_unsupported_params_ignored_gracefully():
 
 def _http_error(cls, status):
     request = httpx.Request("POST", "https://test.ai.azure.com/responses")
-    response = httpx.Response(status_code=status, request=request, json={"error": {"message": "x"}})
+    response = httpx.Response(status_code=status, request=request, headers={"retry-after": "3600"} if status == 429 else {}, json={"error": {"message": "x"}})
     return cls("err", response=response, body={"error": {"message": "x"}})
 
 

@@ -17,7 +17,7 @@ pytest.importorskip("langchain")
 from langchain_core.utils.function_calling import convert_to_openai_tool  # noqa: E402
 
 from tests._catalog import StandIn, catalog, kernel_tools  # noqa: E402
-from tests.test_capabilities import HOST  # noqa: E402
+from inqtrix.agents.prompts import KERNEL_TODO_TEXTS  # noqa: E402
 
 VIEW = Path(__file__).parents[1] / "fixtures" / "model_tool_view.json"
 TOOLS = ("search_project_knowledge", "web_instant", "write_canvas", "delegate_batch", "read_evidence", "ask_user", "search_context", "read_context",
@@ -28,15 +28,16 @@ TOOLS = ("search_project_knowledge", "web_instant", "write_canvas", "delegate_ba
 
 def _offered_tools() -> dict:
     """What a conversation graph offers the model: the bound operations and the tools of its middleware."""
-    from inqtrix.agents.harness import kernel_contributions
+    from inqtrix.harness.runtime.graph_build import kernel_contributions
 
     offered = {
         tool.name: tool
-        for tool in kernel_tools(catalog(host=HOST, search=StandIn("search"), knowledge=StandIn("knowledge")))
+        for tool in kernel_tools(catalog(search=StandIn("search"), knowledge=StandIn("knowledge")))
     }
     for contribution in kernel_contributions(
-        conversation=True, max_tool_calls=None, uncounted_tools=frozenset(),
+        conversation=True, tool_budget=False, uncounted_tools=frozenset(),
         context_keep_messages=None, interrupt_on=None, turn_middleware=(),
+        todo_texts=KERNEL_TODO_TEXTS,
     ):
         offered.update({tool.name: tool for tool in getattr(contribution.factory(), "tools", ())})
     return offered

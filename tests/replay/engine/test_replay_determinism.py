@@ -51,7 +51,7 @@ from tests.replay.engine.body_matcher import same_normalized_body
 from tests.replay.engine.exports import assert_matches_golden, masked_bytes
 from tests.test_knowledge_engine import StubEmbeddings
 
-pytestmark = pytest.mark.replay
+pytestmark = [pytest.mark.replay, pytest.mark.usefixtures("standalone_provider_calls")]
 
 _STAND_IN = "http://127.0.0.1:9300"
 _TODAY = "15. March 2031"

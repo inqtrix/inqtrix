@@ -12,33 +12,31 @@ from typing import Any
 
 import pytest
 
-from inqtrix.agents.context_sources import MATERIAL_DEPENDENCIES
-from inqtrix.agents.kernel.deps import set_kernel_deps
+from inqtrix.harness.contracts.sources import MATERIAL_DEPENDENCIES
 from tests._catalog import answering, bound_kernel_tools
-from tests.agents.test_kernel_editor_collaboration import HOST, _EDITS, _editor_doubles, _tool_deps
+from tests.agents.test_kernel_editor_collaboration import _EDITS, _editor_doubles, _tool_deps
 
 pytest.importorskip("langchain")
 
 _MATERIAL = {"editor_documents": [{"document_id": "ed_md", "comment_ids": []}]}
 
 
-def _invoke(name: str, arguments: dict[str, Any], call_id: str) -> Any:
-    tool = next(tool for tool in bound_kernel_tools() if tool.name == name)
+def _invoke(deps, name: str, arguments: dict[str, Any], call_id: str) -> Any:
+    tool = next(tool for tool in bound_kernel_tools(deps) if tool.name == name)
     return tool.invoke({"type": "tool_call", "name": name, "args": arguments, "id": call_id})
 
 
 @pytest.fixture
 def proposals():
     calls: list[dict[str, Any]] = []
-    deps = _tool_deps(answering(_editor_doubles(HOST, calls), host=HOST))
+    deps = _tool_deps(answering(_editor_doubles(calls)))
     yield calls, deps
-    set_kernel_deps(None)
 
 
 def test_a_proposal_before_any_read_fails_and_keeps_the_document_it_quotes(proposals) -> None:
-    calls, _deps = proposals
+    calls, deps = proposals
 
-    unread = _invoke("propose_editor_patch", {"document_id": "ed_md", "edits": _EDITS}, "call_unread")
+    unread = _invoke(deps, "propose_editor_patch", {"document_id": "ed_md", "edits": _EDITS}, "call_unread")
 
     assert unread.status == "error"
     assert unread.content == (
@@ -53,7 +51,7 @@ def test_a_proposal_to_another_document_than_the_target_fails_and_keeps_it(propo
     calls, deps = proposals
     deps.target_document_id = "ed_collab"
 
-    wrong = _invoke("propose_editor_patch", {"document_id": "ed_md", "edits": _EDITS}, "call_wrong")
+    wrong = _invoke(deps, "propose_editor_patch", {"document_id": "ed_md", "edits": _EDITS}, "call_wrong")
 
     assert wrong.status == "error"
     assert wrong.content.startswith("Tool error (editor.wrong_target): this assignment targets the editor document ed_collab")
@@ -62,11 +60,11 @@ def test_a_proposal_to_another_document_than_the_target_fails_and_keeps_it(propo
 
 
 def test_a_proposal_after_the_read_carries_the_revision_read_and_keeps_the_document(proposals) -> None:
-    calls, _deps = proposals
-    _invoke("read_editor_document", {"document_id": "ed_md"}, "call_read")
+    calls, deps = proposals
+    _invoke(deps, "read_editor_document", {"document_id": "ed_md"}, "call_read")
 
     proposed = _invoke(
-        "propose_editor_patch", {"document_id": "ed_md", "edits": _EDITS, "summary": "Ein Satz."}, "call_propose"
+        deps, "propose_editor_patch", {"document_id": "ed_md", "edits": _EDITS, "summary": "Ein Satz."}, "call_propose"
     )
 
     assert proposed.status == "success"

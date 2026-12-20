@@ -4,9 +4,7 @@ import { AlertTriangle, Check, Copy, KeyRound, Plus, Trash2 } from '@/components
 import {
   type AdminErasurePreview,
   type AdminUser,
-  eraseAdminUser,
   hasHttpStatus,
-  previewAdminUserErasure,
 } from '@/api/inqtrixClient'
 import { messageFromError } from '@/api/requestErrorText'
 import { InitialsAvatar } from '@/components/ui/avatar'
@@ -185,7 +183,9 @@ export function UsersPanel({
           <Skeleton className="h-control-lg" />
         </div>
       ) : rows.length === 0 ? (
-        <p className="py-6 text-center t-meta text-muted-foreground" data-admin-users-empty>{a.empty}</p>
+        state.status === 'ready' && (
+          <p className="py-6 text-center t-meta text-muted-foreground" data-admin-users-empty>{a.empty}</p>
+        )
       ) : (
         <DataList columns={COLUMNS} data-admin-users-list label={a.title}>
           <DataListHead>
@@ -272,10 +272,7 @@ export function UsersPanel({
       {eraseTarget ? (
         <EraseUserDialog
           onClose={() => setEraseTarget(null)}
-          onErased={() => {
-            setEraseTarget(null)
-            void admin.reload()
-          }}
+          admin={admin}
           user={eraseTarget}
         />
       ) : null}
@@ -824,12 +821,12 @@ function CreateUserDialog({
  * has to settle first.
  */
 function EraseUserDialog({
+  admin: { eraseUser, previewErasure, state },
   onClose,
-  onErased,
   user,
 }: {
+  admin: ReturnType<typeof useAdminUsers>
   onClose: () => void
-  onErased: () => void
   user: AdminUser
 }) {
   const { t } = useLocale()
@@ -843,11 +840,11 @@ function EraseUserDialog({
     let current = true
     setPreview(null)
     setPreviewFailed(false)
-    previewAdminUserErasure(user.id)
+    previewErasure(user.id)
       .then((result) => { if (current) setPreview(result) })
       .catch(() => { if (current) setPreviewFailed(true) })
     return () => { current = false }
-  }, [user.id])
+  }, [previewErasure, user.id])
 
   const blocked = (preview?.blockers.length ?? 0) > 0
   // A mirrored identity can carry no address; the id is then the only
@@ -864,8 +861,8 @@ function EraseUserDialog({
     setBusy(true)
     setError(null)
     try {
-      await eraseAdminUser(user.id)
-      onErased()
+      await eraseUser(user.id)
+      onClose()
     } catch (cause) {
       setError(
         cause instanceof Error && cause.message
@@ -889,7 +886,9 @@ function EraseUserDialog({
       )}
     >
       <form className="space-y-3" onSubmit={submit}>
-        <p className="t-body text-muted-foreground">{t.adminUsers.eraseIntro}</p>
+        <p className="t-body text-muted-foreground">
+          {state.demo ? t.adminUsers.eraseDemo : t.adminUsers.eraseIntro}
+        </p>
 
         {preview === null && !previewFailed ? (
           <p className="t-meta text-muted-foreground" role="status">
@@ -904,7 +903,7 @@ function EraseUserDialog({
           </p>
         ) : null}
 
-        {preview && !blocked ? <ErasePreviewSummary preview={preview} /> : null}
+        {preview && !blocked && !state.demo ? <ErasePreviewSummary preview={preview} /> : null}
 
         {blocked ? (
           <div className="rounded-md border border-warning/25 bg-warning/10 p-3" role="alert">

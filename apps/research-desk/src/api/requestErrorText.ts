@@ -21,6 +21,8 @@ export function setRequestErrorLocale(locale: Locale): void {
 }
 
 export type RequestErrorFacts = {
+  reason?: unknown
+  retryAfter?: number
   /** HTTP status; absent for a lost connection and for errors carried as data. */
   status?: number
   /** The server's error type (`error.type`), or a client one such as `network_error`. */
@@ -32,6 +34,12 @@ export function requestErrorText(
   t: TranslationDictionary = translations[readerLocale],
 ): string {
   const texts = t.requestErrors
+  if (facts.status === 429 && (facts.reason === 'per_user_limit' || facts.reason === 'queue_full')) {
+    const cause = texts.admission[facts.reason]
+    return facts.retryAfter && Number.isSafeInteger(facts.retryAfter) && facts.retryAfter > 0
+      ? cause + ' ' + fill(texts.admission.retry, { seconds: String(facts.retryAfter) })
+      : cause
+  }
   const typed = facts.type
     ? (texts.types as Record<string, string | undefined>)[facts.type]
     : undefined

@@ -8,8 +8,10 @@ which switch over operation ids, keep their keys pinned here: a key added throug
 constant would pass the count.
 
 What the scan does not count, by decision: a name constant read through an import alias, an
-attribute path (``module.NAME``), a collection constant, or a prefix test such as
-``operation_id.startswith("editor.")``.
+attribute path (``module.NAME``), a collection constant, a prefix test such as
+``operation_id.startswith("editor.")``, the ``phase_id`` a ``WorkflowPhase`` declares, or the
+``phase_hint`` of an operation's ``Presentation``: a phase may share its name with a tool, and
+declaring it or naming it as the phase a call serves is no switch over the tool.
 """
 
 from __future__ import annotations
@@ -31,7 +33,6 @@ from tests.architecture.tool_name_exceptions import (  # noqa: E402
     PYTHON_TOOL_NAME_LITERALS,
     WEB_TOOL_NAME_LITERALS,
 )
-from tests.test_capabilities import HOST  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "src" / "inqtrix"
@@ -97,6 +98,22 @@ def _name_constants(trees: dict[str, ast.Module], names: frozenset[str]) -> dict
     }
 
 
+_PHASE_NAMES = {"WorkflowPhase": "phase_id", "Presentation": "phase_hint"}
+"""Where a call names a phase: the ``phase_id`` a ``WorkflowPhase`` declares, the ``phase_hint`` of an
+operation's ``Presentation`` (the phase its calls serve)."""
+
+
+def _declared_phase_ids(tree: ast.Module) -> set[int]:
+    """The nodes of each phase a ``WorkflowPhase(...)`` or a ``Presentation(...)`` in *tree* names."""
+    return {
+        id(keyword.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _PHASE_NAMES
+        for keyword in node.keywords
+        if keyword.arg == _PHASE_NAMES[node.func.id]
+    }
+
+
 def _python_literals(names: frozenset[str], trees: dict[str, ast.Module] | None = None) -> dict[str, Counter[str]]:
     """Per file and name: string constants that are one of *names*, and reads of a constant holding one."""
     trees = _python_trees() if trees is None else trees
@@ -104,8 +121,14 @@ def _python_literals(names: frozenset[str], trees: dict[str, ast.Module] | None 
     found: dict[str, Counter[str]] = {}
     for relative, tree in trees.items():
         counted: Counter[str] = Counter()
+        phases = _declared_phase_ids(tree)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in names:
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value in names
+                and id(node) not in phases
+            ):
                 counted[node.value] += 1
             elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in constants:
                 counted[constants[node.id]] += 1
@@ -144,7 +167,7 @@ def test_the_names_are_every_tool_of_the_graph():
     """The scan reads the graph's tools: the bound ones and the planner the middleware adds."""
     names = _graph_tool_names()
 
-    assert {tool.name for tool in kernel_tools(catalog(host=HOST))} <= names
+    assert {tool.name for tool in kernel_tools(catalog())} <= names
     assert "write_todos" in names
 
 
@@ -166,6 +189,18 @@ def test_a_name_held_in_a_constant_counts_where_the_constant_is_read():
     found = _python_literals(frozenset({"delegate_batch", "web_instant"}), trees)
 
     assert found == {"a.py": Counter({"delegate_batch": 1}), "b.py": Counter({"delegate_batch": 1, "web_instant": 1})}
+
+
+def test_a_phase_declared_under_a_tool_name_is_no_switch_but_the_same_name_elsewhere_is():
+    trees = {
+        "a.py": ast.parse(
+            'PHASE = WorkflowPhase(phase_id="read_evidence", label_key="agent.phases.readEvidence")\n'
+            'SHOWN = Presentation(label_key="agent.tools.readContext", phase_hint="read_evidence")\n'
+            'if name == "read_evidence":\n    pass\n'
+        ),
+    }
+
+    assert _python_literals(frozenset({"read_evidence"}), trees) == {"a.py": Counter({"read_evidence": 1})}
 
 
 def test_a_name_swapped_for_another_in_one_file_is_seen():

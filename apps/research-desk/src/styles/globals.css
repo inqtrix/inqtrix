@@ -1,3 +1,5 @@
+@import "katex/dist/katex.min.css";
+@import "@fontsource-variable/inter/index.css";
 @import "tailwindcss";
 
 /*
@@ -48,6 +50,7 @@
 @import "../features/promptLibrary/templates.css";
 @import "../features/auth/auth.css";
 @import "../features/editor/editor.css";
+@import "../features/researchRuns/model-picker.css";
 @import "../features/agent/agent.css";
 @import "../features/canvas/canvas.css";
 @import "../features/deepResearch/deepResearch.css";

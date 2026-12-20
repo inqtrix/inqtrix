@@ -30,9 +30,10 @@ export type ScenarioDefinition = {
   mayBeSkipped?: true
   prerequisites: readonly string[]
   profiles: readonly VerificationProfile[]
-  /** The scenario counts for its profile only with this input configured.
-   * Without it the report keeps the scenario at `not_run`, and the run is judged
-   * by the scenarios that had what they need. */
+  /** The scenario counts for its profile only with this input configured, and
+   * written as `NAME=value` only while the input holds that value. Without it the
+   * report keeps the scenario at `not_run`, and the run is judged by the
+   * scenarios that had what they need. */
   requiredEnvironment?: string
   selectorTag?: `@${string}`
   testTitle?: string
@@ -177,6 +178,16 @@ export const SCENARIO_INVENTORY: readonly ScenarioDefinition[] = [
     'narrow topbar keeps long title and four-participant status in separate bounded tracks',
   ),
   uiScenario(
+    'ui.markdown-equation-overflow',
+    'Keyboard scrolling of wide display equations',
+    'wide equations scroll locally from the keyboard, ordinary math stays in flow',
+  ),
+  uiScenario(
+    'ui.markdown-narrow-labels',
+    'Table heading density and effective diagram label size',
+    'keeps table headers compact and diagram labels readable in a phone column',
+  ),
+  uiScenario(
     'ui.markdown-rendering',
     'Markdown rendering sample set',
     'rendering sample set draws every construct bounded, transparent and themed',
@@ -267,6 +278,11 @@ export const SCENARIO_INVENTORY: readonly ScenarioDefinition[] = [
     'demo workspaces have no automated WCAG A or AA violations',
   ),
   uiScenario(
+    'ui.agent-execution-contrast',
+    'Text contrast in the Agent Desk execution menu',
+    'the Agent Desk execution menu meets the contrast of the reading surface',
+  ),
+  uiScenario(
     'ui.accessibility-open-menu-keyboard',
     'Keys that stay in an open menu',
     'an open menu keeps the keyboard to itself',
@@ -355,6 +371,21 @@ export const SCENARIO_INVENTORY: readonly ScenarioDefinition[] = [
     'ui.canvas-escaped-labels',
     'Escaped canvas labels heal on the next edit',
     'a canvas stored with escaped labels heals on the next edit, never on open',
+  ),
+  uiScenario(
+    'ui.canvas-conflict-view-only',
+    'A reader can resolve an unsaved draft without write access',
+    'a canvas conflict after loss of edit access still lets the reader release the draft',
+  ),
+  uiScenario(
+    'ui.canvas-conflict-choice',
+    'A conflicting save preserves the local draft',
+    'a canvas conflict preserves the draft and waits for a decision',
+  ),
+  uiScenario(
+    'ui.canvas-conflict-typing',
+    'A conflict during continued typing requires an explicit version choice',
+    'a canvas conflict preserves further typing and compares every competing revision',
   ),
   uiScenario(
     'ui.canvas-late-save-answer',
@@ -1023,9 +1054,29 @@ export const SCENARIO_INVENTORY: readonly ScenarioDefinition[] = [
     'INQTRIX_RUN_LOAD_BASELINE',
   ),
   runLoadScenario(
+    'run-load.live-promises',
+    'Three viewers of a run read no more per wake than one, each account holds at most one bundled stream, and a revocation ends a flowing stream within a second and a quiet one at its keepalive',
+    'INQTRIX_RUN_LOAD_STAGE=l1-live',
+  ),
+  runLoadScenario(
+    'run-load.fairness',
+    'A concentrated fifth of the offers leaves other accounts within the wait limit under actual provider throttling',
+    'INQTRIX_RUN_LOAD_STAGE=fairness',
+  ),
+  runLoadScenario(
     'run-load.worker-stop',
     'A worker stopped mid-work hands its runs to another worker through heartbeat silence, and none is lost',
-    'INQTRIX_RUN_LOAD_FAULT',
+    'INQTRIX_RUN_LOAD_FAULT=worker-stop',
+  ),
+  runLoadScenario(
+    'run-load.valkey-restart',
+    'While the Valkey of the job queue restarts the run streams go on over their poll and none ends, and afterwards the live wakes come over it again; it comes back empty, the group of each job stream is created again once and resends what waits, and no running job is resent or taken over',
+    'INQTRIX_RUN_LOAD_FAULT=valkey-restart',
+  ),
+  runLoadScenario(
+    'run-load.valkey-loss-worker-stop',
+    'After the Valkey of the job queue came back empty a worker stops, and each run it held is taken over exactly once and completes on another worker within 255 s; no run is taken over twice, lost or failed',
+    'INQTRIX_RUN_LOAD_FAULT=valkey-loss-worker-stop',
   ),
   edgeScenario(
     'edge.static-spa-cache',
@@ -1077,11 +1128,15 @@ export function scenariosForProfile(
 ): readonly ScenarioDefinition[] {
   return SCENARIO_INVENTORY.filter((scenario) => (
     scenario.profiles.includes(profile)
-    && (
-      scenario.requiredEnvironment === undefined
-      || Boolean(environment[scenario.requiredEnvironment]?.trim())
-    )
+    && hasRequiredEnvironment(scenario.requiredEnvironment, environment)
   ))
+}
+
+function hasRequiredEnvironment(required: string | undefined, environment: NodeJS.ProcessEnv): boolean {
+  if (required === undefined) return true
+  const [name = required, value] = required.split('=', 2)
+  const configured = environment[name]?.trim()
+  return value === undefined ? Boolean(configured) : configured === value
 }
 
 export function scenarioIdsForProfile(profile: VerificationProfile): string[] {

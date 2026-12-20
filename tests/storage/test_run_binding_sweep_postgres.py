@@ -43,7 +43,7 @@ class _Dispatch:
     def __init__(self) -> None:
         self.enqueued: list[str] = []
 
-    async def enqueue(self, *, run_id: str, tenant_id: str) -> None:
+    async def enqueue(self, *, run_id: str, tenant_id: str, lane) -> None:
         del tenant_id
         self.enqueued.append(run_id)
 

@@ -44,7 +44,7 @@ def _run(
     autonomy: str = "autonomous",
     until: str = "completed",
     edited: dict[str, Any] | None = None,
-    tier: str = "",
+    tier: str = "gruendlich",
 ) -> dict[str, Any]:
     """One agent run whose model calls *tool_name* once, through the API.
 
@@ -75,7 +75,7 @@ def _run(
             "mode": "agent_kernel",
             "autonomy": autonomy,
             "tool_directives": ["web_research"],
-            **({"agent_overrides": {"agent_tier": tier}} if tier else {}),
+            **({"agent_overrides": {"tier": tier}} if tier else {}),
         })
         assert response.status_code == 202, response.text
         run_id = response.json()["run_id"]
@@ -107,9 +107,14 @@ def _run(
         "requests": requests,
         "reply": replies[0] if replies else "",
         "settled": [
-            event["data"]["status"]
+            event["data"]["outcome"]
             for event in events
             if event["type"] == "inqtrix.agent.tool.finished" and event["data"]["tool"] == tool_name
+        ],
+        "started_questions": [
+            event["data"]["research_question"]
+            for event in events
+            if event["type"] == "inqtrix.agent.child.progress" and "research_question" in event["data"]
         ],
         "children": children,
         "approvals": approvals,
@@ -121,7 +126,7 @@ def test_a_research_child_receives_the_window_its_call_names(monkeypatch, window
     question = "Was hat sich an der Förderung geändert?"
     run = _run(monkeypatch, "run_web_research", {"question": question, "recency": window})
     assert (run["received"], run["requests"][question].get("web_recency")) == ({question: window}, window)
-    assert run["settled"] == ["success"]
+    assert run["settled"] == ["ok"]
 
 
 def test_a_window_is_read_whatever_its_case_and_blanks(monkeypatch) -> None:
@@ -216,7 +221,7 @@ def test_a_refused_window_is_a_failed_tool_step(monkeypatch, tool_name: str, arg
     ]})
     assert run["reply"].startswith(SOURCE_TOOL_FAILURE_PREFIXES), run["reply"]
     assert (run["settled"], _checkpointed_tool_use_counts(after_a_park)) == (
-        ["error"], {"web": 0, "knowledge": 0},
+        ["invalid_input"], {"web": 0, "knowledge": 0},
     )
 
 
@@ -255,11 +260,12 @@ def test_an_approver_may_name_a_window_the_call_left_out(monkeypatch) -> None:
     run = _run(
         monkeypatch,
         "run_web_research",
-        {"question": question},
+        {"question": "Wie ist der aktuelle Stand?"},
         autonomy="balanced",
         edited={"question": question, "recency": "year"},
     )
     assert run["received"] == {question: "year"}
+    assert run["started_questions"] == [question]
 
 
 def test_a_window_an_approver_mistypes_starts_no_child(monkeypatch) -> None:
@@ -273,7 +279,7 @@ def test_a_window_an_approver_mistypes_starts_no_child(monkeypatch) -> None:
         autonomy="balanced",
         edited={"question": question, "recency": "2 Wochen"},
     )
-    assert (run["children"], run["received"], run["settled"]) == ([], {}, ["error"])
+    assert (run["children"], run["received"], run["settled"]) == ([], {}, ["invalid_input"])
     assert "2 Wochen" in run["reply"]
 
 

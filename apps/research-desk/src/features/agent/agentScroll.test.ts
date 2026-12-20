@@ -10,10 +10,11 @@ function run(overrides: Partial<AgentRunRecord> = {}): AgentRunRecord {
     question: 'Frage',
     status: 'running',
     phase: 'execution',
-    station: 'intake',
     createdAt: '2026-08-30T10:00:00.000Z',
     lastSequence: 1,
     approvals: [],
+    artifactOrder: [],
+    artifacts: {},
     ...overrides,
   } as AgentRunRecord
 }
@@ -32,6 +33,13 @@ describe('agentScrollKey', () => {
 })
 
 describe('agentTranscriptVersion', () => {
+  it('advances with live text between stored events', () => {
+    const message = { messageId: 'draft', attempt: 1, bytes: 3, nextOrdinal: 1, text: 'Das' }
+    const before = run({ liveAnswer: { message } })
+    const after = run({ liveAnswer: { message: { ...message, bytes: 7, nextOrdinal: 2, text: 'Das ist' } } })
+    expect(agentTranscriptVersion([after])).not.toBe(agentTranscriptVersion([before]))
+  })
+
   it('changes when a run gains events', () => {
     const before = agentTranscriptVersion([run({ lastSequence: 7 })])
     const after = agentTranscriptVersion([run({ lastSequence: 8 })])
@@ -44,6 +52,21 @@ describe('agentTranscriptVersion', () => {
     const before = agentTranscriptVersion([run({ status: 'running' })])
     const after = agentTranscriptVersion([run({ status: 'completed' })])
     expect(after).not.toBe(before)
+  })
+
+  it('follows the published answer and its references when they arrive after the final event', () => {
+    const answer = {
+      artifactId: 'reply', kind: 'answer', title: 'Antwort', revision: 3, status: 'ready',
+      refsCount: 1, updatedBy: 'agent', createdAt: 1, updatedAt: 2, contentMarkdown: 'Text',
+    } as const
+    const completed = run({ status: 'completed', artifactOrder: ['reply'], artifacts: { reply: answer } })
+    const pending = run({
+      ...completed,
+      artifacts: { reply: { ...answer, publicationNeedsReconcile: true } },
+    })
+    expect(agentTranscriptVersion([completed])).not.toBe(agentTranscriptVersion([pending]))
+    expect(transcriptSettled([pending], [completed])).toBe(true)
+    expect(transcriptSettled([completed], [completed])).toBe(false)
   })
 
   it('changes when a turn is added', () => {

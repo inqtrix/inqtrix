@@ -46,18 +46,21 @@ def test_a_chat_turn_logs_its_start_and_end(caplog: pytest.LogCaptureFixture) ->
 @pytest.mark.parametrize(
     ("exc_name", "expected"),
     [
-        ("AgentTokenBudgetExceeded", "status=failed, failure_code=token_budget_exceeded, error_type=AgentTokenBudgetExceeded"),
+        ("BudgetExhausted", "status=failed, failure_code=budget_exhausted, error_type=BudgetExhausted"),
         ("AgentCancelled", "status=cancelled"),
     ],
 )
 def test_a_chat_turn_that_raises_ends_by_its_class(
     caplog: pytest.LogCaptureFixture, exc_name: str, expected: str
 ) -> None:
-    import inqtrix.exceptions as exceptions
+    import inqtrix.harness.contracts.errors as errors
+    from inqtrix.harness.contracts.budget import BudgetMeter
 
-    exc_type = getattr(exceptions, exc_name)
+    exc_type = getattr(errors, exc_name)
 
     def _raise() -> Any:
+        if exc_type is errors.BudgetExhausted:
+            raise errors.BudgetExhausted(BudgetMeter.INPUT_TOKENS, 10, 11)
         raise exc_type(MARKER)
 
     with caplog.at_level(logging.INFO, logger="inqtrix"):
@@ -73,8 +76,8 @@ def test_a_chat_turn_that_raises_ends_by_its_class(
     ("result_state", "expected"),
     [
         (
-            {"cancelled": True, "cancel_reason": "token_budget_exceeded"},
-            "status=failed, failure_code=token_budget_exceeded",
+            {"_terminal_failure": {"type": "budget_exhausted", "message": MARKER}},
+            "status=failed, failure_code=budget_exhausted",
         ),
         ({"cancelled": True, "cancel_reason": "client_requested_cancel"}, "status=cancelled"),
         (

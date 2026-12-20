@@ -597,9 +597,8 @@ describe('target Markdown suggestion publication', () => {
     expect(outcome.error?.reason).toBe('unsupported_suggestion_structure')
     expect(outcome.error?.suggestionReason).toBe('too_many_new_blocks')
     expect(outcome.unchanged).toBe(true)
-    // Turning one break per block into suggestions grows with the square of
-    // their number (measured: more than three times the parse cost at this
-    // size); the refusal must come before that work, not after it.
+    // Reject before constructing suggestions, which takes quadratic time
+    // when each block contains a break.
     expect(elapsed).toBeLessThan(baselineElapsed * 2 + 100)
 
     const justAbove = ['P one.', ...paragraphs(MAX_PROPOSED_BLOCK_BREAKS + 1), '## H'].join('\n\n')

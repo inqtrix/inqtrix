@@ -172,6 +172,11 @@ ERASURE_PLAN: tuple[ErasureRule, ...] = (
         aggregate="agent_session",
     ),
     ErasureRule(
+        "agent_inputs", "author_user_id", Disposition.DELEGATE,
+        "Only the session owner sends inputs. The session deletion cascades to its messages and receipts.",
+        aggregate="agent_session",
+    ),
+    ErasureRule(
         "knowledge_sessions", "created_by_user_id", Disposition.DELEGATE,
         "Same shape as an agent session, with its own aggregate.",
         aggregate="knowledge_session",

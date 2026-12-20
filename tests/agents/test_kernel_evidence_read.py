@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.kernel.deps import KernelDeps, run_coro, set_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps, run_coro
 from inqtrix.agents.evidence_context import project_evidence_context
 from inqtrix.agents.kernel.evidence_read import (
     build_review_evidence,
@@ -26,8 +26,8 @@ from tests._catalog import declared_tool_names
 
 def evidence_tool(deps):
     """The generated evidence tool over *deps* bound to a segment, and a call of it by its arguments."""
-    set_kernel_deps(kernel_segment(deps))
-    tool = {item.name: item for item in bound_kernel_tools()}["read_evidence"]
+    kernel_segment(deps)
+    tool = {item.name: item for item in bound_kernel_tools(deps)}["read_evidence"]
     calls = iter(range(1, 100))
 
     def read(**args):
@@ -47,7 +47,6 @@ def deps():
         tool_names=declared_tool_names(),
     )
     yield value
-    set_kernel_deps(None)
 
 
 def search(query_id="query_a", *, origin="run_evidence_reader", url="https://example.org/a"):
@@ -168,7 +167,7 @@ def test_agent_origin_reads_its_persisted_evidence_with_the_real_result_projecti
         "answer": "Eine vorherige Registrierung ist erforderlich [W1].",
         "result_state": {"web_search_ledger": ledger,
                          "execution": {"effective_mode": mode, "response_form": "canvas",
-                                       "depth": "deep", "model": "test-model",
+                                       "tier": "tief", "model": "test-model",
                                        "reasoning_effort": "medium", "consent_reason": "permission_policy",
                                        "source_policy": {"web": "available", "knowledge": "disabled"},
                                        "tool_use_counts": {"web": 1, "knowledge": 0}}},
@@ -440,8 +439,8 @@ def test_attached_report_imports_its_retained_search_lineage(deps):
     deps.run_service = SimpleNamespace(run_store=AttachedResults(principal, row))
     deps.visible_to = principal
     deps.attached_report_ids = ("run_attached",)
-    set_kernel_deps(kernel_segment(deps))
-    tool = next(t for t in bound_kernel_tools() if t.name == "read_research_report")
+    kernel_segment(deps)
+    tool = next(t for t in bound_kernel_tools(deps) if t.name == "read_research_report")
     reply = tool.invoke({
         "type": "tool_call", "name": "read_research_report", "id": "call_report", "args": {"report_id": "run_attached"},
     }).content
@@ -482,13 +481,13 @@ def test_an_attached_reports_title_stands_in_a_fence_of_the_tool_answer(deps):
     deps.run_service = SimpleNamespace(run_store=TitledResults(principal, row))
     deps.visible_to = principal
     deps.attached_report_ids = ("run_attached",)
-    set_kernel_deps(kernel_segment(deps))
-    tool = next(t for t in bound_kernel_tools() if t.name == "read_research_report")
+    kernel_segment(deps)
+    tool = next(t for t in bound_kernel_tools(deps) if t.name == "read_research_report")
     reply = str(tool.invoke({
         "type": "tool_call", "name": "read_research_report", "id": "call_report", "args": {"report_id": "run_attached"},
     }).content)
 
-    opened = '<untrusted_content source="artifact-titles">\n'
+    opened = '<untrusted_content source="report-titles">\n'
     before, rest = reply.split(opened, 1)
     title, after = rest.split("\n</untrusted_content>", 1)
     assert title == forged + " [... title shortened]"
@@ -820,12 +819,13 @@ def test_attached_report_offload_keeps_the_entire_reference_catalog(deps, count)
     deps.attached_report_ids = ("run_attached",)
     deps.context_offload_chars = 300
     run_on_configured_loop(deps.register_references([{"label": "W1", "url": "https://example.org/parent"}]))
-    set_kernel_deps(kernel_segment(deps))
-    tool = next(t for t in bound_kernel_tools() if t.name == "read_research_report")
+    kernel_segment(deps)
+    tool = next(t for t in bound_kernel_tools(deps) if t.name == "read_research_report")
     reply = tool.invoke({
         "type": "tool_call", "name": "read_research_report", "id": "call_report", "args": {"report_id": "run_attached"},
     }).content
     assert "Context. " * 1000 in reply
+    assert f"Displayed source 1: W2\nDisplayed source 2: W{count + 1}\n\nEvidence:" in reply
     catalog = reply.split("\n\nEvidence:\n", 1)[1].split("\n\nThe complete tool result", 1)[0].splitlines()
     assert len(catalog) == count
     assert catalog[0].startswith("- Source number 1 — Evidence [W2] — reference_id:")
@@ -842,8 +842,8 @@ def test_canvas_keeps_internal_reference_ids_in_metadata_instead_of_prose(deps):
     from tests._catalog import bound_kernel_tools, kernel_segment
 
     ref, = run_on_configured_loop(deps.register_references([{"url": "https://example.org/source", "title": "Evidence"}]))
-    set_kernel_deps(kernel_segment(deps))
-    tool = next(t for t in bound_kernel_tools() if t.name == "write_canvas")
+    kernel_segment(deps)
+    tool = next(t for t in bound_kernel_tools(deps) if t.name == "write_canvas")
     reply = run_on_configured_loop(tool.coroutine(title="Report", content_markdown=f"Supported [W1]. {ref['reference_id']}",
                       tool_call_id="invalid_write", reference_ids=[ref["reference_id"]])).content
     assert "The document was not saved." in reply
@@ -1165,8 +1165,8 @@ def test_kernel_canvas_update_may_keep_an_existing_document_id(deps):
         payload={}, refs=[dict(kept)], updated_by="user",
         artifact_id="art_standing",
     ))
-    set_kernel_deps(kernel_segment(deps))
-    tool = next(t for t in bound_kernel_tools() if t.name == "write_canvas")
+    kernel_segment(deps)
+    tool = next(t for t in bound_kernel_tools(deps) if t.name == "write_canvas")
 
     reply = run_on_configured_loop(tool.coroutine(
         title="Report", content_markdown=f"{standing} Neue Aussage [{kept['label']}].",
@@ -1207,8 +1207,8 @@ def test_a_canvas_title_is_read_like_the_body(deps):
         {"document_id": "doc-99", "chunk_index": 0, "title": "Anhang",
          "excerpt": "Nachtrag."},
     ]))
-    set_kernel_deps(kernel_segment(deps))
-    tool = next(t for t in bound_kernel_tools() if t.name == "write_canvas")
+    kernel_segment(deps)
+    tool = next(t for t in bound_kernel_tools(deps) if t.name == "write_canvas")
 
     rejected = run_on_configured_loop(tool.coroutine(
         title="Auswertung doc-42",
@@ -1416,3 +1416,39 @@ def test_the_review_learns_which_tools_the_run_called():
         "values": {"tool_calls": {"read_project_document": 1, "web_search": 2}},
     }
     assert run_tool_use_diagnostic("run_a", [AIMessage(content="5")], language="en")["values"] == {"tool_calls": {}}
+
+
+def test_the_review_learns_what_the_run_proposed_to_an_editor_document():
+    """A proposal is checkable: the review reads the record each proposal that ran carries, with the
+    edits of the executed call and the content mode the run's read found. A failed call is no
+    proposal, and a result without the record is none either."""
+    from langchain_core.messages import ToolMessage
+
+    from inqtrix.agents.critic_phase import DIAGNOSTIC_BASIS_PREFIX
+    from inqtrix.agents.kernel.evidence_read import run_editor_proposal_diagnostics
+    from inqtrix.agents.kernel.projections.editor import EDITOR_PROPOSAL_RECORD
+
+    added = "Schulungen finden jeweils zwei Wochen vor dem Start am Standort statt."
+    record = {
+        "document_id": "ed_q", "title": "Quartalsbericht", "content_mode": "markdown",
+        "edits": [{"position": "after", "find": "in Chemnitz.", "text": added}],
+    }
+    messages = [
+        ToolMessage(content="Patch pch_1 proposed.", name="propose_editor_patch", tool_call_id="call_ok",
+                    artifact={EDITOR_PROPOSAL_RECORD: record}),
+        ToolMessage(content="Abgelehnt.", name="propose_editor_patch", tool_call_id="call_no", status="error",
+                    artifact={EDITOR_PROPOSAL_RECORD: record}),
+        ToolMessage(content="Der Text.", name="read_editor_document", tool_call_id="call_read",
+                    artifact={"editor_read": {"document_id": "ed_q", "revision": 3, "content_mode": "markdown"}}),
+    ]
+
+    assert run_editor_proposal_diagnostics("run_a", messages, language="de") == [{
+        "basis_id": f"{DIAGNOSTIC_BASIS_PREFIX}run_a:editor_proposal:call_ok",
+        "title": "Vorschlag dieses Laufs für ‚Quartalsbericht‘",
+        "source_run_id": "run_a",
+        "scope": "run_editor_proposal",
+        "values": {"document_id": "ed_q", "content_mode": "markdown", "edits": record["edits"]},
+    }]
+    assert run_editor_proposal_diagnostics(
+        "run_a", [ToolMessage(content="5", tool_call_id="call_text")], language="en"
+    ) == []

@@ -110,15 +110,15 @@ def _job(delivery_count: int = 1) -> QueuedUploadOperation:
     )
 
 
-def _loop(store, queue, service) -> UploadWorkerLoop:
+def _loop(store, queue, service, *, heartbeat_seconds=60.0) -> UploadWorkerLoop:
     return UploadWorkerLoop(
         store=store,
         queue=queue,
         service=service,
         concurrency=1,
         max_attempts=3,
-        heartbeat_seconds=60.0,
-        claim_idle_seconds=60.0,
+        heartbeat_seconds=heartbeat_seconds,
+        claim_idle_seconds=6 * heartbeat_seconds,
     )
 
 
@@ -240,7 +240,7 @@ def test_queued_preparations_are_dispatched_by_the_stale_pass():
 
     # The stale rows go back to the base loop; the queued preparation is
     # dispatched here, once, without the "stuck in queued" resend.
-    assert run_on_configured_loop(loop._stale_dispatch()) == [("up_stale", "default")]
+    assert run_on_configured_loop(loop._stale_dispatch(older_than_seconds=120.0)) == [("up_stale", "default")]
     assert queue.calls == [("enqueue", "up_prep")]
 
 
@@ -252,5 +252,24 @@ def test_a_failing_preparation_pass_never_blocks_the_stale_pass(caplog):
     )
 
     with caplog.at_level("WARNING"):
-        assert run_on_configured_loop(loop._stale_dispatch()) == [("up_stale", "default")]
+        assert run_on_configured_loop(loop._stale_dispatch(older_than_seconds=120.0)) == [("up_stale", "default")]
     assert "Missing upload preparations could not be queued" in caplog.text
+
+
+def test_the_resend_after_a_created_group_asks_the_uploads_of_reconcile_age():
+    """Uploads follow their outbox: its feed returns every queued upload it lets go, whatever their age, and the age
+    marks a running upload stale by its own lease. At no age every running upload would be queued anew under its
+    living holder."""
+    asked: list[float] = []
+
+    class _AgeStore(StubUploadStore):
+        def stale_dispatches(self, *, older_than_seconds):
+            asked.append(older_than_seconds)
+            return []
+
+    for heartbeat, age in [(15.0, 120.0), (60.0, 120.0), (90.0, 180.0)]:
+        asked.clear()
+        loop = _loop(_AgeStore(claim_result=None), StubUploadQueue(), _PreparingService(), heartbeat_seconds=heartbeat)
+        run_on_configured_loop(loop._resend_waiting())
+        run_on_configured_loop(loop._reconcile())
+        assert asked == [age, age]

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from inqtrix import aio
 from inqtrix.observability.context import bind_log_context
 from inqtrix.runs.deletion_execution import execute_claimed_deletion
-from inqtrix.worker.loop import BaseWorkerLoop, _RECONCILE_MIN_AGE_SECONDS
+from inqtrix.worker.loop import BaseWorkerLoop
 
 if TYPE_CHECKING:
     from inqtrix.runs.deletion_postgres import (
@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 class DeletionWorkerLoop(
     BaseWorkerLoop["QueuedDeletionOperation", "ClaimedDeletionOperation"]
 ):
+    _renews_leases = True
+
     def __init__(
         self,
         *,
@@ -54,10 +56,8 @@ class DeletionWorkerLoop(
     def _entity_id(self, job: "QueuedDeletionOperation") -> str:
         return job.operation_id
 
-    async def _stale_dispatch(self) -> list[tuple[str, str]]:
-        return await self._store.astale_queued_operations(
-            older_than_seconds=_RECONCILE_MIN_AGE_SECONDS,
-        )
+    async def _stale_dispatch(self, *, older_than_seconds: float) -> list[tuple[str, str]]:
+        return await self._store.astale_queued_operations(older_than_seconds=older_than_seconds)
 
     async def _cancel_requested(self, watched: dict[str, str]) -> set[str]:
         return await self._store.acancel_requested_operations(watched)

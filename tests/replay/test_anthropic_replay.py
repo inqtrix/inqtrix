@@ -15,7 +15,7 @@ import pytest
 from inqtrix.exceptions import AgentRateLimited, AnthropicAPIError
 from inqtrix.providers.anthropic import AnthropicLLM
 
-pytestmark = pytest.mark.replay
+pytestmark = [pytest.mark.replay, pytest.mark.usefixtures("standalone_provider_calls")]
 
 
 @pytest.fixture(scope="module")
@@ -43,15 +43,12 @@ def test_complete_success_replay() -> None:
     """A normal Messages-API response yields content + token counts."""
     provider = _build_provider()
 
-    state: dict = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
-    response = provider.complete_with_metadata("Beschreibe Inqtrix kurz.", state=state)
+    response = provider.complete_with_metadata("Beschreibe Inqtrix kurz.")
 
     assert "Inqtrix" in response.content
     assert response.prompt_tokens == 11
     assert response.completion_tokens == 17
     assert response.finish_reason == "end_turn"
-    assert state["total_prompt_tokens"] == 11
-    assert state["total_completion_tokens"] == 17
 
 
 @pytest.mark.vcr
@@ -67,21 +64,12 @@ def test_529_then_success_replay() -> None:
 
 
 @pytest.mark.vcr
-def test_rate_limit_replay(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An EXHAUSTED 429 budget escalates to ``AgentRateLimited``.
-
-    A 429 is retried with backoff; the single-429 cassette covers the
-    escalation path, so the rate-limit retry budget is set to 0 here to
-    exhaust it on the first hit. The shared retry loop reads the
-    constant from the base module.
-    """
-    monkeypatch.setattr(
-        "inqtrix.providers.base._SDK_RATE_LIMIT_MAX_RETRIES", 0
-    )
+def test_rate_limit_replay() -> None:
+    """The recorded pause exceeds the call's waiting allowance."""
     provider = _build_provider()
 
     with pytest.raises(AgentRateLimited):
-        provider.complete("Triggert Rate-Limit.")
+        provider.complete("Triggert Rate-Limit.", timeout=2)
 
 
 @pytest.mark.vcr

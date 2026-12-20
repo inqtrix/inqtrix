@@ -55,6 +55,22 @@ export async function fetchActorJson(actor, method, path, options = {}) {
   return body
 }
 
+/** Every stored event of a run through the JSON page: follows `next_after`
+ * until `has_more` is false. Answers the last page with all events in `data`. */
+export async function fetchRunEvents(actor, runId) {
+  const data = []
+  let after = 0
+  for (;;) {
+    const page = await fetchActorJson(actor, 'GET', `/v1/runs/${runId}/events?format=json&after=${after}`)
+    data.push(...page.data)
+    if (!page.has_more) return { ...page, data }
+    if (!(page.next_after > after)) {
+      throw new Error(`The event page of run ${runId} after ${after} did not move its cursor.`)
+    }
+    after = page.next_after
+  }
+}
+
 export function redactPath(path) {
   return String(path)
     .replace(/\/s\/[^/?#\s]+/gi, '/s/[REDACTED]')

@@ -1,10 +1,10 @@
 """Snapshot tests for the native run SSE event stream.
 
 Locks the frame byte format (``event:``/``data:`` lines), the event
-envelope keys, the monotonically increasing sequence numbers, the
-auto-emitted ``inqtrix.run.snapshot`` companion events, and the exact
-event-type order for a successful run. The future Postgres/Valkey event
-bus must reproduce this stream byte-compatibly (sequence assignment
+envelope keys, the monotonically increasing sequence numbers, the run's
+snapshot carried by the event that sets it (no companion row), and the
+exact event-type order for a successful run. The future Postgres/Valkey
+event bus must reproduce this stream byte-compatibly (sequence assignment
 included) for the replay path.
 """
 
@@ -22,7 +22,18 @@ from tests.contract._app import (
     wait_for_run_status,
 )
 
-EVENT_ENVELOPE_KEYS = {"type", "run_id", "sequence", "created_at", "data"}
+EVENT_ENVELOPE_KEYS = {
+    "type",
+    "run_id",
+    "sequence",
+    "prev_sequence",
+    "created_at",
+    "schema_version",
+    "segment_id",
+    "attempt",
+    "invocation_id",
+    "data",
+}
 
 
 def test_format_sse_event_byte_format():
@@ -66,9 +77,9 @@ def test_successful_run_event_sequence_snapshot(monkeypatch):
     def fake_run(question, **kwargs):
         event_sink = kwargs["run_event_sink"]
         event_sink(
-            "inqtrix.node.started",
+            "inqtrix.agent.phase.changed",
             {
-                "node": "classify",
+                "phase_id": "classify", "state": "active",
                 "snapshot": {"current_node": "classify", "active_round": 0},
             },
         )
@@ -89,21 +100,22 @@ def test_successful_run_event_sequence_snapshot(monkeypatch):
     assert [event["sequence"] for event in events] == list(
         range(1, len(events) + 1)
     )
+    # Each frame names the frame this stream delivered before it; the first
+    # names the cursor it resumed after (none: 0).
+    assert [event["prev_sequence"] for event in events] == list(range(len(events)))
 
-    # Exact event-type order for a successful run. Every payload that
-    # carries a "snapshot" dict triggers an auto-emitted
-    # inqtrix.run.snapshot companion BEFORE the actual event.
+    # Exact event-type order for a successful run. A payload that carries a
+    # "snapshot" dict sets the run's snapshot and is its one row. The answer's
+    # text is no row: its publication is the bracket of start and ready.
     types = [event["type"] for event in events]
     assert types == [
         "inqtrix.run.queued",
-        "inqtrix.run.snapshot",       # companion of run.started (empty snapshot)
         "inqtrix.run.started",
-        "inqtrix.run.snapshot",       # companion of node.started
-        "inqtrix.node.started",
+        "inqtrix.budget.updated",
+        "inqtrix.agent.phase.changed",
+        "inqtrix.budget.updated",
         "inqtrix.answer.started",
-        "inqtrix.output_text.delta",  # "Zwei Worte." (one byte-bounded chunk)
         "inqtrix.answer.ready",
-        "inqtrix.run.snapshot",       # companion of run.completed
         "inqtrix.run.completed",
     ]
 
@@ -111,25 +123,21 @@ def test_successful_run_event_sequence_snapshot(monkeypatch):
     assert queued["data"]["status"] == "queued"
     assert queued["data"]["queue_position"] == 1
 
-    started = events[2]
+    started = events[1]
     assert started["data"]["status"] == "running"
 
-    node_started = events[4]
-    assert node_started["data"]["node"] == "classify"
-    assert node_started["data"]["snapshot"] == {
+    phase_started = events[3]
+    assert phase_started["data"]["phase_id"] == "classify"
+    assert phase_started["data"]["snapshot"] == {
         "current_node": "classify",
         "active_round": 0,
     }
 
     publication = events[5]["data"]
-    deltas = [event["data"] for event in events[6:7]]
-    assert all(
-        delta["publication_id"] == publication["publication_id"]
-        for delta in deltas
-    )
-    assert [delta["offset"] for delta in deltas] == [0]
-    assert "".join(delta["delta"] for delta in deltas) == "Zwei Worte."
-    assert events[7]["data"]["bytes"] == len("Zwei Worte.".encode("utf-8"))
+    ready = events[6]["data"]
+    assert ready["publication_id"] == publication["publication_id"]
+    assert ready["bytes"] == len("Zwei Worte.".encode("utf-8"))
+    assert not [event["type"] for event in events if "Zwei Worte." in json.dumps(event["data"])]
 
     completed = events[-1]
     assert completed["data"]["status"] == "completed"
@@ -137,12 +145,15 @@ def test_successful_run_event_sequence_snapshot(monkeypatch):
     assert isinstance(completed["data"]["snapshot"], dict)
 
 
-def test_snapshot_companion_mirrors_status_and_snapshot(monkeypatch):
+def test_the_carrier_of_a_snapshot_sets_the_runs_and_no_companion_row_is_written(monkeypatch):
+    seen: list[dict] = []
+
     def fake_run(question, **kwargs):
         kwargs["run_event_sink"](
-            "inqtrix.node.started",
-            {"node": "plan", "snapshot": {"current_node": "plan"}},
+            "inqtrix.agent.phase.changed",
+            {"phase_id": "plan", "state": "active", "snapshot": {"current_node": "plan"}},
         )
+        seen.append(wait_for_run_status(client, kwargs["run_id"], "running", current_node="plan")["snapshot"])
         return minimal_agent_result(answer="Ok.")
 
     monkeypatch.setattr(web_research_module, "run_web_graph", fake_run)
@@ -150,14 +161,10 @@ def test_snapshot_companion_mirrors_status_and_snapshot(monkeypatch):
     with make_contract_client() as client:
         events = _run_to_completion_and_fetch_events(client)
 
-    snapshots = [e for e in events if e["type"] == "inqtrix.run.snapshot"]
-    assert snapshots, "auto-emitted snapshot events missing"
-    for snapshot_event in snapshots:
-        assert set(snapshot_event["data"].keys()) == {"status", "snapshot"}
-
-    node_companion = events[[e["type"] for e in events].index("inqtrix.node.started") - 1]
-    assert node_companion["type"] == "inqtrix.run.snapshot"
-    assert node_companion["data"]["snapshot"] == {"current_node": "plan"}
+    assert "inqtrix.run.snapshot" not in [event["type"] for event in events]
+    assert seen == [{"current_node": "plan", "budget": events[2]["data"]}]
+    [phase_started] = [event for event in events if event["type"] == "inqtrix.agent.phase.changed"]
+    assert phase_started["data"]["snapshot"] == {"current_node": "plan"}
 
 
 def test_late_subscriber_replay_terminates_after_terminal_event(monkeypatch):

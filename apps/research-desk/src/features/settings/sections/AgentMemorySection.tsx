@@ -12,7 +12,8 @@ import {
   pendingAgentMemoryCandidates,
   visibleAgentFeedback,
 } from '@/features/agent/memoryModel'
-import { useAgentMemory } from '@/features/agent/useAgentMemory'
+import { useAgentMemory, type AgentMemoryHandle } from '@/features/agent/useAgentMemory'
+import { useDemoAgentMemory } from '@/features/agent'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { formatMessageTimestamp } from '@/lib/time'
 import { useTheme } from '@/theme/ThemeProvider'
@@ -27,12 +28,31 @@ const SEARCH_PAUSE_MS = 250
 /** What the agent keeps about the person: whether it may, what it proposes,
  * what is stored, and the person's ratings of its runs. */
 export function AgentMemorySection({ settings }: { settings: SettingsContext }) {
-  const { locale, t } = useLocale()
+  return settings.isDemoMode ? <DemoMemory /> : <AccountMemory settings={settings} />
+}
+
+function DemoMemory() {
+  const [enabled, setEnabled] = useState(false)
+  const { locale } = useLocale()
+  const memory = useDemoAgentMemory(locale)
+  return <MemoryPanel memory={memory} enabled={enabled} onEnabledChange={setEnabled} />
+}
+
+function AccountMemory({ settings }: { settings: SettingsContext }) {
   const { agentMemoryEnabled, setAgentMemoryEnabled } = useTheme()
   const memory = useAgentMemory({
     apiKey: settings.apiKey,
     baseUrl: import.meta.env.VITE_INQTRIX_API_BASE_URL || undefined,
   })
+  return <MemoryPanel memory={memory} enabled={agentMemoryEnabled} onEnabledChange={setAgentMemoryEnabled} />
+}
+
+function MemoryPanel({ memory, enabled, onEnabledChange }: {
+  memory: Omit<AgentMemoryHandle, 'refresh'>
+  enabled: boolean
+  onEnabledChange: (value: boolean) => void
+}) {
+  const { locale, t } = useLocale()
   const [drafts, setDrafts] = useState<Record<string, AgentMemoryWire>>({})
   const [busyId, setBusyId] = useState<string | null>(null)
   const [query, setQuery] = useState(memory.searchQuery)
@@ -72,8 +92,8 @@ export function AgentMemorySection({ settings }: { settings: SettingsContext }) 
           <Switch
             aria-describedby={enableId}
             aria-label={t.agentMemory.enableTitle}
-            checked={agentMemoryEnabled}
-            onCheckedChange={setAgentMemoryEnabled}
+            checked={enabled}
+            onCheckedChange={onEnabledChange}
           />
         </SettingsRow>
         <SettingsRow

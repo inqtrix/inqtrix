@@ -10,31 +10,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from inqtrix.agents.context_sources import SourceCoverageLedger
-from inqtrix.agents.kernel.algorithm import _observe_update
+from inqtrix.harness.runtime.stream import observe_update
 from inqtrix.harness import tool_presentations
 from inqtrix.harness.contracts.errors import SOURCE_TOOL_FAILURE_PREFIXES
 from tests._catalog import declared_catalog
 from tests._process_loop import run_on_configured_loop
+from tests._segments import stream_context
 from tests.agents._agent_helpers import event_recorder
-
-
-def _deps(events: list) -> SimpleNamespace:
-    return SimpleNamespace(
-        emitted_tool_start_ids={},
-        emitted_tool_finish_ids=set(),
-        tool_call_ordinals={},
-        source_coverage=SourceCoverageLedger(),
-        tool_calls_used=0,
-        todo_in_progress_index=None,
-        work_profile=None,
-        aemit=event_recorder(events),
-    )
 
 
 def _finished(content: object, *, status: str = "success") -> dict:
     events: list = []
-    deps = _deps(events)
+    segment = stream_context(event_recorder(events))
     call = SimpleNamespace(type="ai", id="message", tool_calls=[
         {"id": "call_a", "name": "search_knowledge", "args": {"query": "Frist"}},
     ])
@@ -42,34 +29,39 @@ def _finished(content: object, *, status: str = "success") -> dict:
         type="tool", tool_call_id="call_a", name="search_knowledge",
         status=status, content=content,
     )
-    run_on_configured_loop(_observe_update(deps, {"model": {"messages": [call]}}, lambda: {}, tool_presentations(declared_catalog())))
-    run_on_configured_loop(_observe_update(deps, {"tools": {"messages": [reply]}}, lambda: {}, tool_presentations(declared_catalog())))
+    presentations = tool_presentations(declared_catalog())
+    for update in ({"model": {"messages": [call]}}, {"tools": {"messages": [reply]}}):
+        run_on_configured_loop(observe_update(segment, update, lambda: {}, presentations, result_calls=frozenset()))
     finished = [data for kind, data in events if kind == "inqtrix.agent.tool.finished"]
     assert len(finished) == 1
     return finished[0]
 
 
+FAILED_AS = {"Tool unavailable:": "resource_unavailable", "Tool error": "invalid_input", "Tool blocked:": "policy_denied"}
+"""The code a row ends with for a failure text that names no code of its own, by the start of its text."""
+
+
 @pytest.mark.parametrize("prefix", SOURCE_TOOL_FAILURE_PREFIXES)
 def test_a_contract_failure_text_finishes_the_row_as_failed(prefix: str) -> None:
     """The regression: a visible failure text settled its row as success."""
-    assert _finished(f"{prefix} the store did not respond.")["status"] == "error"
+    assert _finished(f"{prefix} the store did not respond.")["outcome"] == FAILED_AS[prefix]
 
 
 def test_a_failure_in_a_text_block_list_finishes_as_failed() -> None:
-    """Content may arrive as a block list; the contract reads its text."""
+    """Content may arrive as a block list; the contract reads its text, and the code it names."""
     content = [{"type": "text", "text": "Tool error (knowledge.denied): no access."}]
-    assert _finished(content)["status"] == "error"
+    assert _finished(content)["outcome"] == "resource_unavailable"
 
 
 def test_a_successful_result_that_mentions_a_prefix_later_stays_successful() -> None:
     """Only the START of the text is the contract; a quote inside is data."""
     content = 'Found 2 passages. One says "Tool error" in its title.'
-    assert _finished(content)["status"] == "success"
+    assert _finished(content)["outcome"] == "ok"
 
 
 def test_an_error_status_tool_message_stays_failed() -> None:
     """The existing reader rule: a rejected call is a failure as before."""
-    assert _finished("Rejected by middleware", status="error")["status"] == "error"
+    assert _finished("Rejected by middleware", status="error")["outcome"] == "invalid_input"
 
 
 def test_the_knowledge_outage_texts_start_with_a_contract_prefix() -> None:

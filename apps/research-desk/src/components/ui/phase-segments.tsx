@@ -5,8 +5,8 @@ import { cn } from '@/lib/utils'
  * Done segments are solid brand, the active one shows a calmly breathing
  * fill (CSS `inqtrix-segment-breathe`), upcoming ones stay neutral.
  * Decorative — the phase is conveyed textually next to it; `withLabels`
- * adds the phase captions. Parameterized over the phase list so the
- * research (5-phase) and agent (6-station) tracks render identically.
+ * adds the phase captions. Parameterized over the phase list, so every
+ * workflow's declared phases render the same way.
  */
 export function PhaseSegments<Phase extends string>({
   activePhase,

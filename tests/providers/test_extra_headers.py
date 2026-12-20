@@ -29,7 +29,10 @@ from inqtrix.settings import (
     ProviderSettings,
     Settings,
 )
-from tests.providers._sdk_transport import sdk_async_client, sdk_client
+from tests.providers._sdk_transport import sdk_async_client
+
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
 
 SECRET = "gw-SECRET-7f3a"
 SETTING = "INQTRIX_AZURE_EXTRA_HEADERS"
@@ -293,7 +296,7 @@ def _embedding_requests(embeddings: object) -> list[httpx.Request]:
         return httpx.Response(200, json=_EMBEDDING)
 
     embeddings._client = embeddings._client.with_options(
-        http_client=sdk_client(gateway)
+        http_client=sdk_async_client(gateway)
     )
     assert embeddings.embed_query("Frage") == [0.1, 0.2]
     return requests

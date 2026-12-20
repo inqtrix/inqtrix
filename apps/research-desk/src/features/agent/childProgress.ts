@@ -1,37 +1,24 @@
+import { runFailureText } from '@/lib/runFailure'
 import { formatClockTime } from '@/lib/time'
 import type { Locale, TranslationDictionary } from '../../i18n/translations'
 import { countLabel } from '@/i18n/plural'
 import { describeOperation, translationAt } from './presentation/operationDescriptors'
-import type { AgentChildProgressRecord } from './model'
+import { runningPhaseText } from './presentation/phaseChecklist'
+import { meterNames } from './budget/labels'
+import { livenessLine, progressAmount, progressLine } from './presentation/progressRow'
+import type { AgentChildProgressRecord, AgentProgressFrame, AgentRunRecord } from './model'
+import { childScopes } from './progress'
 import { shownOutcome } from './runPresentation'
-
-/**
- * Every key a `child.progress` projection carries — the mirror of the
- * server's copy blocks (`runs/shared.py::build_child_progress_payload`).
- * The demo simulator's child events are pinned against this list, so a
- * demo line can never show a field the real projection would not carry.
- * Rows stored by older runs may carry more keys; the reducer reads them
- * without this list.
- */
-export const CHILD_PROGRESS_PROJECTED_KEYS = new Set([
-  // identity and lifecycle
-  'task_id', 'child_run_id', 'run_status', 'event_type', 'attempt', 'updated_at',
-  'snapshot', 'current_node', 'message', 'metrics', 'error',
-  // a kernel role child's settled step (name and server count)
-  'tool', 'tool_calls',
-  // a knowledge child's grounding verdict
-  'status', 'failure_code', 'marker', 'format_repaired',
-  // a knowledge child's retrieval notices (bounded counters, no text)
-  'reason', 'retrieval_mode', 'stage', 'requested_candidate_pool', 'returned_candidate_pool',
-  'final_top_k', 'final_evidence_complete', 'requested_top_k', 'returned_hits', 'candidate_cap',
-  'code', 'count', 'recommended_action',
-])
 
 /** The child fields a parent line is allowed to speak from. */
 export type ChildProgressView = Pick<
   AgentChildProgressRecord,
+  | 'cancelRequested'
   | 'checkedAnswers'
+  | 'counts'
   | 'error'
+  | 'errorCode'
+  | 'phase'
   | 'snapshot'
   | 'runStatus'
   | 'message'
@@ -46,6 +33,40 @@ const BROKEN_OFF: Record<string, 'childFailed' | 'childCancelled'> = {
   failed: 'childFailed',
 }
 
+/** The position of a child's assignment in its delegation: a child's
+ * `taskId` is the delegating call's id, followed by `:<index>` for each
+ * assignment of a batch (`<invocation_id>:<index>`). */
+function assignmentIndex(taskId: string): number {
+  return Number(taskId.split(':')[1] ?? 0)
+}
+
+/** The children a delegation row started, in the order of their
+ * assignments: every child whose row hangs at the row's call
+ * (`parent_invocation_id`) and whose path names it alone, a child of this
+ * run and not one further down its branch. */
+export function delegatedChildren(
+  children: Readonly<Record<string, AgentChildProgressRecord>>,
+  activityKey: string | undefined,
+): AgentChildProgressRecord[] {
+  if (!activityKey?.startsWith('tool:')) return []
+  const callId = activityKey.slice('tool:'.length)
+  return Object.values(children)
+    .filter((child) => child.parentInvocationId === callId && child.path?.length === 1)
+    .sort((a, b) => assignmentIndex(a.taskId) - assignmentIndex(b.taskId))
+}
+
+/** What a child's row calls it: "Unterauftrag", with its assignment's
+ * number where its delegation started several. */
+export function childRunLabel(
+  child: Pick<AgentChildProgressRecord, 'taskId'>,
+  numbered: boolean,
+  t: TranslationDictionary,
+): string {
+  return numbered
+    ? t.agent.timeline.childRunNumbered.replace('{index}', String(assignmentIndex(child.taskId) + 1))
+    : t.agent.timeline.childRun
+}
+
 /**
  * What a delegating parent can honestly say about its child RIGHT NOW.
  *
@@ -56,25 +77,37 @@ const BROKEN_OFF: Record<string, 'childFailed' | 'childCancelled'> = {
  * The line speaks only from what actually arrived: a parent that invents
  * progress is worse than a parent that shows none.
  *
- * A child that COMPLETED gets no line — the delegation row's own check
- * already says so. A child that failed or was cancelled keeps one: the
- * tool call still returns normally in that case, so the row shows a
- * check either way, and without this line a failed subtask reads as a
- * successful one.
+ * A completed assignment with a full result needs no extra line. A
+ * partial, failed or cancelled assignment keeps its reason and, in a
+ * batch, its number even after the delegation itself returned.
+ *
+ * A stop asked for the child reads "requested" until the child's terminal
+ * event arrived, then "stopped": the two states stay apart.
  */
 export function childProgressLine(
   child: ChildProgressView,
   t: TranslationDictionary,
   locale: Locale,
+  numberedLabel?: string,
 ): string | null {
   const status = child.runStatus ?? ''
-  if (status === 'completed') return null
+  if (status === 'completed') {
+    const reason = child.snapshot?.stop_reason
+    if (!reason) return null
+    const names = meterNames(t.agent.overview)
+    const meter = Object.hasOwn(names, reason) ? names[reason] : undefined
+    const partial = meter ? `${t.agent.timeline.childPartial} (${meter})` : t.agent.timeline.childPartial
+    return numberedLabel ? `${numberedLabel} · ${partial}` : partial
+  }
+  const label = numberedLabel ?? t.agent.timeline.childRun
+  if (child.cancelRequested && status === 'cancelled') return `${label} · ${t.agent.timeline.childStopped}`
   const brokenOff = BROKEN_OFF[status]
   if (brokenOff) {
-    const reason = child.error?.trim()
-    const label = t.agent.timeline[brokenOff]
-    return `${t.agent.timeline.childRun} · ${reason ? `${label}: ${reason}` : label}`
+    const reason = runFailureText(child.error ?? '', t, child.errorCode)
+    const ended = t.agent.timeline[brokenOff]
+    return `${label} · ${reason ? `${ended}: ${reason}` : ended}`
   }
+  if (child.cancelRequested) return `${label} · ${t.agent.timeline.childCancelRequested}`
 
   const parts: string[] = []
   if (status === 'waiting_for_approval' || status === 'waiting_for_input') {
@@ -99,13 +132,16 @@ export function childProgressLine(
   } else {
     // A role child reports its phase before its first settled step:
     // `agent.activity` names what it does (`execution` -> "Führt
-    // Aufgaben aus"). A research child reports no phase; its typed
-    // snapshot speaks instead.
+    // Aufgaben aus"). A child that reports the phases of its workflow says
+    // the running one in its workflow's words, with what its changes of a
+    // phase counted; else its typed snapshot speaks.
     const phases = t.agent.activity as Record<string, string | undefined>
     const phase = child.snapshot?.phase
     const phaseLabel = phase ? phases[phase] : undefined
+    const stage = child.phase ? runningPhaseText(child.phase, t) : undefined
     if (phaseLabel) parts.push(phaseLabel)
-    if (!phase) parts.push(...researchChildFacts(child, t))
+    else if (stage) parts.push(stage, ...childCountTexts(child.counts, t))
+    if (!phase && !stage) parts.push(...researchChildFacts(child, t))
   }
 
   // The number that MOVES. Everything above can stand still for ten
@@ -131,7 +167,48 @@ export function childProgressLine(
       t.agent.timeline.childRunningSince.replace('{time}', () => formatClockTime(child.startedAt!, locale)),
     )
   }
-  return `${t.agent.timeline.childRun} · ${parts.join(' · ')}`
+  return `${label} · ${parts.join(' · ')}`
+}
+
+/** What the frames of a child, and of the runs below it, say while it works:
+ * the counter of each phase that runs, and the liveness of its newest
+ * provider request. Empty where none of them sent a frame. */
+export function childProgressDetail(
+  run: Pick<AgentRunRecord, 'progress'>,
+  childRunId: string,
+  t: TranslationDictionary,
+  locale: Locale,
+): { activity: string; detail: string } {
+  const entries = childScopes(run, childRunId)
+  const phases = entries
+    .filter((entry) => entry.scope === 'phase' && !entry.frame.operationId)
+    .map((entry) => [
+      runningPhaseText(entry.scopeId, t),
+      progressAmount(entry.frame.done, entry.frame.total, entry.frame.unit, t),
+    ].filter(Boolean).join(' · '))
+  const newest = entries
+    .map((entry) => entry.frame.liveness)
+    .reduce<AgentProgressFrame['liveness']>((latest, liveness) => (
+      liveness && (!latest || (liveness.lastAttemptAt ?? 0) > (latest.lastAttemptAt ?? 0)) ? liveness : latest
+    ), undefined)
+  const operation = entries.find((entry) =>
+    entry.runId === childRunId && entry.scope === 'phase' && entry.frame.operationId)
+  return {
+    activity: operation ? progressLine(operation, t) : '',
+    detail: [...phases, livenessLine(newest, t, locale)].filter(Boolean).join(' · '),
+  }
+}
+
+/** What a child's changes of a phase counted so far, in the words of the
+ * progress contract: its searches, sources and statements, each once above
+ * zero. */
+function childCountTexts(counts: AgentChildProgressRecord['counts'], t: TranslationDictionary): string[] {
+  const { facts, units } = t.agent.progress
+  return [
+    counts?.queries ? countLabel(counts.queries, units.queryOne, units.query) : '',
+    counts?.sources ? countLabel(counts.sources, facts.sourcesOne, facts.sources) : '',
+    counts?.claims ? countLabel(counts.claims, facts.claimsOne, facts.claims) : '',
+  ].filter(Boolean)
 }
 
 /** A research child's facts from its typed snapshot: the node it is on, the
@@ -172,13 +249,13 @@ function researchChildFacts(
  * says so with its reason. `null` while the child has not ended.
  */
 export function childDelegationLine(
-  child: Pick<AgentChildProgressRecord, 'error' | 'outcome' | 'runStatus'>,
+  child: Pick<AgentChildProgressRecord, 'error' | 'errorCode' | 'outcome' | 'runStatus'>,
   t: TranslationDictionary,
 ): string | null {
   const status = child.runStatus ?? ''
   const brokenOff = BROKEN_OFF[status]
   if (status !== 'completed' && !brokenOff) return null
-  const reason = child.error?.trim()
+  const reason = runFailureText(child.error ?? '', t, child.errorCode)
   const ended = brokenOff
     ? reason ? `${t.agent.timeline[brokenOff]}: ${reason}` : t.agent.timeline[brokenOff]
     : t.agent.timeline.childCompleted

@@ -10,11 +10,12 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from dataclasses import replace
+from typing import Any
 
 from inqtrix.agents.evidence_context import INTERNAL_SOURCE_SCHEME
 from inqtrix.agents.session_context import USER_CONTINUATION_PREFIX
-from inqtrix.untrusted_content import UNTRUSTED_FENCE_CLOSE, UNTRUSTED_FENCE_OPEN
+from inqtrix.harness.contracts.untrusted_content import UNTRUSTED_FENCE_CLOSE, UNTRUSTED_FENCE_OPEN
 from inqtrix.markdown_text import normalize_writer_markdown
 from inqtrix.citation_labels import (
     AGENT_FAMILIES,
@@ -22,10 +23,9 @@ from inqtrix.citation_labels import (
     malformed_citations,
 )
 from inqtrix.agents.phase_models import CitationRepairText
-from inqtrix.providers.gateway import structured_call
-
-if TYPE_CHECKING:
-    from inqtrix.providers.base import LLMProvider
+from inqtrix.harness.contracts.model import ModelRoute
+from inqtrix.providers.attempts import call_on_loop
+from inqtrix.providers.gateway import ModelGateway
 
 log = logging.getLogger(__name__)
 
@@ -50,15 +50,13 @@ def _merge_usage(*values: dict[str, int]) -> dict[str, int]:
 
 
 def validate_and_repair_citations(
-    llm: "LLMProvider",
+    gateway: ModelGateway,
+    route: ModelRoute,
     *,
     markdown: str,
     known_labels: list[str],
     usage: dict[str, int],
     system: str,
-    model: str | None,
-    reasoning_effort: str | None,
-    timeout: float,
     internal_reference_ids: list[str] | None = None,
     authored_by: str = "",
 ) -> tuple[str, dict[str, int]]:
@@ -96,21 +94,17 @@ def validate_and_repair_citations(
         len(malformed),
         len(leaked_ids),
     )
-    repair = structured_call(
-        llm,
+    repair = call_on_loop(gateway.complete_structured(
+        replace(route, purpose="agent_citation_repair"),
         prompt=build_agent_citation_repair_prompt(
             markdown,
             allowed_labels=known_labels,
             internal_reference_ids=leaked_ids,
             malformed_brackets=malformed,
         ),
-        model_cls=CitationRepairText,
-        node="agent_citation_repair",
+        schema=CitationRepairText,
         system=system,
-        model=model,
-        reasoning_effort=reasoning_effort,
-        timeout=timeout,
-    )
+    ))
     repaired = repair.value
     # The repair is writer text: it passes the writer boundary BEFORE it is
     # checked, so a group it wrote counts like the single brackets stored.
@@ -472,6 +466,25 @@ def added_identifiers(
                 "text being edited and is not treated as a leak.", value,
             )
     return added
+
+
+def open_identifier_tail(text: str, identifiers: Iterable[str]) -> int:
+    """The length of the longest end of *text* that begins one of *identifiers* without being all of it; 0 where none.
+
+    With the text that follows, such an end may still become the identifier. A guard that reads a
+    text in parts holds it back until it does or does not, so an identifier cut by the border of
+    two parts never passes it unseen. Ends are read as plain occurrences, the same reading
+    :func:`embedded_reference_ids` finds an identifier with.
+    """
+    longest = 0
+    for value in identifiers:
+        index = text.find(value[0], max(0, len(text) - len(value) + 1)) if value else -1
+        while index != -1:
+            if value.startswith(text[index:]):
+                longest = max(longest, len(text) - index)
+                break
+            index = text.find(value[0], index + 1)
+    return longest
 
 
 def mask_identifiers(text: str, identifiers: list[str], *, marker: str) -> str:

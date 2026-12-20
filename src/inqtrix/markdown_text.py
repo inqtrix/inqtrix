@@ -285,13 +285,41 @@ def _run_width(text: str, start: int, character: str) -> int:
     return cursor - start
 
 
+_ARITHMETIC_TOKENS = re.compile(r"\d+(?:[.,]\d+)?|<=|>=|!=|\S")
+
+
+def _is_arithmetic(value: str) -> bool:
+    """Distinguish spaced or compact arithmetic from prose between two prices.
+
+    Each operand is a number, one variable or a parenthesized expression.
+    Read only tokens and nesting, without evaluating the expression.
+    """
+    depth = 0
+    expect_operand = True
+    has_operator = False
+    for token in _ARITHMETIC_TOKENS.findall(value):
+        if expect_operand:
+            if token == "(":
+                depth += 1
+            elif token[0].isdecimal() or token.isalpha():
+                expect_operand = False
+            elif token not in {"+", "-", "−"}:
+                return False
+        elif token == ")" and depth:
+            depth -= 1
+        elif token in {"+", "-", "−", "*", "/", "^", "=", "<", ">", "<=", ">=", "!=", "×", "÷", "≤", "≥"}:
+            has_operator = True
+            expect_operand = True
+        else:
+            return False
+    return has_operator and not expect_operand and depth == 0
+
+
 def _looks_like_inline_math(content: str) -> bool:
     value = content.strip()
     if not value or "\n" in value or "\r" in value:
         return False
     if len(value) > 160 and "\\" not in value:
-        return False
-    if len(value.split()) > 6 and "\\" not in value:
         return False
     if _CURRENCY_MAGNITUDE_PREFIX.match(value):
         return False
@@ -300,6 +328,11 @@ def _looks_like_inline_math(content: str) -> bool:
         # such as ``$0.12** pro Monat; Formel $`` between an amount and a
         # genuine formula that follows later on the line.
         return False
+    if "\\" not in value:
+        if _is_arithmetic(value):
+            return True
+        if len(value.split()) > 6:
+            return False
     if _SIMPLE_MATH_ATOM.fullmatch(value):
         return True
     if _FUNCTION_MATH.fullmatch(value):

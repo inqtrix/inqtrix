@@ -20,16 +20,6 @@ class BoundaryException:
 
 BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
     BoundaryException(
-        "inqtrix.agents.checkpoint_guard",
-        "inqtrix.runs.ports",
-        "product code still reaches infrastructure directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.checkpointing",
-        "inqtrix.core.constants",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
         "inqtrix.agents.kernel.algorithm",
         "inqtrix.core.context",
         "product code still reaches application code directly",
@@ -40,26 +30,6 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "product code still reaches infrastructure directly",
     ),
     BoundaryException(
-        "inqtrix.agents.kernel.state",
-        "langchain.agents.middleware",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.state",
-        "langchain_core.messages",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.state",
-        "langgraph.channels.delta",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.state",
-        "langgraph.graph.message",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
         "inqtrix.agents.kernel.projections.editor",
         "inqtrix.project.editor_ports",
         "product code still reaches application code directly",
@@ -67,11 +37,6 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
     BoundaryException(
         "inqtrix.agents.kernel.projections.editor",
         "inqtrix.project.editor_search",
-        "product code still reaches application code directly",
-    ),
-    BoundaryException(
-        "inqtrix.agents.skills_runtime",
-        "inqtrix.core.constants",
         "product code still reaches application code directly",
     ),
     BoundaryException(
@@ -88,11 +53,6 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "inqtrix.evidence",
         "inqtrix.agents.evidence",
         "an engine still uses a helper that lives in product code",
-    ),
-    BoundaryException(
-        "inqtrix.exceptions",
-        "inqtrix.providers.base",
-        "a base module still reaches an engine",
     ),
     BoundaryException(
         "inqtrix.knowledge.algorithm",
@@ -160,21 +120,6 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "a plugin's handler still reaches application code directly",
     ),
     BoundaryException(
-        "inqtrix.providers.anthropic",
-        "inqtrix.state",
-        "an engine still reaches into another engine",
-    ),
-    BoundaryException(
-        "inqtrix.providers.azure",
-        "inqtrix.state",
-        "an engine still reaches into another engine",
-    ),
-    BoundaryException(
-        "inqtrix.providers.bedrock",
-        "inqtrix.state",
-        "an engine still reaches into another engine",
-    ),
-    BoundaryException(
         "inqtrix.providers.rerankers",
         "inqtrix.prompts",
         "an engine still reaches into another engine",
@@ -238,160 +183,5 @@ BOUNDARY_EXCEPTIONS: tuple[BoundaryException, ...] = (
         "inqtrix.storage.agent_control_postgres",
         "inqtrix.agents.context_archive",
         "infrastructure still uses a helper that lives in product code",
-    ),
-    BoundaryException(
-        "inqtrix.agents.checkpointing",
-        "langgraph.checkpoint.memory",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.checkpointing",
-        "langgraph.checkpoint.postgres.aio",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.checkpointing",
-        "langgraph.checkpoint.serde.event_hooks",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.checkpointing",
-        "langgraph.checkpoint.serde.jsonplus",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.harness",
-        "langchain.agents",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.harness",
-        "langchain.agents.middleware",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.algorithm",
-        "langchain.agents.structured_output",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.algorithm",
-        "langgraph.errors",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.algorithm",
-        "langgraph.types",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.chat_bridge",
-        "langchain_core.exceptions",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.chat_bridge",
-        "langchain_core.language_models.chat_models",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.chat_bridge",
-        "langchain_core.messages",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.chat_bridge",
-        "langchain_core.outputs",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.chat_bridge",
-        "langchain_core.utils.function_calling",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.middleware",
-        "langchain.agents.middleware",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.middleware",
-        "langchain.agents.middleware.types",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.middleware",
-        "langchain_core.messages",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.middleware",
-        "langgraph.errors",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.middleware",
-        "langgraph.types",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.compaction",
-        "langchain.agents.middleware",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.compaction",
-        "langchain.agents.middleware.types",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.compaction",
-        "langchain_core.messages",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.compaction",
-        "langchain_core.messages.utils",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.compaction",
-        "langchain_core.utils.function_calling",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.compaction",
-        "langgraph.types",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.model_recovery",
-        "langchain.agents.middleware.types",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.model_recovery",
-        "langchain.agents.structured_output",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.model_recovery",
-        "langchain_core.messages",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.model_recovery",
-        "langchain_core.messages.utils",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.model_recovery",
-        "langgraph.types",
-        "the framework stays behind the runtime adapter once it exists",
-    ),
-    BoundaryException(
-        "inqtrix.agents.kernel.projections.common",
-        "langchain_core.tools",
-        "the framework stays behind the runtime adapter once it exists",
     ),
 )

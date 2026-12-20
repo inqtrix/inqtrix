@@ -24,22 +24,35 @@ The host lends one analysis its port
 (:class:`~inqtrix.plugins.documents.ports.AnalysisSourcesPort`) and the
 segment's model; the window calls run side by side on the process loop, up
 to the frame's bound.
+
+An analysis reports where it stands through its call's progress reporter, in
+windows (:data:`ANALYSIS_PROGRESS`): the windows read, then those mapped,
+then the verification of the findings, with the newest documents it opened as
+references.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled, AuthorizationRevoked, BudgetExhausted, OperationError
+from inqtrix.harness.contracts.model import INCOMPLETE_FINISH_REASONS
 from inqtrix.harness.contracts.context import ExecutionContext
-from inqtrix.harness.contracts.errors import AuthorizationRevoked, OperationError
-from inqtrix.harness.contracts.events import ACTIVITY_EVENT
+from inqtrix.harness.contracts.progress import (
+    PROGRESS_TITLE_MAX,
+    ProgressRef,
+    ProgressReporter,
+    ProgressSpec,
+    ProgressStage,
+    ProgressUnit,
+)
 from inqtrix.harness.contracts.sources import ARCHIVE_READ_WINDOW_CHARS
 from inqtrix.knowledge.grounding import quote_key
 from inqtrix.knowledge.reading import reading_blockers, reading_predicates
@@ -47,7 +60,7 @@ from inqtrix.plugins.documents.ports import AnalysisFrame, AnalysisSourcesPort
 from inqtrix.provider_failure_contract import classify_provider_failure
 from inqtrix.quote_limits import CITE_QUOTE_CHARS_MAX, CITE_QUOTE_MIN_WORDS, CITE_QUOTES_MAX
 from inqtrix.text import merge_ranges, numbered_lines, unread_ranges
-from inqtrix.untrusted_content import untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence
 
 if TYPE_CHECKING:
     from inqtrix.harness.contracts.model import ModelRoute
@@ -65,12 +78,22 @@ window's edge stands whole in the next (a quotable sentence is shorter)."""
 WINDOW_STEP_CHARS = ARCHIVE_READ_WINDOW_CHARS - WINDOW_OVERLAP_CHARS
 """Characters one window advances over the previous one."""
 
-FINDINGS_PER_WINDOW = 5
-"""Passages one window contributes at most. The extraction prompt asks for
-this bound and the server keeps it, counting any surplus visibly."""
+FINDINGS_PER_FIELD = 5
+"""Each field adds this much shared capacity. A field reaching it may have more matches."""
 
-PROGRESS_EVERY = 5
-"""A processed-window row goes out for the first window and every fifth."""
+READ_STAGE = "read"
+MAP_STAGE = "map"
+VERIFY_STAGE = "verify"
+
+ANALYSIS_PROGRESS = ProgressSpec(
+    stages=(
+        ProgressStage(stage_id=READ_STAGE, label_key="agent.progress.analyzeDocument.read"),
+        ProgressStage(stage_id=MAP_STAGE, label_key="agent.progress.analyzeDocument.map"),
+        ProgressStage(stage_id=VERIFY_STAGE, label_key="agent.progress.analyzeDocument.verify"),
+    ),
+    unit=ProgressUnit.WINDOW,
+)
+"""The progress of an analysis: the windows it reads, the windows it maps, and the verification of its findings."""
 
 
 class WindowFinding(BaseModel):
@@ -103,7 +126,7 @@ class WindowExtraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     findings: list[WindowFinding] = Field(
-        description="Relevant passages in window order; empty when none."
+        description="Relevant passages, covering each field first where possible. Empty when none."
     )
     more_relevant: bool = Field(
         default=False,
@@ -128,7 +151,10 @@ def document_analyst_frame(*, passages_max: int, quote_chars_max: int, quote_min
         f"words and at most {quote_chars_max:,} characters; the server rejects "
         "any other quote, so quote a longer relevant passage as several shorter "
         f"quotes of its relevant parts. List at most {passages_max} passages, the "
-        "most relevant first, and set more_relevant when the window holds more. "
+        "most relevant first. If criteria are given, first cover each one with a relevant "
+        "passage where possible. List a passage only once even if it serves several criteria. "
+        "Share the remaining space across criteria. Do not fill a quota. "
+        "Set more_relevant when the window holds further relevant passages. "
         "An empty list is a correct answer for a window without relevant "
         "passages. Page numbers, headers and footers are not passages."
     )
@@ -137,7 +163,7 @@ def document_analyst_frame(*, passages_max: int, quote_chars_max: int, quote_min
 def build_document_analyst_system_prompt(frame: str) -> str:
     """System prompt of one sweep call: its frame. The rule that fenced
     content is data joins every model call centrally, in the provider layer
-    (:func:`~inqtrix.untrusted_content.with_untrusted_content_rule`)."""
+    (:func:`~inqtrix.harness.contracts.untrusted_content.with_untrusted_content_rule`)."""
     return frame
 
 
@@ -179,14 +205,11 @@ def build_window_extraction_prompt(
     )
 
 
-_ANALYST_SYSTEM_PROMPT = build_document_analyst_system_prompt(
-    document_analyst_frame(
-        passages_max=FINDINGS_PER_WINDOW,
-        quote_chars_max=CITE_QUOTE_CHARS_MAX,
-        quote_min_words=CITE_QUOTE_MIN_WORDS,
-    )
-)
-"""The window call's system prompt, stating the limits the server enforces."""
+def _window_prompt(limit: int) -> str:
+    """The system prompt shared by all windows of one analysis."""
+    return build_document_analyst_system_prompt(document_analyst_frame(
+        passages_max=limit, quote_chars_max=CITE_QUOTE_CHARS_MAX, quote_min_words=CITE_QUOTE_MIN_WORDS,
+    ))
 
 
 def window_plan(total: int) -> list[tuple[int, int]]:
@@ -234,8 +257,7 @@ class AnalysedDocument(BaseModel):
     findings_rejected: dict[str, int] = Field(default_factory=dict)
     findings_over_limit: int = 0
     windows_possibly_more: int = 0
-    """Windows that named the most passages one window may contribute, or
-    reported more: further passages may stand there."""
+    """Windows that reached a field or window threshold or reported more passages."""
 
 
 class AnalysisFinding(BaseModel):
@@ -244,8 +266,8 @@ class AnalysisFinding(BaseModel):
     id: str
     document_id: str
     window: int
-    quote: str
-    claim: str
+    quote: str | None = None
+    claim: str | None = None
     criterion: int | None = None
     """The first criterion of the passage's first naming, as the model gave it."""
     criteria: list[int] = Field(default_factory=list)
@@ -329,13 +351,14 @@ class _Window:
 
 @dataclass
 class _Sweep:
-    """What one analysis carries through its steps: the call's segment, the port, its frame and route."""
+    """What one analysis carries through its steps: the call's segment, the port, its frame and route, its progress."""
 
     ctx: ExecutionContext
     sources: AnalysisSourcesPort
     frame: AnalysisFrame
     route: ModelRoute
-    call_id: str
+    progress: ProgressReporter
+    system: str
     opened: dict[str, str] = field(default_factory=dict)
 
     async def read(self, payload: Mapping[str, object]) -> Any:
@@ -382,7 +405,7 @@ async def _read_windows(
     )
     plan = window_plan(window.total_chars)
     document.windows_planned = len(plan)
-    granted = sweep.sources.claim_windows(sweep.ctx, min(len(plan), budget[0])) if plan else 0
+    granted = min(len(plan), budget[0])
     budget[0] -= granted
     texts: list[tuple[int, int, str]] = []
     for number, (start, end) in enumerate(plan[:granted], start=1):
@@ -420,7 +443,7 @@ async def _extract(
     criteria: list[str],
     title: str,
     total: int,
-) -> WindowExtraction | None:
+) -> tuple[WindowExtraction | None, str]:
     model = sweep.ctx.model
     assert model is not None
     outcome = await model.complete_structured(
@@ -438,11 +461,13 @@ async def _extract(
             answer_language=sweep.frame.answer_language,
         ),
         schema=WindowExtraction,
-        system=_ANALYST_SYSTEM_PROMPT,
+        system=sweep.system,
     )
+    if outcome.finish_reason in INCOMPLETE_FINISH_REASONS:
+        return None, "content_refused" if outcome.finish_reason == "content_filter" else "extraction_failed"
     value = outcome.value
     assert value is None or isinstance(value, WindowExtraction)
-    return value
+    return value, "extraction_failed" if value is None else ""
 
 
 def _gap_pieces(
@@ -499,17 +524,18 @@ async def analyse_documents(
     ctx: ExecutionContext,
     sources: AnalysisSourcesPort,
     *,
-    call_id: str,
+    progress: ProgressReporter,
     objective: str,
     criteria: list[str],
     documents: list[tuple[str, str]],
     collection_documents: int | None = None,
+    window_limit: int | None = None,
 ) -> DocumentAnalysisOutcome:
     """Analyse *documents* (``(id, title)`` pairs) completely; see the module docstring.
 
     *ctx* is the segment of the call, whose model the window calls ask;
-    *call_id* keys the activity rows of this call, so two calls reading the
-    same document keep two rows. With no *documents* nothing is read: no
+    *progress* is the call's reporter, which the analysis tells its stage and
+    its windows; it sends no event of its own. With no *documents* nothing is read: no
     read, no citation and no model call. The report keeps ``summary_status``
     ``skipped`` and no criterion verdicts: no model text of the analysis is
     handed on.
@@ -528,14 +554,18 @@ async def analyse_documents(
     report = DocumentAnalysisReport(
         questions=list(criteria), collection_documents=collection_documents,
     )
-    sweep = _Sweep(ctx, sources, sources.frame(ctx), model.route(ANALYSIS_NODE), call_id)
+    limit = FINDINGS_PER_FIELD * max(1, len(criteria))
+    sweep = _Sweep(ctx, sources, sources.frame(ctx), model.route(ANALYSIS_NODE), progress, _window_prompt(limit))
     with operation_span(
         semconv.SPAN_DOCUMENT_ANALYSIS,
         {semconv.INQTRIX_DOCUMENT_COUNT: len(documents)},
     ) as span:
         budget = [max(0, int(sweep.frame.max_windows))]
+        if window_limit is not None:
+            budget[0] = min(budget[0], window_limit)
         jobs: list[_Window] = []
         unanalysed_windows: dict[int, list[tuple[int, int, str]]] = {}
+        progress.update(stage=READ_STAGE, done=0, total=0, unit=ProgressUnit.WINDOW)
         for index, (document_id, title) in enumerate(documents):
             document, granted, texts, unread = await _read_windows(sweep, document_id, title, budget)
             report.documents.append(document)
@@ -545,6 +575,9 @@ async def analyse_documents(
                 _Window(index, number, document.windows_planned, start, end, text)
                 for number, (start, end, text) in enumerate(texts, start=1)
             )
+            # Read so far of the windows granted so far: the total grows with each document opened.
+            progress.update(done=len(jobs), total=report.windows_granted, latest=[_document_ref(document)])
+        progress.update(stage=MAP_STAGE, done=0, total=len(jobs))
         outcomes, halted = await _map_windows(
             sweep, report, jobs, objective=objective, criteria=criteria
         )
@@ -557,26 +590,22 @@ async def analyse_documents(
                 continue
             document.windows_analysed += 1
             document.analysed_ranges.append([job.start, job.end])
-            # A window that named as many passages as it may is saturated:
-            # further ones may stand there even when it did not say so.
-            document.windows_possibly_more += int(
-                value.more_relevant or len(value.findings) >= FINDINGS_PER_WINDOW
+            kept = value.findings[:limit]
+            # One passage can serve several fields, but counts only once per field.
+            counts = Counter(
+                number for finding in kept for number in set(finding.criteria) if number <= len(criteria)
             )
-            kept = value.findings[:FINDINGS_PER_WINDOW]
+            document.windows_possibly_more += int(
+                value.more_relevant or len(kept) == limit or max(counts.values(), default=0) >= FINDINGS_PER_FIELD
+            )
             document.findings_over_limit += len(value.findings) - len(kept)
             document.findings += len(kept)
             pending.setdefault(job.document, []).extend((job, finding) for finding in kept)
         for index, document in enumerate(report.documents):
             if not document.failure:
                 _close_coverage(document, unanalysed_windows[index])
+        progress.update(stage=VERIFY_STAGE)
         evidence = await _cite_findings(sweep, report, pending)
-        for document in report.documents:
-            # Settled after citing, which can still fail a document; a document
-            # with no analysed window did not complete ("completed · 0/N").
-            await _emit_row(
-                sweep, document,
-                "failed" if document.failure or not document.windows_analysed else "completed",
-            )
         record = report.model_dump()
         report.absence_blocked_by = reading_blockers(record)
         report.complete, report.absence_supported = reading_predicates(record)
@@ -600,28 +629,12 @@ async def analyse_documents(
     return DocumentAnalysisOutcome(report=report, evidence=evidence, opened=sweep.opened, halted=halted)
 
 
-async def _emit_row(sweep: _Sweep, document: AnalysedDocument, status: str, *, current: int | None = None) -> None:
-    """One live row per document, counted against ALL its planned windows:
-    a budget stop settles at "4/32", never "4/4". A processed window shows
-    for the first window and every fifth; a settled row always."""
-    shown = document.windows_analysed if current is None else current
-    if status == "started" and shown != 1 and shown % PROGRESS_EVERY:
-        return
-    await sweep.ctx.events.emit(
-        ACTIVITY_EVENT,
-        {
-            "scope": "run",
-            "phase": "execution",
-            "kind": "reading",
-            "operation": "document_analysis",
-            "activity_id": f"{sweep.call_id}:document-analysis:{document.document_id}",
-            "status": status,
-            "detail": document.title,
-            "document_id": document.document_id,
-            "current": shown,
-            "total": document.windows_planned,
-        },
-    )
+def _document_ref(document: AnalysedDocument) -> ProgressRef:
+    """An opened document as a reference of the progress: its id, and its title cut visibly to what a frame carries."""
+    title = document.title
+    if len(title) > PROGRESS_TITLE_MAX:
+        title = title[: PROGRESS_TITLE_MAX - 1] + "…"
+    return ProgressRef(kind="document", ref_id=document.document_id, title=title)
 
 
 async def _map_windows(
@@ -648,12 +661,15 @@ async def _map_windows(
     async def call(job: _Window) -> tuple[WindowExtraction | None, str]:
         document = report.documents[job.document]
         try:
-            value = await _extract(
+            return await _extract(
                 sweep, job, objective=objective, criteria=criteria,
                 title=document.title, total=document.total_chars,
             )
         except (AgentCancelled, AuthorizationRevoked):
             raise
+        except BudgetExhausted as exc:
+            halted.append(exc)
+            return None, "budget_exhausted"
         except Exception as exc:  # noqa: BLE001 — one provider failure stops the rest, visibly
             if classify_provider_failure(exc).content_refused:
                 log.warning(
@@ -670,14 +686,16 @@ async def _map_windows(
                 type(exc).__name__,
             )
             return None, "provider_error"
-        return value, "extraction_failed" if value is None else ""
 
     async def run_one(job: _Window) -> tuple[WindowExtraction | None, str]:
         async with gate:
             sweep.check_cancelled()
-            result = (None, "not_called_after_failure") if halted else await call(job)
+            if halted:
+                result = (None, "budget_exhausted" if isinstance(halted[0], BudgetExhausted) else "not_called_after_failure")
+            else:
+                result = await call(job)
         processed[job.document] += 1
-        await _emit_row(sweep, report.documents[job.document], "started", current=processed[job.document])
+        sweep.progress.update(done=sum(processed.values()))
         return result
 
     try:

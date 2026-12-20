@@ -12,12 +12,24 @@ from inqtrix.agents.context_archive import (
     is_private_archive,
     part_info,
 )
-from inqtrix.harness.contracts.sources import ARCHIVE_READ_WINDOW_CHARS, ArchiveWindow
-from inqtrix.agents.context_sources import (
-    SOURCE_MAX_MATCHES, SOURCE_PAGE_SIZE, SOURCE_SCAN_CHARS, SOURCE_UNSCANNED_LISTED,
-    decode_source, encode_source, has_external_input, merge_materials, merge_source_receipts,
+from inqtrix.harness.contracts.sources import (
+    ARCHIVE_READ_WINDOW_CHARS,
+    ArchiveVersionConflict,
+    ArchiveWindow,
+    merge_materials,
+    merge_source_receipts,
+    text_hash,
+    window_bounds,
 )
-from inqtrix.harness.contracts.sources import ArchiveVersionConflict, text_hash, window_bounds
+from inqtrix.agents.context_sources import (
+    SOURCE_MAX_MATCHES,
+    SOURCE_PAGE_SIZE,
+    SOURCE_SCAN_CHARS,
+    SOURCE_UNSCANNED_LISTED,
+    decode_source,
+    encode_source,
+    has_external_input,
+)
 from inqtrix.plugins.context.ports import (
     ContextReadInput, ContextSearchInput, ContextSearchOutput, ContextSource, ContextWindow,
 )
@@ -68,15 +80,26 @@ class AgentSourceService:
     """One read-only facade; identity and conversation never come from model input.
 
     Every read takes the segment's frozen context; the actor's principal and
-    visibility come from *host*, which resolved them when the segment started.
+    visibility come from the host the context carries, which resolved them when
+    the segment started.
     """
 
-    def __init__(self, *, sessions, run_store, control, host, knowledge=None, skills=None, editor=None,
+    def __init__(self, *, sessions, run_store, control, knowledge=None, skills=None, editor=None,
                  prompt_templates=None):
         self.sessions, self.runs, self.control = sessions, run_store, control
-        self._host = host
         self.knowledge, self.skills, self.editor = knowledge, skills, editor
         self.prompt_templates = prompt_templates
+
+    async def source_titles(self, context):
+        """The title of each conversation source the run may read, by its id: what an approval card names it by."""
+        return {source.source_id: source.title for source in await self._catalogue(context)}
+
+    async def editor_title(self, context, document_id):
+        """The title of an editor document the segment's actor may see, read without its body: what a card names it by."""
+        if self.editor is None:
+            return ""
+        facts = await self.editor.get_document_facts(document_id, visible_to=context.host.visible_to(context))
+        return facts.title
 
     async def archive_catalogue(self, context):
         """The existing run-archive catalogue with the same source authorization."""
@@ -127,17 +150,17 @@ class AgentSourceService:
 
     async def _scope(self, context):
         await context.authority_check()
-        if not context.run_id or (context.actor_user_id is not None and self._host.visible_to(context) is None):
+        if not context.run_id or (context.actor_user_id is not None and context.host.visible_to(context) is None):
             raise _unavailable()
         try:
             current = await self.runs.aget(
-                context.run_id, visible_to=self._host.visible_to(context), workspace_id=context.pins.workspace_id,
+                context.run_id, visible_to=context.host.visible_to(context), workspace_id=context.pins.workspace_id,
             )
             if (current.get("access") or {}).get("mode") not in {"owner", "unscoped"}:
                 raise _unavailable()
             session_id = current.get("session_id") or ""
             if session_id:
-                session = await self.sessions.get_session(session_id, visible_to=self._host.visible_to(context))
+                session = await self.sessions.get_session(session_id, visible_to=context.host.visible_to(context))
                 deny_cross_workspace(resource_workspace_id=session.workspace_id,
                                      request_workspace_id=context.pins.workspace_id,
                                      not_found=lambda: AgentSessionNotFound(session_id))
@@ -160,7 +183,7 @@ class AgentSourceService:
         current, session_id = await self._scope(context)
         try:
             origin = await self.runs.aget(
-                origin_id, visible_to=self._host.visible_to(context), workspace_id=context.pins.workspace_id,
+                origin_id, visible_to=context.host.visible_to(context), workspace_id=context.pins.workspace_id,
             )
         except RunNotFound as exc:
             raise _unavailable() from exc
@@ -185,7 +208,7 @@ class AgentSourceService:
             raise _unavailable()
         if ids:
             try:
-                await self.knowledge.assert_collections_visible(sorted(ids), visible_to=self._host.visible_to(context))
+                await self.knowledge.assert_collections_visible(sorted(ids), visible_to=context.host.visible_to(context))
             except Exception as exc:
                 raise _unavailable() from exc
         for skill_id, revision in (descriptor.get("skill_revisions") or {}).items():
@@ -194,7 +217,7 @@ class AgentSourceService:
             try:
                 skill, _ = await self.skills.get_visible(
                     skill_id, tenant_id=context.tenant_id,
-                    visible_to=self._host.visible_to(context),
+                    visible_to=context.host.visible_to(context),
                 )
             except Exception as exc:
                 raise _unavailable() from exc
@@ -203,7 +226,7 @@ class AgentSourceService:
         await self._authorize_rules(descriptor.get("rule_revisions") or {}, context, current_origin=current_origin)
         for field, owner_only in (("origin_run_ids", False), ("owner_origin_run_ids", True)):
             if not await self.runs.asource_origins_visible(
-                list(descriptor.get(field) or ()), visible_to=self._host.visible_to(context), owner_only=owner_only,
+                list(descriptor.get(field) or ()), visible_to=context.host.visible_to(context), owner_only=owner_only,
             ):
                 raise _unavailable()
         await self._authorize_materials(merge_materials([descriptor.get("materials")]), context)
@@ -223,7 +246,7 @@ class AgentSourceService:
         bound = {str(template_id): int(revision) for template_id, revision in rule_revisions.items()}
         if bound and current_origin:
             body = await self.runs.asource_request_body(
-                context.run_id, visible_to=self._host.visible_to(context),
+                context.run_id, visible_to=context.host.visible_to(context),
                 workspace_id=context.pins.workspace_id,
             )
             own = {(str(part.get("template_id") or ""), int(part.get("revision") or 0))
@@ -234,7 +257,7 @@ class AgentSourceService:
             return
         try:
             resolved = await resolve_report_rules(sorted(bound), prompt_templates=self.prompt_templates,
-                                                  visible_to=self._host.visible_to(context))
+                                                  visible_to=context.host.visible_to(context))
         except ReportRequirementError as exc:
             raise _unavailable() from exc
         current = {rule.template_id: rule.revision for rule in resolved}
@@ -255,7 +278,7 @@ class AgentSourceService:
                 raise _material_unavailable()
             for row in materials["knowledge_documents"]:
                 try:
-                    await self.knowledge.get_document(row["document_id"], visible_to=self._host.visible_to(context))
+                    await self.knowledge.get_document(row["document_id"], visible_to=context.host.visible_to(context))
                 except Exception as exc:
                     raise _material_unavailable() from exc
         if materials["editor_documents"]:
@@ -264,7 +287,7 @@ class AgentSourceService:
             for row in materials["editor_documents"]:
                 try:
                     await self.editor.assert_comments_visible(
-                        row["document_id"], list(row["comment_ids"]), visible_to=self._host.visible_to(context),
+                        row["document_id"], list(row["comment_ids"]), visible_to=context.host.visible_to(context),
                     )
                 except Exception as exc:
                     raise _material_unavailable() from exc
@@ -274,7 +297,7 @@ class AgentSourceService:
         if descriptor is None and row.run_id == context.run_id:
             # Current-run text already lies inside the executing run boundary.
             body = await self.runs.asource_request_body(
-                row.run_id, visible_to=self._host.visible_to(context),
+                row.run_id, visible_to=context.host.visible_to(context),
                 workspace_id=context.pins.workspace_id,
             )
             descriptor = {
@@ -295,7 +318,7 @@ class AgentSourceService:
     async def _catalogue(self, context):
         current, session_id = await self._scope(context)
         runs = await self.runs.asource_run_catalogue(
-            session_id, visible_to=self._host.visible_to(context), workspace_id=context.pins.workspace_id,
+            session_id, visible_to=context.host.visible_to(context), workspace_id=context.pins.workspace_id,
         ) if session_id else [current]
         by_id = {row["run_id"]: row for row in runs}
         rows = await self.control.list_source_artifacts(list(by_id))
@@ -365,7 +388,7 @@ class AgentSourceService:
                 if local_id or version != "result":
                     raise _unavailable()
                 result = await self.runs.aresult(
-                    origin_id, visible_to=self._host.visible_to(context), workspace_id=context.pins.workspace_id,
+                    origin_id, visible_to=context.host.visible_to(context), workspace_id=context.pins.workspace_id,
                 )
                 text, title = result.get("answer"), "Published answer"
                 if not isinstance(text, str):

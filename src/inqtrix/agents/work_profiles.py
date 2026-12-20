@@ -35,10 +35,8 @@ from pydantic import BaseModel, ValidationError
 from inqtrix.harness.contracts.operations import render_tool_names
 from inqtrix.harness.contracts.workflows import ChildOutcome, ChildStatus, RoleProfile
 
-from inqtrix.agents.context_sources import (
-    SourceCoverageLedger,
-    coverage_records_from_artifact,
-)
+from inqtrix.agents.context_sources import SourceCoverageLedger
+from inqtrix.harness.contracts.sources import coverage_records_from_artifact
 
 if TYPE_CHECKING:
     from inqtrix.harness.contracts.results import WorkHandover
@@ -172,7 +170,7 @@ def render_handover(handover: "WorkHandover", *, tool_names: Mapping[str, str]) 
     """
     from inqtrix.agents.prompts import REVIEW_KNOWLEDGE_MODE, clarification_record
     from inqtrix.text import numbered_lines
-    from inqtrix.untrusted_content import (
+    from inqtrix.harness.contracts.untrusted_content import (
         neutralize_fence_delimiters,
         untrusted_fence,
     )

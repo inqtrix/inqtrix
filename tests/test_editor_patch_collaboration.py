@@ -517,7 +517,7 @@ async def test_patch_capability_names_the_collaboration_refusal() -> None:
     from inqtrix.harness.contracts.errors import OperationError
 
     harness = _Harness(actor_id=SUGGESTER_ID, permission=SharePermission.SUGGEST)
-    registry = catalog(host=HOST, editor_patches=harness.service)
+    registry = catalog(editor_patches=harness.service)
     context = HOST.open(
         principal=harness.principal, visible_to=harness.context, run_id="run_agent"
     )
@@ -547,7 +547,7 @@ async def test_patch_capability_names_an_unavailable_projection() -> None:
 
     harness = _Harness(actor_id=SUGGESTER_ID, permission=SharePermission.SUGGEST)
     documents = _ProjectionFails(_document(), {SUGGESTER_ID: SharePermission.SUGGEST})
-    registry = catalog(host=HOST, editor_patches=_service(harness, documents, _Audit()))
+    registry = catalog(editor_patches=_service(harness, documents, _Audit()))
     context = HOST.open(
         principal=harness.principal, visible_to=harness.context, run_id="run_agent"
     )

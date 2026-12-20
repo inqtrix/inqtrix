@@ -14,6 +14,7 @@ import {
   hasHttpStatus,
   listResearchRuns,
 } from '@/api/inqtrixClient'
+import type { EventContractGate } from './eventContract'
 import {
   isParkedRunStatus,
   noteParkedTransition,
@@ -27,6 +28,7 @@ import type {
 } from './types'
 import { isTerminalRunStatus } from './utils'
 import { messageFromError } from '@/api/requestErrorText'
+import type { BrowserEventStream } from './browserEventStream'
 
 /** Runs per keyset page during history hydration; the loop follows
  * `next_cursor` so the full working set still hydrates while each server
@@ -54,6 +56,12 @@ export type LiveRunCallbacks = {
 type UseResearchRunApiOptions = LiveRunCallbacks & {
   apiKey?: string
   enabled: boolean
+  /** The browser's one event stream; `null` gives every run a stream of its
+   * own. */
+  events?: BrowserEventStream | null
+  /** The event contract every run frame is applied under: a server that
+   * speaks another version gets none applied, streamed or replayed. */
+  eventContract?: Pick<EventContractGate, 'appliesFrames' | 'compare'>
   /** Whether the caller is admitted to list/run (the single auth gate the
    * parent already resolves: anonymous `none`, `apikey` with a key, or a live
    * cookie session). Flipping false->true (e.g. an in-app local login)
@@ -85,6 +93,8 @@ export function useResearchRunApi({
   apiKey,
   canList,
   enabled,
+  events = null,
+  eventContract,
   onEvent,
   onHistory,
   onResult,
@@ -109,8 +119,11 @@ export function useResearchRunApi({
   // stream still holds one of the browser's six connections per origin
   // — with two agent runs open, approval gates, `/quota/usage` and even
   // `/api/auth/session` starved while the server answered in 27 ms.
-  // A parked run polls instead; the wake signal is unchanged.
+  // A parked run holds no stream: it reads its events once when a refresh
+  // pulse wakes it (a `runs` invalidation, or the user's stream connected
+  // again), and at the latest after the channel's safety interval.
   const parkedRunsRef = useRef(new Set<string>())
+  const parkedWakesRef = useRef(new Set<() => void>())
   const replayedTerminalRunIdsRef = useRef(new Set<string>())
   // Finished runs whose result this view holds: a refresh pulse lists every
   // run again, and a finished result does not change.
@@ -168,6 +181,7 @@ export function useResearchRunApi({
     replayedTerminalRunIdsRef.current.add(summary.run_id)
     try {
       await replayTerminalEventPages({
+        appliesFrames: eventContract?.appliesFrames,
         fetchPage: (afterSequence) => fetchRunEventsPage(
           summary.events_url,
           afterSequence,
@@ -179,7 +193,7 @@ export function useResearchRunApi({
     } catch (error) {
       callbacksRef.current.onRunError(summary.run_id, messageFromError(error))
     }
-  }, [apiKey, workspaceId])
+  }, [apiKey, eventContract, workspaceId])
 
   const replayRunHistory = useCallback((runIds: readonly string[]) => {
     for (const summary of demandQueued(replayQueueRef.current, runIds)) {
@@ -219,9 +233,21 @@ export function useResearchRunApi({
       parkedRunsRef.current.delete(summary.run_id)
     }
     void subscribeRunEvents({
+      contract: eventContract,
+      events,
       eventsUrl: summary.events_url,
       options: { apiKey, workspaceId },
+      parkedWake: (signal) => new Promise<void>((resolve) => {
+        const wake = () => {
+          parkedWakesRef.current.delete(wake)
+          signal.removeEventListener('abort', wake)
+          resolve()
+        }
+        parkedWakesRef.current.add(wake)
+        signal.addEventListener('abort', wake, { once: true })
+      }),
       preferPolling: () => parkedRunsRef.current.has(summary.run_id),
+      runId: summary.run_id,
       signal: controller.signal,
       // Visible degradation: the timeline shows a hint
       // while the run is on the polling fallback; recovery clears it.
@@ -256,6 +282,14 @@ export function useResearchRunApi({
           }
         }
       },
+      onChainReset: () => {
+        // The delivery broke twice: the run's row is the truth.
+        void fetchResearchRunSummary(summary.run_id, { apiKey, workspaceId })
+          .then((fresh) => { callbacksRef.current.onSummary(fresh) })
+          .catch((error) => {
+            console.warn('Inqtrix run summary could not be read after a broken event chain.', error)
+          })
+      },
       onUnavailable: (status) => {
         if (status === 401) {
           // 401 is an AUTH problem, never a calm lock: cookie mode
@@ -279,7 +313,13 @@ export function useResearchRunApi({
           ? current.filter((id) => id !== summary.run_id)
           : current)
     })
-  }, [apiKey, loadResult, replayTerminalEvents, workspaceId])
+  }, [apiKey, eventContract, events, loadResult, replayTerminalEvents, workspaceId])
+
+  // Every refresh pulse of the run list wakes the parked runs: each reads
+  // once after its last sequence.
+  useEffect(() => {
+    for (const wake of [...parkedWakesRef.current]) wake()
+  }, [refreshToken])
 
   const submitRun = useCallback(async (
     request: CreateResearchRunRequest,
@@ -287,7 +327,9 @@ export function useResearchRunApi({
     try {
       setLastError(null)
       const summary = await createResearchRun(request, { apiKey, workspaceId })
-      callbacksRef.current.onSummary(summary, { select: true })
+      // An agent conversation is already selected before posting. Its
+      // receipt must not undo navigation while the request was in flight.
+      callbacksRef.current.onSummary(summary, { select: !(request.mode === 'agent_kernel' && request.sessionId) })
       startStream(summary)
       return summary
     } catch (error) {
@@ -639,10 +681,15 @@ export function demandQueued(
 }
 
 export async function replayTerminalEventPages({
+  appliesFrames,
   fetchPage,
   onEvent,
   onHistory,
 }: {
+  /** False for a server that speaks another event contract: none of its
+   * frames is applied. A finished run's stream carries no live marker, so
+   * the version the capabilities named is the one that counts. */
+  appliesFrames?: () => boolean
   fetchPage: (afterSequence: number | null) => Promise<{
     data: ResearchRunEvent[]
     terminal: boolean
@@ -655,6 +702,7 @@ export async function replayTerminalEventPages({
   let afterSequence: number | null = null
   for (;;) {
     const page = await fetchPage(afterSequence)
+    if (appliesFrames?.() === false) return
     if (onHistory) onHistory(page.data)
     else for (const event of page.data) onEvent(event)
     if (page.terminal) return

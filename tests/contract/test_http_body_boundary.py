@@ -24,6 +24,11 @@ from tests.contract._app import StubLLM, StubSearch
 
 # The fields of each typed body, spelled out: a renamed or dropped field must fail here.
 TYPED_BODIES = {
+    ("agent_sessions", "POST", "/v1/agent-sessions/{session_id}/inputs"): (
+        "AgentInputIn",
+        {"client_key", "target_run_id", "text", "delivery", "source_refs", "options", "replaces_input_id"},
+        {"client_key", "target_run_id", "text", "delivery"},
+    ),
     ("prompt_templates", "POST", "/v1/prompt-templates"): (
         "PromptTemplateIn",
         {"title", "label", "content_markdown", "category", "visibility", "include_in_autocomplete"},
@@ -48,6 +53,9 @@ TYPED_BODIES.update(
     }
 )
 RESPONSES = {
+    ("POST", "/v1/agent-sessions/{session_id}/inputs"): ("200", "AgentInput"),
+    ("POST", "/v1/agent-sessions/{session_id}/inputs/{input_id}/cancel"): ("200", "AgentInput"),
+    ("GET", "/v1/agent-sessions/{session_id}/inputs"): ("200", "AgentInputList"),
     ("POST", "/v1/skills"): ("201", "SkillOut"),
     ("PUT", "/v1/skills/{skill_id}"): ("200", "SkillOut"),
     ("POST", "/v1/skills/import"): ("201", "SkillImportOut"),
@@ -284,8 +292,9 @@ BROKEN = b"{not json"
         ("POST", "/v1/skills", 400),
         ("PUT", "/v1/skills/skl_unknown", 404),
         ("POST", "/v1/skills/import", 400),
+        ("POST", "/v1/agent-sessions/as_unknown/inputs", 404),
     ],
-    ids=["template create", "template update", "skill create", "skill update", "skill import"],
+    ids=["template create", "template update", "skill create", "skill update", "skill import", "input"],
 )
 def test_sign_in_and_csrf_decide_before_a_typed_body(signed_in, method, path, anchor):
     """A broken body changes neither the 401 of a request nobody signed in nor the 403 without CSRF."""

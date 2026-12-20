@@ -293,8 +293,8 @@ Three ways to place the components:
   of this section runs, with oauth2-proxy and Keycloak.
 - **A sign-in layer signs people in, and an API management layer behind it
   mints an Inqtrix token** with the user scope (sub-mode `jwt` with a key
-  file, because such layers often publish no JWKS). This needs no code; it
-  is not live tested.
+  file, because such layers often publish no JWKS). Verify the issued
+  token's subject and user scope before deployment.
 - **An API management layer stands only in front of API clients**, and
   browsers sign in through mode `oidc`. The API management layer passes
   personal access tokens on unchanged; no gateway mode is needed.
@@ -924,12 +924,12 @@ HTTP layer always separates the ways by path. Three layouts follow:
    itself and passes the client address on. If it does not, the web
    gateway removes the headers, but every guest request carries the
    router's address as client address, and the unlock throttle then
-   counts all guests of a link together. Not live tested.
+   counts all guests of a link together. Check the effective client address.
 3. **A shared ingress in front of the web gateway**, for example the
    optional ingress of the Helm chart. All ways arrive with the same peer.
    If the ingress is not in the list, the web gateway removes the
    assertion of the sign-in way as well (with a non-empty list), and the
-   client address is the ingress everywhere. Not live tested.
+   client address is the ingress everywhere. Verify each route separately.
 
 For layouts 2 and 3 the usual rule for trusted proxies applies: the outer
 layer that separates the ways deletes the configured identity, proof and
@@ -1143,9 +1143,9 @@ left. The times below are the defaults: session 8 h, collaboration lease
 
 | Event | Next browser request | Open live stream (SSE) | Open collaboration WebSocket | Personal access tokens | Inqtrix session |
 |---|---|---|---|---|---|
-| Admin disable, SCIM `active: false` or `DELETE` | 401, then 403 `account_disabled` at the session start | ends at the next frame | writes refused at once, reads at most until the lease expires | 401 at once | deleted |
-| Sign-out in Inqtrix | the signed-out page in every tab of the browser; with `INQTRIX_GATEWAY_LOGOUT_URL` the sign-out goes on there | ends at the next frame | as above | unchanged | deleted |
-| Another person at the API gateway in the same browser | 401 `principal_mismatch`, the old session is deleted, a new one starts | ends at the next frame after that request | noticed with the next HTTP request with an assertion, with an open editor at the latest at the lease renewal; then as above | unchanged | the old one deleted |
+| Admin disable, SCIM `active: false` or `DELETE` | 401, then 403 `account_disabled` at the session start | ends at the first frame after at most a quarter of a second | writes refused at once, reads at most until the lease expires | 401 at once | deleted |
+| Sign-out in Inqtrix | the signed-out page in every tab of the browser; with `INQTRIX_GATEWAY_LOGOUT_URL` the sign-out goes on there | ends at the first frame after at most a quarter of a second | as above | unchanged | deleted |
+| Another person at the API gateway in the same browser | 401 `principal_mismatch`, the old session is deleted, a new one starts | after that request, ends at the first frame after at most a quarter of a second | noticed with the next HTTP request with an assertion, with an open editor at the latest at the lease renewal; then as above | unchanged | the old one deleted |
 | The API gateway stops asserting: the person left the identity provider without SCIM, access at the API gateway withdrawn, its session or the token expired | 401 `assertion_missing` or `expired`, or the API gateway answers itself | runs until the stream ends, at most until the session ends | the lease renewal fails; reads and writes at most until the lease expires | valid until the lifetime cap or the inactivity bound | stays until it expires |
 | A group of `INQTRIX_OIDC_ALLOWED_GROUPS` withdrawn while the API gateway still asserts | still allowed: the group gate runs only at the session start | unchanged | unchanged | unchanged | stays until it expires |
 | Sign-out at the identity provider outside Inqtrix | takes effect once the API gateway stops asserting (row 4) | as row 4 | as row 4 | unchanged | stays |
@@ -1186,7 +1186,7 @@ row `pat.rejected` with the outcome `failure` and the reason (`ttl_cap`,
   be the old OIDC issuer only if the subject header carries exactly the old
   `sub`. In Entra ID, `sub` differs per application while `oid` stays the
   same; switching the subject to `oid` creates new accounts. There is no
-  automatic rekeying. Not live tested.
+  automatic rekeying. Check the subject mapping before switching modes.
 - **From `local` to `gateway`:** every person gets a new account at the
   first gateway sign-in or through SCIM, and runs, documents, workspaces
   and shares stay with the old accounts. What this means for
@@ -1261,11 +1261,9 @@ Each recipe separates three things: the **sign-in of the person** (which
 token or which headers carry it), how the **API gateway proves itself as
 the caller** (network path, peer list, shared secret; never a managed
 identity of the gateway towards Inqtrix), and the **rights in Inqtrix**
-(admission and admin). The two oauth2-proxy recipes run in the local
-acceptance setup below over plain `http` on one machine; the values here
-are for a host with TLS, and each step names where they differ from the
-tested ones. Every other combination is not live tested and should be
-checked with the self-test above after setting it up.
+(admission and admin). The two oauth2-proxy recipes use TLS. The local
+Compose example uses plain `http` on one machine. Check your configuration
+with the self-test above before granting access.
 
 The placeholders: `<HOST>` is the public host of Inqtrix, `<KEYCLOAK-HOST>`
 the host of Keycloak, `<REALM>` the realm and `<SIGN-IN-CLIENT>` the client
@@ -1321,7 +1319,7 @@ for negative tests.
   (`sub`).
 
 **Step 2: oauth2-proxy alpha configuration.** A complete file for
-`--alpha-config`. It equals the tested file
+`--alpha-config`. It matches the example file
 `deploy/compose/gateway-acceptance-oauth2-proxy-jwt.yaml` apart from the
 placeholders and the names of the secret files.
 
@@ -1405,7 +1403,7 @@ providers:
 --skip-auth-route=^/apple-touch-icon\.png
 ```
 
-The tested flags differ where the acceptance setup has no TLS proxy in
+The local Compose example uses different flags because it has no TLS proxy in
 front of oauth2-proxy: `--redirect-url=http://localhost:4180/oauth2/callback`,
 `--reverse-proxy=false` with `--trusted-proxy-ip=127.0.0.1/32`, and
 `--cookie-secure=false` for plain `http`, which a host with TLS never sets.
@@ -1425,8 +1423,8 @@ front of oauth2-proxy: `--redirect-url=http://localhost:4180/oauth2/callback`,
   real request path, so that a client cannot steer the route matching of
   oauth2-proxy. With nothing in front of oauth2-proxy, set
   `--reverse-proxy=false` and an address no peer has, as the acceptance
-  setup does with `127.0.0.1/32`. A TLS proxy in front is not live tested;
-  it can also change `INQTRIX_TRUSTED_PROXY_HOPS` (duty 8).
+  setup does with `127.0.0.1/32`. With a TLS proxy in front, verify
+  `INQTRIX_TRUSTED_PROXY_HOPS` (duty 8).
 - `--skip-jwt-bearer-tokens=false`: a bearer token never signs anyone in
   at oauth2-proxy.
 - `--api-route` for `^/api/`, `^/v1/` and `^/health$`: calls of the app
@@ -1520,8 +1518,8 @@ podman compose -f deploy/compose/compose.stack.yaml \
   up -d --build
 ```
 
-The overlay file, the third env file and the TLS proxy in front are
-adaptations of the acceptance overlay and not live tested.
+Validate the overlay, the third env file and the TLS proxy together
+before deploying this configuration.
 
 **Step 5: Inqtrix stack configuration** (`deploy/.env.stack`, visible
 values only). The file already has some of these keys, for example
@@ -1624,7 +1622,7 @@ alpha configuration requests the scope `inqtrix.user`, and the groups reach
 the group gate through the groups header.
 
 **Step 2: oauth2-proxy alpha configuration.** A complete file for
-`--alpha-config`. It equals the tested file
+`--alpha-config`. It matches the example file
 `deploy/compose/gateway-acceptance-oauth2-proxy-header.yaml` apart from the
 placeholders and the names of the secret files.
 
@@ -1717,9 +1715,8 @@ The reasons are the same as in step 3 of the `jwt` recipe, among them
 `--api-route=^/health$` (the SPA asks `/health` again every five seconds
 while it cannot read it, which must not start a sign-in) and
 `--cookie-csrf-per-request=true` (a sign-in started in another tab must not
-break the one the person completes). The tested flags differ in the same
-places. The
-secrets: `OAUTH2_PROXY_COOKIE_SECRET` and the client secret as in the `jwt`
+break the one the person completes). The local Compose example differs in
+the same places. Use `OAUTH2_PROXY_COOKIE_SECRET` and the client secret as in the `jwt`
 recipe, and the shared secret, at least 32 characters, as the file
 `/run/secrets/shared_secret`.
 
@@ -1832,13 +1829,12 @@ requirement. The other values only set how often a person signs in again,
 and the Keycloak values decide whether that sign-in asks for the
 password.
 
-#### Azure API Management with Entra ID (not live tested)
+#### Azure API Management with Entra ID
 
-Nothing in this recipe ran in a test setup. The Inqtrix side, the
-variables and the checks, is the same code as in the Keycloak recipes;
-what it says about Entra ID, API Management and the sign-in layer are
-assumptions about those products, marked as such. Check every step with
-the self-test after the [duties](#duties-of-the-api-gateway).
+This illustrative configuration depends on assumptions about Entra ID,
+API Management and the sign-in layer. Validate each assumption in your
+environment before deployment. Check every step with the self-test after
+the [duties](#duties-of-the-api-gateway).
 
 Azure API Management does not sign browsers in. It stands behind a
 sign-in layer as the API management layer (sub-mode `jwt`, below), or only
@@ -2090,8 +2086,21 @@ again after a switch back. Two cases stay out of reach of this rule, because
 the token check cannot see them: a person who gets a new subject under the
 same issuer (for example after a new app registration at the identity
 provider), and an admission rule tightened later (allowed groups or domains).
-An admin disable of those accounts ends their tokens. Mode `gateway` adds a
-lifetime cap and an inactivity bound; see [Revoking access](#revoking-access).
+An admin disable of those accounts ends their tokens.
+
+Modes `oidc` and `gateway` add two bounds, because nothing tells Inqtrix that a
+person left the identity provider. `INQTRIX_GATEWAY_PAT_MAX_TTL_DAYS` (default
+90) is the longest life of a token, counted from its creation and applied to
+tokens created before an update as well; a new token without an expiry gets
+this lifetime, and a longer explicit expiry answers 400 `pat_ttl_exceeds_cap`.
+`INQTRIX_GATEWAY_PAT_INACTIVE_DAYS` (default 0, off) lets a token count only
+while its owner signed in within the last N days. The names carry `GATEWAY`
+because the bounds came with that mode; mode `oidc` reads the same variables.
+With both at 0, mode `oidc` logs a WARNING at start, while mode `gateway`
+without SCIM refuses to start (see [Revoking access](#revoking-access)). Mode
+`local` has neither bound: an admin disable ends local tokens at once. The
+token list shows the expiry a token was created with, so a token without an
+expiry that the cap ends still shows none.
 
 PATs can access ordinary resource APIs according to their principal, but they
 cannot obtain a live editor collaboration lease. That transport requires the

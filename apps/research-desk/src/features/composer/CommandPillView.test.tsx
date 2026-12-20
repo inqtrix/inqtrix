@@ -76,12 +76,18 @@ describe('a document capsule says which document it is and in what state', () =>
   const longTitle = 'Gibt es ein Tool für einen digitalen Kleiderschrank, was sind die aktuellen Entwicklungen auf diesem Gebiet?'
   const outer = (html: string) => html.match(/<span[^>]*data-command-pill-kind="[^"]*"[^>]*>/)?.[0] ?? ''
 
-  it('carries the report icon the chat uses, not the rule icon', () => {
+  it('identifies each command and reference by its own glyph', () => {
     // Chat: BookOpen = rule, FileText = research report. One symbol must
     // not mean two things on the same desk.
     const html = pill('report', 'CO2-Flottengrenzwerte')
     expect(html).toContain('data-icon="FileText"')
     expect(html).not.toContain('data-icon="BookOpen"')
+    expect(pill('responseForm', 'Chat', NO_COMMAND_PILL_STATE, 'chat')).toContain('data-icon="MessagesSquare"')
+    expect(pill('responseForm', 'Canvas', NO_COMMAND_PILL_STATE, 'canvas')).toContain('data-icon="FileText"')
+    expect(pill('knowledge', 'Wissen')).toContain('data-icon="Database"')
+    expect(pill('rule', 'Executive Briefing')).toContain('data-icon="BookOpen"')
+    expect(pill('skill', 'memo')).toContain('data-icon="Sparkles"')
+    expect(pill('editTarget', 'Entwurf')).toContain('data-icon="PenLine"')
   })
 
   it('names a report, a canvas document and the editing target', () => {

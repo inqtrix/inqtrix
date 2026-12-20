@@ -185,7 +185,7 @@ class TestCoroutinesOnTheSharedLoop:
         async def probe() -> None:
             seen.append(on_loop_thread())
 
-        service = AgentSourceService(host=HOST, sessions=SimpleNamespace(), run_store=Runs(), control=None)
+        service = AgentSourceService(sessions=SimpleNamespace(), run_store=Runs(), control=None)
         context = HOST.open(principal=None, run_id="run_1", workspace_id="desk", authority_check=probe)
 
         run_coro(service.assert_scope(context))
@@ -205,7 +205,7 @@ class TestProviderCallsOnTheSharedLoop:
                 release.wait(60.0)
                 return GroundedSearchResult()
 
-        registry = _catalog.catalog(host=HOST, search=SlowSearch())
+        registry = _catalog.catalog(search=SlowSearch())
 
         async def scenario() -> list[float]:
             searches = [

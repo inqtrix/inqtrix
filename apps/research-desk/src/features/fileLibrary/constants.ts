@@ -9,8 +9,6 @@ export function isInternalFileDrag(event: DragEvent): boolean {
   return Array.from(event.dataTransfer?.types ?? []).includes(FILE_DRAG_TYPE)
 }
 
-/** Nominal storage quota for the database storage meter (500 MB). */
-export const FILE_QUOTA_BYTES = 500 * 1024 * 1024
 
 export type SortMode = 'recent' | 'name' | 'size' | 'pages'
 

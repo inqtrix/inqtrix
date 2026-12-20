@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import { ChevronLeft, ChevronRight, type LucideIcon } from '@/components/icons'
 import { Kbd } from '@/components/ui/kbd'
 import { cn } from '@/lib/utils'
@@ -58,6 +58,7 @@ export type MentionMenuLabels = {
  * of the same `group` value and never reorders.
  */
 export function MentionMenu({
+  commands = false,
   scope,
   options,
   activeIndex,
@@ -66,6 +67,8 @@ export function MentionMenu({
   onHover,
   onBack,
 }: {
+  /** A flat command list uses the whole input width and has no breadcrumb. */
+  commands?: boolean
   scope: MentionMenuScope
   options: MentionMenuOption[]
   activeIndex: number
@@ -88,14 +91,48 @@ export function MentionMenu({
 
   // Keep the keyboard-highlighted row in the (`max-h-64 overflow-y-auto`)
   // viewport — `activeIndex` moves on arrow keys but never scrolled on its own.
+  const panel = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const node = panel.current
+    const field = node?.parentElement
+    if (!commands || !node || !field) return
+    const boundary = field.closest('[data-command-boundary]')
+    const fit = () => {
+      const top = Math.max(boundary?.getBoundingClientRect().top ?? 0, window.visualViewport?.offsetTop ?? 0)
+      const space = field.getBoundingClientRect().top - top
+      node.style.maxHeight = `max(0px, ${space}px - 1rem)`
+    }
+    fit()
+    const observer = new ResizeObserver(fit)
+    observer.observe(field)
+    if (boundary) observer.observe(boundary)
+    boundary?.addEventListener('scroll', fit)
+    window.addEventListener('resize', fit)
+    window.visualViewport?.addEventListener('resize', fit)
+    window.visualViewport?.addEventListener('scroll', fit)
+    return () => {
+      observer.disconnect()
+      boundary?.removeEventListener('scroll', fit)
+      window.removeEventListener('resize', fit)
+      window.visualViewport?.removeEventListener('resize', fit)
+      window.visualViewport?.removeEventListener('scroll', fit)
+    }
+  }, [commands])
   const activeRef = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     activeRef.current?.scrollIntoView({ block: 'nearest' })
   }, [activeIndex])
 
   return (
-    <div className="absolute bottom-full left-0 z-(--layer-view) mb-2 w-max min-w-[17rem] max-w-md overflow-hidden inqtrix-menu-surface inqtrix-pop [--pop-from-scale:1] [--pop-from-y:0.25rem]">
-      <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
+    <div
+      ref={panel}
+      data-testid={commands ? 'agent-commands' : undefined}
+      className={cn(
+        'absolute bottom-full z-(--layer-view) mb-2 overflow-hidden inqtrix-menu-surface inqtrix-pop [--pop-from-scale:1] [--pop-from-y:0.25rem]',
+        commands ? '-inset-x-px flex flex-col rounded-2xl' : 'left-0 w-max min-w-[17rem] max-w-md',
+      )}
+    >
+      {!commands && <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
         {isRoot ? (
           <span className="text-[11px] font-medium text-muted-foreground">{labels.rootTitle}</span>
         ) : (
@@ -137,13 +174,13 @@ export function MentionMenu({
             {scope.value}
           </span>
         )}
-      </div>
+      </div>}
 
-      <div className="max-h-64 overflow-y-auto py-1">
+      <div className={cn('max-h-64 overflow-y-auto py-1', commands && 'overscroll-contain px-1.5')}>
         {groups.map((group, groupIndex) => (
           <div key={group.label ?? `group-${groupIndex}`}>
             {group.label ? (
-              <div className="px-2.5 pb-0.5 pt-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/60">
+              <div className={cn('px-2.5 pb-0.5 pt-1.5', commands ? 't-hint text-muted-foreground' : 'text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/60')}>
                 {group.label}
               </div>
             ) : null}
@@ -161,11 +198,13 @@ export function MentionMenu({
                   aria-disabled={option.disabled || undefined}
                   className={cn(
                     'relative flex w-full min-w-0 items-center gap-2.5 px-2.5 py-1.5 text-left transition-colors',
+                    commands && 'min-h-control-lg rounded-lg',
                     active ? 'bg-accent' : 'hover:bg-accent/50',
                     option.disabled && (option.state ? 'cursor-default' : 'cursor-not-allowed opacity-50'),
                   )}
                   key={`${option.secondary}-${index}`}
                   onMouseDown={(event) => {
+                    if (commands && event.button !== 0) return
                     event.preventDefault()
                     if (!option.disabled) onSelect(index)
                   }}
@@ -173,14 +212,21 @@ export function MentionMenu({
                   ref={active ? activeRef : undefined}
                   type="button"
                 >
-                  {active ? (
+                  {active && !commands ? (
                     <span className={cn('absolute inset-y-1 left-0 w-0.5 rounded-full', toneBar[option.tone])} />
                   ) : null}
                   <Icon className={cn('size-4 shrink-0', active ? toneText[option.tone] : 'text-muted-foreground/70')} />
-                  <span className="min-w-0 flex-1">
-                    <span className={cn(text, 'text-[13px] font-semibold text-foreground')}>{option.primary}</span>
-                    <span className={cn(text, 'text-[11px] text-muted-foreground')}>{option.secondary}</span>
-                  </span>
+                  {commands ? (
+                    <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                      <span className="t-body font-medium text-foreground [overflow-wrap:anywhere]">{option.primary}</span>
+                      <span className="min-w-0 flex-[1_1_9rem] t-list-regular text-muted-foreground [overflow-wrap:anywhere]">{option.secondary}</span>
+                    </span>
+                  ) : (
+                    <span className="min-w-0 flex-1">
+                      <span className={cn(text, 'text-[13px] font-semibold text-foreground')}>{option.primary}</span>
+                      <span className={cn(text, 'text-[11px] text-muted-foreground')}>{option.secondary}</span>
+                    </span>
+                  )}
                   {option.isCategory ? (
                     <ChevronRight className="size-3.5 shrink-0 text-muted-foreground/40" />
                   ) : active && !option.disabled ? (
@@ -193,7 +239,7 @@ export function MentionMenu({
         ))}
       </div>
 
-      <div className="flex items-center gap-3 border-t border-border bg-surface/40 px-2.5 py-1.5 text-[10px] text-muted-foreground/70">
+      {!commands && <div className="flex items-center gap-3 border-t border-border bg-surface/40 px-2.5 py-1.5 text-[10px] text-muted-foreground/70">
         <span className="inline-flex items-center gap-1">
           <Kbd>↑</Kbd>
           <Kbd>↓</Kbd>
@@ -213,7 +259,7 @@ export function MentionMenu({
           <Kbd>Esc</Kbd>
           {labels.closeHint}
         </span>
-      </div>
+      </div>}
     </div>
   )
 }

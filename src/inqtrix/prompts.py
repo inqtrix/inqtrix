@@ -21,7 +21,7 @@ from inqtrix.prompt_language import (
     marker_for,
 )
 from inqtrix.scoring import SUPPORTED_STATUSES
-from inqtrix.untrusted_content import (
+from inqtrix.harness.contracts.untrusted_content import (
     neutralize_fence_delimiters,
     untrusted_fence,
 )

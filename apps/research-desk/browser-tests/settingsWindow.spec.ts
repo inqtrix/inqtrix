@@ -202,6 +202,8 @@ test('the administration is a window of its own, offered below the settings to t
 })
 
 test('the window remembers its section and how far it was rolled, and the keyboard walks its entries', async ({ page }) => {
+  await page.route(/\/v1\/agent\/memory(?:\/candidates)?$/, route => route.fulfill({ status: 404 }))
+  await page.route('**/v1/agent/memory/feedback?*', route => route.fulfill({ json: { data: [] } }))
   await page.setViewportSize({ height: 500, width: 1280 })
   await open(page)
   await openSettings(page, 'Gedächtnis des Agenten')
@@ -442,4 +444,83 @@ test('waiting invitations open the settings at the shares, and a refused sign-ou
   await openAccountMenu(page)
   await page.getByRole('menu').getByRole('menuitem', { name: 'Abmelden' }).click()
   await expect(title(page)).toHaveText('Sicherheit')
+})
+
+test('demo memory keeps edits, search, feedback and preferences away from the account', async ({ page }) => {
+  const calls: string[] = []
+  await page.route(/\/v1\/agent\/(?:memory|runs)/, route => {
+    calls.push(route.request().method())
+    return route.fulfill({ status: 503 })
+  })
+  await open(page)
+  await enableDemoMode(page)
+  await openSettings(page, 'Gedächtnis des Agenten')
+  const panel = settingsWindow(page)
+  const stored = () => page.evaluate(() => localStorage.getItem('inqtrix.researchDesk.agentMemoryEnabled'))
+  const original = await stored()
+  await panel.getByRole('switch', { name: 'Gedächtnis nutzen' }).click()
+  expect(await stored()).toBe(original)
+  const items = panel.getByRole('textbox', { name: 'Inhalt der Erinnerung' })
+  await expect(items).toHaveCount(1)
+  await items.first().fill('Bitte in Stichpunkten antworten.')
+  await panel.getByRole('button', { name: 'Speichern', exact: true }).click()
+  await panel.getByRole('button', { name: 'Erinnerung als hilfreich bewerten' }).click()
+  await expect(panel.getByText('Positiv', { exact: true })).toBeVisible()
+  await panel.getByRole('button', { name: 'Annehmen', exact: true }).click()
+  await expect(items).toHaveCount(2)
+  await panel.getByRole('searchbox').fill('Stichpunkten')
+  await expect(items).toHaveCount(1)
+  await expect(items.first()).toHaveValue('Bitte in Stichpunkten antworten.')
+  await panel.getByRole('searchbox').fill('')
+  await expect(items).toHaveCount(2)
+  await panel.getByRole('button', { name: 'Alle löschen', exact: true }).click()
+  await page.getByRole('dialog', { name: 'Alle Erinnerungen löschen?' }).getByRole('button', { name: 'Löschen', exact: true }).click()
+  await expect(items).toHaveCount(0)
+  expect(calls).toEqual([])
+})
+
+test('a late memory response stays out of the demo and a failed return shows no sample rows', async ({ page }) => {
+  const panel = settingsWindow(page)
+  const service = panel.locator('[data-memory-state="service"]')
+  const item = panel.getByRole('textbox', { name: 'Inhalt der Erinnerung' })
+  const demo = panel.getByRole('switch', { name: 'Demo-Modus' })
+  let respond!: () => void
+  const pause = new Promise<void>(resolve => { respond = resolve })
+  let failedReturn = false
+  let reads = 0
+  await page.route('**/v1/agent/memory**', async route => {
+    if (new URL(route.request().url()).pathname !== '/v1/agent/memory') return route.fulfill({ json: { data: [] } })
+    reads += 1
+    if (failedReturn) return route.fulfill({ status: 503 })
+    await pause
+    return route.fulfill({ json: {
+      data: [{ id: 'test-entry', content: 'Antwort des Kontos' }],
+      status: { available: true, mode: 'candidate_only', provider: 'Test' },
+    } })
+  })
+  await open(page)
+  await openSettings(page, 'Gedächtnis des Agenten')
+  // Development mode may start the effect twice. Hold every initial read.
+  await expect.poll(() => reads).toBeGreaterThan(0)
+  await entry(page, 'Allgemein').click()
+  const initialReads = reads
+  await demo.click()
+  await expect(demo).toBeChecked()
+  await entry(page, 'Gedächtnis des Agenten').click()
+  await expect(item).toHaveValue('Beginne Berichte mit einem kurzen Fazit.')
+  const arrived = page.waitForResponse(response => response.url().endsWith('/v1/agent/memory') && response.ok())
+  respond()
+  await arrived
+  await settled(page)
+  await expect(item).toHaveValue('Beginne Berichte mit einem kurzen Fazit.')
+  expect(reads).toBe(initialReads)
+  failedReturn = true
+  await entry(page, 'Allgemein').click()
+  await demo.click()
+  await expect(demo).not.toBeChecked()
+  await entry(page, 'Gedächtnis des Agenten').click()
+  await expect(panel.getByRole('alert')).toBeVisible()
+  await expect(service).toHaveText('Nicht verfügbar')
+  await expect(item).toHaveCount(0)
+  expect(reads).toBeGreaterThan(initialReads)
 })

@@ -7,13 +7,21 @@ observable order:
 
 1. persist an empty ``writing`` artifact;
 2. signal the committed artifact revision;
-3. emit the answer start and text deltas;
+3. emit the answer start;
 4. CAS-finalize the same artifact with the exported references;
 5. signal the committed revision and emit ``answer.ready``.
+
+The run's log carries no row of the answer's text: the finalized revision holds
+it, and the run's live answer stream showed it while the model wrote it.
 
 The durable worker's claim attempt is carried into both artifact writes.  A
 reclaimed worker can therefore neither restart nor finalize an answer after a
 new attempt owns the run.
+
+A stop mid-sentence leaves the text the model had written as an
+``interrupted`` revision of the same artifact (:meth:`AgentAnswerPublisher.interrupt`),
+with its artifact signal: the stop path's own write, which the requested stop
+lets through, while a draft or a published answer standing there wins.
 """
 
 from __future__ import annotations
@@ -23,10 +31,10 @@ from typing import TYPE_CHECKING, Any
 from inqtrix.harness.contracts.events import artifact_event_payload
 from inqtrix.harness.contracts.ports import (
     ArtifactNotFound,
-    ArtifactPublicationFenced,
+    RunAttemptFenced,
     ArtifactRevisionConflict,
 )
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.execution_failures import RunExecutionFailure
 from inqtrix.i18n import t
 from inqtrix.prompt_language import resolve_answer_language
@@ -38,9 +46,17 @@ from inqtrix.harness.contracts.events import (
 )
 
 if TYPE_CHECKING:
-    from inqtrix.agents.control_ports import AgentControlStore
+    from inqtrix.harness.contracts.control import AgentControlStore
     from inqtrix.harness.contracts.ports import ArtifactRecord
     from inqtrix.runs.records import RunHandle
+
+
+def _answer_title(question: str, ui_language: str) -> str:
+    """The name of a run's answer row, in the language the run's answer is written in."""
+    return t(
+        {"language": resolve_answer_language(question, ui_language=ui_language or None).code},
+        "memo_title_answer",
+    )
 
 
 class AgentAnswerPublisher:
@@ -48,6 +64,12 @@ class AgentAnswerPublisher:
 
     def __init__(self, store: "AgentControlStore") -> None:
         self._store = store
+
+    async def has_terminal_choice(self, run_id: str) -> bool:
+        """A saved cancellation or partial answer only needs the cost-free closing path."""
+        from inqtrix.agents.limit_contract import latest_terminal_limit_choice
+
+        return await latest_terminal_limit_choice(self._store, run_id=run_id) is not None
 
     async def publish(
         self,
@@ -58,7 +80,7 @@ class AgentAnswerPublisher:
         question: str = "",
         ui_language: str = "",
     ) -> None:
-        """Persist and stream one final answer without pre-stream visibility.
+        """Persist and publish one final answer without visibility before its publication.
 
         ``references`` is the exact list already exported in the native run
         result.  It is copied only to detach caller-owned containers; no
@@ -91,12 +113,7 @@ class AgentAnswerPublisher:
         # named from the resolved state, says "Antwort".  Carrying the
         # language on the export payload is a change to the wire and a cut
         # of its own.
-        title = t(
-            {"language": resolve_answer_language(
-                question, ui_language=ui_language or None
-            ).code},
-            "memo_title_answer",
-        )
+        title = _answer_title(question, ui_language)
         try:
             staged = await self._stage(
                 handle,
@@ -104,7 +121,7 @@ class AgentAnswerPublisher:
                 publication_id=publication_id,
                 title=title,
             )
-        except (ArtifactPublicationFenced, ArtifactRevisionConflict) as exc:
+        except (RunAttemptFenced, ArtifactRevisionConflict) as exc:
             # No start event has been emitted yet, so make the failed
             # publication attempt visible explicitly instead of silently
             # completing with a result but no answer artifact.
@@ -149,10 +166,45 @@ class AgentAnswerPublisher:
                 ],
                 before_ready=_finalize,
             )
-        except (ArtifactPublicationFenced, ArtifactRevisionConflict) as exc:
+        except (RunAttemptFenced, ArtifactRevisionConflict) as exc:
             # RunHandle has already emitted ``answer.interrupted`` with the
-            # exact byte offset and the ``finalizing`` stage.
+            # ``finalizing`` stage.
             raise self._typed_conflict(handle, exc) from exc
+
+    async def interrupt(
+        self,
+        handle: "RunHandle",
+        text: str,
+        *,
+        question: str = "",
+        ui_language: str = "",
+    ) -> None:
+        """Keep *text*, the answer a stop cut off, as the run's ``interrupted`` revision, and signal it.
+
+        *text* is the live text of the answer the model was writing, as the run's reader
+        guard let it out. Nothing is written for a stop before the first word, nor where a
+        draft or the published answer stands: the complete answer wins. The write's fence
+        lets the requested stop through and refuses a run another attempt owns or one
+        that has ended.
+
+        Raises:
+            RunAttemptFenced: Another attempt owns the run, or it has ended.
+            ArtifactRevisionConflict: A concurrent write created the answer first.
+        """
+        if not text.strip():
+            return
+        title = _answer_title(question, ui_language)
+        # The live text passed the run's reader guard bundle by bundle before a reader saw
+        # it, and the stop keeps exactly that text.
+        kept = await self._store.keep_interrupted_answer(
+            run_id=handle.run_id,
+            artifact_id=answer_artifact_id(handle.run_id),
+            title=title,
+            content_markdown=text,
+            expected_run_attempt=handle.publication_fence_attempt,
+        )
+        if kept is not None:
+            await self._emit_artifact_signal(handle, kept)
 
     async def _stage(
         self,
@@ -209,9 +261,9 @@ class AgentAnswerPublisher:
     @staticmethod
     def _typed_conflict(
         handle: "RunHandle",
-        exc: ArtifactPublicationFenced | ArtifactRevisionConflict,
+        exc: RunAttemptFenced | ArtifactRevisionConflict,
     ) -> Exception:
-        if isinstance(exc, ArtifactPublicationFenced):
+        if isinstance(exc, RunAttemptFenced):
             if (
                 handle.cancel_event.is_set()
                 or exc.status == "cancel_requested"

@@ -2,7 +2,8 @@
 
 This module calls the Azure OpenAI v1 API via the official ``openai``
 SDK's async client: Chat Completions, or the Responses API for a model
-whose card says so.  SDK retries are disabled and
+whose card says so; a chat turn on the Responses API can also stream
+while the model writes.  SDK retries are disabled and
 the provider owns a small visible retry loop so transient attempts can
 be logged and streamed to the UI. It authenticates with the resource's
 API key (``api_key``).
@@ -30,7 +31,9 @@ from inqtrix.providers.headers import check_extra_headers
 import asyncio
 import logging
 import weakref
-from typing import Any, Mapping, Literal
+from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing
+from typing import Any, Mapping, Literal, NoReturn
 
 from openai import (
     APIStatusError,
@@ -44,11 +47,10 @@ from inqtrix.constants import (
     DEFAULT_LLM_MAX_OUTPUT_TOKENS,
     REASONING_TIMEOUT,
 )
-from inqtrix.exceptions import (
-    AgentModelCapacityError,
-    AgentRateLimited,
-    AzureOpenAIAPIError,
-)
+from inqtrix.exceptions import AgentRateLimited, AzureOpenAIAPIError
+from inqtrix.harness.contracts.budget import generation_is_limited
+from inqtrix.harness.contracts.errors import AgentModelCapacityError
+from inqtrix.harness.contracts.model import ModelDelta
 from inqtrix.providers._azure_common import (
     extract_azure_api_error_details,
     normalize_openai_v1_base_url,
@@ -59,6 +61,7 @@ from inqtrix.providers.attempts import (
     AsyncNativeLLMProvider,
     call_with_retries,
     estimate_request_tokens,
+    stream_with_retries,
 )
 from inqtrix.providers import _openai_resources  # noqa: F401  (resources at import)
 from inqtrix.providers._openai_responses import (
@@ -66,6 +69,7 @@ from inqtrix.providers._openai_responses import (
     chat_turn as openai_chat_turn,
     send as send_openai_request,
     sent_form as sent_openai_request,
+    stream as stream_openai_request,
     uses_responses,
 )
 from inqtrix.providers._openai_rules import (
@@ -80,6 +84,7 @@ from inqtrix.providers.base import (
     LLMResponse,
     REASONING_EFFORT_LEVELS,
     StructuredLLMResponse,
+    _THINKING_MIN_MAX_TOKENS,
     _bounded_timeout,
     _check_deadline,
     _operation_deadline,
@@ -88,10 +93,10 @@ from inqtrix.providers.base import (
     normalize_reasoning_effort,
     parse_structured_response_content,
     _sdk_error_code,
+    turn_deltas,
     validate_reasoning_effort,
 )
 from inqtrix.settings import ModelSettings
-from inqtrix.state import track_tokens
 
 log = logging.getLogger(__name__)
 
@@ -621,6 +626,32 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
         deadline: float | None,
     ) -> Any:
         """Call the model's API (Chat Completions, or Responses where the card says so) with visible retries."""
+        return await self._with_retries(
+            call_with_retries,
+            send_openai_request,
+            create_kwargs=create_kwargs,
+            model=model,
+            operation=operation,
+            timeout=timeout,
+            deadline=deadline,
+        )
+
+    def _with_retries(
+        self,
+        loop: Callable[..., Any],
+        attempt: Callable[..., Any],
+        *,
+        create_kwargs: dict[str, Any],
+        model: str,
+        operation: str,
+        timeout: float,
+        deadline: float | None,
+    ) -> Any:
+        """*create_kwargs* sent through *attempt*, each request one attempt of the one retry *loop*.
+
+        *loop* is :func:`call_with_retries` for an answer as a whole or :func:`stream_with_retries`
+        for one in parts; each request carries the time left until the operation's deadline.
+        """
 
         def _error_code(exc: BaseException) -> str:
             if isinstance(exc, APIStatusError):
@@ -634,14 +665,23 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
                 return str(details.get("request_id") or "")
             return ""
 
+        if generation_is_limited():
+            # A reasoning model can think at its default even without an effort field.
+            effort = create_kwargs.get("reasoning_effort") or (create_kwargs.get("reasoning") or {}).get("effort")
+            thinking = effort != "none" if effort else bool(openai_reasoning_levels(model))
+            key = self._token_budget_parameter
+            if thinking and create_kwargs[key] < _THINKING_MIN_MAX_TOKENS:
+                create_kwargs[key] = _THINKING_MIN_MAX_TOKENS
+
         operation_deadline = _operation_deadline(timeout, deadline)
         client = self._async_client()
-        return await call_with_retries(
-            lambda: send_openai_request(
+        return loop(
+            lambda settlement: attempt(
                 client,
+                settlement,
                 {
                     **create_kwargs,
-                    "timeout": _bounded_timeout(timeout, operation_deadline),
+                    "timeout": _bounded_timeout(timeout, settlement.deadline),
                 },
                 provider="azure",
             ),
@@ -670,7 +710,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
         verbosity: str | None = None,
@@ -688,7 +727,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
                 ``default_max_tokens``). The value is forwarded under
                 the configured ``token_budget_parameter`` key.
             timeout: Per-call timeout budget in seconds.
-            state: Optional mutable agent state for token tracking.
             deadline: Optional absolute monotonic deadline for the full
                 run.
             reasoning_effort: Optional per-call reasoning-effort override.
@@ -714,7 +752,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
                 model=model,
                 max_output_tokens=max_output_tokens,
                 timeout=timeout,
-                state=state,
                 deadline=deadline,
                 reasoning_effort=reasoning_effort,
                 verbosity=verbosity,
@@ -729,7 +766,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
         verbosity: str | None = None,
@@ -755,8 +791,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
                 while legacy deployments receive ``max_tokens``.
             timeout: Per-call timeout budget in seconds before deadline
                 clamping. The default is ``REASONING_TIMEOUT``.
-            state: Optional mutable agent state that receives token counts
-                through ``track_tokens()`` when provided.
             deadline: Optional absolute monotonic deadline for the full
                 run.
             reasoning_effort: Optional per-call reasoning-effort override.
@@ -812,8 +846,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
                 deadline=deadline,
             )
             normalized = _normalize_completion_response(r)
-            if state is not None:
-                track_tokens(state, normalized)
             return LLMResponse(
                 content=normalized.content,
                 prompt_tokens=normalized.prompt_tokens,
@@ -963,6 +995,102 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
         if deadline is not None:
             _check_deadline(deadline)
         use_model = model or self._default_model
+        create_kwargs = self._chat_request(
+            messages, use_model=use_model, tools=tools,
+            max_output_tokens=max_output_tokens, timeout=timeout, deadline=deadline,
+            reasoning_effort=reasoning_effort, tool_choice=tool_choice, verbosity=verbosity,
+        )
+        try:
+            r = await self._acreate_chat_completion(
+                create_kwargs=create_kwargs,
+                model=use_model,
+                operation="chat",
+                timeout=timeout,
+                deadline=deadline,
+            )
+            return openai_chat_turn(r, provider="azure", model=use_model)
+        except OpenAIError as e:
+            self._raise_chat_failure(e, use_model)
+
+    def supports_streaming(self, *, model: str | None = None) -> bool:
+        """A chat turn streams on the Responses API; on Chat Completions it arrives as one block."""
+        return uses_responses(model or self._default_model)
+
+    async def astream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        max_output_tokens: int | None = None,
+        timeout: float = REASONING_TIMEOUT,
+        deadline: float | None = None,
+        reasoning_effort: str | None = None,
+        tool_choice: str | None = None,
+        verbosity: str | None = None,
+    ) -> AsyncIterator[ModelDelta]:
+        """Run one native tool-calling chat turn and deliver it in parts while the model writes.
+
+        Same request, retry loop and error mapping as :meth:`achat`; the parts add up to its turn.
+        A model on the Responses API streams; one on Chat Completions delivers the whole turn of
+        :meth:`achat` as one block once it is complete, named once per model in a ``CONFIG``
+        warning.
+        """
+        use_model = model or self._default_model
+        if not uses_responses(use_model):
+            warn_once(
+                "AzureOpenAILLM",
+                use_model,
+                f"Model {use_model!r} runs on Chat Completions, whose turns arrive as one block once "
+                "the model has finished; a streamed answer needs a model whose card names the "
+                "Responses API.",
+            )
+            turn = await self.achat(
+                messages, tools=tools, model=use_model,
+                max_output_tokens=max_output_tokens, timeout=timeout, deadline=deadline,
+                reasoning_effort=reasoning_effort, tool_choice=tool_choice, verbosity=verbosity,
+            )
+            for delta in turn_deltas(turn):
+                yield delta
+            return
+        if deadline is not None:
+            _check_deadline(deadline)
+        create_kwargs = self._chat_request(
+            messages, use_model=use_model, tools=tools,
+            max_output_tokens=max_output_tokens, timeout=timeout, deadline=deadline,
+            reasoning_effort=reasoning_effort, tool_choice=tool_choice, verbosity=verbosity,
+        )
+        try:
+            async with aclosing(
+                self._with_retries(
+                    stream_with_retries,
+                    stream_openai_request,
+                    create_kwargs=create_kwargs,
+                    model=use_model,
+                    operation="chat",
+                    timeout=timeout,
+                    deadline=deadline,
+                )
+            ) as parts:
+                async for part in parts:
+                    yield part
+        except OpenAIError as exc:
+            self._raise_chat_failure(exc, use_model)
+
+    def _chat_request(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        use_model: str,
+        tools: list[dict[str, Any]] | None,
+        max_output_tokens: int | None,
+        timeout: float,
+        deadline: float | None,
+        reasoning_effort: str | None,
+        tool_choice: str | None,
+        verbosity: str | None,
+    ) -> dict[str, Any]:
+        """The request of one chat turn of *use_model*, for a whole turn and a stream alike."""
         create_kwargs: dict[str, Any] = {
             "model": use_model,
             "messages": (
@@ -990,23 +1118,21 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
             create_kwargs["tools"] = list(tools)
         if tool_choice is not None:
             create_kwargs["tool_choice"] = tool_choice
-        try:
-            r = await self._acreate_chat_completion(
-                create_kwargs=create_kwargs,
-                model=use_model,
-                operation="chat",
-                timeout=timeout,
-                deadline=deadline,
-            )
-            return openai_chat_turn(r, provider="azure", model=use_model)
-        except RateLimitError as e:
+        return create_kwargs
+
+    def _raise_chat_failure(self, e: OpenAIError, use_model: str) -> NoReturn:
+        """Raise and log the adapter's error for the SDK error *e* of a chat turn of *use_model*.
+
+        Called while *e* is handled, by a whole turn and a stream alike.
+        """
+        if isinstance(e, RateLimitError):
             log.error(
                 "FATAL Rate-Limit (model=%s, error_type=%s)",
                 use_model,
                 type(e).__name__,
             )
             raise AgentRateLimited(use_model, e)
-        except APIStatusError as e:
+        if isinstance(e, APIStatusError):
             if e.status_code == 429:
                 log.error(
                     "FATAL Rate-Limit "
@@ -1051,31 +1177,30 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
                 message=str(details.get("message") or "").strip() or str(e),
                 original=e,
             ) from e
-        except OpenAIError as e:
-            if (capacity_reason := model_capacity_reason(e)) is not None:
-                log.warning(
-                    "ALGO-FAIL model_capacity (model=%s, error_type=%s)",
-                    use_model,
-                    type(e).__name__,
-                )
-                raise AgentModelCapacityError(
-                    use_model,
-                    "llm_chat",
-                    str(e),
-                    reason=capacity_reason,
-                    original=e,
-                ) from e
-            log.error(
-                "Azure-OpenAI chat failed (model=%s, api=%s, error_type=%s)",
+        if (capacity_reason := model_capacity_reason(e)) is not None:
+            log.warning(
+                "ALGO-FAIL model_capacity (model=%s, error_type=%s)",
                 use_model,
-                openai_api_name(use_model),
                 type(e).__name__,
             )
-            raise AzureOpenAIAPIError(
-                model=use_model,
-                message=str(e),
+            raise AgentModelCapacityError(
+                use_model,
+                "llm_chat",
+                str(e),
+                reason=capacity_reason,
                 original=e,
             ) from e
+        log.error(
+            "Azure-OpenAI chat failed (model=%s, api=%s, error_type=%s)",
+            use_model,
+            openai_api_name(use_model),
+            type(e).__name__,
+        )
+        raise AzureOpenAIAPIError(
+            model=use_model,
+            message=str(e),
+            original=e,
+        ) from e
 
     def supports_structured_output(self, *, model: str | None = None) -> bool:
         """Return whether the selected deployment may support JSON schemas.
@@ -1105,7 +1230,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
     ) -> StructuredLLMResponse:
@@ -1121,7 +1245,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
             model: Optional deployment override.
             max_output_tokens: Optional output-token budget.
             timeout: Per-call timeout before deadline clamping.
-            state: Optional mutable token-accounting state.
             deadline: Optional absolute monotonic deadline.
 
         Returns:
@@ -1203,8 +1326,6 @@ class AzureOpenAILLM(AsyncNativeLLMProvider):
                 ),
                 schema_name=schema_name,
             )
-            if state is not None:
-                track_tokens(state, response)
             return response
         except RateLimitError as e:
             log.error(

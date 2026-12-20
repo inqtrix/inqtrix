@@ -22,9 +22,10 @@ from inqtrix.harness.contracts.results import RunResult, RunRequest
 from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.shared import run_segment_id
+from inqtrix.services.agent_context import ResolvedAgentContext
 from inqtrix.services.execution_context import SegmentAuthority
 from inqtrix.services.run_service import RunService
-from inqtrix.settings import AgentSettings
+from inqtrix.settings import AgentSettings, Settings
 
 REQUEST = RunRequest(mode="research", question="Probe")
 ACTOR = Principal(
@@ -147,14 +148,14 @@ def test_an_in_process_run_without_an_actor_carries_its_segment_and_probes_the_r
     algorithm = _BindingProbe()
     service = RunService(
         registry=_Registry(algorithm),
-        runtime=SimpleNamespace(settings=SimpleNamespace(quota=SimpleNamespace(max_tokens_per_run=0))),
+        runtime=SimpleNamespace(settings=Settings()),
         run_store=store,
     )
     summary = service.submit(
         question="Probe",
         history="",
         messages=[],
-        resolved=SimpleNamespace(
+        resolved=ResolvedAgentContext(
             mode="research", stack_name="", agent_overrides={}, knowledge_filters={},
             providers=SimpleNamespace(), strategies=SimpleNamespace(), agent_settings=AgentSettings(),
         ),
@@ -187,14 +188,14 @@ def test_an_in_process_run_hands_the_owner_its_store_records_to_the_probe(monkey
     monkeypatch.setattr(store, "owner_user_id", lambda run_id: owner)
     service = RunService(
         registry=_Registry(_BindingProbe()),
-        runtime=SimpleNamespace(settings=SimpleNamespace(quota=SimpleNamespace(max_tokens_per_run=0))),
+        runtime=SimpleNamespace(settings=Settings()),
         run_store=store,
     )
     summary = service.submit(
         question="Probe",
         history="",
         messages=[],
-        resolved=SimpleNamespace(
+        resolved=ResolvedAgentContext(
             mode="research", stack_name="", agent_overrides={}, knowledge_filters={},
             providers=SimpleNamespace(), strategies=SimpleNamespace(), agent_settings=AgentSettings(),
         ),

@@ -446,11 +446,18 @@ test("a row's menu changes how its file is called, moves the file and deletes it
   await expect(row(page, nextName)).toHaveCount(0)
 })
 
-test('a collection and a group are made, renamed and removed after a question', async ({ page }) => {
+test('a collection and a group are named, renamed and removed after a question', async ({ page }) => {
   await open(page)
+  // A new collection asks for its name first; the name it proposes is
+  // chosen, so typing replaces it.
   await resources(page).locator('[data-level-new]').click()
+  const naming = ask(page, 'Neue Sammlung')
+  await expect(naming.getByRole('textbox', { name: 'Name' })).toHaveValue('Neue Sammlung')
+  await expect(naming.getByRole('textbox', { name: 'Name' })).toBeFocused()
+  await page.keyboard.type('Entwürfe')
+  await naming.locator('[data-ask-confirm]').click()
   await expect(levels(page)).toHaveCount(4)
-  const fresh = level(page, 'Neue Sammlung')
+  const fresh = level(page, 'Entwürfe')
   await expect(fresh).toContainText('0 Dateien')
 
   await moreOf(fresh).click()
@@ -470,7 +477,9 @@ test('a collection and a group are made, renamed and removed after a question', 
   // The empty page says how a file reaches the agent, and promises no mention in a task.
   await expect(resources(page).locator('[data-files-empty]')).toContainText('Dem Agenten gibst du eine Datei über das Wissen: Er kann in den Sammlungen suchen, die du in einer Sitzung wählst.')
   await expect(resources(page).locator('[data-files-empty]')).not.toContainText('Auftrag')
+  // A group asks as well; taken as proposed, it keeps the proposed name.
   await resources(page).locator('[data-level-new]').click()
+  await ask(page, 'Neue Gruppe').locator('[data-ask-confirm]').click()
   const group = level(page, 'Neue Gruppe')
   await expect(group).toContainText('@filegroups:neue-gruppe')
   await moreOf(group).click()
@@ -906,6 +915,8 @@ test('where all files show, the page asks into which collection chosen files sho
   await open(page)
   await choose(page, [note('notiz-drei.txt')])
   const one = ask(page, 'Wohin mit der Datei?')
+  // The question speaks of one file as of one.
+  await expect(one).toContainText('Wähle, wohin diese soll.')
   await expect(one.locator('[data-place-target]')).toHaveCount(8)
   // A collection with groups tells itself from them; one without is called
   // by its name alone.
@@ -918,6 +929,7 @@ test('where all files show, the page asks into which collection chosen files sho
 
   await choose(page, [note('notiz-vier.txt'), note('notiz-fuenf.txt')])
   const two = ask(page, 'Wohin mit 2 Dateien?')
+  await expect(two).toContainText('Wähle, wohin diese sollen.')
   await two.getByRole('button', { name: 'Rechtliche Grundlagen · EU AI Act' }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(count(page)).toHaveText('61 Dateien')

@@ -13,14 +13,13 @@ from typing import Any
 
 import pytest
 
-from inqtrix.agents.context_sources import MATERIAL_DEPENDENCIES
-from inqtrix.agents.kernel.deps import set_kernel_deps
+from inqtrix.harness.contracts.sources import MATERIAL_DEPENDENCIES
 from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import RunStatus
 from inqtrix.services.execution_context import attempt_counts
 from tests._catalog import answering, bound_kernel_tools
-from tests.agents.test_kernel_editor_collaboration import HOST, _EDITS, _editor_doubles, _tool_deps
+from tests.agents.test_kernel_editor_collaboration import _EDITS, _editor_doubles, _tool_deps
 from tests._run_bodies import on_lane
 
 pytest.importorskip("langchain")
@@ -61,30 +60,29 @@ def test_the_memory_store_keeps_the_markers_beyond_its_replay_ring() -> None:
 @pytest.fixture
 def proposals():
     calls: list[dict[str, Any]] = []
-    deps = _tool_deps(answering(_editor_doubles(HOST, calls), host=HOST))
+    deps = _tool_deps(answering(_editor_doubles(calls)))
     yield calls, deps
-    set_kernel_deps(None)
 
 
-def _invoke(name: str, arguments: dict[str, Any], call_id: str) -> Any:
-    tool = next(tool for tool in bound_kernel_tools() if tool.name == name)
+def _invoke(deps, name: str, arguments: dict[str, Any], call_id: str) -> Any:
+    tool = next(tool for tool in bound_kernel_tools(deps) if tool.name == name)
     return tool.invoke({"type": "tool_call", "name": name, "args": arguments, "id": call_id})
 
 
 def test_a_proposal_that_left_its_marker_runs_no_second_time_after_a_restart(proposals) -> None:
     """The first attempt runs once with attempt 1; after a restart the same call is refused as outcome unknown."""
     calls, deps = proposals
-    _invoke("read_editor_document", {"document_id": "ed_md"}, "call_read")
+    _invoke(deps, "read_editor_document", {"document_id": "ed_md"}, "call_read")
     arguments = {"document_id": "ed_md", "edits": _EDITS}
 
-    first = _invoke("propose_editor_patch", arguments, "call_propose")
+    first = _invoke(deps, "propose_editor_patch", arguments, "call_propose")
     after_first = len(calls)
     markers = list(deps.execution.events.attempts)
     # The segment that starts after a crash counts what its run left.
     deps.tool_attempts = attempt_counts(markers)
-    again = _invoke("propose_editor_patch", arguments, "call_propose")
+    again = _invoke(deps, "propose_editor_patch", arguments, "call_propose")
     after_again = len(calls)
-    other = _invoke("propose_editor_patch", arguments, "call_other")
+    other = _invoke(deps, "propose_editor_patch", arguments, "call_other")
 
     assert (first.status, after_first) == ("success", 1)
     assert [(marker["invocation_id"], marker["attempt"]) for marker in markers] == [("call_propose", 1)]
@@ -95,8 +93,8 @@ def test_a_proposal_that_left_its_marker_runs_no_second_time_after_a_restart(pro
 
 
 def test_a_marker_left_by_a_crash_refuses_the_approved_proposal_after_the_restart(monkeypatch) -> None:
-    """The acceptance of the counter on the server: the proposal waits for its approval, a crash left its
-    marker, and the segment that resumes after the approval refuses the call instead of proposing again."""
+    """The acceptance of the counter on the server: the proposal waits for its approval (strict mode), a crash
+    left its marker, and the segment that resumes after the approval refuses the call instead of proposing again."""
     from inqtrix.harness.dispatch import args_sha256
     from tests.agents.test_kernel_editor_collaboration import (
         _actions, _decide, _install_doubles, _pending, _propose, _reply, _settle, _submit, _turn,
@@ -112,7 +110,10 @@ def test_a_marker_left_by_a_crash_refuses_the_approved_proposal_after_the_restar
     proposals = _install_doubles(monkeypatch)
     client = make_client(llm, RecordingSearch())
     with client:
-        run_id = _submit(client, autonomy="balanced")
+        run_id = _submit(client, autonomy="strict")
+        read_card = _pending(client, run_id)
+        assert _actions(read_card) == ["read_editor_document"]
+        _decide(client, run_id, read_card, {"decision": "approve"})
         card = _pending(client, run_id)
         assert _actions(card) == ["propose_editor_patch"]
         client.container.run_store.emit(run_id, TOOL_ATTEMPT_EVENT, {

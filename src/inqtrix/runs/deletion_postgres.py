@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, delete, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
+from inqtrix.storage.knowledge_deletion import collection_deleting, document_deleting
 from inqtrix.storage.migration_contract import (
     assert_schema_head,
 )
@@ -33,6 +35,7 @@ from inqtrix.runs.durable_store import (
     _EXECUTION_LOST_GRACE_SECONDS,
     DurableJobStoreBase,
     _LocalJob,
+    claim_condition,
 )
 from inqtrix.runs.deletion_operations import (
     KNOWLEDGE_DELETION_TARGET_KINDS,
@@ -134,7 +137,12 @@ class ClaimedDeletionOperation:
 
 
 class PostgresDeletionOperationStore(DurableJobStoreBase):
-    """Fenced durable store with atomically registered asset tombstones."""
+    """Fenced durable store with atomically registered asset tombstones.
+
+    ``lease_seconds`` is how long a claim keeps its operation alive without a
+    renewal; only the worker process, whose loop renews, sets it. ``None``
+    (the API process): its claims hold no lease.
+    """
 
     _dispatch_thread_prefix = "inqtrix-delete"
     _job_kind = "Durable deletion operation"
@@ -152,6 +160,7 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
         sharing_enabled: bool = True,
         recover_orphans: bool | None = None,
         dispatch_timeout_seconds: float = 240.0,
+        lease_seconds: float | None = None,
     ) -> None:
         super().__init__(
             engine=engine,
@@ -159,6 +168,7 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
             worker_id=worker_id,
             queue=queue,
             recover_orphans=recover_orphans,
+            lease_seconds=lease_seconds,
         )
         self._max_concurrent = max_concurrent
         self._completed_ttl_seconds = completed_ttl_seconds
@@ -416,45 +426,7 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
 
     async def _has_collection_deletion_db(self, collection_id: str) -> bool:
         async with self._session(DEFAULT_TENANT) as session:
-            operation_id = await session.scalar(
-                select(deletion_operations.c.operation_id)
-                .where(
-                    deletion_operations.c.tenant_id == DEFAULT_TENANT,
-                    or_(
-                        and_(
-                            deletion_operations.c.target_kind
-                            == DeletionTargetKind.VECTOR_INDEX.value,
-                            deletion_operations.c.status
-                            != DeletionOperationStatus.DELETED.value,
-                            deletion_operations.c.context.op("->>")(
-                                "server_collection_id"
-                            )
-                            == collection_id,
-                        ),
-                        and_(
-                            deletion_operations.c.target_kind
-                            == DeletionTargetKind.KNOWLEDGE_COLLECTION.value,
-                            deletion_operations.c.context.op("->>")("collection_id")
-                            == collection_id,
-                            or_(
-                                deletion_operations.c.status.in_(
-                                    (
-                                        DeletionOperationStatus.QUEUED.value,
-                                        DeletionOperationStatus.RUNNING.value,
-                                    )
-                                ),
-                                and_(
-                                    deletion_operations.c.status
-                                    == DeletionOperationStatus.DELETE_FAILED.value,
-                                    deletion_operations.c.completed_items > 0,
-                                ),
-                            ),
-                        ),
-                    ),
-                )
-                .limit(1)
-            )
-            return operation_id is not None
+            return bool(await session.scalar(select(collection_deleting(DEFAULT_TENANT, collection_id))))
 
     async def ahas_document_deletion(self, document_id: str) -> bool:
         """Return whether a retained aggregate tombstone hides a document."""
@@ -465,31 +437,7 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
 
     async def _has_document_deletion_db(self, document_id: str) -> bool:
         async with self._session(DEFAULT_TENANT) as session:
-            operation_id = await session.scalar(
-                select(deletion_operations.c.operation_id)
-                .where(
-                    deletion_operations.c.tenant_id == DEFAULT_TENANT,
-                    deletion_operations.c.target_kind
-                    == DeletionTargetKind.KNOWLEDGE_DOCUMENT.value,
-                    deletion_operations.c.context.op("->>")("document_id")
-                    == document_id,
-                    or_(
-                        deletion_operations.c.status.in_(
-                            (
-                                DeletionOperationStatus.QUEUED.value,
-                                DeletionOperationStatus.RUNNING.value,
-                            )
-                        ),
-                        and_(
-                            deletion_operations.c.status
-                            == DeletionOperationStatus.DELETE_FAILED.value,
-                            deletion_operations.c.completed_items > 0,
-                        ),
-                    ),
-                )
-                .limit(1)
-            )
-            return operation_id is not None
+            return bool(await session.scalar(select(document_deleting(DEFAULT_TENANT, document_id))))
 
     async def alist_operations(
         self,
@@ -684,11 +632,46 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
     fail = bridge_to_loop(afail)
 
     async def aclaim_for_execution(
-        self, operation_id: str, tenant_id: str, *, allow_takeover: bool
+        self,
+        operation_id: str,
+        tenant_id: str,
+        *,
+        allow_takeover: bool,
+        force_takeover: bool = False,
     ) -> ClaimedDeletionOperation | None:
-        return await self._claim_db(operation_id, tenant_id, allow_takeover=allow_takeover)
+        """Atomically claim one deletion operation for execution.
+
+        A running operation is taken over only once its lease ran out, by the
+        database clock; a redelivery (*allow_takeover*) also takes one that
+        holds no lease. *force_takeover* is the account erasure's claim: it
+        takes the operation whatever lease it holds and writes none, since
+        nothing renews it.
+        """
+        return await self._claim_db(
+            operation_id,
+            tenant_id,
+            allow_takeover=allow_takeover,
+            force_takeover=force_takeover,
+        )
 
     claim_for_execution = bridge_to_loop(aclaim_for_execution)
+
+    async def arenew_leases(self, tenant_id: str, attempts: Mapping[str, int]) -> set[str]:
+        """Renew the leases of the operations this worker holds, each at the attempt named in *attempts*; the ids renewed."""
+        return await self._renew_leases_db(
+            tenant_id,
+            attempts,
+            key=deletion_operations.c.operation_id,
+            running=(DeletionOperationStatus.RUNNING.value,),
+        )
+
+    async def astale_running(self, *, grace_seconds: float) -> list[tuple[str, str, int]]:
+        """Running ``(operation_id, tenant_id, attempt)`` whose lease ran out longer than *grace_seconds* ago; the reconcile's feed."""
+        return await self._expired_leases_db(
+            key=deletion_operations.c.operation_id,
+            running=(DeletionOperationStatus.RUNNING.value,),
+            grace_seconds=grace_seconds,
+        )
 
     async def astale_queued_operations(
         self, *, older_than_seconds: float
@@ -2156,7 +2139,12 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
             return _record_from_mapping(row)
 
     async def _claim_db(
-        self, operation_id: str, tenant_id: str, *, allow_takeover: bool
+        self,
+        operation_id: str,
+        tenant_id: str,
+        *,
+        allow_takeover: bool,
+        force_takeover: bool = False,
     ) -> ClaimedDeletionOperation | None:
         async with self._session(tenant_id) as session:
             # Cutover fence, FIRST statement of the claim transaction: a
@@ -2166,9 +2154,14 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
             # in the same transaction, so a mismatch rolls everything back
             # and the queue entry stays unacked for an upgraded worker.
             await assert_schema_head(session)
-            allowed = [DeletionOperationStatus.QUEUED.value]
-            if allow_takeover:
-                allowed.append(DeletionOperationStatus.RUNNING.value)
+            claimable = claim_condition(
+                deletion_operations.c.status,
+                deletion_operations.c.lease_until,
+                queued=DeletionOperationStatus.QUEUED.value,
+                running=(DeletionOperationStatus.RUNNING.value,),
+                allow_takeover=allow_takeover,
+                force_takeover=force_takeover,
+            )
             now = time.time()
             row = (
                 (
@@ -2177,7 +2170,7 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
                         .where(
                             deletion_operations.c.operation_id == operation_id,
                             deletion_operations.c.tenant_id == tenant_id,
-                            deletion_operations.c.status.in_(allowed),
+                            claimable,
                         )
                         .values(
                             status=DeletionOperationStatus.RUNNING.value,
@@ -2187,6 +2180,7 @@ class PostgresDeletionOperationStore(DurableJobStoreBase):
                                 deletion_operations.c.started_at, now
                             ),
                             updated_at=now,
+                            lease_until=self._claimed_lease(force_takeover=force_takeover),
                         )
                         .returning(deletion_operations)
                     )

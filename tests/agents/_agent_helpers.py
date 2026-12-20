@@ -2,14 +2,15 @@
 
 The English-prompt check every prompt pin uses, one skill created through
 the skill service the way a client creates it, the run-store read the
-canvas tools ask before they reach a session document, and a read of
-retained evidence as the generated tool makes it.
+canvas tools ask before they reach a session document, a read of
+retained evidence as the generated tool makes it, and the review's
+transcript lines with the words its closing line names.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from inqtrix.exceptions import RunNotFound
@@ -169,3 +170,31 @@ def record_events(deps: Any, events: list[tuple[str, dict[str, Any]]]) -> Any:
 
     deps.event_sink, deps.aevent_sink = emit, event_recorder(events)
     return deps
+
+
+def review_lines(events: Sequence[tuple[str, Mapping[str, Any]]]) -> list[Mapping[str, Any]]:
+    """The review pass's transcript lines among *events* (``(type, payload)``), in the order sent."""
+    return [
+        payload for kind, payload in events
+        if kind == "inqtrix.agent.narration" and payload.get("narration_id") == "kernel_deep_review"
+    ]
+
+
+def closing_review_words(events: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
+    """What the review's last line says to a reader: the summary of the outcome record it names.
+
+    The closing line after a verdict carries no words of its own; it names the run's
+    outcome record, and the desk words the line from that record.
+    """
+    closing = [line for line in review_lines(events) if line["final"]][-1]
+    assert (closing["kind"], closing["template_key"]) == ("finding", "kernel_review_finished"), closing
+    named = {ref["key"] for ref in closing["related"] if ref["kind"] == "entity"}
+    return [
+        payload["summary"] for kind, payload in events
+        if kind == "inqtrix.agent.outcome" and payload["outcome_id"] in named
+    ][-1]
+
+
+def rows(events: Sequence[Mapping[str, Any]]) -> list[tuple[str, Mapping[str, Any]]]:
+    """A run's event rows as the JSON page delivers them, as ``(type, payload)``."""
+    return [(event["type"], event.get("data") or {}) for event in events]

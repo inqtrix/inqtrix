@@ -15,93 +15,81 @@ writes, and child runs. The system prompt is built by
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import json
-import hashlib
 import logging
 import math
 import re
-import threading
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import aclosing
 from datetime import datetime, timezone
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from inqtrix import aio
 
-from inqtrix.prompt_language import AnswerLanguage, resolve_answer_language
+from inqtrix.prompt_language import resolve_answer_language
 from inqtrix.constants import REASONING_TIMEOUT
-from inqtrix.agents.checkpoint_guard import ensure_checkpoint_restart_safe
-from inqtrix.agents.checkpointing import CheckpointTypeBlocked, blocked_checkpoint_types
+from inqtrix.harness.contracts.errors import (
+    AuthorizationRevoked, BudgetExhausted, CheckpointInputUnsafe, CheckpointOrderUnsafe, CheckpointTypeBlocked,
+)
 from inqtrix.agents.clarification import run_clarifications
 from inqtrix.harness.contracts.ports import ApprovalNotFound, ApprovalRecord
-from inqtrix.agents.kernel.chat_bridge import (
-    KERNEL_USAGE_STATE,
-    REJECTED_TOOL_ARGUMENTS_FLAG,
-    build_tool_chat_model,
-    counted_usage_of_message,
-)
 from inqtrix.agents.document_table import (
     ANALYSIS_TOOL_NAME,
     analysed_documents,
     records_of,
     windows_granted,
 )
-from inqtrix.agents.context_sources import (
-    SourceCoverageLedger,
-    coverage_records_from_artifact,
-)
+from inqtrix.agents.context_sources import SourceCoverageLedger
+from inqtrix.harness.contracts.sources import coverage_records_from_artifact, is_run_archive
 from inqtrix.agents.kernel.deps import (
     KernelDeps,
     acall_operation,
-    kernel_deps,
     named_tools,
     kernel_policy,
     run_coro,
-    set_kernel_deps,
-)
-from inqtrix.agents.kernel.interrupts import (
-    TOOL_APPROVAL_INTERRUPT,
-    translate_kernel_interrupt,
 )
 from inqtrix.harness import (
+    AnswerStreamWriter,
+    EventPhaseReporter,
     UnknownOperation,
     always_gated_tools,
-    clip,
     gate_stamp,
-    intent_preview,
     operation_of,
+    phase_progress,
+    phase_rows,
+    read_only_tools,
     tool_guidance,
     tool_names_by_operation,
     tool_presentations,
     tool_rules,
+    tools_by_trusted_artifact,
 )
-from inqtrix.harness.contracts.errors import AuthorizationRevoked
-from inqtrix.harness.contracts.operations import Presentation, PreviewContext
-from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT
-from inqtrix.harness.contracts.sources import is_run_archive
-from inqtrix.harness.contracts.workflows import CHILDREN_INTERRUPT, WorkflowDefinition
+from inqtrix.harness.contracts.operations import Presentation, TargetKind, TrustedArtifact
+from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT, TOOL_APPROVAL_INTERRUPT
+from inqtrix.harness.contracts.workflows import CHILDREN_INTERRUPT, WorkflowDefinition, WorkflowPhase
 from inqtrix.agents.kernel.review_pass import (
     AwaitingReview,
     ModelCall,
     ReviewHost,
     ReviewSubject,
     assess_review,
-    findings_activity,
+    emit_review_findings,
     located_results,
     marked_results,
     report_facts,
     request_review,
+    review_findings,
     revise_outputs,
     revision_state,
-    unapplied_activity,
-    unavailable_activity,
-    waived_activity,
+    unapplied_findings,
 )
 from inqtrix.agents.kernel.projections.children import kernel_child_port
+from inqtrix.agents.kernel.segment_host import KernelSegmentHost
 from inqtrix.agents.kernel.tool_host import build_kernel_tools
-from inqtrix.agents.kernel.transcript import failed_tool_message
+from inqtrix.harness.contracts.markers import failed_tool_message
 from inqtrix.agents.work_profiles import (
     REVIEW_NODE,
     WORK_RESULT_BUDGET_EXHAUSTED,
@@ -123,10 +111,8 @@ from inqtrix.agents.limit_contract import (
     AgentLimitGate,
     LimitChoice,
     create_or_get_limit_gate,
-    disproportionate_budget,
     effective_extended_limit,
     effective_tool_grants,
-    knowledge_batch_granted,
     latest_terminal_limit_choice,
     next_extended_limit,
 )
@@ -139,37 +125,28 @@ from inqtrix.citation_labels import (
     citation_pattern,
     mark_malformed_citations,
 )
-from inqtrix.agents.narration import emit_narration
-from inqtrix.agents.run_outcome import build_outcome, send_outcome
-from inqtrix.agents.telemetry import COMPACTION_PURPOSE, model_retry_activity, provider_retry_activity
+from inqtrix.agents.run_outcome import outcome_id, send_outcome
+from inqtrix.agents.telemetry import COMPACTION_PURPOSE
 from inqtrix.agents.skills_runtime import (
     skill_model_pins,
     strictest_requires_plan,
 )
-from inqtrix.agents.tier_policy import (
-    VERIFY_LEVELS,
-    resolve_verify_level,
-    review_required,
-)
-from inqtrix.agents.web_execution_policy import derive_web_research_policy
+from inqtrix.agents.presets import TIER_PRESETS, has_higher_tier, main_effort, review_required
+from inqtrix.harness.contracts.tiers import TierId
 from inqtrix.content.skills import SkillNotFound, model_may_activate
 from inqtrix.i18n import t, t_count
-from inqtrix.model_routing import (
-    describe_resolution,
-)
 from inqtrix.observability import semconv
 from inqtrix.observability.context import bind_purpose, current_purpose
-from inqtrix.observability.otel import enrich_current_span
-from inqtrix.harness.contracts.model import ModelRequest
-from inqtrix.providers.attempts import await_reporting_retries, observe_retries
-from inqtrix.providers.gateway import ModelGateway, observe_structured_retries, resolution_event, turn_from_reply
+from inqtrix.observability.otel import enrich_current_span, phase_span
+from inqtrix.harness.contracts.model import ModelDelta, ModelRequest
+from inqtrix.providers.gateway import ModelGateway, resolution_event, turn_from_reply
 from inqtrix.providers.base import (
     provider_cancel_scope,
 )
 from inqtrix.urls import normalize_url, scrub_credential_urls
-from inqtrix.untrusted_content import neutralize_fence_delimiters
+from inqtrix.harness.contracts.budget import BudgetMeter, BudgetPurpose, current_budget_guard
+from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters
 from inqtrix.harness.contracts.events import (
-    ACTIVITY_EVENT,
     ANSWER_DRAFT_EVENT,
     APPROVAL_REQUESTED_EVENT,
     ARTIFACT_UPDATED_EVENT,
@@ -178,17 +155,19 @@ from inqtrix.harness.contracts.events import (
     CLARIFICATION_REQUESTED_EVENT,
     LIMIT_DECIDED_EVENT,
     LIMIT_REACHED_EVENT,
-    PHASE_CHANGED_EVENT,
     REQUIREMENT_ATTACHED_EVENT,
-    TODO_UPDATED_EVENT,
-    TOOL_FINISHED_EVENT,
-    TOOL_STARTED_EVENT,
+    SNAPSHOT_EVENT,
     artifact_event_payload,
+)
+from inqtrix.harness.contracts.narration import NarrationKind, RelatedKey
+from inqtrix.harness.contracts.segments import (
+    CHECKPOINT_CLAIM, CheckpointClaim, CheckpointView, GraphVariant, ParkedInterrupt, SegmentRequest,
 )
 
 if TYPE_CHECKING:
-    from inqtrix.agents.checkpointing import CheckpointerHandle
-    from inqtrix.agents.control_ports import AgentControlStore
+    from inqtrix.harness.contracts.context import AnswerOutlet
+    from inqtrix.harness.contracts.segments import SegmentRunner
+    from inqtrix.harness.contracts.control import AgentControlStore
     from inqtrix.core.context import RunContext, RuntimeContext
     from inqtrix.harness.contracts.results import RunResult, RunRequest, WorkHandover
     from inqtrix.providers.base import ChatTurn
@@ -251,184 +230,182 @@ async def _knowledge_scope_names(
 
 _KERNEL_NODE = "agent_kernel"
 
+KERNEL_PHASES: tuple[WorkflowPhase, ...] = (
+    WorkflowPhase(
+        phase_id="research", label_key="agent.phases.research", budget_purpose=BudgetPurpose.SEARCH,
+        optional=True,
+    ),
+    WorkflowPhase(
+        phase_id="read_evidence", label_key="agent.phases.readEvidence", budget_purpose=BudgetPurpose.EXTRACTION,
+        optional=True,
+    ),
+    WorkflowPhase(
+        phase_id="write", label_key="agent.phases.write", budget_purpose=BudgetPurpose.ANSWER,
+        routing_node=_KERNEL_NODE,
+    ),
+    WorkflowPhase(
+        phase_id="review", label_key="agent.phases.review", budget_purpose=BudgetPurpose.REVIEW,
+        routing_node="agent_deep_review", optional=True,
+    ),
+    WorkflowPhase(
+        phase_id="revise", label_key="agent.phases.revise", budget_purpose=BudgetPurpose.ANSWER,
+        routing_node="agent_deep_review", optional=True,
+    ),
+)
+"""The phases of a kernel run: the hints of its tools' calls open ``research`` and ``read_evidence``
+(``Presentation.phase_hint``); its answer turn runs ``write``, its review pass ``review`` and ``revise``
+inside it. Only ``write`` comes in every run. A segment knows them (``KernelDeps.phase_ids``), so a
+transcript line may name one."""
+
+
+def _kernel_phase_span(deps: KernelDeps) -> Callable[[str, str], Any]:
+    """The span of each phase block of a kernel segment (``harness.phases.PhaseSpan``).
+
+    A model turn is the answer turn only once it ended, and the ``write`` block opens after it: its span
+    starts where the segment's latest model turn began (``KernelDeps.turn_started_ns``), so it holds the
+    call that wrote the answer and the work after it. Without a turn in the segment it starts with the block.
+    """
+
+    def span(phase_id: str, purpose: str) -> Any:
+        return phase_span(phase_id, purpose, start_time=deps.turn_started_ns if phase_id == "write" else None)
+
+    return span
+
+
 _WAITING_STATUS_BY_ORIGIN = {
     CLARIFICATION_INTERRUPT: "waiting_for_input",
     TOOL_APPROVAL_INTERRUPT: "waiting_for_approval",
     CHILDREN_INTERRUPT: "waiting_for_children",
 }
 
+APPROVAL_RULES_CHANGED = "The approval rules changed while the run waited for this decision; start the run again."
+"""Why a resume fails when its card was asked under other rules than the ones in force, or carries no stamp of them."""
 
-#: LangGraph checkpoint durability of every kernel segment. ``"sync"``
-#: stores a superstep's checkpoint before the next superstep starts: a
-#: tool step always finds the model step that requested it in the stored
-#: state, and the loop cannot run ahead of LangGraph's background
-#: checkpoint chain. Under the library default ``"async"`` that chain waits
-#: on later delta-channel writes inside its own bounded thread pool; with
-#: enough fast supersteps every worker waits and the run never ends.
-_CHECKPOINT_DURABILITY = "sync"
 
-#: Character cap of a tool-result preview. A result is a raw dump that can
-#: carry a whole document body (a read returns the text it read), so it
-#: stays tight — the event log must not become a second copy of every
-#: artifact.
-_RESULT_PREVIEW_LIMIT = 200
+def _target_title(deps: KernelDeps, kind: TargetKind, item_id: str) -> str:
+    """The title the run knows for *item_id* as a target of *kind*, looked up only where that kind lives.
 
-def _known_title(deps: KernelDeps, item_id: str) -> str:
-    """The title the run knows for *item_id*.
-
-    A reference's title or URL, a search's query, an attached report's title, the title of a
-    project document a reference of the run comes from, or the label of a skill the segment's
-    catalog offers.
+    A project document under the title of a reference that comes from it, an attached report, an
+    offered skill, or an editor document under the title its read found; a field has none.
     """
-    with deps._evidence_lock:
-        reference = deps.evidence_refs.get(item_id)
-        if reference is not None:
-            title = reference.get("title") or reference.get("url") or ""
-            return title if isinstance(title, str) else ""
-        search = (deps.web_search_ledger.get("searches") or {}).get(item_id)
-        if search is not None:
-            query = search.get("query") or ""
-            return query if isinstance(query, str) else ""
-        document_titles = (
-            reference.get("title") for reference in deps.evidence_refs.values() if reference.get("document_id") == item_id
-        )
-        document_title = next((title for title in document_titles if isinstance(title, str) and title.strip()), "")
-    if document_title:
-        return document_title
-    title = deps.attached_report_titles.get(item_id) or deps.offered_skills.get(item_id, "")
+    if kind is TargetKind.DOCUMENT:
+        with deps._evidence_lock:
+            titles = [ref.get("title") for ref in deps.evidence_refs.values() if ref.get("document_id") == item_id]
+        return next((title for title in titles if isinstance(title, str) and title.strip()), "")
+    known = {
+        TargetKind.REPORT: deps.attached_report_titles,
+        TargetKind.SKILL: deps.offered_skills,
+        TargetKind.EDITOR_DOCUMENT: deps.editor_read_titles,
+    }.get(kind, {})
+    title = known.get(item_id, "")
     return title if isinstance(title, str) else ""
 
 
-def _gate_targets(presentation: Presentation | None, args: Mapping[str, Any], deps: KernelDeps) -> list[str]:
-    """What a call names as its targets, for its approval card: every value, uncut.
+def _card_targets(presentation: Presentation | None, args: Mapping[str, Any], run_id: str) -> list[tuple[TargetKind, str]]:
+    """What a call names as its targets: every value of the arguments its operation declares, in their order.
 
-    The values of the arguments its operation declares (``Presentation.target_args``), in their
-    order; a document, report or reference under the title the run knows, anything else as sent.
+    The run's own archive, which a canvas read also reaches, is no document the card names.
     """
     if presentation is None:
         return []
-    targets: list[str] = []
-    for name in presentation.target_args:
+    targets: list[tuple[TargetKind, str]] = []
+    for name, kind in presentation.target_args:
         value = args.get(name)
         for item in value if isinstance(value, list) else [value]:
-            if isinstance(item, str) and item.strip():
-                targets.append(_known_title(deps, item) or item)
+            if not isinstance(item, str) or not item.strip():
+                continue
+            if kind is TargetKind.CANVAS_DOCUMENT and is_run_archive(item, run_id):
+                continue
+            targets.append((kind, item))
     return targets
 
 
-def _row_preview(presentation: Presentation | None, args: dict[str, Any], deps: KernelDeps) -> str:
-    """The words a tool's row shows while it runs: its operation's own preview, else its intent argument.
-
-    The run is read only for an operation that names what only the run knows (a title, the
-    archive, the reader's language).
-    """
-    if presentation is None or presentation.preview is None:
-        return intent_preview(args)
-    context = PreviewContext(
-        run_id=deps.run_id,
-        language=deps.answer_language.code,
-        title_of=lambda item_id: _known_title(deps, item_id),
-    )
-    return presentation.preview(args, context)
-
-
-def _row_document_id(presentation: Presentation | None, args: dict[str, Any], deps: KernelDeps) -> str:
-    """The document a tool's row names, from the argument its operation declares; an archive id names none."""
-    name = presentation.artifact_arg if presentation is not None else ""
-    artifact_id = args.get(name) if name else None
-    if not isinstance(artifact_id, str) or is_run_archive(artifact_id, deps.run_id):
-        return ""
-    return artifact_id
-
-
-_SUPERSTEPS_PER_TOOL_TURN = 8
-"""LangGraph super-steps consumed by ONE model turn that calls a tool.
-
-The kernel's ``recursion_limit`` counts super-steps, not model turns, and
-every middleware hook is its own graph node: ``before_model`` (skill
-inputs, sufficiency) -> model -> ``after_model`` (child-batch guard, tool
-budget, todo, and HITL when the policy gates) -> the tool node. Measured
-against the compiled production graph: 8 per tool turn in every
-conversational policy variant, because each of them gates
-``propose_editor_patch`` and so carries the HITL node, which costs one
-super-step per turn. A role graph compiles without it and without the
-todo planner and spends two less per turn, so a role ceiling priced with
-this constant errs on the safe side.
-
-Budgets below are expressed as TOOL TURNS multiplied by this constant,
-so the ceilings say what they mean. ``tests/agents/
-test_harness_kernel_contract.py::test_supersteps_per_tool_turn_is_pinned``
-measures the compiled graph and fails when a middleware change makes this
-value wrong — the number is derived, never guessed (the sufficiency
-middleware raised it from 7 to 8 exactly this way)."""
-
-def _todo_in_progress_index(todos: list[Any]) -> int | None:
-    """Index of the first ``in_progress`` item — ONE rule for the list the
-    graph reports and the list a turn's ``write_todos`` call carries."""
-    return next(
-        (
-            index
-            for index, item in enumerate(todos)
-            if isinstance(item, dict)
-            and str(item.get("status", "")) == "in_progress"
-        ),
-        None,
-    )
-
-
-_ANSWER_TURN_SUPERSTEPS = 8
-"""Super-steps of the bare final answer turn (measured alongside the
-per-tool-turn price; the answer turn carries the graph's entry and exit
-but no tool node, so it costs as much as a tool turn). A ceiling formula
-is always ``_ANSWER_TURN_SUPERSTEPS + turns * _SUPERSTEPS_PER_TOOL_TURN``
-— pinned by the same contract test."""
-
-_SCHNELL_TOOL_TURNS = 3
-"""Tool turns the ``schnell`` tier may spend BESIDE the answer turn:
-the ONE published ``web_instant`` call, one knowledge/todo turn (both
-allowed in schnell), and one slack turn for a failed or blocked call.
-The tier publishes ``web_instant_budget=1``; a clamp that cannot afford
-that call plus the answer would make every schnell tool run a
-guaranteed ``GraphRecursionError`` (published != enforced) — the
-pre-recalibration literal ``8`` did exactly that."""
-
-_SCHNELL_READ_TURNS = 8
-"""Read-only turns the ``schnell`` clamp affords ON TOP of
-:data:`_SCHNELL_TOOL_TURNS`: reads of evidence the session already
-retained (``read_evidence``: one index call plus one call per selected
-reference), canvas documents, attached reports and the windows of a named
-document. A document of 60,000 characters takes four windows, and citing it
-and writing the memo take turns of their own. Together with the tool turns
-and the answer this makes twelve model calls. Reads cost no source budget
-and are bounded here, so the clamp keeps the tier's search cost class (the
-source budgets of the tier table) while affording them."""
-
-def _emit_kernel_model_retry(
+def _gate_targets(
+    presentation: Presentation | None,
+    args: Mapping[str, Any],
     deps: KernelDeps,
-    node: str,
-    notice: dict[str, Any],
-) -> None:
-    """Emit one Kernel model retry through the shared activity channel."""
-    deps.emit(
-        ACTIVITY_EVENT,
-        model_retry_activity(
-            notice,
-            node=node,
-            language=deps.answer_language.code,
-        ),
-    )
+    titles: Mapping[tuple[TargetKind, str], str] | None = None,
+) -> list[dict[str, str]]:
+    """What a call names as its targets, for its approval card: every value, uncut, with its kind.
 
-
-async def _kernel_chat(messages: Any, *, tools: Any = None, tool_choice: Any = None) -> "ChatTurn":
-    """One model turn of the kernel through the run's gateway, awaited on the process loop.
-
-    The compiled kernel graph is shared across runs and stacks, so the gateway, the route and the
-    purpose of a call come from the segment's deps at call time. The model-call boundary is the
-    kernel's abort chokepoint (cancel event, source authority, token budget); usage booking happens
-    once via the bridge's ``usage_hook``.
+    The values of the arguments its operation declares (``Presentation.target_args``), in their
+    order; each under the title the run knows in its kind's namespace or the one read when the card
+    was made (*titles*), else as sent.
     """
-    deps = kernel_deps()
-    await deps.acheck_abort()
+    read = titles or {}
+    return [
+        {"kind": kind.value, "label": read.get((kind, item)) or _target_title(deps, kind, item) or item}
+        for kind, item in _card_targets(presentation, args, deps.run_id)
+    ]
+
+
+async def _target_titles(
+    deps: KernelDeps, actions: list[dict[str, Any]], presentations: Mapping[str, Presentation]
+) -> dict[tuple[TargetKind, str], str]:
+    """The titles an approval card names its targets by that the run does not hold, read when the card is made.
+
+    A canvas document's title is the one the segment's document store holds, else the title its
+    creating call gives it; a conversation source's is the catalogue's the run may read; an editor
+    document the run has not read yet is read for its title, without its body, under the actor's
+    sight. Every read is advisory: an unreadable title leaves the target under the id it was sent by,
+    and a lost authority ends the run.
+    """
+    from inqtrix.harness.contracts.ports import ArtifactNotFound
+
+    titles: dict[tuple[TargetKind, str], str] = {}
+    sources: Mapping[str, str] | None = None
+    for action in actions:
+        args = action.get("args") or {}
+        for kind, item in _card_targets(presentations.get(str(action.get("tool"))), args, deps.run_id):
+            if (kind, item) in titles or _target_title(deps, kind, item):
+                continue
+            try:
+                if kind is TargetKind.CANVAS_DOCUMENT:
+                    try:
+                        title = (await deps.execution.artifacts.get(item)).title
+                    except ArtifactNotFound:
+                        title = str(args.get("title") or "")
+                elif kind is TargetKind.CONTEXT_SOURCE and deps.source_service is not None:
+                    if sources is None:
+                        sources = await deps.source_service.source_titles(deps.execution)
+                    title = sources.get(item, "")
+                elif kind is TargetKind.EDITOR_DOCUMENT and deps.source_service is not None:
+                    title = await deps.source_service.editor_title(deps.execution, item)
+                else:
+                    continue
+            except AuthorizationRevoked:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a title on the card is advisory
+                log.warning(
+                    "An approval card names a %s by its id: its title could not be read (error_type=%s).",
+                    kind.value, type(exc).__name__,
+                )
+                continue
+            if title:
+                titles[(kind, item)] = title
+    return titles
+
+
+def result_call_names(profile: RoleProfile | None) -> frozenset[str]:
+    """Call names under which a role delivers its typed result (no tool runs)."""
+    if profile is None:
+        return frozenset()
+    return frozenset({profile.result_model.__name__})
+
+
+async def _close_open_calls(deps: KernelDeps, segments: Any) -> None:
+    """End what a stopped segment left open: every call it started, then a review line still in progress.
+
+    The runtime ends the calls (*segments*, the runner). The line ends naming the stop: after a
+    reload the reader replays the stored events only.
+    """
+    await segments.close_open_calls(deps.counters, deps.aemit, deps.plugin_registry, deps.execution.progress)
+    if deps.review_line_open:
+        await deps.review_line("change", "kernel_review_stopped", final=True)
+
+
+def _kernel_request(deps: KernelDeps, messages: Any, tools: Any, tool_choice: Any) -> tuple[ModelRequest, str]:
+    """The request of one model turn of the kernel on the segment's route, and the purpose it is billed as."""
     bound_purpose = current_purpose()
     purpose = (
         # A compaction summary inside a kernel turn keeps its own
@@ -447,16 +424,63 @@ async def _kernel_chat(messages: Any, *, tools: Any = None, tool_choice: Any = N
         # The summary runs on the segment's model and asks for no
         # verbosity: no reader ever sees it as prose.
         route = dataclasses.replace(route, purpose=purpose, verbosity="")
-    request = ModelRequest(route=route, messages=messages, tools=tools or (), tool_choice=tool_choice)
-    with observe_retries("model") as retries, bind_purpose(purpose):
-        reply = await await_reporting_retries(
-            deps.model_gateway.invoke(request),
-            retries,
-            lambda notice: deps.aemit(
-                ACTIVITY_EVENT, model_retry_activity(notice, node=purpose, language=deps.answer_language.code)
-            ),
-        )
+    return ModelRequest(route=route, messages=messages, tools=tools or (), tool_choice=tool_choice), purpose
+
+
+async def kernel_chat(
+    messages: Any, *, segment_of: Callable[[], Any], tools: Any = None, tool_choice: Any = None
+) -> "ChatTurn":
+    """One model turn of the kernel through the run's gateway, awaited on the process loop.
+
+    The compiled kernel graph is shared across runs and stacks, so the gateway, the route and the
+    purpose of a call come from the deps of the segment whose graph runs it: *segment_of* reads that
+    segment's context at the call. The model-call boundary is the kernel's abort chokepoint (cancel
+    event and source authority). The provider accounts for every transport attempt.
+    A retry of the call counts in the liveness of the turn's progress, which the turn binds.
+    """
+    deps = segment_of().product
+    await deps.acheck_abort()
+    request, purpose = _kernel_request(deps, messages, tools, tool_choice)
+    # Where this turn proves to be the answer turn, the span of the ``write`` block starts here.
+    deps.turn_started_ns = time.time_ns()
+    with bind_purpose(purpose):
+        reply = await deps.model_gateway.invoke(request)
     return turn_from_reply(reply)
+
+
+async def kernel_stream(
+    messages: Any, *, segment_of: Callable[[], Any], tools: Any = None, tool_choice: Any = None
+) -> AsyncIterator[ModelDelta]:
+    """The model turn of :func:`kernel_chat` as a stream: the same boundary, the same route, in parts.
+
+    The purpose is bound only while the stream waits for its next part, where its requests go out:
+    nothing bound stays over a part handed on. Leaving the stream closes the provider's.
+    """
+    deps = segment_of().product
+    await deps.acheck_abort()
+    request, purpose = _kernel_request(deps, messages, tools, tool_choice)
+    # Where this turn proves to be the answer turn, the span of the ``write`` block starts here.
+    deps.turn_started_ns = time.time_ns()
+    async with aclosing(deps.model_gateway.stream(request)) as deltas:
+        while True:
+            with bind_purpose(purpose):
+                try:
+                    delta = await anext(deltas)
+                except StopAsyncIteration:
+                    break
+            yield delta
+
+
+def answer_writer(deps: KernelDeps, outlet: AnswerOutlet | None, *, role: bool) -> AnswerStreamWriter | None:
+    """The answer writer of the segment *deps* runs, over the host's *outlet*, with the run's hold-back and guard.
+
+    A conversation's turns reach the reader while the model writes them, the deep mode's answer
+    turn before its review included. A role's turns end in a typed result that nobody reads as an
+    answer, so a role gets none; nor does a segment whose host wires no outlet.
+    """
+    if outlet is None or role:
+        return None
+    return AnswerStreamWriter(outlet, hold_back=deps.hold_back, guard=deps.guard_reader_text)
 
 
 def _review_model_call(deps: KernelDeps) -> ModelCall:
@@ -470,7 +494,7 @@ def _review_model_call(deps: KernelDeps) -> ModelCall:
     """
     route = deps.model_gateway.route(REVIEW_NODE)
     deps.emit("inqtrix.node.model_resolution", resolution_event(route))
-    return ModelCall(REVIEW_NODE, route.model or None, route.effort or None, route.context_trigger or 0)
+    return ModelCall(deps.model_gateway, route)
 
 
 def _kernel_review_report(
@@ -534,11 +558,12 @@ async def _send_kernel_outcome(
     cancel stopped the segment (:func:`_kernel_review_report`). A role run
     sends none: it is a child run whose record would cross to its parent.
     The flag keeps a later exit of the same segment (an error after the
-    record, a failed checkpoint delete) from sending a second one; a
-    redelivered segment may send it again under the same ``outcome_id``,
-    and readers take the last.
+    record, a failed checkpoint delete) from sending a second one. A stop
+    sends its own after it (the answer's publication may be stopped after
+    the body sent ``completed``); a redelivered segment may send it again
+    under the same ``outcome_id``, and readers take the last.
     """
-    if deps.work_profile is not None or deps.outcome_sent:
+    if deps.work_profile is not None or (deps.outcome_sent and not by_cancel):
         return
     deps.outcome_sent = True
     await send_outcome(
@@ -566,62 +591,9 @@ def _answer_language(deps: KernelDeps) -> str:
     return deps.answer_language.code or ""
 
 
-async def _review_line(deps: KernelDeps, text: str, *, final: bool) -> None:
-    """The review pass's one transcript line; a line still in progress stays open until a final one."""
-    deps.review_line_open = not final
-    await emit_narration(
-        deps.aemit,
-        narration_id="kernel_deep_review",
-        kind="synthesis",
-        phase="execution",
-        text=t({"language": deps.answer_language.code}, "kernel_review_prefix", text=text),
-        final=final,
-        guard=deps.guard_reader_text,
-    )
-
-
-async def close_open_calls(deps: KernelDeps) -> None:
-    """End every call the stopped segment started and did not end, once, and its open review line.
-
-    A call whose operation is not idempotent may have taken effect before the
-    stop and ends ``outcome_unknown``; any other ends ``cancelled``, the kernel's
-    own tools among them. The checkpoint keeps no result for these calls: the
-    durable end event is their record. A review line still in progress ends
-    naming the stop: after a reload the reader replays the stored events only.
-    """
-    for invocation_id, tool in list(deps.emitted_tool_start_ids.items()):
-        if invocation_id in deps.emitted_tool_finish_ids:
-            continue
-        deps.emitted_tool_finish_ids.add(invocation_id)
-        await deps.aemit(
-            TOOL_FINISHED_EVENT,
-            {
-                "tool": tool,
-                "tool_call_id": invocation_id,
-                "invocation_id": invocation_id,
-                "status": "cancelled" if _idempotent_tool(deps, tool) else "outcome_unknown",
-                "result_preview": "",
-            },
-        )
-    if deps.review_line_open:
-        await _review_line(
-            deps, t({"language": deps.answer_language.code}, "kernel_review_stopped"), final=True
-        )
-
-
 async def _send_stopped_outcome(deps: KernelDeps, final: str) -> None:
     """The record of a run its stop or its token budget ended, with the frame's ``final``."""
     await _send_kernel_outcome(deps, final=final, by_cancel=True)
-
-
-def _idempotent_tool(deps: KernelDeps, tool: str) -> bool:
-    """Whether a call of *tool* may run again without a second effect."""
-    if deps.plugin_registry is None:
-        return True
-    try:
-        return deps.plugin_registry.operation_for_tool(tool).idempotent
-    except UnknownOperation:
-        return True
 
 
 async def _with_outcome_on_failure(
@@ -633,7 +605,7 @@ async def _with_outcome_on_failure(
     run's terminal write. Any other error reads as ``failed`` and goes on
     unchanged.
     """
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
 
     try:
         return await call()
@@ -654,8 +626,6 @@ class KernelAgentAlgorithm:
         platform: Server-side agent limits (never prompted).
         model_tools: The tools generated from their operations, by name, as the
             composition root built them.
-        turn_middleware: The plugins' steps before every model turn, as the
-            composition root built them from their turn hooks.
         plugin_registry: The frozen catalog of the plugins' operations; ``None``
             degrades every operation tool to
             a visible not-available result.
@@ -679,11 +649,10 @@ class KernelAgentAlgorithm:
         self,
         *,
         control_store: "AgentControlStore",
-        checkpointer: "CheckpointerHandle",
+        checkpointer: Any,
         platform: "AgentPlatformSettings",
         plugin_registry: Any = None,
         model_tools: Any = None,
-        turn_middleware: Any = (),
         tool_catalog: Any = None,
         segment_opener: Any = None,
         run_service: Any = None,
@@ -693,6 +662,8 @@ class KernelAgentAlgorithm:
         skill_service: Any = None,
         agent_memory_service: Any = None,
         source_service: Any = None,
+        graphs: Any = None,
+        segments: "SegmentRunner | None" = None,
     ) -> None:
         self._control = control_store
         self._checkpointer = checkpointer
@@ -700,7 +671,6 @@ class KernelAgentAlgorithm:
         self._plugins = plugin_registry
         # The tools generated from their operations, by name; the composition root builds them.
         self._model_tools = dict(model_tools or {})
-        self._turn_middleware = tuple(turn_middleware)
         # The catalog that declares those tools, built or not: their approval rules stand in it.
         self._tool_catalog = tool_catalog
         # How each tool's row shows: its preview and the document it names.
@@ -714,6 +684,10 @@ class KernelAgentAlgorithm:
         # The host builds each segment's frozen context and resolves its
         # subjects once; the kernel never resolves a visibility itself.
         self._segment_opener = segment_opener
+        # The runtime compiles the graphs, one per variant the kernel names (:meth:`_compiled_graph`).
+        self._graphs = graphs
+        # The runtime runs the segments, reads a thread's view and ends what a stopped segment left open.
+        self._segments = segments
         self._run_service = run_service
         self._resolver = resolver
         self._child_ports = child_ports
@@ -723,12 +697,8 @@ class KernelAgentAlgorithm:
         # The platform's ONE long-term memory service: one memory stack,
         # opt-in per user, never evidentiary.
         self._memory = agent_memory_service
-        # One compiled graph per policy: interrupt_on is compile-time
-        # and the policy is fixed per run.
-        self._graphs: dict[tuple[str, str, str, int, str, str], Any] = {}
         # The digest of the gates per autonomy mode; the catalog is frozen, so each is computed once.
         self._gate_stamps: dict[str, str] = {}
-        self._graph_lock = threading.Lock()
         validate_work_profiles(
             str(getattr(tool, "name", "")) for tool in build_kernel_tools(self._model_tools)
         )
@@ -773,7 +743,6 @@ class KernelAgentAlgorithm:
         autonomy = (
             request.autonomy or self._platform.default_autonomy
         ).strip() or "balanced"
-        depth = context.agent_settings.depth
         profile = resolve_work_profile(request.work_profile)
         if profile is not None and request.handover is None:
             raise RuntimeError(
@@ -797,9 +766,9 @@ class KernelAgentAlgorithm:
             opened=opened,
             pin_tier=pin_tier,
             pin_effort=pin_effort,
-            depth=depth,
             node=profile.routing_node if profile is not None else _KERNEL_NODE,
         )
+        await deps.aemit("inqtrix.node.model_resolution", resolution_event(deps.model_route))
         if not llm.supports_tool_calls(model=deps.model):
             # The run's own model decides, not the provider's default: a stack may
             # offer a model its adapter cannot run the kernel on. Fail loudly before
@@ -811,15 +780,28 @@ class KernelAgentAlgorithm:
         # The frame books the segment's spend however the body ends; after a
         # stop it also ends the open calls and sends the run's record.
         closing = context.segment.closing
-        closing.usage = lambda: dict(deps.usage)
-        closing.open_calls = partial(close_open_calls, deps)
+        closing.open_calls = partial(_close_open_calls, deps, self._segments)
         closing.outcome_record = partial(_send_stopped_outcome, deps)
-        deps.depth = depth
+        # The run's thread ends with the segment that ends the run, after its terminal write: a park
+        # keeps it, and so does a lost claim. Bound before the segment reads its state, so a stop or
+        # a failure while it prepares ends the thread of a resumed run as well.
+        state_config: dict[str, Any] = {"configurable": {"thread_id": run_id}}
+        if (route := context.segment.progress_route) is not None:
+            state_config["configurable"][CHECKPOINT_CLAIM] = CheckpointClaim(
+                route.tenant_id, run_id, context.segment.attempt,
+            )
+        deps.inbox = opened.inbox if profile is None else None
+        closing.close_thread = partial(self._close_thread, deps, state_config, role=profile is not None)
+        # After a stop the frame keeps the text of the answer the writer was writing as the run's interrupted answer.
+        deps.answer_writer = answer_writer(deps, opened.answer, role=profile is not None)
+        if deps.answer_writer is not None:
+            closing.stopped_answer = deps.answer_writer.abort
         deps.tool_attempts = dict(opened.tool_attempts)
         deps.work_profile = profile
         deps.released_sources = released_pairs(request.handover)
         deps.question = scrub_credential_urls(request.question)
-        deps.request_user_text = _request_user_text(request)
+        if profile is None:
+            deps.request_user_text, deps.saved_user_words = _request_user_text(request)
         deps.report_requirement = request.report_requirement or ""
         deps.report_rules = tuple(request.report_rules)
         deps.session_id = request.session_id or ""
@@ -827,6 +809,7 @@ class KernelAgentAlgorithm:
         deps.resolver = self._resolver
         deps.child_ports = self._child_ports
         deps.interaction_ports = self._interaction_ports
+        deps.fence_attempt = context.segment.fence_attempt
         deps.principal = context.principal
         deps.autonomy = autonomy
         deps.skill_service = self._skill_service
@@ -841,21 +824,9 @@ class KernelAgentAlgorithm:
             request.knowledge_filters.get("explicit")
         )
         deps.knowledge_scope = request.knowledge_filters.get("scope") or None
-        tier = getattr(context.agent_settings, "agent_tier", "") or ""
-        research_policy = derive_web_research_policy(
-            depth=depth,
-            tier=tier or None,
-        )
-        deps.tier = tier
-        # The review gate reads the PUBLISHED level, not the depth flag:
-        # a Stufe maps onto depth for budgets, and everything below
-        # "tief" maps onto "normal" — reading depth would silently waive
-        # the review the Stufe table promises. A request without a Stufe
-        # keeps the legacy meaning of depth.
-        deps.verify_level = resolve_verify_level(
-            tier, legacy="standard" if depth == "deep" else "labels"
-        )
-        deps.web_research_profile = research_policy.profile
+        plans = self._tool_catalog.plans_for(deps.tier)
+        deps.execution = dataclasses.replace(deps.execution, plans=plans)
+        deps.web_research_profile = plans["web_research"].profile
         await deps.hydrate_evidence()
         if profile is not None and request.handover.evidence_run_id:
             # The released ledger, re-authorized at every segment start.
@@ -879,20 +850,12 @@ class KernelAgentAlgorithm:
             )
             autonomy = "balanced"
             deps.autonomy = autonomy
-        (
-            base_tool_limit,
-            tool_ceiling,
-            base_step_limit,
-            step_ceiling,
-        ) = configured_kernel_limits(
-            self._platform,
-            depth=depth,
-            tier=tier,
-            # Role-ness stays the profile's decision, exactly as before; the
-            # handover only says how big the work is. A run without a profile
-            # never derives a role budget even if a handover rode along.
-            handover=request.handover if profile is not None else None,
-        )
+        if profile is not None:
+            base_tool_limit = tool_ceiling = role_tool_budget(
+                self._platform, tier=deps.tier, handover=request.handover,
+            )
+        else:
+            base_tool_limit, tool_ceiling = current_budget_guard().limits.extension_range(BudgetMeter.TOOL_CALLS)
         deps.tool_call_ceiling = tool_ceiling
         deps.tool_call_limit = await effective_extended_limit(
             self._control,
@@ -900,14 +863,6 @@ class KernelAgentAlgorithm:
             kind="tool_calls",
             base=base_tool_limit,
             ceiling=tool_ceiling,
-        )
-        deps.step_ceiling = step_ceiling
-        deps.step_limit = await effective_extended_limit(
-            self._control,
-            run_id=run_id,
-            kind="steps",
-            base=base_step_limit,
-            ceiling=step_ceiling,
         )
         # Run-wide tool grants fold like the limits above — durable
         # decision rows re-read at every segment start. They take effect
@@ -918,261 +873,147 @@ class KernelAgentAlgorithm:
                 self._control, run_id=run_id,
                 decided_by=_segment_actor_id(context),
                 always_gated=always_gated_tools(self._tool_catalog),
+                read_only=read_only_tools(self._tool_catalog),
             )
             if autonomy == "balanced"
             else frozenset()
         )
-        deps.knowledge_batch_granted = autonomy == "balanced" and await knowledge_batch_granted(
-            self._control, run_id=run_id,
-            decided_by=_segment_actor_id(context),
-        )
-        graph = self._compiled_graph(
-            autonomy,
-            source_policy=deps.source_policy,
-            max_tool_calls=deps.tool_call_limit,
-            profile=profile,
-        )
-        result_calls = _result_call_names(profile)
-        state_config = {"configurable": {"thread_id": run_id}}
-        with blocked_checkpoint_types() as blocked:
-            existing = await graph.aget_state(state_config)
-        if blocked:
-            # Raw data where the state expects objects: resuming would act on
-            # a checkpoint that is not the one the run wrote.
-            raise CheckpointTypeBlocked()
-        # The run's thread ends with the segment that ends the run, after its
-        # terminal write: a park keeps it, and so does a lost claim.
-        context.segment.closing.close_thread = partial(
-            self._close_thread, deps, graph, state_config, role=profile is not None
-        )
-        deps.hydrate_source_receipts(existing)
-        await deps.acheck_abort()
-        deps.prior_usage = _checkpointed_usage(existing)
-        deps.tool_use_counts = _checkpointed_tool_use_counts(existing)
-        deps.web_searches = _checkpointed_web_searches(existing)
-        deps.knowledge_searches = _checkpointed_knowledge_searches(existing)
-        deps.source_coverage = _checkpointed_source_coverage(existing)
-        _hydrate_document_analyses(deps, existing)
-        deps.tool_calls_used = _checkpointed_tool_call_count(
-            existing, uncounted=result_calls
-        )
-        (
-            deps.emitted_tool_start_ids,
-            deps.emitted_tool_finish_ids,
-        ) = _checkpointed_tool_event_ids(existing)
-        deps.checkpointed_steps = _checkpointed_steps(existing)
-        loaded = await self._reactivate_loaded_skills(deps, existing)
-        if loaded:
-            # Where another editor continues the run, the probe rechecks the
-            # loaded skills for the owner at every safepoint.
-            context.segment.note_loaded_skills(loaded)
-        _recover_clarified_answers(deps, existing)
-        _reactivate_editor_read_receipts(deps, existing)
-
-        terminal_limit = await latest_terminal_limit_choice(self._control, run_id=run_id)
-        if terminal_limit is not None:
-            gate, choice, record = terminal_limit
-            return await _with_outcome_on_failure(
-                deps,
-                lambda: self._apply_terminal_limit_choice(
-                    request,
-                    deps,
-                    gate=gate,
-                    choice=choice,
-                    clarification_id=record.clarification_id,
-                    transcript_state=existing,
-                ),
-            )
-
-        remaining_steps = deps.step_limit - deps.checkpointed_steps
-        if remaining_steps <= 0 and bool(getattr(existing, "next", ())):
-            if profile is not None:
-                return await self._role_result(
-                    request, deps, profile, existing,
-                    status=WORK_RESULT_BUDGET_EXHAUSTED,
-                    detail="The role reached its step limit.",
-                )
-            gate = AgentLimitGate(
-                kind="steps",
-                current=deps.step_limit,
-                proposed=next_extended_limit(
-                    current=deps.step_limit,
-                    ceiling=deps.step_ceiling,
-                ),
-                ceiling=deps.step_ceiling,
-                used=deps.checkpointed_steps,
-            )
-            return await self._park_for_limit(request, context, deps, gate=gate)
-
-        config = {
-            "configurable": {"thread_id": run_id},
-            # LangGraph applies this bound to one invocation. Subtracting
-            # the checkpoint's cumulative step coordinate turns it into the
-            # published run-wide allowance across approvals and resumes.
-            "recursion_limit": max(1, remaining_steps),
-        }
-        graph_input = await self._graph_input(request, run_id, existing, deps)
-
-        from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
+        variant = self._graph_variant(autonomy, source_policy=deps.source_policy, profile=profile)
+        result_calls = result_call_names(profile)
 
         def execution_snapshot() -> dict[str, Any]:
             # Built at EMISSION time so tool-boundary snapshots carry the
             # counters as they stand after the boundary, not as they stood
-            # when the segment started.
+            # when the segment started. The run's phases are part of it; once
+            # its answer is written, it says so.
+            phases = deps.phases.snapshot()
+            written = any(entry["phase_id"] == "write" and entry["state"] == "done" for entry in phases)
             return _asserted_execution_snapshot({
                 "current_node": _KERNEL_NODE,
-                "phase": "execution",
+                "phase": "done" if written else "execution",
                 "execution": self._execution_payload(
                     request, deps, consent_reason=_kernel_consent_reason(deps)
                 ),
+                "phases": phases,
             })
 
-        await deps.aemit(
-            PHASE_CHANGED_EVENT,
-            {
-                "phase": "execution",
-                "previous_phase": "",
-                "snapshot": execution_snapshot(),
-            },
+        # The run's phases, from where its last segment left them; every row writes the run's snapshot.
+        # A review that waits for its role parks inside its phase, which stays as it stands.
+        deps.phases = EventPhaseReporter(
+            KERNEL_PHASES,
+            emit=phase_rows(deps.execution.events.emit),
+            progress=phase_progress(deps.execution.progress),
+            span=_kernel_phase_span(deps),
+            stored=opened.stored_phases,
+            snapshot=execution_snapshot,
+            parks=(AwaitingReview,),
         )
-        set_kernel_deps(deps)
+
+        if self._segments is None:
+            raise RuntimeError("The kernel's segments run in the runtime: the composition root hands its runner in.")
         try:
-            with observe_structured_retries(
-                lambda node, notice: _emit_kernel_model_retry(
-                    deps, node, notice
+            outcome = await self._segments(
+                SegmentRequest(
+                    run_id=run_id,
+                    variant=variant,
+                    config=state_config,
+                    # The graph is shared: this segment's own state travels with the call, for a
+                    # fresh segment and a resumed one alike.
+                    context=deps.segment_context(),
+                    remaining_calls=current_budget_guard().headroom(BudgetMeter.MODEL_CALLS),
+                    result_calls=result_calls,
+                    execution_snapshot=execution_snapshot,
+                    presentations=self._presentations,
+                    restore=partial(self._restore, request, context, deps),
+                    first_input=partial(self._first_input, request, run_id, deps),
+                    resume_value=partial(self._resume_value, run_id, deps),
+                    before_stream=partial(self._before_stream, deps, execution_snapshot),
                 )
+            )
+        except (CheckpointTypeBlocked, CheckpointOrderUnsafe, CheckpointInputUnsafe):
+            # Neither archive nor delete a thread we cannot safely resume.
+            closing.close_thread = None
+            raise
+        if outcome.kind == "held":
+            return outcome.held
+        if isinstance(outcome.error, BudgetExhausted) and profile is None:
+            refusal = outcome.error
+            meter = refusal.meter
+            limits = current_budget_guard().limits
+            joint = meter is BudgetMeter.INPUT_TOKENS and meter not in limits.limits
+            kind = "tokens" if joint else meter.value
+            current, ceiling = limits.extension_range("tokens" if joint else meter)
+            if (
+                not refusal.soft and not refusal.detail_code
+                and (joint or meter in (BudgetMeter.WALL_SECONDS, BudgetMeter.MODEL_CALLS, BudgetMeter.COST_MICROS))
+                and current is not None and ceiling is not None and current < ceiling
             ):
-                interrupts: list[Any] = []
-                # Closed on every exit, so a stopped segment never leaves the
-                # graph's generator for the garbage collector to finish.
-                async with contextlib.aclosing(
-                    graph.astream(
-                        graph_input,
-                        config=config,
-                        stream_mode="updates",
-                        durability=_CHECKPOINT_DURABILITY,
+                used = current
+                required = 0
+                if joint or meter is BudgetMeter.COST_MICROS:
+                    view = deps.budget_report.latest
+                    if joint:
+                        used = sum(view.measured_usage.values())
+                    else:
+                        reading = view.meters[meter]
+                        used = reading.committed - reading.held
+                    required = int(refusal.used)
+                if required <= ceiling or view.meters[BudgetMeter.MODEL_CALLS].committed:
+                    proposed = current if required > ceiling else next_extended_limit(
+                        current=current, ceiling=ceiling, required=required,
                     )
-                ) as updates:
-                    async for update in updates:
-                        if isinstance(update, dict):
-                            interrupts.extend(
-                                await _observe_update(deps, update, execution_snapshot, self._presentations)
-                            )
-        except AgentTokenBudgetExceeded:
-            # The budget stop at the model boundary: the kernel names the limit, the
-            # frame ends the run with its spend, its outcome and its thread (a stop of
-            # the run takes the same way without this report).
-            token_used = sum(deps.run_usage().values())
-            token_payload = {
-                "kind": "tokens",
-                "used": max(0, token_used),
-                "limit": deps.token_budget,
-                "ceiling": deps.token_budget,
-                "extendable": False,
-                "recoverable": False,
-                "reason": "operator_ceiling_exactly_once_required",
-                "state": "failed_at_model_boundary",
-            }
-            await deps.aemit(LIMIT_REACHED_EVENT, token_payload)
-            await emit_narration(
-                deps.aemit,
-                narration_id=f"n-limit-tokens-{deps.run_id[-12:]}",
-                kind="limit",
-                text=t(
-                    {"language": deps.answer_language.code},
-                    "agent_limit_tokens_narration",
-                ),
-                phase="execution",
-                guard=deps.guard_reader_text,
+                    return await self._park_for_limit(
+                        request, context, deps,
+                        gate=AgentLimitGate(kind=kind, current=current, used=used, ceiling=ceiling, proposed=proposed),
+                    )
+            await deps.aemit(LIMIT_REACHED_EVENT, {
+                "kind": meter.value, "meter": meter.value, "extendable": False,
+                "recoverable": False, "state": "failed_at_model_boundary",
+            })
+            raise refusal
+        if outcome.kind in {"limit", "schema_invalid"} and profile is not None:
+            from inqtrix.execution_failures import safe_failure_detail
+
+            # A role never parks at the user: its limits and an
+            # unrepairable result are outcomes the parent reads.
+            failed = WORK_RESULT_SCHEMA_INVALID if outcome.kind == "schema_invalid" else WORK_RESULT_BUDGET_EXHAUSTED
+            log.warning(
+                "Role run %s (%s) ended without a usable result: %s.",
+                run_id, profile.name, failed,
             )
-            raise
-        except AgentCancelled:
-            # A stop the segment saw itself: the frame ends the run.
-            raise
-        except Exception as exc:
-            # Both loop ceilings stop at checkpoint-safe boundaries. They
-            # therefore reuse the native clarification wait/resume contract
-            # instead of becoming a generic failure or a silent partial.
-            from langgraph.errors import GraphRecursionError
-
-            from inqtrix.agents.kernel.middleware import (
-                KernelToolBudgetExceeded,
+            return await self._role_result(
+                request, deps, profile, await outcome.thread(),
+                status=failed,
+                detail=safe_failure_detail(outcome.error),
             )
-
-            if profile is not None:
-                from langchain.agents.structured_output import (
-                    StructuredOutputValidationError,
-                )
-
-                from inqtrix.execution_failures import safe_failure_detail
-
-                # A role never parks at the user: its limits and an
-                # unrepairable result are outcomes the parent reads.
-                failed = (
-                    WORK_RESULT_BUDGET_EXHAUSTED
-                    if isinstance(exc, (GraphRecursionError, KernelToolBudgetExceeded))
-                    else WORK_RESULT_SCHEMA_INVALID
-                    if isinstance(exc, StructuredOutputValidationError)
-                    else ""
-                )
-                if failed:
-                    log.warning(
-                        "Role run %s (%s) ended without a usable result: %s.",
-                        run_id, profile.name, failed,
-                    )
-                    return await self._role_result(
-                        request, deps, profile, await graph.aget_state(state_config),
-                        status=failed, detail=safe_failure_detail(exc),
-                    )
-            if isinstance(exc, GraphRecursionError):
-                stopped = await graph.aget_state(state_config)
-                deps.checkpointed_steps = max(
-                    deps.step_limit, _checkpointed_steps(stopped)
-                )
-                return await self._park_for_limit(
-                    request,
-                    context,
-                    deps,
-                    gate=AgentLimitGate(
-                        kind="steps",
-                        current=deps.step_limit,
-                        proposed=next_extended_limit(
-                            current=deps.step_limit,
-                            ceiling=deps.step_ceiling,
-                        ),
-                        ceiling=deps.step_ceiling,
-                        used=deps.checkpointed_steps,
-                    ),
-                )
-            if isinstance(exc, KernelToolBudgetExceeded):
-                deps.tool_calls_used = max(
-                    0, exc.attempted - exc.batch_size
-                )
-                return await self._park_for_limit(
-                    request,
-                    context,
-                    deps,
-                    gate=AgentLimitGate(
-                        kind="tool_calls",
+        if outcome.limit_kind == "tool_calls":
+            deps.counters.tool_calls_used = max(
+                0, outcome.attempted - outcome.batch_size
+            )
+            return await self._park_for_limit(
+                request,
+                context,
+                deps,
+                gate=AgentLimitGate(
+                    kind="tool_calls",
+                    current=deps.tool_call_limit,
+                    proposed=next_extended_limit(
                         current=deps.tool_call_limit,
-                        proposed=next_extended_limit(
-                            current=deps.tool_call_limit,
-                            ceiling=deps.tool_call_ceiling,
-                            required=exc.attempted,
-                        ),
                         ceiling=deps.tool_call_ceiling,
-                        used=deps.tool_calls_used,
+                        required=outcome.attempted,
                     ),
-                )
-            from inqtrix.agents.kernel.transcript import archive_checkpoint
+                    ceiling=deps.tool_call_ceiling,
+                    used=deps.counters.tool_calls_used,
+                ),
+            )
+        if outcome.kind not in {"completed", "parked"}:
+            from inqtrix.agents.kernel.transcript_archive import archive_checkpoint
 
-            await archive_checkpoint(deps, lambda: graph.aget_state(state_config), required=False)
+            await archive_checkpoint(deps, outcome.thread, required=False)
             # The graph failed on its own: the record says so, and the
             # original error goes on.
             await _send_kernel_outcome(deps, final="failed")
-            raise
-        finally:
-            set_kernel_deps(None)
+            raise outcome.error
 
         # Every decision after the loop sends the segment's outcome record
         # once: the normal end at its own place, any error leaving the
@@ -1181,7 +1022,7 @@ class KernelAgentAlgorithm:
         return await _with_outcome_on_failure(
             deps,
             lambda: self._conversation_post_loop(
-                request, context, deps, graph, config, state_config, interrupts, profile
+                request, context, deps, outcome.thread, list(outcome.interrupts), profile
             ),
         )
 
@@ -1190,10 +1031,8 @@ class KernelAgentAlgorithm:
         request: "RunRequest",
         context: "RunContext",
         deps: KernelDeps,
-        graph: Any,
-        config: dict[str, Any],
-        state_config: dict[str, Any],
-        interrupts: list[Any],
+        thread: Any,
+        interrupts: list[ParkedInterrupt],
         profile: RoleProfile | None,
     ) -> "RunResult":
         """Finish one segment after its loop: park, role result, or the
@@ -1215,123 +1054,32 @@ class KernelAgentAlgorithm:
                     ("Multiple parallel kernel interrupts in one segment are not "
                     "supported.")
                 )
-            origin, payload = translate_kernel_interrupt(
-                interrupts[0].value
-            )
-            if origin == TOOL_APPROVAL_INTERRUPT:
+            parked = interrupts[0]
+            if parked.kind == TOOL_APPROVAL_INTERRUPT:
                 await self._ensure_tool_approval(
                     run_id,
                     deps,
-                    interrupt_id=str(interrupts[0].id),
-                    payload=payload,
+                    interrupt_id=parked.interrupt_id,
+                    payload=parked.payload,
                 )
-            await context.park(_WAITING_STATUS_BY_ORIGIN[origin])
+            await context.park(_WAITING_STATUS_BY_ORIGIN[parked.kind])
             return self._parked_result(request, deps)
 
-        state = await graph.aget_state(config)
+        state = await thread()
         if profile is not None:
             return await self._role_result(request, deps, profile, state)
-        deps.checkpointed_steps = _checkpointed_steps(state)
-        deps.tool_calls_used = _checkpointed_tool_call_count(state)
-        answer = _final_answer(state.values.get("messages") or [])
-        if not answer:
-            from inqtrix.agents.kernel.transcript import archive_checkpoint
-
-            await archive_checkpoint(deps, state)
-            raise RuntimeError(
-                ("The kernel finished without answer text (finish without an AI "
-                "message).")
-            )
-        canvases = await self._current_run_canvases(deps)
-        deps.effective_response_form = "canvas" if canvases else "chat"
-        if deps.verify_level not in VERIFY_LEVELS:
-            raise RuntimeError(
-                "The kernel segment reached the review gate without a "
-                f"resolved report-quality level (got {deps.verify_level!r}); "
-                "an unresolved level must not read as 'nothing to verify'."
-            )
-        if review_required(deps.verify_level):
-            draft = answer
-
-            def review() -> str:
-                # The review's model calls are synchronous: the whole pass
-                # runs on the transition lane.
-                with observe_structured_retries(
-                    lambda node, notice: _emit_kernel_model_retry(
-                        deps, node, notice
-                    )
-                ):
-                    # Inside the review's lane: a stop during the draft's
-                    # citation check ends the run like a stop in the review.
-                    _show_answer_draft(deps, draft)
-                    return self._deep_verify(
-                        deps,
-                        request,
-                        draft,
-                        canvases,
-                        messages=list(state.values.get("messages") or []),
-                    )
-
-            # The checkpoint goes only after the run's terminal write: a
-            # redelivered segment that died inside the verify pass finds it.
-            try:
-                answer = await aio.run_legacy_segment(review)
-            except AwaitingReview:
-                # Slot-free wait, woken by the child's terminal write. The
-                # thread is finished, so the resumed segment re-enters this
-                # post-loop without a model turn and finds the child again.
-                await context.park("waiting_for_children")
-                return self._parked_result(request, deps)
-        else:
-            # A Stufe that verifies nothing is the published contract,
-            # not a fallback — it says so instead of leaving the run's
-            # review state to be guessed from an absence, in the activity
-            # and in the outcome record. A request without a Stufe skips
-            # the review by its legacy depth rule: no Stufe waived it, so
-            # its record reads ``not_run``.
-            if deps.tier:
-                deps.review_facts = {"last_review": {"status": "waived", "round": 0}}
-            await deps.aemit(
-                ACTIVITY_EVENT,
-                waived_activity(
-                    deps.verify_level,
-                    tier=deps.tier,
-                    language=_answer_language(deps),
-                ),
-            )
-        # A repair is a synchronous model call: the check runs on the transition lane.
-        answer = await aio.run_legacy_segment(
-            partial(_validate_kernel_answer_citations, deps, answer, list(deps.evidence_refs.values()))
-        )
-        if "outputs" in deps.review_facts:
-            # The record counts the statements of the answer as published.
-            deps.review_facts["outputs"]["chat"] = answer
-        answer_claim_bindings: list[dict[str, Any]] = []
-        # Answer-artifact persistence belongs to the native RunService
-        # publisher.  The kernel returns the post-verify Markdown and its
-        # reference state; publication begins only after this algorithm has
-        # completed, so no client can observe the final body before streaming.
-        await aio.run_legacy_segment(partial(_stage_kernel_memory, deps, answer))
-        from inqtrix.agents.kernel.transcript import archive_checkpoint
-
-        await archive_checkpoint(deps, state)
-        # After everything that can still fail the run; the checkpoint goes
-        # at the end of the segment, after the run's terminal write.
-        await _send_kernel_outcome(deps, final="completed")
-        await deps.aemit(
-            PHASE_CHANGED_EVENT,
-            {
-                "phase": "done",
-                "previous_phase": "execution",
-                "snapshot": {
-                    "current_node": _KERNEL_NODE,
-                    "phase": "done",
-                    "execution": self._execution_payload(
-                        request, deps, consent_reason=_kernel_consent_reason(deps)
-                    ),
-                },
-            },
-        )
+        try:
+            # The answer turn: where this segment ran the model call that wrote the answer, the span starts
+            # with that call (``_kernel_phase_span``); the review and the revision run inside it.
+            with deps.phases.phase("write"):
+                answer = await self._write_answer(request, deps, state)
+        except AwaitingReview:
+            # Slot-free wait, woken by the child's terminal write. The
+            # thread is finished, so the resumed segment re-enters this
+            # post-loop without a model turn and finds the child again. The
+            # phases stay as they stand: the resumed segment goes on in them.
+            await context.park("waiting_for_children")
+            return self._parked_result(request, deps)
         # The surfaced reference list follows the answer's citations
         # (cited-only, basis fallback via _result_references).  The central
         # publisher persists this exact exported projection on the answer
@@ -1342,17 +1090,22 @@ class KernelAgentAlgorithm:
             list(deps.evidence_refs.values()),
             basis=deps.gathered_reference_ids,
         )
+        # A readable answer survives an unavailable review or a discarded revision.
+        # It does not release another paid assignment in either case.
+        reviewed = not review_required(deps.preset.quality.verify) or (
+            deps.review_facts.get("last_review", {}).get("status") == "completed"
+            and revision_state(deps.review_facts.get("results", ())) not in {"discarded", "partially_discarded"}
+        )
+        context.segment.closing.full_answer = deps.inbox is not None and deps.inbox.settled and reviewed
         return RunResult(
             answer=answer,
             raw={
                 "answer": answer,
-                "usage": dict(deps.usage),
                 "result_state": {
-                    "usage_total": deps.run_usage(),
                     "answer": answer,
                     "cancelled": False,
                     "report_references": report_references,
-                    "answer_claim_bindings": answer_claim_bindings,
+                    "answer_claim_bindings": [],
                     "all_citations": [
                         str(item.get("url") or "")
                         for item in deps.evidence_refs.values()
@@ -1366,23 +1119,101 @@ class KernelAgentAlgorithm:
                     "execution": self._execution_payload(
                         request, deps, consent_reason=_kernel_consent_reason(deps)
                     ),
+                    "phases": deps.phases.snapshot(),
                 },
             },
         )
 
-    async def _close_thread(
-        self, deps: KernelDeps, graph: Any, state_config: dict[str, Any], *, role: bool
-    ) -> None:
+    async def _write_answer(self, request: "RunRequest", deps: KernelDeps, state: Any) -> str:
+        """The answer turn of a conversation: its answer reviewed where the run owes a review, checked for its
+        citations, staged and recorded; returns the answer the run publishes.
+
+        Raises:
+            AwaitingReview: The review's role still runs; the run parks until it is terminal.
+        """
+        deps.counters.tool_calls_used = state.tool_calls()
+        answer = _final_answer(state.values.get("messages") or [])
+        if not answer:
+            from inqtrix.agents.kernel.transcript_archive import archive_checkpoint
+
+            await archive_checkpoint(deps, state)
+            raise RuntimeError(
+                ("The kernel finished without answer text (finish without an AI "
+                "message).")
+            )
+        canvases = await self._current_run_canvases(deps)
+        deps.effective_response_form = "canvas" if canvases else "chat"
+        if review_required(deps.preset.quality.verify):
+            draft = answer
+
+            def review() -> str:
+                # The review's model calls are synchronous: the whole pass
+                # runs on the transition lane. Inside the review's lane: a
+                # stop during the draft's citation check ends the run like a
+                # stop in the review.
+                _show_answer_draft(deps, draft)
+                return self._deep_verify(
+                    deps,
+                    request,
+                    draft,
+                    canvases,
+                    messages=list(state.values.get("messages") or []),
+                )
+
+            # The checkpoint goes only after the run's terminal write: a
+            # redelivered segment that died inside the verify pass finds it.
+            answer = await aio.run_legacy_segment(review)
+        else:
+            deps.review_facts = {"last_review": {"status": "waived", "round": 0}}
+            deps.phases.skip("review")
+            await deps.narrate(
+                narration_id="kernel_review_waived",
+                kind="decision",
+                template_key="kernel_review_waived",
+                params={"tier": deps.tier},
+                related=(RelatedKey(kind="phase", key="review"),),
+                phase_id="review",
+            )
+        # A repair is a synchronous model call: the check runs on the transition lane.
+        answer = await aio.run_legacy_segment(
+            partial(_validate_kernel_answer_citations, deps, answer, list(deps.evidence_refs.values()))
+        )
+        if "outputs" in deps.review_facts:
+            # The record counts the statements of the answer as published.
+            deps.review_facts["outputs"]["chat"] = answer
+        # Answer-artifact persistence belongs to the native RunService
+        # publisher.  The kernel returns the post-verify Markdown and its
+        # reference state; publication begins only after this algorithm has
+        # completed, so no client can observe the final body before streaming.
+        await _stage_memory(deps, answer)
+        from inqtrix.agents.kernel.transcript_archive import archive_checkpoint
+
+        await archive_checkpoint(deps, state)
+        # After everything that can still fail the run; the checkpoint goes
+        # at the end of the segment, after the run's terminal write.
+        await _send_kernel_outcome(deps, final="completed")
+        return answer
+
+    async def _thread_state(self, deps: KernelDeps, state_config: dict[str, Any]) -> CheckpointView:
+        """The view of the run's thread, read by the runtime through the graph of the run's conversation."""
+        variant = self._graph_variant(deps.autonomy, source_policy=deps.source_policy, profile=None)
+        return await self._segments.view(variant, state_config)
+
+    async def _close_thread(self, deps: KernelDeps, state_config: dict[str, Any], *, role: bool) -> None:
         """End the run's thread after its terminal write: the transcript, then the checkpoint.
 
         A conversation archives its transcript first where the segment did not,
         and keeps the checkpoint where that fails. A role archives none: it holds
         nothing but re-read material.
         """
+        if deps.inbox is not None and not deps.inbox.settled:
+            # Preparation itself may have failed before the inbox could be read.
+            log.warning("Checkpoint retained while session input delivery is unresolved (run=%s).", deps.run_id)
+            return
         if not role and not deps.transcript_archive_id:
-            from inqtrix.agents.kernel.transcript import archive_checkpoint
+            from inqtrix.agents.kernel.transcript_archive import archive_checkpoint
 
-            await archive_checkpoint(deps, await graph.aget_state(state_config))
+            await archive_checkpoint(deps, await self._thread_state(deps, state_config))
         await self._checkpointer.adelete_thread_strict(deps.run_id)
 
     def _parked_result(
@@ -1395,9 +1226,7 @@ class KernelAgentAlgorithm:
             answer="",
             raw={
                 "answer": "",
-                "usage": dict(deps.usage),
                 "result_state": {
-                    "usage_total": deps.run_usage(),
                     "parked": True,
                     "cancelled": False,
                     "execution": self._execution_payload(
@@ -1420,9 +1249,6 @@ class KernelAgentAlgorithm:
         """Park one checkpoint-safe limit through the native input gate."""
         from inqtrix.harness.contracts.results import RunResult
 
-        _log_disproportionate_budget(
-            deps, run_kind="conversation", bound=gate.kind
-        )
         record, created = await create_or_get_limit_gate(
             self._control,
             run_id=deps.run_id,
@@ -1430,6 +1256,7 @@ class KernelAgentAlgorithm:
             language=deps.answer_language.code,
         )
         payload = gate.payload(clarification_id=record.clarification_id)
+        payload["meter"] = gate.kind
         await deps.aemit(LIMIT_REACHED_EVENT, {**payload, "state": "waiting_for_input"})
         if created:
             await deps.aemit(
@@ -1441,25 +1268,21 @@ class KernelAgentAlgorithm:
                     "question_count": 1,
                 },
             )
-            # The question is the MODEL's own words, put in front of the
-            # reader verbatim, so it goes through the same guard the
-            # canvas write uses.
-            await emit_narration(
-                deps.aemit,
+            # The card's question as a line: the runtime's template and the
+            # gate's numbers, no model text.
+            key, numbers = gate.narration()
+            await deps.narrate(
                 narration_id=f"n-limit-{record.clarification_id}",
-                kind="limit",
-                text=record.question,
-                phase="execution",
-                guard=deps.guard_reader_text,
+                kind="decision",
+                template_key=key,
+                params=numbers,
             )
         await context.park("waiting_for_input")
         return RunResult(
             answer="",
             raw={
                 "answer": "",
-                "usage": dict(deps.usage),
                 "result_state": {
-                    "usage_total": deps.run_usage(),
                     "parked": True,
                     "cancelled": False,
                     "limit": payload,
@@ -1491,7 +1314,7 @@ class KernelAgentAlgorithm:
             "state": "decided",
         }
         await deps.aemit(LIMIT_DECIDED_EVENT, payload)
-        from inqtrix.agents.kernel.transcript import archive_checkpoint
+        from inqtrix.agents.kernel.transcript_archive import archive_checkpoint
 
         await archive_checkpoint(deps, transcript_state)
         if choice == LIMIT_CHOICE_CANCEL:
@@ -1500,9 +1323,7 @@ class KernelAgentAlgorithm:
                 answer="",
                 raw={
                     "answer": "",
-                    "usage": dict(deps.usage),
                     "result_state": {
-                        "usage_total": deps.run_usage(),
                         "cancelled": True,
                         "cancel_reason": "limit_cancelled_by_user",
                         "limit": payload,
@@ -1517,36 +1338,22 @@ class KernelAgentAlgorithm:
         if choice != LIMIT_CHOICE_PARTIAL:
             raise RuntimeError(f'Unknown terminal limit decision: {choice!r}')
 
-        answer = _partial_limit_answer(
-            gate,
-            list(deps.evidence_refs.values()),
-            language=deps.answer_language.code,
-            documents=await self._documents_for_the_receipt(deps),
-        )
-        answer = await aio.run_legacy_segment(
-            partial(_validate_kernel_answer_citations, deps, answer, list(deps.evidence_refs.values()))
-        )
+        # The partial answer is the run's answer turn.
+        with deps.phases.phase("write"):
+            answer = _partial_limit_answer(
+                gate,
+                list(deps.evidence_refs.values()),
+                language=deps.answer_language.code,
+                documents=await self._documents_for_the_receipt(deps),
+                higher_tier=has_higher_tier(deps.tier, deps.max_tier),
+            )
+            answer = await aio.run_legacy_segment(
+                partial(_validate_kernel_answer_citations, deps, answer, list(deps.evidence_refs.values()))
+            )
+            deps.effective_response_form = "chat"
+            # A partial answer ends the run as completed; no review ran on it.
+            await _send_kernel_outcome(deps, final="completed")
         answer_claim_bindings: list[dict[str, Any]] = []
-        deps.effective_response_form = "chat"
-        # A partial answer ends the run as completed; no review ran on it.
-        await _send_kernel_outcome(deps, final="completed")
-        await deps.aemit(
-            PHASE_CHANGED_EVENT,
-            {
-                "phase": "done",
-                "previous_phase": "execution",
-                "snapshot": {
-                    "current_node": _KERNEL_NODE,
-                    "phase": "done",
-                    "execution": self._execution_payload(
-                        request,
-                        deps,
-                        consent_reason=_kernel_consent_reason(deps),
-                    ),
-                    "limit": payload,
-                },
-            },
-        )
         references = _result_references(
             answer,
             list(deps.evidence_refs.values()),
@@ -1556,9 +1363,7 @@ class KernelAgentAlgorithm:
             answer=answer,
             raw={
                 "answer": answer,
-                "usage": dict(deps.usage),
                 "result_state": {
-                    "usage_total": deps.run_usage(),
                     "answer": answer,
                     "cancelled": False,
                     "partial": True,
@@ -1581,6 +1386,7 @@ class KernelAgentAlgorithm:
                         deps,
                         consent_reason=_kernel_consent_reason(deps),
                     ),
+                    "phases": deps.phases.snapshot(),
                 },
             },
         )
@@ -1598,6 +1404,8 @@ class KernelAgentAlgorithm:
             knowledge_boundary_payload,
         )
 
+        from inqtrix.providers.base import reported_capability
+
         limits = _limit_payloads(deps)
 
         return execution_payload(
@@ -1607,7 +1415,8 @@ class KernelAgentAlgorithm:
                 or request.response_form
                 or "auto"
             ),
-            depth=deps.depth,
+            tier=deps.tier,
+            live_text=reported_capability(deps.llm, "supports_streaming", model=deps.model),
             model=deps.model,
             reasoning_effort=deps.reasoning_effort,
             source_policy=deps.source_policy,
@@ -1654,52 +1463,28 @@ class KernelAgentAlgorithm:
                 "Role run %s (%s) ended with free text instead of its typed result.",
                 deps.run_id, profile.name,
             )
-        deps.checkpointed_steps = _checkpointed_steps(state)
-        deps.tool_calls_used = _checkpointed_tool_call_count(
-            state, uncounted=_result_call_names(profile)
-        )
-        _log_disproportionate_budget(
-            deps,
-            run_kind=f"role {profile.name}",
-            # A role never parks, so the only budget that can stop it is the
-            # one its typed status names.
-            bound=(
-                "tool_calls" if status == WORK_RESULT_BUDGET_EXHAUSTED else ""
-            ),
-        )
-        work_result = build_work_result(
-            profile,
-            status=status,
-            structured=structured if status == WORK_RESULT_COMPLETED else None,
-            messages=messages,
-            detail=detail,
-        )
-        execution = self._execution_payload(
-            request, deps, consent_reason=_kernel_consent_reason(deps)
-        )
-        await deps.aemit(
-            PHASE_CHANGED_EVENT,
-            {
-                "phase": "done",
-                "previous_phase": "execution",
-                "snapshot": {
-                    "current_node": _KERNEL_NODE,
-                    "phase": "done",
-                    "execution": execution,
-                },
-            },
-        )
+        deps.counters.tool_calls_used = state.tool_calls(result_call_names(profile))
+        # A role's typed result is its answer turn.
+        with deps.phases.phase("write"):
+            work_result = build_work_result(
+                profile,
+                status=status,
+                structured=structured if status == WORK_RESULT_COMPLETED else None,
+                messages=messages,
+                detail=detail,
+            )
         return RunResult(
             answer="",
             raw={
                 "answer": "",
-                "usage": dict(deps.usage),
                 "result_state": {
-                    "usage_total": deps.run_usage(),
                     "answer": "",
                     "cancelled": False,
                     "work_result": work_result,
-                    "execution": execution,
+                    "execution": self._execution_payload(
+                        request, deps, consent_reason=_kernel_consent_reason(deps)
+                    ),
+                    "phases": deps.phases.snapshot(),
                 },
             },
         )
@@ -1767,6 +1552,7 @@ class KernelAgentAlgorithm:
             own_review_diagnostics,
             review_released_sources,
             run_approval_diagnostics,
+            run_editor_proposal_diagnostics,
             run_tool_use_diagnostic,
         )
         from inqtrix.agents.report_quality import cited_references
@@ -1774,26 +1560,32 @@ class KernelAgentAlgorithm:
 
         _review_words = {"language": deps.answer_language.code}
 
-        def _review_narration(text: str, *, final: bool) -> None:
-            run_coro(_review_line(deps, text, final=final))
+        def _review_narration(
+            kind: NarrationKind,
+            template_key: str,
+            *,
+            final: bool,
+            params: Mapping[str, int] | None = None,
+            related: Sequence[RelatedKey] = (),
+        ) -> None:
+            run_coro(deps.review_line(kind, template_key, final=final, params=params, related=related))
 
-        def _review_summary() -> str:
-            # The final narration after a verdict IS the outcome record's
-            # summary, built from the same review facts the segment sends:
-            # the narration cannot say more, or less, than the record.
-            return build_outcome(
-                {
-                    **_kernel_review_report(deps.review_facts, by_cancel=False),
-                    "language": _answer_language(deps),
-                },
-                run_id=deps.run_id,
-                final="completed",
-                guard=deps.guard_reader_text,
-            )["summary"]
+        def _review_finished() -> None:
+            # The closing line after a verdict names the run's outcome
+            # record, which the segment sends from the same review facts:
+            # the desk words the line from the record, so it cannot say
+            # more, or less, than the record.
+            _review_narration(
+                "finding",
+                "kernel_review_finished",
+                final=True,
+                related=(RelatedKey(kind="entity", key=outcome_id(deps.run_id)),),
+            )
 
-        from inqtrix.agents.kernel.transcript import loaded_skill_result
+        from inqtrix.harness.contracts.markers import loaded_skill_result
         from inqtrix.harness.contracts.markers import SKILL_INPUTS_RESOLVED_FLAG
 
+        skill_loaders = deps.trusted_tools.get(TrustedArtifact.SKILL_ACTIVATION, frozenset())
         resolved_skill_blocks: list[str] = []
         for message in messages:
             content = getattr(message, "content", "")
@@ -1811,7 +1603,7 @@ class KernelAgentAlgorithm:
                         SKILL_INPUTS_RESOLVED_FLAG
                     )
                 )
-            ) or loaded_skill_result(message)
+            ) or loaded_skill_result(message, skill_loaders)
             if trusted_resolved_block:
                 resolved_skill_blocks.append(content)
         from inqtrix.agents.source_policy import effective_source_policy
@@ -1854,16 +1646,22 @@ class KernelAgentAlgorithm:
         source_titles.update({
             item.artifact_id: str(item.title or "").strip() for item in canvases
         })
+        # An editor document the run read stands under the title its read found.
+        source_titles.update({
+            document_id: title for document_id, title in deps.editor_read_titles.items() if title.strip()
+        })
         # The run's clarifications and the user's decisions on its calls as the
         # store holds them, not as a transcript phrased them: a resumed or
         # compacted run reads the same records.
         clarification_records, approval_records = run_coro(_review_records(deps.control, deps.run_id))
-        # What this run read itself, what its user decided on its calls and
-        # which tools it called: server records the review may rely on for
-        # what the run's own outputs claim and for how the run worked.
+        # What this run read itself, what its user decided on its calls, what
+        # it proposed to editor documents and which tools it called: server
+        # records the review may rely on for what the run's own outputs claim
+        # and for how the run worked.
         own_reading = [
             *own_review_diagnostics(deps, titles=source_titles, language=answer_language),
             *run_approval_diagnostics(deps.run_id, approval_records, language=answer_language),
+            *run_editor_proposal_diagnostics(deps.run_id, messages, language=answer_language),
             run_tool_use_diagnostic(deps.run_id, messages, language=answer_language),
         ]
         own_reading_ids = {item["basis_id"] for item in own_reading}
@@ -1949,9 +1747,7 @@ class KernelAgentAlgorithm:
             run_service=deps.run_service,
             emit=deps.emit,
             visible_to=deps.visible_to,
-            llm=deps.llm,
-            timeout=deps.timeout,
-            revision_call=ModelCall(_KERNEL_NODE, deps.model, deps.reasoning_effort, deps.context_trigger_tokens),
+            revision_call=ModelCall(deps.model_gateway, deps.model_route),
             review_call=_review_model_call(deps),
             role_available=child_port is not None,
         )
@@ -1959,43 +1755,37 @@ class KernelAgentAlgorithm:
         # The Stufe decides WHETHER a run is reviewed; the size of the
         # material decides HOW. A bounded role that re-reads the released
         # documents for itself is the right instrument above the budget
-        # and the most expensive one below it.
-        review = request_review(
-            host,
-            subject,
-            on_start=lambda: _review_narration(
-                t(_review_words, "kernel_review_running"), final=False
-            ),
-        )
-        if review.usage:
-            # The in-prompt transport spends on THIS run's model; only the
-            # role carried its own booking through the child run.
-            deps.book_usage(
-                review.usage["prompt_tokens"], review.usage["completion_tokens"]
+        # and the most expensive one below it. A role that still runs parks
+        # the run inside the phase.
+        with deps.phases.phase("review"):
+            review = request_review(
+                host,
+                subject,
+                on_start=lambda: _review_narration("change", "kernel_review_running", final=False),
             )
+            if review.verdict is None:
+                # Owed, and no usable verdict: the review phase failed. Its line
+                # below names the reason.
+                deps.phases.fail("review")
         if review.verdict is None:
             # What the outcome record reports for a review that was owed
             # and produced no usable verdict.
             deps.review_facts = {
                 "last_review": {"status": "unavailable", "round": 1, "reason": review.reason},
             }
-            deps.emit(
-                ACTIVITY_EVENT,
-                unavailable_activity(review, _review_words["language"] or ""),
-            )
+            # What the review left instead of a verdict can be model text: the
+            # log names its length, never the text.
             log.warning(
                 "Run %s: the '%s' report-quality level owes a review pass; it "
-                "did not run (transport=%s, reason=%s).",
+                "did not run (transport=%s, reason=%s, detail_chars=%d).",
                 deps.run_id,
-                deps.verify_level,
+                deps.preset.quality.verify,
                 review.transport or "none",
                 review.reason,
+                len(review.detail or ""),
             )
-            # The reason's own sentence; the activity's reader detail logged
-            # the reason, the transport and the length of the detail.
-            _review_narration(
-                t(_review_words, f"kernel_review_{review.reason}"), final=True
-            )
+            # The reason's own sentence, by the template of the reason.
+            _review_narration("finding", f"kernel_review_{review.reason}", final=True)
             return answer
         from inqtrix.observability.trace_scores import (
             record_deep_review_scores,
@@ -2032,67 +1822,65 @@ class KernelAgentAlgorithm:
         )
 
         def name_unapplied(results: list[Any]) -> None:
-            # The findings the outputs did not take over, each with its
-            # reason in reader words: what the narration counts as open.
-            unapplied = unapplied_activity(results, assessment.names, language)
-            if unapplied is not None:
-                deps.emit(ACTIVITY_EVENT, unapplied)
+            # The findings the outputs did not take over, each with the code
+            # of why: what the narration counts as open. Each finding is the
+            # verdict's text and passes the run's reader guard in the emitter.
+            unapplied = unapplied_findings(results, assessment.names, language)
+            if unapplied:
+                emit_review_findings(
+                    deps.emit,
+                    unapplied=unapplied,
+                    revision=revision_state(results),
+                    guard=deps.guard_reader_text,
+                )
 
         if assessment.status != "revise":
             if marked_results(assessment.results):
                 # Marked passages are the review's substance too, though no
                 # revision is asked for them.
-                deps.emit(
-                    ACTIVITY_EVENT,
-                    findings_activity(
-                        assessment, language,
-                        titles={item.artifact_id: item.title for item in canvases},
-                    ),
+                emit_review_findings(
+                    deps.emit,
+                    findings=review_findings(assessment, language),
+                    guard=deps.guard_reader_text,
                 )
             name_unapplied(assessment.results)
-            _review_narration(_review_summary(), final=True)
+            _review_finished()
             return answer
-        deps.emit(
-            ACTIVITY_EVENT,
-            findings_activity(
-                assessment, language,
-                titles={item.artifact_id: item.title for item in canvases},
-            ),
+        emit_review_findings(
+            deps.emit,
+            findings=review_findings(assessment, language),
+            guard=deps.guard_reader_text,
         )
         _review_narration(
-            t_count(_review_words, "kernel_review_findings_revising", len(located)),
-            final=False,
+            "change", "kernel_review_findings_revising", final=False, params={"count": len(located)}
         )
         deps.check_abort()
-        revision = revise_outputs(
-            host,
-            subject,
-            assessment,
-            output_bundle=json.dumps(
-                {
-                    "chat": answer,
-                    "artifacts": [
-                        {
-                            "artifact_id": item.artifact_id,
-                            "revision": item.revision,
-                            "content_markdown": item.content_markdown,
-                            "refs": [dict(ref) for ref in item.refs],
-                        }
-                        for item in canvases
-                    ],
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            ),
-        )
-        if revision.usage:
-            deps.book_usage(
-                revision.usage["prompt_tokens"], revision.usage["completion_tokens"]
+        with deps.phases.phase("revise"):
+            revision = revise_outputs(
+                host,
+                subject,
+                assessment,
+                output_bundle=json.dumps(
+                    {
+                        "chat": answer,
+                        "artifacts": [
+                            {
+                                "artifact_id": item.artifact_id,
+                                "revision": item.revision,
+                                "content_markdown": item.content_markdown,
+                                "refs": [dict(ref) for ref in item.refs],
+                            }
+                            for item in canvases
+                        ],
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
             )
         deps.review_facts["results"] = [*assessment.results, *revision.results]
         if revision.status != "revised":
             name_unapplied([*assessment.results, *revision.results])
-            _review_narration(_review_summary(), final=True)
+            _review_finished()
             return answer
         # Each applied replacement passed the writer's boundary where it
         # stands (revise_outputs); every byte around it is the reviewed text,
@@ -2135,7 +1923,7 @@ class KernelAgentAlgorithm:
                 ", ".join(f"{result.finding_id}={result.reason}" for result in results),
             )
             name_unapplied(results)
-            _review_narration(_review_summary(), final=True)
+            _review_finished()
             return answer
         except Exception as exc:  # noqa: BLE001 — preserve reviewed outputs
             results = [
@@ -2149,7 +1937,7 @@ class KernelAgentAlgorithm:
                 ", ".join(f"{result.finding_id}={result.reason}" for result in results),
             )
             name_unapplied(results)
-            _review_narration(_review_summary(), final=True)
+            _review_finished()
             return answer
         # This batch is otherwise a silent artifact write path — without
         # these events the deep-mode revision produces neither a file
@@ -2160,10 +1948,26 @@ class KernelAgentAlgorithm:
             deps.review_facts["outputs"], revised_outputs, targeted_ids
         )
         name_unapplied(results)
-        _review_narration(_review_summary(), final=True)
+        _review_finished()
         return revised
 
     # -- segment assembly ---------------------------------------------------#
+
+    async def open_analysis_segment(self, request: RunRequest, context: RunContext) -> Any:
+        """Open an independent reading segment with the parent's pinned knowledge boundary."""
+        from inqtrix.agents.kernel.segment_ports import KernelModelPort
+        from inqtrix.agents.source_policy import effective_source_policy
+        from inqtrix.prompt_language import AnswerLanguage
+
+        opened = await self._segment_opener.aopen(context, request)
+        deps = await self._build_deps(
+            context.run_id, context.providers.llm, context, request, opened=opened,
+            node="agent_file_analysis",
+        )
+        deps.principal = context.principal
+        deps.source_policy = effective_source_policy(request.source_policy)
+        deps.answer_language = AnswerLanguage(request.ui_language or None, "detected" if request.ui_language else "unresolved")
+        return dataclasses.replace(deps.execution, model=KernelModelPort(deps), policy=kernel_policy(deps))
 
     async def _build_deps(
         self,
@@ -2175,7 +1979,6 @@ class KernelAgentAlgorithm:
         opened: Any,
         pin_tier: str = "",
         pin_effort: str = "",
-        depth: str = "normal",
         node: str = _KERNEL_NODE,
     ) -> KernelDeps:
         settings = context.agent_settings
@@ -2186,7 +1989,7 @@ class KernelAgentAlgorithm:
         if (pin_tier and not requested_tier) or (
             pin_effort and not requested_effort
         ):
-            # Precedence: explicit user override > skill pin > depth
+            # Precedence: explicit user override > skill pin > preset
             # > tier map. The pin only fills what the request left empty.
             log.info(
                 "Skill pin active: model_tier=%r effort=%r",
@@ -2202,16 +2005,9 @@ class KernelAgentAlgorithm:
                 ("effort", requested_effort),
             ) if value
         }
-        if depth == "deep" and not requested_effort and node == _KERNEL_NODE:
-            # Deep mode: the kernel node runs on high
-            # reasoning effort unless the request or a skill pin chose
-            # one — the tier stays with the tier map (agent_kernel is
-            # high-tier already). It stays local to the reasoning loop:
-            # a role resolves under its OWN routing node, whose effort the
-            # operator owns and the user selects, so elevating it here
-            # would let the parent's depth overrule both.
-            requested_effort = "high"
-            log.info("Deep mode: reasoning_effort=high for the kernel.")
+        # A preset affects the main turn only. It never becomes a user override inherited by a role.
+        if node == _KERNEL_NODE:
+            requested_effort = main_effort(settings.tier, requested_effort)
         # The segment's one answer-language decision: a role run reads the
         # decision its handover carries, never its goal; every other segment
         # the unfiltered question and the interface language of the request.
@@ -2238,6 +2034,8 @@ class KernelAgentAlgorithm:
         route = gateway.route(node, effort=requested_effort or "")
         deps = KernelDeps(
             run_id=run_id,
+            tier=TierId(settings.tier),
+            max_tier=TierId(settings.max_tier),
             control=self._control,
             platform=self._platform,
             llm=llm,
@@ -2249,15 +2047,18 @@ class KernelAgentAlgorithm:
             aevent_sink=context.aevent_sink,
             plugin_registry=self._plugins,
             tool_names=tool_names_by_operation(self._tool_catalog),
+            # The phases the calls open, from the presentations the stream opens them by.
+            tool_phases={
+                tool: shown.phase_hint for tool, shown in self._presentations.items() if shown.phase_hint is not None
+            },
+            trusted_tools=tools_by_trusted_artifact(self._tool_catalog),
             execution=opened.context,
             child_workflows=context.child_workflows,
             visible_to=opened.visible_to,
             search_provider=context.providers.search,
-            provider_retry_observer=self._provider_retry_observer(context, answer_language),
             answer_language=answer_language,
             time_zone=request.time_zone or settings.time_zone,
             cancel_token=context.cancel_token,
-            token_budget=int(context.token_budget or 0),
             # The run's explicit editor target (empty for most runs) —
             # the editor tools refuse every other document.
             target_document_id=request.document_id or "",
@@ -2275,7 +2076,10 @@ class KernelAgentAlgorithm:
                 for report in (request.attached_reports or ())
                 if report.get("report_id") and report.get("title")
             },
+            phase_ids=frozenset(phase.phase_id for phase in KERNEL_PHASES),
         )
+        # The segment's context carries its host: a call reads the host of its own segment.
+        deps.execution = dataclasses.replace(deps.execution, host=KernelSegmentHost(deps))
         deps.owner_visible_to = opened.owner_visible_to
         deps.model_gateway = gateway
         deps.model_route = route
@@ -2298,7 +2102,6 @@ class KernelAgentAlgorithm:
         # an editing target that the run actually reads becomes a named
         # material dependency of the transcript instead.
         deps.context_has_external_inputs = bool(has_external_input(request.messages))
-        await deps.aemit("inqtrix.node.model_resolution", resolution_event(route))
         return deps
 
     async def _load_request_skills(
@@ -2364,15 +2167,16 @@ class KernelAgentAlgorithm:
         the run's owner where another editor continues the run. Otherwise
         the run ends as a revoked authority, not as a fault.
         """
-        from inqtrix.agents.kernel.transcript import loaded_skill_result, tool_message_text
+        from inqtrix.harness.contracts.markers import loaded_skill_result, tool_message_text
         from inqtrix.agents.run_access import segment_subjects
         from inqtrix.harness.contracts.markers import SKILL_LOADED_PREFIX
 
         loaded: dict[str, int] = {}
         if snapshot is None or not snapshot.values:
             return loaded
+        skill_loaders = deps.trusted_tools.get(TrustedArtifact.SKILL_ACTIVATION, frozenset())
         for message in snapshot.values.get("messages") or []:
-            if not loaded_skill_result(message):
+            if not loaded_skill_result(message, skill_loaders):
                 continue
             content = tool_message_text(message)
             marker_body = content[len(SKILL_LOADED_PREFIX):].split("]", 1)[0]
@@ -2532,137 +2336,102 @@ class KernelAgentAlgorithm:
                 )
         return "\n\n".join(parts)
 
-    def _provider_retry_observer(
-        self, context: "RunContext", answer_language: "AnswerLanguage"
-    ) -> Any:
-        """Shows one visible provider retry in the segment's answer language."""
-        if context.event_sink is None:
-            return None
-        return lambda notice: context.event_sink(
-            ACTIVITY_EVENT,
-            provider_retry_activity(notice, language=answer_language.code),
-        )
+    async def _restore(
+        self, request: "RunRequest", context: "RunContext", deps: KernelDeps, view: CheckpointView
+    ) -> "RunResult | None":
+        """Rebuild the segment's product state from the view of its thread, in the order a segment reads it.
 
-    async def _graph_input(
-        self,
-        request: "RunRequest",
-        run_id: str,
-        existing: Any,
-        deps: KernelDeps,
-    ) -> Any:
-        if existing is not None and existing.values:
+        Returns the run's result where the run ends before the segment runs: its user chose to end it
+        at a limit.
+        """
+        deps.hydrate_source_receipts(view)
+        await deps.acheck_abort()
+        deps.tool_use_counts = _checkpointed_tool_use_counts(view)
+        deps.web_searches = _checkpointed_web_searches(view)
+        deps.knowledge_searches = _checkpointed_knowledge_searches(view)
+        deps.source_coverage = _checkpointed_source_coverage(view)
+        _hydrate_document_analyses(deps, view)
+        if deps.inbox is not None and "session_user_words" in view.values:
+            deps.saved_user_words = view.values["session_user_words"]
+        loaded = await self._reactivate_loaded_skills(deps, view)
+        if loaded:
+            # Where another editor continues the run, the probe rechecks the
+            # loaded skills for the owner at every safepoint.
+            context.segment.note_loaded_skills(loaded)
+        _recover_clarified_answers(deps, view)
+        _reactivate_editor_read_receipts(deps, view)
+
+        terminal_limit = await latest_terminal_limit_choice(self._control, run_id=deps.run_id)
+        if terminal_limit is not None:
+            gate, choice, record = terminal_limit
+            return await _with_outcome_on_failure(
+                deps,
+                lambda: self._apply_terminal_limit_choice(
+                    request,
+                    deps,
+                    gate=gate,
+                    choice=choice,
+                    clarification_id=record.clarification_id,
+                    transcript_state=view,
+                ),
+            )
+        if view.values:
             # A resumed segment builds no catalog; its approval cards still name a skill load by its label.
             await self._offered_skills(deps)
-        if existing is None or not existing.values:
-            if self._run_service is None:
-                raise RuntimeError(
-                    ("Checkpoint status cannot be safely checked without the run store; "
-                    "the run will not be restarted.")
-                )
-            await ensure_checkpoint_restart_safe(
-                run_id,
-                control=self._control,
-                run_store=self._run_service.run_store,
-            )
-            if request.handover is not None:
-                # A role is isolated: its whole context is the typed
-                # handover — no session history, no memory, no catalog.
-                return {
-                    "messages": [
-                        {"role": "user", "content": render_handover(request.handover, tool_names=deps.tool_names)}
-                    ]
-                }
-            # This branch runs exactly ONCE per run (no checkpoint
-            # yet) — the durable record of which comments rode along.
-            # The comment text travels in full (no sanitizer cap on the
-            # key); the quote is a VISIBLY shortened preview, its full
-            # text stays reachable via the document itself.
-            if request.canvas_context is not None:
-                context = request.canvas_context
-                await deps.aemit(
-                    CANVAS_CONTEXT_ATTACHED_EVENT,
-                    {
-                        "artifact_id": context.artifact_id,
-                        "revision": context.revision,
-                        "comments": [
-                            {
-                                "comment": comment.comment,
-                                "quote_preview": (
-                                    comment.quote
-                                    if len(comment.quote) <= 120
-                                    else f"{comment.quote[:120]}…"
-                                ),
-                            }
-                            for comment in context.comments
-                        ],
-                    },
-                )
-            if request.report_requirement:
-                from inqtrix.agents.report_requirement import (
-                    requirement_attached_payload,
-                )
-
-                await deps.aemit(
-                    REQUIREMENT_ATTACHED_EVENT,
-                    requirement_attached_payload(
-                        request.report_requirement,
-                        request.report_rules,
-                        review_owed=review_required(deps.verify_level),
-                        run_id=run_id,
-                        # The kernel's review judges each attached rule.
-                        rule_by_rule=True,
-                    ),
-                )
-            return {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": await self._user_message(request, deps),
-                    }
-                ]
-            }
-        if existing.tasks and any(
-            task.interrupts for task in existing.tasks
-        ):
-            from langgraph.types import Command
-
-            from inqtrix.agents.kernel.middleware import APPROVAL_RULES_CHANGED, shown_gate
-
-            resume = await self._resume_value(run_id, existing)
-            if "decisions" in resume:
-                raw, interrupt_id = _pending_interrupt(existing)
-                approval = await self._control.get_approval(run_id, _tool_approval_id(run_id, interrupt_id))
-                # The run's trace names what was decided, about which tools, and when.
-                enrich_current_span(
-                    {
-                        semconv.INQTRIX_APPROVAL_ID: approval.approval_id,
-                        semconv.INQTRIX_APPROVAL_DECISION: str(approval.decision or ""),
-                        semconv.INQTRIX_APPROVAL_TOOLS: [
-                            str(action.get("tool") or "") for action in approval.payload.get("actions") or []
-                        ],
-                        semconv.INQTRIX_APPROVAL_DECIDED_AT: (
-                            datetime.fromtimestamp(approval.decided_at, tz=timezone.utc).isoformat(timespec="seconds")
-                            if approval.decided_at is not None
-                            else None
-                        ),
-                    }
-                )
-                if approval.payload.get("interrupt_config_hash") != self._gate_stamp(deps.autonomy):
-                    # The card was asked under other rules, or before cards carried their rules: its
-                    # decision says nothing about these calls under the rules in force. Nothing of the
-                    # turn runs, and the run ends, so a grant for the run on this card never counts.
-                    log.warning(
-                        "Run %s cannot resume its tool approval %s: the approval rules changed while it waited.",
-                        run_id,
-                        approval.approval_id,
-                    )
-                    raise RuntimeError(APPROVAL_RULES_CHANGED)
-                # The decision belongs to the calls the card showed, not to the rule as this segment folds it.
-                deps.shown_gate = shown_gate(existing.values.get("messages"), raw.get("action_requests"))
-            return Command(resume=resume)
-        # Crash between segments without a pending interrupt: the
-        # checkpoint fast-forwards past completed nodes on its own.
         return None
+
+    async def _before_stream(self, deps: KernelDeps, execution_snapshot: Callable[[], dict[str, Any]]) -> None:
+        """Write the run's snapshot as the segment's work begins: the execution it runs under and its phases."""
+        await deps.aemit(SNAPSHOT_EVENT, {"snapshot": execution_snapshot()})
+
+    async def _first_input(self, request: "RunRequest", run_id: str, deps: KernelDeps) -> list[dict[str, Any]]:
+        """The messages a run's thread starts from, once, before its first segment."""
+        if request.handover is not None:
+            # A role is isolated: its whole context is the typed
+            # handover — no session history, no memory, no catalog.
+            return [{"role": "user", "content": render_handover(request.handover, tool_names=deps.tool_names)}]
+        # This branch runs exactly ONCE per run (no checkpoint
+        # yet) — the durable record of which comments rode along.
+        # The comment text travels in full (no sanitizer cap on the
+        # key); the quote is a VISIBLY shortened preview, its full
+        # text stays reachable via the document itself.
+        if request.canvas_context is not None:
+            context = request.canvas_context
+            await deps.aemit(
+                CANVAS_CONTEXT_ATTACHED_EVENT,
+                {
+                    "artifact_id": context.artifact_id,
+                    "revision": context.revision,
+                    "comments": [
+                        {
+                            "comment": comment.comment,
+                            "quote_preview": (
+                                comment.quote
+                                if len(comment.quote) <= 120
+                                else f"{comment.quote[:120]}…"
+                            ),
+                        }
+                        for comment in context.comments
+                    ],
+                },
+            )
+        if request.report_requirement:
+            from inqtrix.agents.report_requirement import (
+                requirement_attached_payload,
+            )
+
+            await deps.aemit(
+                REQUIREMENT_ATTACHED_EVENT,
+                requirement_attached_payload(
+                    request.report_requirement,
+                    request.report_rules,
+                    review_owed=review_required(deps.preset.quality.verify),
+                    run_id=run_id,
+                    # The kernel's review judges each attached rule.
+                    rule_by_rule=True,
+                ),
+            )
+        return [{"role": "user", "content": await self._user_message(request, deps)}]
 
     async def _user_message(
         self, request: "RunRequest", deps: KernelDeps
@@ -2702,7 +2471,6 @@ class KernelAgentAlgorithm:
             memory_briefing=deps.memory_briefing,
             response_form=request.response_form or "",
             autonomy=deps.autonomy,
-            depth=deps.depth,
             tier=deps.tier,
             skills_block=await self._skills_context(deps),
             tool_directives_line=build_tool_directives_line(
@@ -2766,9 +2534,15 @@ class KernelAgentAlgorithm:
                 # Idempotent on resume: the merge is by reference id.
                 # Handed to the run, not gathered by it: an answer without
                 # a citation lists none of them as its sources.
-                await deps.register_references(
+                registered = await deps.register_references(
                     list(pack.prior_references), gathered=False
                 )
+                if not request.history:
+                    history_block = pack.with_displayed_sources(registered)
+        if deps.inbox is not None and deps.saved_user_words is None:
+            from inqtrix.agents.report_quality import user_authored_text
+
+            deps.saved_user_words = user_authored_text(history=history_block)
         deps.session_history = history_block
         deps.artifact_registry = registry
         deps.last_response_form = last_form
@@ -2885,21 +2659,15 @@ class KernelAgentAlgorithm:
             log.warning(
                 "Kernel memory unavailable; continuing without long-term context."
             )
-            await emit_narration(
-                deps.aemit,
+            await deps.narrate(
                 narration_id="kernel_memory_recall",
-                kind="status",
-                phase="intake",
-                text=t(
-                    {"language": deps.answer_language.code},
-                    "agent_memory_detail_unavailable",
-                ),
-                guard=deps.guard_reader_text,
+                kind="finding",
+                template_key="agent_memory_detail_unavailable",
             )
 
     def _graph_key(
-        self, autonomy: str, *, source_policy: Any, max_tool_calls: int, profile: RoleProfile | None
-    ) -> tuple[str, str, str, str, int, str]:
+        self, autonomy: str, *, source_policy: Any, profile: RoleProfile | None
+    ) -> tuple[str, str, str, str, str]:
         """What tells one compiled graph from another: everything that is fixed when it is compiled."""
         return (
             autonomy if profile is None else "",
@@ -2907,7 +2675,6 @@ class KernelAgentAlgorithm:
             self._gate_stamp(autonomy) if profile is None else "",
             source_policy.web,
             source_policy.knowledge,
-            max_tool_calls,
             profile.name if profile is not None else "",
         )
 
@@ -2917,12 +2684,15 @@ class KernelAgentAlgorithm:
             self._gate_stamps[autonomy] = gate_stamp(autonomy, self._tool_catalog)
         return self._gate_stamps[autonomy]
 
-    async def _resume_value(self, run_id: str, snapshot: Any) -> Any:
-        """Resolve the resume payload from the control store."""
-        raw, interrupt_id = _pending_interrupt(snapshot)
-        origin, payload = translate_kernel_interrupt(raw)
-        if origin == CLARIFICATION_INTERRUPT:
-            record = await self._control.get_clarification(run_id, payload["id"])
+    async def _resume_value(self, run_id: str, deps: KernelDeps, parked: ParkedInterrupt) -> Any:
+        """The answer a parked segment resumes with, read from the control store.
+
+        A clarification resumes with the answer to its round, a wait for children with nothing to
+        read; a tool approval with its decided row, once its decision is known to belong to the
+        calls its card showed under the rules in force.
+        """
+        if parked.kind == CLARIFICATION_INTERRUPT:
+            record = await self._control.get_clarification(run_id, parked.payload["id"])
             return {
                 "kind": "clarification",
                 # The round it answers: a call or hook that asks a later round parks again.
@@ -2932,11 +2702,11 @@ class KernelAgentAlgorithm:
                 "option_id": record.option_id,
                 "answers": dict(record.answers),
             }
-        if origin == CHILDREN_INTERRUPT:
+        if parked.kind == CHILDREN_INTERRUPT:
             # No row backs a children wait: the tool re-reads its
             # child's terminal outcome from the run store itself.
             return {"kind": "children"}
-        approval = await self._control.get_approval(run_id, _tool_approval_id(run_id, interrupt_id))
+        approval = await self._control.get_approval(run_id, _tool_approval_id(run_id, parked.interrupt_id))
         if approval.status == "pending":
             # The worker only wakes on a decision; a pending row here
             # means the wake path broke — resuming blind would grant
@@ -2945,11 +2715,34 @@ class KernelAgentAlgorithm:
                 ("Tool approval is still pending; the run cannot resume without a "
                 "decision.")
             )
-        return {
-            "decisions": _hitl_decisions(
-                approval, action_count=len(payload["action_requests"])
+        # The run's trace names what was decided, about which tools, and when.
+        enrich_current_span(
+            {
+                semconv.INQTRIX_APPROVAL_ID: approval.approval_id,
+                semconv.INQTRIX_APPROVAL_DECISION: str(approval.decision or ""),
+                semconv.INQTRIX_APPROVAL_TOOLS: [
+                    str(action.get("tool") or "") for action in approval.payload.get("actions") or []
+                ],
+                semconv.INQTRIX_APPROVAL_DECIDED_AT: (
+                    datetime.fromtimestamp(approval.decided_at, tz=timezone.utc).isoformat(timespec="seconds")
+                    if approval.decided_at is not None
+                    else None
+                ),
+            }
+        )
+        if approval.payload.get("interrupt_config_hash") != self._gate_stamp(deps.autonomy):
+            # The card was asked under other rules, or before cards carried their rules: its
+            # decision says nothing about these calls under the rules in force. Nothing of the
+            # turn runs, and the run ends, so a grant for the run on this card never counts.
+            log.warning(
+                "Run %s cannot resume its tool approval %s: the approval rules changed while it waited.",
+                run_id,
+                approval.approval_id,
             )
-        }
+            raise RuntimeError(APPROVAL_RULES_CHANGED)
+        # The decision belongs to the calls the card showed, not to the rule as this segment folds it.
+        deps.shown_gate = parked.shown()
+        return approval
 
     async def _ensure_tool_approval(
         self,
@@ -2985,9 +2778,11 @@ class KernelAgentAlgorithm:
             }
             for request in payload["action_requests"]
         ]
+        # What the run does not hold of the titles its targets go by is read now, once for the card.
+        titles = await _target_titles(deps, actions, self._presentations)
         for action in actions:
             # What the call reads, as the card lists it: a document under its title, a field as sent.
-            targets = _gate_targets(self._presentations.get(action["tool"]), action["args"], deps)
+            targets = _gate_targets(self._presentations.get(action["tool"]), action["args"], deps, titles)
             if targets:
                 action["targets"] = targets
         # A knowledge gate says WHICH collections the run may
@@ -3007,6 +2802,8 @@ class KernelAgentAlgorithm:
                 (action, operation_of(self._tool_catalog, action["tool"])) for action in actions
             )
         ]
+        # The card's row is its own write: the events before it are in the log first.
+        await deps.execution.events.flush()
         record = await self._control.create_approval(
             ApprovalRecord(
                 approval_id=approval_id,
@@ -3036,86 +2833,68 @@ class KernelAgentAlgorithm:
         autonomy: str,
         *,
         source_policy: Any,
-        max_tool_calls: int,
         profile: RoleProfile | None = None,
     ) -> Any:
-        """The compiled kernel graph of one policy variant (cached).
+        """The compiled kernel graph of one policy variant (see :meth:`_graph_variant`), compiled once by the runtime, then shared."""
+        if self._graphs is None:
+            raise RuntimeError("The kernel's graphs are the runtime's: the composition root hands their builder in.")
+        variant = self._graph_variant(autonomy, source_policy=source_policy, profile=profile)
+        return self._graphs.graph(variant, self._checkpointer)
 
-        Stateless and shared across runs: the chat model delegates to
-        the deps ContextVar, so no per-run state is baked in — only the
+    def _graph_variant(
+        self,
+        autonomy: str,
+        *,
+        source_policy: Any,
+        profile: RoleProfile | None = None,
+    ) -> GraphVariant:
+        """The variant of the kernel graph for one policy, which the runtime compiles once and shares.
+
+        Stateless and shared across runs: every call reads its segment
+        from the graph's context, so no per-run state is baked in — only the
         policy's ``interrupt_on`` and enforced source tool surface differ per
         variant (both are compile-time). A work profile is such a variant:
         its tools are the intersection of the profile and the source policy,
         it gates nothing (a role re-reads what its parent already reached
         and never asks the user) and it ends with its typed result.
         """
-        key = self._graph_key(autonomy, source_policy=source_policy, max_tool_calls=max_tool_calls, profile=profile)
-        with self._graph_lock:
-            if key not in self._graphs:
-                from inqtrix.agents.harness import build_kernel_agent
-                from inqtrix.agents.kernel.middleware import decided_as_shown, interrupt_config_for
+        def inputs() -> tuple[list[Any], str]:
+            from inqtrix.agents.prompts import (
+                build_agent_kernel_system_prompt,
+                build_work_profile_system_prompt,
+            )
+            from inqtrix.agents.source_policy import kernel_tool_allowed
 
-                from inqtrix.agents.prompts import (
-                    build_agent_kernel_system_prompt,
-                    build_work_profile_system_prompt,
+            tools = [
+                tool
+                for tool in build_kernel_tools(self._model_tools)
+                if kernel_tool_allowed(
+                    str(getattr(tool, "name", "")),
+                    policy=source_policy,
                 )
-                from inqtrix.agents.source_policy import kernel_tool_allowed
-
-                tools = [
-                    tool
-                    for tool in build_kernel_tools(self._model_tools)
-                    if kernel_tool_allowed(
-                        str(getattr(tool, "name", "")),
-                        policy=source_policy,
-                    )
-                    and (
-                        profile is None
-                        or str(getattr(tool, "name", "")) in profile.allowed_tools
-                    )
-                ]
-                response_format = None
-                if profile is not None:
-                    from langchain.agents.structured_output import ToolStrategy
-
-                    # The framework would retry a schema violation without
-                    # bound; the kernel's bounded recovery owns the repair.
-                    response_format = ToolStrategy(
-                        profile.result_model, handle_errors=False
-                    )
-
-                self._graphs[key] = build_kernel_agent(
-                    build_tool_chat_model(
-                        _kernel_chat,
-                        # THE one usage-booking channel: per generation
-                        # into the current segment's accumulator.
-                        usage_hook=lambda prompt, completion: kernel_deps()
-                        .book_usage(prompt, completion),
-                    ),
-                    tools=tools,
-                    system_prompt=(
-                        build_agent_kernel_system_prompt(
-                            tool_names_by_operation(self._tool_catalog),
-                            # What each tool is for: the notes of the tools this variant has, in their order.
-                            tool_guidance(self._tool_catalog, [str(getattr(tool, "name", "")) for tool in tools]),
-                        )
-                        if profile is None
-                        else build_work_profile_system_prompt(profile.role_prompt)
-                    ),
-                    interrupt_on=(
-                        decided_as_shown(interrupt_config_for(autonomy, self._tool_catalog)) if profile is None else None
-                    ),
-                    checkpointer=self._checkpointer.saver(),
-                    max_tool_calls=max_tool_calls,
-                    response_format=response_format,
-                    turn_middleware=self._turn_middleware,
-                    # Summarization is graph-compile-time; its TRIGGER is
-                    # per-run via the deps ContextVar, so the cache key
-                    # stays model-independent.
-                    context_keep_messages=(
-                        self._platform.kernel_context_keep_messages
-                    ),
+                and (
+                    profile is None
+                    or str(getattr(tool, "name", "")) in profile.allowed_tools
                 )
-            return self._graphs[key]
+            ]
+            prompt = (
+                build_agent_kernel_system_prompt(
+                    tool_names_by_operation(self._tool_catalog),
+                    # What each tool is for: the notes of the tools this variant has, in their order.
+                    tool_guidance(self._tool_catalog, [str(getattr(tool, "name", "")) for tool in tools]),
+                )
+                if profile is None
+                else build_work_profile_system_prompt(profile.role_prompt)
+            )
+            return tools, prompt
+
+        return GraphVariant(
+            key=self._graph_key(autonomy, source_policy=source_policy, profile=profile),
+            autonomy=autonomy,
+            result_model=profile.result_model if profile is not None else None,
+            keep_messages=self._platform.kernel_context_keep_messages,
+            inputs=inputs,
+        )
 
 
 def _final_answer(messages: list[Any]) -> str:
@@ -3130,209 +2909,40 @@ def _final_answer(messages: list[Any]) -> str:
     return ""
 
 
-def _result_call_names(profile: RoleProfile | None) -> frozenset[str]:
-    """Call names under which a role delivers its typed result (no tool runs)."""
-    if profile is None:
-        return frozenset()
-    return frozenset({profile.result_model.__name__})
-
-
-def role_tool_budget(
-    platform: Any, *, depth: str, tier: str, handover: "WorkHandover"
-) -> int:
-    """THE tool budget of one role run, derived from the size of its subject.
-
-    A role that verifies a run re-reads that run's material, so its work is
-    linear in how much material there is — and a constant cannot be linear
-    in anything. A measured review role was cut at 110% of a 30-call ceiling
-    while its step and token budgets sat near 20%: the ceiling had stopped
-    measuring the cost it stands for, and the run that ordered a thorough
-    answer got a verification that ran out of room.
-
-    Two bounds keep the derivation honest in both directions. The FLOOR is
-    the operator's normal allowance, so no role gets less than a run
-    without a derived budget. The CEILING is how far the tier
-    that commissioned the role may REACH — its extension ceiling, not its
-    base allowance.
-
-    That second choice resolves a real tension in the budget rule, and it is
-    written here rather than left to the arithmetic. "Never richer than the
-    run that ordered it" read as the base allowance makes floor and ceiling
-    coincide for every tier whose base IS the normal allowance — which is
-    every tier except the deep one. The derivation would then be inert for
-    ``gruendlich``, the default tier, which owes a verification like any
-    other: a role would stay on the flat allowance on the path most runs
-    take. The extension ceiling is what the operator already declared as the
-    most one run of that tier may ever spend; a conversation reaches it by
-    asking its user, and a role — which has no user to ask — may reach it
-    because the tier was chosen with that maximum in view.
-
-    Where an operator configures a tier ceiling below the normal allowance,
-    the floor wins: a role that cannot read is worse than a role that reads
-    a little too much.
-    """
-    _, commissioned, _, _ = configured_kernel_limits(
-        platform, depth=depth, tier=tier
-    )
-    floor = int(platform.kernel_max_tool_calls)
+def role_tool_budget(platform: Any, *, tier: TierId, handover: WorkHandover) -> int:
+    """Price a role by its reading assignment, between the standard allowance and its parent's ceiling."""
+    commissioned = TIER_PRESETS[tier].limits.ceilings[BudgetMeter.TOOL_CALLS]
+    floor = TIER_PRESETS[TierId.STANDARD].limits.limits[BudgetMeter.TOOL_CALLS]
     derived = int(platform.kernel_role_tool_calls_base) + math.ceil(
         float(platform.kernel_role_tool_calls_per_source)
         * role_source_count(handover)
     )
-    return min(max(derived, floor), max(int(commissioned), floor))
+    return min(max(derived, floor), commissioned)
 
 
 def _limit_payloads(deps: KernelDeps) -> dict[str, dict[str, Any]]:
-    """The three budgets of one run as one mapping, spent and configured.
-
-    ONE projection, because the execution block a client reads and the
-    proportion check a binding budget triggers must be looking at the same
-    three numbers — a check reading its own copy would report a
-    disproportion the surface does not show.
-    """
+    """Expose the current per-run tool and public token allowances."""
     limits: dict[str, dict[str, Any]] = {}
     if deps.tool_call_limit > 0:
         limits["tool_calls"] = {
-            "used": max(0, deps.tool_calls_used),
+            "used": max(0, deps.counters.tool_calls_used),
             "limit": deps.tool_call_limit,
             "ceiling": max(deps.tool_call_limit, deps.tool_call_ceiling),
             "recoverable": True,
             "extendable": deps.tool_call_limit < deps.tool_call_ceiling,
         }
-    if deps.step_limit > 0:
-        limits["steps"] = {
-            "used": max(0, deps.checkpointed_steps),
-            "limit": deps.step_limit,
-            "ceiling": max(deps.step_limit, deps.step_ceiling),
-            "recoverable": True,
-            "extendable": deps.step_limit < deps.step_ceiling,
-        }
-    if deps.token_budget > 0:
+    view = deps.budget_report.latest if deps.budget_report else None
+    if view and view.run_token_ceiling:
+        ceiling = current_budget_guard().limits.token_extension_ceiling or view.run_token_ceiling
+        extendable = ceiling > view.run_token_ceiling
         limits["tokens"] = {
-            "used": max(0, sum(deps.run_usage().values())),
-            "limit": deps.token_budget,
-            "ceiling": deps.token_budget,
-            "recoverable": False,
-            "extendable": False,
-            "reason": "operator_ceiling_exactly_once_required",
+            "used": sum(view.measured_usage.values()),
+            "limit": view.run_token_ceiling,
+            "ceiling": ceiling,
+            "recoverable": extendable,
+            "extendable": extendable,
         }
     return limits
-
-
-def _log_disproportionate_budget(
-    deps: KernelDeps, *, run_kind: str, bound: str
-) -> None:
-    """Make a budget that bound for the wrong reason visible in the log.
-
-    Nothing else reports it: each limit message states its own number, and a
-    ceiling that stops runs while the costs it stands for go unspent reads
-    like a run that was simply too big. *bound* names the budget that
-    stopped this run; the caller that stopped it knows, and the spent count
-    of a budget that rejected a whole batch does not.
-    """
-    if not bound:
-        return
-    finding = disproportionate_budget(_limit_payloads(deps), bound=bound)
-    if finding:
-        log.warning(
-            "Run %s (%s): a budget bound while its siblings were barely "
-            "spent — %s. The binding limit is not measuring this run's cost.",
-            deps.run_id,
-            run_kind,
-            finding,
-        )
-
-
-def configured_kernel_limits(
-    platform: Any,
-    *,
-    depth: str,
-    tier: str,
-    handover: "WorkHandover | None" = None,
-) -> tuple[int, int, int, int]:
-    """Return base/ceiling pairs from operator settings for one run.
-
-    A role run (a *handover* is given) works within the budget
-    :func:`role_tool_budget` derives from its subject and the step budget
-    that budget prices. Neither extends: a role has no user to ask, so an
-    exhausted budget is its typed outcome.
-
-    That pricing is capped by the operator's own step ceiling for the tier.
-    The two budgets bound different things and only one of them follows the
-    subject: how many calls a role may spend is a THOROUGHNESS question, and
-    a thorough subject deserves more; how many graph super-steps any one run
-    may take is a CAPACITY question the operator answered once, to bound
-    wall clock against the edge timeout its docstring names. A derived
-    budget that walked past that answer would be deriving capacity, and
-    nobody asked it to. Calls are spent in parallel batches, so the cap
-    costs a role turns, not reads.
-
-    The ``schnell`` tier remains intentionally non-extendable: extending its
-    step budget would silently turn the advertised seconds-scale route into a
-    normal research run. Users can still accept the explicit partial result
-    or cancel and submit with another tier.
-    """
-    if handover is not None:
-        tool_base = role_tool_budget(
-            platform, depth=depth, tier=tier, handover=handover
-        )
-        _, _, _, operator_steps = configured_kernel_limits(
-            platform, depth=depth, tier=tier
-        )
-        step_base = min(
-            _ANSWER_TURN_SUPERSTEPS + _SUPERSTEPS_PER_TOOL_TURN * tool_base,
-            operator_steps,
-        )
-        return tool_base, tool_base, step_base, step_base
-    deep = depth == "deep"
-    tool_base = int(
-        platform.kernel_max_tool_calls_deep
-        if deep
-        else platform.kernel_max_tool_calls
-    )
-    tool_ceiling = max(
-        tool_base,
-        int(
-            getattr(
-                platform,
-                (
-                    "kernel_max_tool_calls_extension_ceiling_deep"
-                    if deep
-                    else "kernel_max_tool_calls_extension_ceiling"
-                ),
-                tool_base,
-            )
-        ),
-    )
-    step_base = int(
-        platform.kernel_max_iterations_deep
-        if deep
-        else platform.kernel_max_iterations
-    )
-    step_ceiling = max(
-        step_base,
-        int(
-            getattr(
-                platform,
-                (
-                    "kernel_max_iterations_extension_ceiling_deep"
-                    if deep
-                    else "kernel_max_iterations_extension_ceiling"
-                ),
-                step_base,
-            )
-        ),
-    )
-    if tier == "schnell":
-        step_base = min(
-            step_base,
-            _ANSWER_TURN_SUPERSTEPS
-            + _SUPERSTEPS_PER_TOOL_TURN
-            * (_SCHNELL_TOOL_TURNS + _SCHNELL_READ_TURNS),
-        )
-        step_ceiling = step_base
-        tool_ceiling = tool_base
-    return tool_base, tool_ceiling, step_base, step_ceiling
 
 
 def _receipt_title(title: str) -> str:
@@ -3351,6 +2961,7 @@ def _partial_limit_answer(
     *,
     language: str,
     documents: Iterable[str] = (),
+    higher_tier: bool = False,
 ) -> str:
     """Build a non-generative, explicitly incomplete answer receipt.
 
@@ -3360,12 +2971,7 @@ def _partial_limit_answer(
     complete evidence ledger for inspection.
     """
     words = {"language": language or ""}
-    limit_name = t(
-        words,
-        "kernel_partial_limit_name_tool_calls"
-        if gate.kind == "tool_calls"
-        else "kernel_partial_limit_name_steps",
-    )
+    limit_name = t(words, f"kernel_partial_limit_name_{gate.kind}")
     lines = [
         t(words, "kernel_partial_heading"),
         "",
@@ -3415,7 +3021,7 @@ def _partial_limit_answer(
             "",
             t(words, "kernel_partial_gap_heading"),
             "",
-            t(words, "kernel_partial_gap_text"),
+            t(words, "kernel_partial_gap_text" if higher_tier else "kernel_partial_narrow_task"),
         ]
     )
     return normalize_agent_markdown("\n".join(lines))
@@ -3427,8 +3033,22 @@ def _segment_actor_id(context: "RunContext") -> Any:
     return principal.user_id if principal is not None else None
 
 
-def _stage_kernel_memory(deps: KernelDeps, answer: str) -> None:
-    """Stage candidate-only long-term memories after a successful run.
+async def _stage_memory(deps: KernelDeps, answer: str) -> None:
+    """Stage the run's memory candidates after its answer.
+
+    A reflection that failed is a line of the run, not just a log line: the reader sees that no memory
+    candidates were staged.
+    """
+    if not await _stage_kernel_memory(deps, answer):
+        await deps.narrate(
+            narration_id="kernel_memory_staging",
+            kind="decision",
+            template_key="agent_memory_candidates_failed",
+        )
+
+
+async def _stage_kernel_memory(deps: KernelDeps, answer: str) -> bool:
+    """Stage candidate-only long-term memories after a successful run; ``False`` where the reflection failed.
 
     Candidates only — nothing is written to memory without the user's
     later review. The substrate is the run's final answer; the one
@@ -3445,38 +3065,22 @@ def _stage_kernel_memory(deps: KernelDeps, answer: str) -> None:
         or not deps.memory_opt_in
         or not answer.strip()
     ):
-        return
+        return True
     status = service.status(principal)
     if (
         status.get("provider") == "none"
         or status.get("mode") == "off"
         or not status.get("principal_eligible")
     ):
-        return
+        return True
     from inqtrix.agents import memory_reflection
     from inqtrix.agents.phase_models import MemoryReflection
 
-    provider_models = getattr(deps.llm, "models", None)
-    model: str | None = None
-    effort: str | None = None
-    if provider_models is not None:
-        desc = describe_resolution(
-            "agent_memory_reflection",
-            provider_models,
-            "",
-            requested_model="",
-            requested_effort="",
-        )
-        model = desc.get("model") or None
-        effort = desc.get("effort") or None
     try:
-        outcome = memory_reflection.run_memory_reflection(
-            deps.llm,
+        outcome = await memory_reflection.run_memory_reflection(
+            deps.model_gateway,
             question=deps.question,
             memo_markdown=answer,
-            model=model,
-            reasoning_effort=effort,
-            timeout=deps.timeout,
             answer_language=deps.answer_language,
         )
     except Exception as exc:  # noqa: BLE001 - candidate staging is optional
@@ -3484,52 +3088,29 @@ def _stage_kernel_memory(deps: KernelDeps, answer: str) -> None:
             "Kernel memory reflection failed (error_type=%s).",
             type(exc).__name__,
         )
-        # The failure is an EVENT, not just a log line: the reader sees
-        # that no memory candidates were staged.
-        _memory_words = {
-            "language": deps.answer_language.code
-        }
-        deps.emit(
-            ACTIVITY_EVENT,
-            {
-                "kind": "memory_unavailable",
-                "label": t(_memory_words, "agent_memory_label_unavailable"),
-                "detail": t(
-                    _memory_words, "agent_memory_detail_candidates_failed"
-                ),
-            },
-        )
-        return
-    deps.book_usage(
-        outcome.usage.get("prompt_tokens", 0),
-        outcome.usage.get("completion_tokens", 0),
-    )
+        return False
     reflection = outcome.value
     if not isinstance(reflection, MemoryReflection):
-        return
+        return True
     if not reflection.candidates:
-        return
+        return True
     try:
-        staged = run_coro(
-            service.stage_candidates(
-                principal=principal,
-                candidates=[
-                    candidate.model_dump()
-                    for candidate in reflection.candidates
-                ],
-                source_run_id=deps.run_id,
-            )
+        staged = await service.stage_candidates(
+            principal=principal,
+            candidates=[candidate.model_dump() for candidate in reflection.candidates],
+            source_run_id=deps.run_id,
         )
     except Exception as exc:  # noqa: BLE001 - candidate staging is optional
         log.warning(
             "Kernel memory staging failed (error_type=%s).",
             type(exc).__name__,
         )
-        return
+        return True
     log.info(
         "Kernel memory: %d candidates staged for review.",
         len(staged) if isinstance(staged, list) else 0,
     )
+    return True
 
 
 _INLINE_CITATION_LABEL = citation_pattern(AGENT_FAMILIES)
@@ -3590,7 +3171,9 @@ def _result_references(
             len(unknown),
         )
     cited = cited_references(answer, ledger)
-    if unknown or malformed or unresolved_marker:
+    # A link target can name several passages. Only use URL matching
+    # when the answer supplies no explicit citation labels.
+    if cited or unknown or malformed or unresolved_marker:
         return cited
     linked_urls = {
         normalize_url(match.group(1))
@@ -3603,8 +3186,6 @@ def _result_references(
             for item in ledger
             if normalize_url(str(item.get("url") or "")) in linked_urls
         ]
-    if cited:
-        return cited
     return [dict(item) for item in ledger if KernelDeps.ledger_id(item) in basis]
 
 
@@ -3662,7 +3243,7 @@ def _validate_kernel_answer_citations(
         validate_and_repair_citations,
         writer_identifiers,
     )
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
     from inqtrix.harness.contracts.errors import AuthorizationRevoked
 
     unknown = unknown_citation_labels(answer, ledger)
@@ -3681,23 +3262,17 @@ def _validate_kernel_answer_citations(
         if str(reference.get("label") or "")
     ]
     try:
-        repaired, usage = validate_and_repair_citations(
-            deps.llm,
+        repaired, _ = validate_and_repair_citations(
+            deps.model_gateway,
+            deps.model_route,
             markdown=answer,
             known_labels=known_labels,
             internal_reference_ids=internal_ids,
             authored_by=authored_by,
             usage={},
             system=agent_answer_system_prompt(),
-            model=deps.model,
-            reasoning_effort=deps.reasoning_effort,
-            timeout=deps.timeout,
         )
-    except CitationValidationFailed as exc:
-        deps.book_usage(
-            exc.usage.get("prompt_tokens", 0),
-            exc.usage.get("completion_tokens", 0),
-        )
+    except CitationValidationFailed:
         if leaked_ids:
             raise
         remaining = unknown_citation_labels(answer, ledger)
@@ -3746,10 +3321,6 @@ def _validate_kernel_answer_citations(
         )
         return marked
 
-    deps.book_usage(
-        usage.get("prompt_tokens", 0),
-        usage.get("completion_tokens", 0),
-    )
     deps.emit(
         CITATION_VALIDATION_EVENT,
         {
@@ -3779,13 +3350,18 @@ def _show_answer_draft(deps: KernelDeps, answer: str) -> None:
     """Show the reader the answer the review is about to check.
 
     The draft is the answer after the citation check the published answer
-    passes too, emitted whole as one durable event before the review
-    starts; the published answer replaces it when it is ready. The review
-    itself reads *answer* as the model wrote it, which the checkpoint
-    reproduces on every segment, while the check may repair through a model
-    call that would not. A segment that re-enters after its review role
-    parked the run showed the draft before the park. A draft whose check
-    fails is not shown; the published answer passes the same check again.
+    passes too. It is stored whole as a ``draft`` revision of the run's
+    answer before the review starts, the row ``writing`` and so locked
+    while the review runs, and one durable event names that revision; the
+    published answer revises the same artifact when it is ready, and the
+    draft keeps its own text. The review itself reads *answer* as the model
+    wrote it, which the checkpoint reproduces on every segment, while the
+    check may repair through a model call that would not. A segment that
+    re-enters after its review role parked the run showed the draft before
+    the park; one that reaches the review again with the same draft, a
+    redelivered one, finds its revision and shows nothing again. A draft
+    whose check fails, or whose revision cannot be stored, is not shown;
+    the published answer passes the same check again.
     """
     from inqtrix.agents.kernel.review_pass import role_child_known
     from inqtrix.agents.report_quality import CitationValidationFailed, cited_references
@@ -3804,12 +3380,25 @@ def _show_answer_draft(deps: KernelDeps, answer: str) -> None:
             type(exc).__name__,
         )
         return
+    artifact_id = answer_artifact_id(deps.run_id)
+    try:
+        revision = run_coro(_store_answer_draft(deps, artifact_id, draft))
+    except Exception as exc:  # noqa: BLE001 - the draft is shown or not; the review goes on
+        log.warning(
+            "Run %s: the answer draft is not shown; storing it failed "
+            "(error_type=%s). The reader waits for the reviewed answer.",
+            deps.run_id,
+            type(exc).__name__,
+        )
+        return
+    if revision is None:
+        return
     deps.emit(
         ANSWER_DRAFT_EVENT,
         {
-            "artifact_id": answer_artifact_id(deps.run_id),
+            "artifact_id": artifact_id,
             "draft_id": answer_draft_id(deps.run_id),
-            "markdown": draft,
+            "revision": revision,
             "reference_labels": [
                 label
                 for ref in cited_references(draft, ledger)
@@ -3819,7 +3408,45 @@ def _show_answer_draft(deps: KernelDeps, answer: str) -> None:
     )
 
 
-def _request_user_text(request: "RunRequest") -> str:
+async def _store_answer_draft(deps: KernelDeps, artifact_id: str, draft: str) -> int | None:
+    """Store *draft* as a ``draft`` revision of the run's answer and return its number.
+
+    ``None`` where a ``draft`` revision of the answer already holds this
+    text: a segment that reaches the review again with the same draft
+    stores no second one.
+    """
+    from inqtrix.harness.contracts.ports import ArtifactNotFound
+
+    try:
+        current, revisions = await deps.control.get_artifact(deps.run_id, artifact_id)
+    except ArtifactNotFound:
+        current, revisions = None, []
+    for row in revisions:
+        if row.status == "draft":
+            stored, _rows = await deps.control.get_artifact(deps.run_id, artifact_id, revision=row.revision)
+            if stored.content_markdown == draft:
+                return None
+    # Named as the publication names the answer, in the run's language.
+    title = t({"language": deps.answer_language.code}, "memo_title_answer")
+    record = await deps.control.upsert_artifact(
+        run_id=deps.run_id,
+        kind="answer",
+        session_id=None,
+        title=title,
+        status="writing",
+        content_markdown=draft,
+        payload={},
+        refs=[],
+        updated_by="agent",
+        artifact_id=artifact_id,
+        expected_revision=current.revision if current is not None else 0,
+        expected_run_attempt=deps.fence_attempt,
+        revision_status="draft",
+    )
+    return record.revision
+
+
+def _request_user_text(request: "RunRequest") -> tuple[str, str | None]:
     """The user's own words on the durable request, beside the question.
 
     Read from the request rather than from the hydrated session context:
@@ -3847,8 +3474,7 @@ def _request_user_text(request: "RunRequest") -> str:
                 ),
             ) if text
         ),
-        history=request.history,
-    )
+    ), (user_authored_text(history=request.history) if request.history else None)
 
 
 def _kernel_consent_reason(deps: KernelDeps) -> str:
@@ -3874,202 +3500,6 @@ def _asserted_execution_snapshot(
     return snapshot
 
 
-async def _observe_update(
-    deps: KernelDeps,
-    update: dict[str, Any],
-    execution_snapshot: Callable[[], dict[str, Any]],
-    presentations: Mapping[str, Presentation],
-) -> list[Any]:
-    """Emit follow-the-agent events from one stream update; return interrupts.
-
-    THE one place the raw update stream is interpreted: tool identity ->
-    deterministic localized narration and started event (redacted args
-    preview), tool results -> finished (with the fresh execution snapshot,
-    so the desk's limit readouts advance at tool boundaries instead of
-    only at phase changes), todo state -> todo.updated. Model prose never
-    becomes narration. Events are signals — clients refetch, so a
-    replayed duplicate is harmless.
-    """
-    if "__interrupt__" in update:
-        return list(update["__interrupt__"])
-    for delta in update.values():
-        if not isinstance(delta, dict):
-            continue
-        for message in delta.get("messages") or []:
-            role = getattr(message, "type", "")
-            if role == "ai":
-                tool_calls = getattr(message, "tool_calls", None) or []
-                message_id = str(getattr(message, "id", "") or "")
-                # No intent sentence here (was: four fixed phrases chosen
-                # by tool set, re-appended every turn). The tool row below
-                # carries tool identity and the argument preview — the same
-                # facts, once, derived from the accepted call, never from
-                # provider prose.
-                #
-                # A todo update travels in the SAME turn as the call it
-                # frames (the doctrine asks for exactly that), so the list
-                # the sibling rows should point at is in this message's
-                # write_todos arguments — not in the list the graph will
-                # only report after the tool node ran.
-                for call in tool_calls:
-                    if not isinstance(call, dict):
-                        continue
-                    if str(call.get("name", "")) != "write_todos":
-                        continue
-                    todo_args = call.get("args", {})
-                    listed = (
-                        todo_args.get("todos")
-                        if isinstance(todo_args, dict)
-                        else None
-                    )
-                    if isinstance(listed, list):
-                        deps.todo_in_progress_index = _todo_in_progress_index(
-                            listed
-                        )
-                for index, call in enumerate(tool_calls):
-                    if not isinstance(call, dict):
-                        continue
-                    invocation_id = _tool_call_invocation_id(
-                        message_id, call, index
-                    )
-                    if invocation_id in deps.emitted_tool_start_ids:
-                        continue
-                    deps.emitted_tool_start_ids[invocation_id] = str(
-                        call.get("name", "") or ""
-                    )
-                    # Derivation-true live advance: each NEW invocation
-                    # in the update stream is one checkpointed model tool
-                    # call. Segment starts overwrite this from the
-                    # checkpoint, and the dedup set (seeded from the same
-                    # checkpoint) keeps replays from double-counting.
-                    if str(call.get("name", "") or "") not in _result_call_names(
-                        deps.work_profile
-                    ):
-                        deps.tool_calls_used += 1
-                        deps.tool_call_ordinals[invocation_id] = deps.tool_calls_used
-                    args = call.get("args", {})
-                    args = args if isinstance(args, dict) else {}
-                    presentation = presentations.get(str(call.get("name", "") or ""))
-                    preview = _row_preview(presentation, args, deps)
-                    document_id = _row_document_id(presentation, args, deps)
-                    await deps.aemit(
-                        TOOL_STARTED_EVENT,
-                        {
-                            "tool": str(call.get("name", "")),
-                            "tool_call_id": invocation_id,
-                            "invocation_id": invocation_id,
-                            "args_preview": preview,
-                            # The client names a canvas document by the
-                            # title it knows; the id travels as data.
-                            **({"artifact_id": document_id} if document_id else {}),
-                            # Which todo this call serves — the first
-                            # in_progress item of the last reported list.
-                            **(
-                                {"todo_index": deps.todo_in_progress_index}
-                                if deps.todo_in_progress_index is not None
-                                else {}
-                            ),
-                        },
-                    )
-            elif role == "tool":
-                if (getattr(message, "additional_kwargs", None) or {}).get(REJECTED_TOOL_ARGUMENTS_FLAG):
-                    continue
-                content = getattr(message, "content", "")
-                invocation_id = str(
-                    getattr(message, "tool_call_id", "") or ""
-                )
-                if not invocation_id:
-                    invocation_id = str(getattr(message, "id", "") or "")
-                if invocation_id in deps.emitted_tool_finish_ids:
-                    continue
-                deps.emitted_tool_finish_ids.add(invocation_id)
-                # Coverage travels in the checkpointed tool artifact, never
-                # in relayed text: the ledger the judge and the snapshot
-                # read advances here for NEW results; segment starts
-                # rebuild it from the checkpoint (same dedup as above).
-                deps.source_coverage.absorb_many(
-                    coverage_records_from_artifact(getattr(message, "artifact", None))
-                )
-                finished_tool = str(
-                    getattr(message, "name", "")
-                    or deps.emitted_tool_start_ids.get(invocation_id, "")
-                )
-                ordinal = deps.tool_call_ordinals.get(invocation_id)
-                await deps.aemit(
-                    TOOL_FINISHED_EVENT,
-                    {
-                        "tool": finished_tool,
-                        # A role's typed result is no step of its work: a
-                        # delegating parent never shows it as one.
-                        **(
-                            {"result_call": True}
-                            if finished_tool in _result_call_names(deps.work_profile)
-                            else {}
-                        ),
-                        # Which call this is, so a delegating parent samples
-                        # a batch of parallel calls by position, not by the
-                        # one counter they share.
-                        **({"call_ordinal": ordinal} if ordinal is not None else {}),
-                        "tool_call_id": invocation_id,
-                        "invocation_id": invocation_id,
-                        # A failure the model reads as text is no finished
-                        # step: the row settles as failed (the one
-                        # contract, SOURCE_TOOL_FAILURE_PREFIXES).
-                        "status": (
-                            "error"
-                            if failed_tool_message(message)
-                            else str(getattr(message, "status", "") or "success")
-                        ),
-                        "result_preview": clip(str(content), _RESULT_PREVIEW_LIMIT),
-                        "snapshot": execution_snapshot(),
-                    },
-                )
-        todos = delta.get("todos")
-        if isinstance(todos, list):
-            deps.todo_in_progress_index = _todo_in_progress_index(todos)
-            await deps.aemit(
-                TODO_UPDATED_EVENT,
-                {
-                    "todos": [
-                        {
-                            "content": str(item.get("content", "")),
-                            "status": str(item.get("status", "")),
-                        }
-                        for item in todos
-                        if isinstance(item, dict)
-                    ]
-                },
-            )
-    return []
-
-
-def _tool_call_invocation_id(
-    message_id: str,
-    call: dict[str, Any],
-    ordinal: int,
-) -> str:
-    """Return the provider id or a deterministic fallback invocation id."""
-    explicit = str(call.get("id", "") or "")
-    if explicit:
-        return explicit
-    identity = {
-        "args": call.get("args", {}),
-        "message_id": message_id,
-        "name": str(call.get("name", "") or ""),
-        "ordinal": ordinal,
-    }
-    digest = hashlib.sha1(
-        json.dumps(
-            identity,
-            default=str,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
-    ).hexdigest()[:20]
-    return f"call_{digest}"
-
-
 def _tool_approval_id(run_id: str, interrupt_id: str) -> str:
     """Deterministic approval id of one HITL gate.
 
@@ -4077,79 +3507,6 @@ def _tool_approval_id(run_id: str, interrupt_id: str) -> str:
     agents (harness contract test) and already hash-shaped — no extra
     digest needed."""
     return f"apr_{run_id[-12:]}_tool_{interrupt_id[:12]}"
-
-
-def _pending_interrupt(snapshot: Any) -> tuple[Any, str]:
-    """The interrupt a parked segment waits on, as its value and its id.
-
-    One reading for the resume value and for the calls an approval card showed, so both
-    speak of the same interrupt.
-    """
-    raw: Any = None
-    interrupt_id = ""
-    for task in snapshot.tasks:
-        for intr in task.interrupts:
-            raw = intr.value
-            interrupt_id = str(intr.id)
-            break
-    return raw, interrupt_id
-
-
-def _hitl_decisions(
-    approval: Any, *, action_count: int
-) -> list[dict[str, Any]]:
-    """Map one decided approval row onto HITL resume decisions.
-
-    Approve/reject fan out over ALL actions of the gate (one row
-    approves the whole batch); an edit is validated to exactly one
-    action by the service, so its mapping is single-action by
-    construction.
-    """
-    if approval.decision == "approve":
-        return [{"type": "approve"} for _ in range(action_count)]
-    if approval.decision == "reject":
-        decision: dict[str, Any] = {"type": "reject"}
-        if approval.note:
-            decision["message"] = approval.note
-        return [dict(decision) for _ in range(action_count)]
-    if approval.decision == "edit":
-        edited = (approval.decision_payload.get("actions") or [{}])[0]
-        return [
-            {
-                "type": "edit",
-                "edited_action": {
-                    "name": str(edited.get("tool", "")),
-                    "args": dict(edited.get("args") or {}),
-                },
-            }
-        ]
-    raise RuntimeError(
-        f'Unknown tool decision {approval.decision!r} for approval {approval.approval_id}.'
-    )
-
-
-def _checkpointed_usage(snapshot: Any) -> dict[str, int]:
-    """Recover known cumulative spend from the same durable checkpoint.
-
-    The kernel aggregate includes auxiliary model calls and other recorded
-    kernel work. Graphs without that aggregate use their message receipts.
-    An invalid aggregate is an error, never a silent reset of the budget.
-    """
-    totals = {"prompt_tokens": 0, "completion_tokens": 0}
-    if snapshot is None or not snapshot.values:
-        return totals
-    if KERNEL_USAGE_STATE in snapshot.values:
-        stored = snapshot.values[KERNEL_USAGE_STATE]
-        if not isinstance(stored, dict) or any(
-            type(stored.get(key)) is not int or stored[key] < 0 for key in totals
-        ):
-            raise ValueError("Checkpointed kernel usage is invalid.")
-        return {key: stored[key] for key in totals}
-    for message in snapshot.values.get("messages") or []:
-        input_tokens, output_tokens = counted_usage_of_message(message)
-        totals["prompt_tokens"] += input_tokens
-        totals["completion_tokens"] += output_tokens
-    return totals
 
 
 def _reactivate_editor_read_receipts(deps: KernelDeps, snapshot: Any) -> None:
@@ -4199,6 +3556,22 @@ def _reactivate_editor_read_receipts(deps: KernelDeps, snapshot: Any) -> None:
             deps.editor_read_modes.pop(document_id, None)
         else:
             deps.editor_read_modes[document_id] = content_mode
+            title = _recorded_read_title(message)
+            if title:
+                deps.editor_read_titles[document_id] = title
+
+
+def _recorded_read_title(message: Any) -> str:
+    """The title a read tool recorded for its own read; empty where its record names none.
+
+    Read only after :func:`_recorded_read_mode` matched the record to its marker.
+    """
+    from inqtrix.agents.kernel.projections.editor import EDITOR_READ_RECORD
+
+    artifact = getattr(message, "artifact", None)
+    record = artifact.get(EDITOR_READ_RECORD) if isinstance(artifact, dict) else None
+    title = record.get("title") if isinstance(record, dict) else ""
+    return title if isinstance(title, str) else ""
 
 
 def _recorded_read_mode(message: Any, document_id: str, revision: int) -> str | None:
@@ -4317,71 +3690,6 @@ def _turn_bases(
             continue
         bases[item.artifact_id] = str(stored.content_markdown or "")
     return bases
-
-
-def _checkpointed_steps(snapshot: Any) -> int:
-    """Return the cumulative committed LangGraph super-step coordinate."""
-    if snapshot is None:
-        return 0
-    metadata = getattr(snapshot, "metadata", None) or {}
-    try:
-        # LangGraph starts at -1 before the first committed graph step.
-        return max(0, int(metadata.get("step", -1)) + 1)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _checkpointed_tool_call_count(
-    snapshot: Any, *, uncounted: frozenset[str] = frozenset()
-) -> int:
-    """Count all model-requested calls from checkpointed AI messages."""
-    if snapshot is None or not snapshot.values:
-        return 0
-    from inqtrix.agents.kernel.middleware import requested_tool_calls
-
-    return requested_tool_calls(
-        snapshot.values.get("messages") or [], uncounted=uncounted
-    )
-
-
-def _checkpointed_tool_event_ids(
-    snapshot: Any,
-) -> tuple[dict[str, str], set[str]]:
-    """Reconstruct durable logical tool events from checkpointed messages."""
-    starts: dict[str, str] = {}
-    finishes: set[str] = set()
-    if snapshot is None or not snapshot.values:
-        return starts, finishes
-    for message in snapshot.values.get("messages") or []:
-        if isinstance(message, dict):
-            role = str(message.get("role") or message.get("type") or "")
-            message_id = str(message.get("id", "") or "")
-            calls = message.get("tool_calls") or []
-            tool_call_id = str(message.get("tool_call_id", "") or "")
-        else:
-            role = str(getattr(message, "type", "") or "")
-            message_id = str(getattr(message, "id", "") or "")
-            calls = getattr(message, "tool_calls", None) or []
-            tool_call_id = str(
-                getattr(message, "tool_call_id", "") or ""
-            )
-        if role in {"ai", "assistant"}:
-            for index, call in enumerate(calls):
-                if isinstance(call, dict):
-                    starts[
-                        _tool_call_invocation_id(message_id, call, index)
-                    ] = str(call.get("name", "") or "")
-        elif role == "tool":
-            additional = (
-                message.get("additional_kwargs", {})
-                if isinstance(message, dict)
-                else getattr(message, "additional_kwargs", {})
-            )
-            if additional.get(REJECTED_TOOL_ARGUMENTS_FLAG):
-                continue
-            finishes.add(tool_call_id or message_id)
-    finishes.discard("")
-    return starts, finishes
 
 
 def _checkpointed_tool_use_counts(snapshot: Any) -> dict[str, int]:
@@ -4544,16 +3852,18 @@ def _recover_clarified_answers(deps: KernelDeps, snapshot: Any) -> None:
                 deps.clarified_answers.append(content)
 
 
+
 def kernel_workflow(runner: KernelAgentAlgorithm) -> WorkflowDefinition:
     """The agent kernel as a declared workflow: no chat peer, and its export keeps only the metrics it measures."""
     return WorkflowDefinition(
         workflow_id="agent_kernel",
-        contract_version=8,
+        contract_version=11,
         display_name="Agent-Kernel",
         supports_chat_completions=False,
         terminal_node=_KERNEL_NODE,
         runner=runner,
         research_metrics=False,
         # Research and knowledge children, and the roles, which run as kernels of their own.
-        child_workflows=frozenset({"research", "knowledge", "agent_kernel"}),
+        child_workflows=frozenset({"research", "knowledge", "agent_kernel", "document_analysis"}),
+        phases=KERNEL_PHASES,
     )

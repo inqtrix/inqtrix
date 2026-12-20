@@ -227,22 +227,13 @@ def test_a_provider_output_budget_falls_back_to_the_default(llm: object, output:
     assert llm_default_output_tokens(llm) == output
 
 
-_RESPONSES_MODELS = {
-    "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna",
-    "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5-pro", "gpt-5.4-pro",
-}
-"""Models that refuse function tools while they reason over Chat Completions, or offer no Chat Completions."""
-
-
-def test_every_openai_card_names_the_api_its_model_needs() -> None:
-    """A card without the rule would send GPT-6 over Chat Completions, where every reasoning tool call fails."""
+def test_every_openai_card_runs_on_the_responses_api() -> None:
+    """OpenAI rules put a card on the Responses API. An OpenAI card without them would run on Chat Completions
+    and lose the reasoning handed from one tool call to the next; GPT-6 fails there on every tool call it
+    reasons about."""
     openai_cards = [card for card in MODEL_CARDS if card.vendor == "OpenAI"]
     assert openai_cards
-    for card in openai_cards:
-        assert card.openai is not None, card.id
-        expected = "responses" if card.id in _RESPONSES_MODELS else "chat_completions"
-        assert card.openai.api == expected, card.id
-    assert _RESPONSES_MODELS <= {card.id for card in openai_cards}
+    assert [card.id for card in openai_cards if card.openai is None] == []
 
 
 def test_the_input_budget_keeps_below_the_input_limit_of_a_large_window() -> None:

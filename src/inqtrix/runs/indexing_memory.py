@@ -27,7 +27,6 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from functools import partial
-from queue import Queue
 from typing import TYPE_CHECKING, Any, Callable
 
 from inqtrix import aio
@@ -38,6 +37,8 @@ from inqtrix.contextualization_circuit import (
     MemoryContextualizationCircuitBreaker,
 )
 from inqtrix.harness.contracts.errors import AuthorizationRevoked
+from inqtrix.runs.event_tail import TailHub, TailKey, TailSubscription, ring_rows_after
+from inqtrix.runs.live_channel import Wake
 from inqtrix.runs.shared import bridge_to_loop, inline_on_loop
 from inqtrix.runs.indexing_auto_resume import (
     AutoResumePolicy,
@@ -56,11 +57,11 @@ from inqtrix.runs.indexing_records import (
     IndexingJobNotFound,
     IndexingJobRecord,
     IndexingJobStatus,
-    IndexingJobSubscription,
     IndexingOperationKind,
     IndexingQueueFull,
     IndexingResumeUnavailable,
     IndexingWork,
+    STREAM_ENDING_INDEXING_STATUSES,
     TERMINAL_INDEXING_STATUSES,
     _contextualization_documents,
     _error_event_snapshot,
@@ -146,6 +147,13 @@ class IndexingJobStore:
         self._contextualization_circuit = (
             MemoryContextualizationCircuitBreaker()
         )
+        # Counted under the job kind of the Postgres twin in the viewer histogram.
+        self._tail = TailHub(self._tail_events, job_kind="Durable indexing job")
+
+    @property
+    def tail(self) -> TailHub:
+        """The tail that feeds the live viewers of this store's jobs."""
+        return self._tail
 
     @property
     def contextualization_circuit(self) -> ContextualizationCircuitBreaker:
@@ -439,7 +447,8 @@ class IndexingJobStore:
             return mutation()
 
     async def aclose(self) -> None:
-        """Ask every running body to stop: a lane's thread keeps the process alive until it ends."""
+        """End the live streams, and ask every running body to stop: a lane's thread keeps the process alive until it ends."""
+        await self._tail.aclose()
         with self._lock:
             for record in self._records.values():
                 if record.status == IndexingJobStatus.RUNNING:
@@ -707,36 +716,47 @@ class IndexingJobStore:
         after_sequence: int = 0,
         workspace_id: str | None = None,
         visible_to: "UserContext | None" = None,
-    ) -> IndexingJobSubscription:
-        """Subscribe after a durable cursor, then tail new events."""
+    ) -> TailSubscription:
+        """Subscribe after a durable cursor, then tail new events.
+
+        A stream of a job that may still send events joins the store's tail
+        on the running loop, in the locked step that reads its replay, and
+        gets its live frames from there; off a loop it gets the replay only.
+        """
+        after = max(0, int(after_sequence))
         with self._lock:
             self._cleanup_locked()
             record = self._record_locked(
                 job_id, workspace_id=workspace_id, visible_to=visible_to
             )
-            queue: Queue = Queue()
-            record.subscribers.append(queue)
-            return IndexingJobSubscription(
-                job_id=job_id,
-                queue=queue,
-                replay=[
-                    event
-                    for event in record.events
-                    if int(event.get("sequence", 0)) > max(0, after_sequence)
-                ],
-                store=self,
+            ended = record.status in STREAM_ENDING_INDEXING_STATUSES
+            viewer = (
+                self._tail.join(_tail_key(record), head=record.event_seq)
+                if not ended and aio.running_loop() is not None
+                else None
+            )
+            return TailSubscription(
+                job_id,
+                after=after,
+                replay=[event for event in record.events if event["sequence"] > after],
+                terminal=ended,
+                viewer=viewer,
+                id_field="job_id",
+                chained=False,
             )
 
-    def unsubscribe(self, job_id: str, queue: Queue) -> None:
-        """Remove a queue from the subscriber list if still present."""
+    async def _tail_events(
+        self, tenant_id: str, job_id: str, after: int, limit: int
+    ) -> list[dict[str, Any]]:
+        """The buffered events of a watched job after *after*, at most *limit* (the store's tail reads here).
+
+        Raises:
+            TailOverrun: The job's ring rolled over events the tail had not read yet.
+        """
+        del tenant_id
         with self._lock:
             record = self._records.get(job_id)
-            if record is None:
-                return
-            try:
-                record.subscribers.remove(queue)
-            except ValueError:
-                return
+            return [] if record is None else ring_rows_after(record.events, after, limit)
 
     def set_total(self, job_id: str, total_documents: int) -> None:
         """Record the job's total document count and emit a progress step."""
@@ -1456,7 +1476,7 @@ class IndexingJobStore:
             if record.status in TERMINAL_INDEXING_STATUSES
             and record.finished_monotonic is not None
             and (now - record.finished_monotonic) > self._completed_ttl_seconds
-            and not record.subscribers
+            and not self._tail.viewers(job_id)
         }
         beyond_history = self._beyond_history_locked()
         for job_id in ttl_expired | beyond_history:
@@ -1465,7 +1485,7 @@ class IndexingJobStore:
     def _beyond_history_locked(self) -> set[str]:
         """Terminal records past the per-collection history cap, oldest first.
 
-        Records with live subscribers are kept so an in-flight SSE
+        Records with live viewers are kept so an in-flight SSE
         replay is never yanked mid-stream.
         """
         per_collection: dict[str, list[IndexingJobRecord]] = {}
@@ -1480,7 +1500,7 @@ class IndexingJobStore:
                 reverse=True,
             )
             for record in records[self._history_limit :]:
-                if not record.subscribers:
+                if not self._tail.viewers(record.job_id):
                     doomed.add(record.job_id)
         return doomed
 
@@ -1629,8 +1649,8 @@ class IndexingJobStore:
             payload=payload,
         )
         record.events.append(event)
-        for subscriber in list(record.subscribers):
-            subscriber.put(event)
+        # Writers run on worker threads as well as on the loop: the tail hears it on its own loop.
+        self._tail.wake(Wake(*_tail_key(record), record.event_seq))
 
     asubmit = inline_on_loop(submit)
     aget = inline_on_loop(get)
@@ -1667,6 +1687,11 @@ def _require_minimum(name: str, value: int, *, minimum: int) -> int:
     if coerced < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {coerced}")
     return coerced
+
+
+def _tail_key(record: IndexingJobRecord) -> TailKey:
+    """The tail of a job, under the tenant of its creator: the one tenant a memory job has."""
+    return TailKey(record.created_by_tenant_id or "default", record.job_id)
 
 
 def _workspace_matches(record: IndexingJobRecord, workspace_id: str | None) -> bool:

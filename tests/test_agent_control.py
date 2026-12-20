@@ -36,6 +36,7 @@ from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.exceptions import RunNotFound
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import RunActive, RunHandle
+from inqtrix.runs.shared import answer_artifact_id
 from inqtrix.services.agent_control_service import (
     AgentControlService,
     AgentControlUnavailable,
@@ -81,7 +82,6 @@ def identity() -> MemoryIdentityStore:
 def service(run_store: RunStore, identity: MemoryIdentityStore) -> AgentControlService:
     from inqtrix.harness import always_gated_tools
     from tests._catalog import StandIn, catalog, declared_catalog, kernel_tools
-    from tests.test_capabilities import HOST
 
     control = AgentControlService(
         store=MemoryAgentControlStore(),
@@ -91,7 +91,7 @@ def service(run_store: RunStore, identity: MemoryIdentityStore) -> AgentControlS
         durable=False,
     )
     # The kernel's tools as the composition root binds them, the generated ones included.
-    tools = kernel_tools(catalog(host=HOST, search=StandIn("search")))
+    tools = kernel_tools(catalog(search=StandIn("search")))
     control.bind_kernel_tools(lambda: tools)
     # The tools no grant frees come from the declared catalog, as the composition root binds them.
     control.bind_always_gated_tools(lambda: always_gated_tools(declared_catalog()))
@@ -137,6 +137,7 @@ async def _parked_agent_run(
     *,
     resumed_release: threading.Event | None = None,
     knowledge_collection_ids: list[str] | None = None,
+    session_id: str = "sess-1",
 ) -> str:
     """Submit an agent run that parks itself and completes on resume."""
     calls = {"count": 0}
@@ -157,7 +158,7 @@ async def _parked_agent_run(
         stack_name="default",
         work=on_lane(segmented),
         kind="agent",
-        session_id="sess-1",
+        session_id=session_id,
         created_by_user_id=PRINCIPAL.user_id,
         created_by_tenant_id=PRINCIPAL.tenant_id,
         request_payload={
@@ -1618,7 +1619,9 @@ async def test_approval_scope_validation_matrix(
         )
     assert exc_info.value.reason == "workflow_retired"
 
-    # A run grant must never cover an always-gated tool.
+    # A run grant must never cover an always-gated tool. The declared catalog has
+    # none since a proposal asks only in the strict mode; the service is told one.
+    service.bind_always_gated_tools(lambda: frozenset({"propose_editor_patch"}))
     patch_gate = await service.store.create_approval(
         ApprovalRecord(
             approval_id=f"apr_{uuid.uuid4().hex[:8]}",
@@ -1698,3 +1701,133 @@ async def test_revision_snapshots_carry_the_write_status(
         (2, "writing", "agent"),
         (1, "writing", "agent"),
     ]
+
+
+def _answer(run_id: str, status: str, content: str) -> dict[str, Any]:
+    """One write of the run's answer artifact, as the kernel and the publisher make it."""
+    return dict(
+        run_id=run_id, kind="answer", session_id=None, title="Antwort", status=status,
+        content_markdown=content, payload={}, refs=[], updated_by="agent",
+        artifact_id=answer_artifact_id(run_id),
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_draft_is_a_revision_of_the_answer(
+    service: AgentControlService, run_store: RunStore
+) -> None:
+    """The draft a reviewed run shows is a revision of its answer: ``draft``,
+    while the row stays ``writing`` and so locked against an edit during the
+    review. The publication then stages its empty ``writing`` revision and
+    finalizes ``ready``; the draft keeps its own text beside them."""
+    run_id = await _parked_agent_run(run_store)
+    store = service.store
+    artifact_id = answer_artifact_id(run_id)
+
+    draft = await store.upsert_artifact(
+        **_answer(run_id, "writing", "Erste Antwort."), expected_revision=0, revision_status="draft",
+    )
+    with pytest.raises(ArtifactLocked):
+        await service.user_update_artifact(
+            run_id=run_id, artifact_id=artifact_id, content_markdown="# vom Nutzer",
+            expected_revision=1, principal=PRINCIPAL,
+        )
+    staged = await store.upsert_artifact(**_answer(run_id, "writing", ""), expected_revision=draft.revision)
+    await store.upsert_artifact(
+        **_answer(run_id, "ready", "## Lage\n\nErste Antwort."), expected_revision=staged.revision,
+    )
+
+    _artifact, revisions = await store.get_artifact(run_id, artifact_id)
+    kept, _ = await store.get_artifact(run_id, artifact_id, revision=draft.revision)
+    assert (draft.revision, draft.status) == (1, "writing")
+    assert [(row.revision, row.status) for row in revisions] == [(3, "ready"), (2, "writing"), (1, "draft")]
+    assert kept.content_markdown == "Erste Antwort."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("staged", [False, True], ids=["nothing-written", "publication-staged"])
+async def test_the_stop_path_keeps_the_partial_answer_as_an_interrupted_revision(
+    service: AgentControlService, run_store: RunStore, staged: bool
+) -> None:
+    """A stop mid-sentence leaves the text written so far as an
+    ``interrupted`` revision of the run's answer, created where nothing was
+    written yet. The write releases the row: no write of the run follows it,
+    and a reader at the run's end reads the text as it stands."""
+    run_id = await _parked_agent_run(run_store)
+    store = service.store
+    artifact_id = answer_artifact_id(run_id)
+    if staged:
+        await store.upsert_artifact(**_answer(run_id, "writing", ""), expected_revision=0)
+
+    kept = await store.keep_interrupted_answer(
+        run_id=run_id, artifact_id=artifact_id, title="Antwort", content_markdown="Der Satz bric",
+    )
+
+    artifact, revisions = await store.get_artifact(run_id, artifact_id)
+    assert kept is not None
+    assert (kept.kind, kept.session_id, kept.status, kept.content_markdown) == (
+        "answer", None, "ready", "Der Satz bric",
+    )
+    assert artifact.status == "ready"
+    assert [(row.revision, row.status) for row in revisions][0] == (2 if staged else 1, "interrupted")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", ["draft", "ready"])
+async def test_the_stop_path_writes_nothing_over_a_draft_or_ready_revision(
+    service: AgentControlService, run_store: RunStore, complete: str
+) -> None:
+    """A complete answer wins over the partial text: a draft the review
+    started from, also one the publication staged over, or the published
+    answer stands, and the stop path writes nothing."""
+    run_id = await _parked_agent_run(run_store)
+    store = service.store
+    artifact_id = answer_artifact_id(run_id)
+    if complete == "draft":
+        await store.upsert_artifact(
+            **_answer(run_id, "writing", "Entwurf."), expected_revision=0, revision_status="draft",
+        )
+        await store.upsert_artifact(**_answer(run_id, "writing", ""), expected_revision=1)
+    else:
+        await store.upsert_artifact(**_answer(run_id, "writing", ""), expected_revision=0)
+        await store.upsert_artifact(**_answer(run_id, "ready", "Antwort."), expected_revision=1)
+    before, history = await store.get_artifact(run_id, artifact_id)
+
+    kept = await store.keep_interrupted_answer(
+        run_id=run_id, artifact_id=artifact_id, title="Antwort", content_markdown="Teil",
+    )
+
+    after, revisions = await store.get_artifact(run_id, artifact_id)
+    assert (kept, after.revision, after.content_markdown, revisions) == (
+        None, before.revision, before.content_markdown, history,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_draft_the_run_never_published_is_no_finished_answer(
+    service: AgentControlService, run_store: RunStore
+) -> None:
+    """A run that ends after its draft without publishing it leaves the
+    draft as an ``interrupted`` revision: the reconcile at its end releases
+    the row, and the source inventory of later runs takes no text whose
+    revision is not ``ready``. A published answer stays a source."""
+    store = service.store
+    stopped = await _parked_agent_run(run_store)
+    published = await _parked_agent_run(run_store, session_id="sess-published")
+    await store.upsert_artifact(
+        **_answer(stopped, "writing", "Entwurf."), expected_revision=0, revision_status="draft",
+    )
+    await store.upsert_artifact(
+        **_answer(published, "writing", "Entwurf."), expected_revision=0, revision_status="draft",
+    )
+    await store.upsert_artifact(**_answer(published, "writing", ""), expected_revision=1)
+    await store.upsert_artifact(**_answer(published, "ready", "Antwort."), expected_revision=2)
+
+    settled = await store.settle_terminal_control_rows(stopped)
+
+    row, revisions = await store.get_artifact(stopped, answer_artifact_id(stopped))
+    sources = await store.list_source_artifacts([stopped, published])
+    assert (settled, row.status, [(r.revision, r.status) for r in revisions]) == (
+        (1, 0), "ready", [(1, "interrupted")],
+    )
+    assert [source.artifact_id for source in sources] == [answer_artifact_id(published)]

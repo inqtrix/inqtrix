@@ -155,8 +155,11 @@ Long-running work repeats those checks at safepoints. The run and indexing
 SSE streams gate every data frame and quiet keepalive on a commit-ordered
 per-user authorization generation: every permission-relevant mutation
 (share change, workspace membership, user disable, password reset, session
-deletion, PAT revocation) advances it inside its own transaction, and a
-moved value re-runs the full authorization chain before the next frame.
+deletion, PAT revocation) advances it inside its own transaction. A
+stream's gate keeps each decision for a quarter of a second and then reads
+the generation again, and a moved value re-runs the full authorization
+chain: a revocation ends a flowing stream at its first frame after at most
+a quarter of a second.
 Session or PAT EXPIRY writes no mutation, so a bounded time ceiling (well
 below a minute) re-runs the full chain on time alone — that ceiling is the
 revocation bound for expiry. The per-user event stream re-checks before
@@ -199,18 +202,19 @@ history that follow-up turns receive. With the Postgres backend, runs of a
 saved Agent Desk session are exempt from `RUN_DURABLE_RETENTION_SECONDS` and
 keep this text until the session is deleted, which removes it together with
 the session's checkpoints; other runs, Knowledge Desk runs included, are
-removed by that retention or by explicit deletion. An incognito Knowledge
-Desk ask is removed once `RUN_INCOGNITO_RETENTION_SECONDS` (default 15
-minutes) have passed since it ended, within about a minute: the API process
-sweeps the run store every minute, on top of the cleanup every access runs.
+removed by that retention or by explicit deletion. An incognito knowledge
+run (`POST /v1/runs` with `incognito: true`) is removed once
+`RUN_INCOGNITO_RETENTION_SECONDS` (default 15 minutes) have passed since it
+ended, within about a minute: the API process sweeps the run store every
+minute, and no read shows the run once that window has passed.
 A saved Knowledge Desk
 session keeps its answers, with the excerpts and quotes they cite, in the
 session itself until that session is deleted; run retention does not touch
 it. Span content captured for
 tracing (`INQTRIX_TRACE_CONTENT=on`, or `auto` with
 `OBSERVABILITY_PROFILE=forensic`) is not touched by either deletion; an
-incognito chat or Knowledge Desk ask (`"incognito": true`) captures none in
-the first place. With
+incognito request (`"incognito": true` on `/v1/chat/completions` or on a
+knowledge run) captures none in the first place. With
 `INQTRIX_TRACING=otlp` and a Langfuse destination, the worker deletes traces
 older than `INQTRIX_TRACE_RETENTION_DAYS` (`0` disables this); the file spool
 is bounded by its size cap instead, and any other OTLP destination keeps

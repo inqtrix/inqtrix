@@ -17,9 +17,9 @@ pytest.importorskip("langgraph")
 from langchain_core.messages import AIMessage, ToolMessage  # noqa: E402
 from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 from langgraph.graph import END, START, MessagesState, StateGraph  # noqa: E402
-from langgraph.prebuilt import ToolNode  # noqa: E402
+from langgraph.prebuilt import ToolNode, ToolRuntime  # noqa: E402
 from langgraph.types import Command  # noqa: E402
-from pydantic import BaseModel, Field, create_model  # noqa: E402
+from pydantic import BaseModel, ConfigDict, Field, create_model  # noqa: E402
 
 from inqtrix.harness import PluginRegistry, invocation_for  # noqa: E402
 from inqtrix.harness.contracts.errors import AuthorizationRevoked, OperationError  # noqa: E402
@@ -30,7 +30,7 @@ from inqtrix.harness.contracts.operations import (  # noqa: E402
     OperationWarning,
 )
 from inqtrix.harness.contracts.plugins import PLUGIN_CONTRACT_VERSION, PluginManifest  # noqa: E402
-from inqtrix.harness.runtime import build_model_tools  # noqa: E402
+from inqtrix.harness.runtime.tool_binding import build_model_tools  # noqa: E402
 from tests.harness.dispatch_probe import ProbeIn, ProbeOut, answering, catalog, completed, segment, spec  # noqa: E402
 from tests._process_loop import run_on_configured_loop  # noqa: E402
 
@@ -88,13 +88,19 @@ class _ProjectingHost(_Host):
 def _tool(handler, *, model_tool: ModelToolSpec = TOOL, host: _Host | None = None):
     host = host or _Host()
     host.registry = catalog(dataclasses.replace(spec("probe.read", handler), model_tool=model_tool))
-    (tool,) = build_model_tools(host.registry, {"probe.read"}, host)
+    (tool,) = build_model_tools(host.registry, {"probe.read"}, lambda segment: host)
     return tool, host
+
+
+def _invoke(tool, call: dict) -> ToolMessage:
+    """Run one call of *tool* outside a graph: the call carries the runtime a graph would hand it."""
+    runtime = ToolRuntime(state={}, context=None, config={}, stream_writer=None, tool_call_id=call["id"], store=None)
+    return run_on_configured_loop(tool.ainvoke({**call, "args": {**call["args"], "runtime": runtime}}))
 
 
 def _call(tool, text: str = "x", call_id: str = "call_1") -> ToolMessage:
     call = {"type": "tool_call", "id": call_id, "name": tool.name, "args": {"text": text}}
-    return run_on_configured_loop(tool.ainvoke(call))
+    return _invoke(tool, call)
 
 
 def _answer(model_text: str, **fields):
@@ -145,7 +151,7 @@ def test_a_host_that_answers_itself_reads_the_call_as_plain_data_with_the_defaul
     tool, _host = _tool(_answer("unused"), model_tool=model_tool, host=_ProjectingHost())
     call = {"type": "tool_call", "id": "call_1", "name": tool.name, "args": {"text": "x", "window": {"start": 2, "end": 5}}}
 
-    message = run_on_configured_loop(tool.ainvoke(call))
+    message = _invoke(tool, call)
 
     assert (message.content, message.artifact) == (
         "Projected x.", {"args": {"text": "x", "window": {"start": 2, "end": 5}, "depth": 3}},
@@ -170,7 +176,7 @@ def test_an_argument_the_input_model_refuses_fails_the_call_in_the_words_of_disp
     tool, _host = _tool(handler, model_tool=model_tool)
     call = {"type": "tool_call", "id": "call_1", "name": tool.name, "args": {"text": ""}}
 
-    message = run_on_configured_loop(tool.ainvoke(call))
+    message = _invoke(tool, call)
 
     assert (message.content, message.status, calls) == (
         "Tool error (invalid_input): Invalid input for probe.read: text (string_too_short). Mention this restriction in the answer.",
@@ -206,10 +212,10 @@ def test_a_guard_refuses_a_call_before_the_host_prepares_it():
         operations=(dataclasses.replace(spec("probe.read", _answer("unused")), model_tool=TOOL),), guards=(_Refusing(),),
     ))
     host.registry.freeze()
-    (tool,) = build_model_tools(host.registry, {"probe.read"}, host)
+    (tool,) = build_model_tools(host.registry, {"probe.read"}, lambda segment: host)
     call = {"type": "tool_call", "id": "call_1", "name": tool.name, "args": {"text": "x"}}
 
-    message = run_on_configured_loop(tool.ainvoke(call))
+    message = _invoke(tool, call)
 
     assert (message.content, message.status, host.prepared) == (
         "Tool blocked: Not in this run. Mention this restriction in the answer.", "error", [],
@@ -236,7 +242,7 @@ def test_a_refused_call_answers_with_the_refusal_and_runs_nothing():
     tool, _host = _tool(handler, host=_Host(refusal="Tool blocked: not in this tier. Mention this restriction in the answer."))
     call = {"type": "tool_call", "id": "call_1", "name": tool.name, "args": {"text": "x"}}
 
-    message = run_on_configured_loop(tool.ainvoke(call))
+    message = _invoke(tool, call)
 
     assert (message.content, message.status, message.artifact, calls) == (
         "Tool blocked: not in this tier. Mention this restriction in the answer.", "error", None, [],
@@ -258,7 +264,7 @@ def test_a_call_the_host_prepares_runs_with_its_input_and_a_prepared_refusal_run
 
     def _run(tool):
         call = {"type": "tool_call", "id": "call_1", "name": tool.name, "args": {"text": "asked"}}
-        return run_on_configured_loop(tool.ainvoke(call))
+        return _invoke(tool, call)
 
     answered = _run(prepared_tool)
     refused = _run(refused_tool)
@@ -286,7 +292,7 @@ def test_a_failure_keeps_the_artifact_its_call_carries():
 
     def _call(tool, text: str = "x", call_id: str = "call_1"):
         call = {"type": "tool_call", "id": call_id, "name": tool.name, "args": {"text": text}}
-        return run_on_configured_loop(tool.ainvoke(call))
+        return _invoke(tool, call)
 
     async def handler(payload, call):
         raise OperationError.domain("probe.not_found", "No such probe.")
@@ -296,9 +302,9 @@ def test_a_failure_keeps_the_artifact_its_call_carries():
     failed = _call(tool)
 
     async def refuse_unread(spec, tool_call_id, args):
-        from langchain_core.tools import ToolException
+        from inqtrix.harness.contracts.errors import ToolCallFailed
 
-        raise ToolException("Tool error (probe.read_required): read first.")
+        raise ToolCallFailed("Tool error (probe.read_required): read first.")
 
     refused_host = _Host(failure_artifact=carried)
     refused_host.prepare = refuse_unread
@@ -306,9 +312,9 @@ def test_a_failure_keeps_the_artifact_its_call_carries():
     refused = _call(refused_tool, call_id="call_2")
 
     async def unreadable(spec, result, args):
-        from langchain_core.tools import ToolException
+        from inqtrix.harness.contracts.errors import ToolCallFailed
 
-        raise ToolException("Selection not readable: it changed.")
+        raise ToolCallFailed("Selection not readable: it changed.")
 
     unprojected_host = _Host(failure_artifact=carried)
     unprojected_host.project = unreadable
@@ -473,9 +479,9 @@ def test_a_call_whose_arguments_hold_a_model_runs_and_is_named_by_their_json_for
     placed = dataclasses.replace(TOOL, args_model=_PlacedArgs, to_input=lambda args: ProbeIn(text=args.text))
     tool, host = _tool(_answer("Probe read."), model_tool=placed, host=_NamingHost())
 
-    message = run_on_configured_loop(tool.ainvoke(
-        {"type": "tool_call", "id": "call_1", "name": tool.name, "args": {"text": "x", "where": {"anchor": "a"}}}
-    ))
+    message = _invoke(
+        tool, {"type": "tool_call", "id": "call_1", "name": tool.name, "args": {"text": "x", "where": {"anchor": "a"}}}
+    )
 
     plain = invocation_for(host.registry, "probe.read", {"text": "x", "where": {"anchor": "a"}}, run_id="run_1")
     assert (message.content, message.status) == ("Probe read.", "success")
@@ -495,8 +501,146 @@ def test_a_description_names_another_operations_tool_as_the_catalog_declares_it(
     host = _Host()
     host.registry = catalog(reader, more)
 
-    tools = {tool.name: tool for tool in build_model_tools(host.registry, {"probe.read", "probe.more"}, host)}
+    tools = {tool.name: tool for tool in build_model_tools(host.registry, {"probe.read", "probe.more"}, lambda segment: host)}
 
     assert tools["probe_tool"].description == "Read a probe; for more, call probe_more_renamed."
     with pytest.raises(ValueError, match=r"\['probe\.more'\]"):
-        build_model_tools(catalog(reader), {"probe.read"}, host)
+        build_model_tools(catalog(reader), {"probe.read"}, lambda segment: host)
+
+
+def test_a_call_is_answered_by_the_host_of_the_segment_it_runs_in():
+    """The tools are bound once per process: each call builds its host from the context its graph runs with."""
+    host = _Host()
+    host.registry = catalog(dataclasses.replace(spec("probe.read", _answer("ok")), model_tool=TOOL))
+    built_for: list[Any] = []
+
+    def host_for(segment: Any) -> _Host:
+        built_for.append(segment)
+        return host
+
+    (tool,) = build_model_tools(host.registry, {"probe.read"}, host_for)
+    graph = StateGraph(MessagesState, context_schema=dict)
+    graph.add_node("tools", ToolNode([tool]))
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    call = {"id": "call_1", "name": tool.name, "args": {"text": "x"}, "type": "tool_call"}
+    segment = {"segment": "S1"}
+
+    run_on_configured_loop(graph.compile().ainvoke({"messages": [AIMessage(content="", tool_calls=[call])]}, context=segment))
+
+    assert built_for == [segment]
+    # What the model sees of the tool is its arguments only: the runtime stays out of the schema.
+    assert set(tool.tool_call_schema.model_json_schema()["properties"]) == {"text"}
+
+
+class _StrictIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str
+
+
+def test_a_tool_whose_input_forbids_extra_arguments_still_meets_its_segment():
+    """The graph hands the runtime as an argument: a strict input model must not refuse the call for it."""
+    host = _Host()
+    host.registry = catalog(dataclasses.replace(spec("probe.read", _answer("ok")), input_model=_StrictIn, model_tool=TOOL))
+    built_for: list[Any] = []
+
+    def host_for(segment: Any) -> _Host:
+        built_for.append(segment)
+        return host
+
+    (tool,) = build_model_tools(host.registry, {"probe.read"}, host_for)
+    graph = StateGraph(MessagesState, context_schema=dict)
+    graph.add_node("tools", ToolNode([tool]))
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    call = {"id": "call_1", "name": tool.name, "args": {"text": "x"}, "type": "tool_call"}
+
+    out = run_on_configured_loop(
+        graph.compile().ainvoke({"messages": [AIMessage(content="", tool_calls=[call])]}, context={"segment": "S1"})
+    )
+
+    assert built_for == [{"segment": "S1"}]
+    assert out["messages"][-1].content == "ok"
+
+
+def test_a_finished_row_keeps_its_calls_last_position_and_the_facts_and_warnings_of_its_result():
+    """The finished row folds where the call's last frame stood; its facts and warnings are its result's alone.
+
+    The handler reports facts and a warning of its own while it runs: they stay in its frames and never
+    reach the row.
+    """
+    from inqtrix.harness.contracts.events import TOOL_FINISHED_EVENT
+    from inqtrix.harness.contracts.progress import FactKey, FinalProgress, ProgressUnit, ToolFinishedPayload
+    from inqtrix.harness.runtime.stream import observe_update
+    from tests._segments import stream_context
+    from tests.harness.progress_probe import probe_publisher
+
+    publisher, _clock, sent = probe_publisher()
+
+    async def handler(payload, call):
+        call.progress.update(stage="read", done=3, total=4, unit=ProgressUnit.WINDOW, facts={FactKey.SOURCES: 9})
+        call.progress.warn("window_skipped")
+        return OperationResult(
+            status=InvocationStatus.COMPLETED, output=ProbeOut(text=payload.text), model_text="Probe read.",
+            facts={FactKey.RESULTS: 2}, warnings=(OperationWarning("probe.partial", "Only a part."),),
+        )
+
+    host = _Host()
+    host.segment = dataclasses.replace(host.segment, progress=publisher)
+    tool, _host = _tool(handler, host=host)
+    message = _call(tool, call_id="call_7")
+    run_on_configured_loop(publisher.pump())
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def aemit(event_type: str, payload: dict[str, Any]) -> None:
+        events.append((event_type, payload))
+
+    run_on_configured_loop(observe_update(
+        stream_context(aemit, progress=publisher), {"tools": {"messages": [message]}}, lambda: {}, {},
+        result_calls=frozenset(),
+    ))
+
+    [(event_type, payload)] = events
+    finished = ToolFinishedPayload.model_validate(payload)
+    last = sent.frames[-1]
+    assert (event_type, last.final, dict(last.facts), last.warnings) == (
+        TOOL_FINISHED_EVENT, True, {FactKey.SOURCES: 9}, ("window_skipped",),
+    )
+    assert finished.final_progress == FinalProgress(stage=last.stage, done=last.done, total=last.total, unit=last.unit)
+    assert (dict(finished.result_facts), finished.warnings) == ({FactKey.RESULTS: 2}, ("probe.partial",))
+    assert (finished.invocation_id, finished.operation_id, finished.tool, finished.outcome) == (
+        "call_7", "probe.read", "probe_tool", "ok",
+    )
+
+
+class _FailureTextHost(_Host):
+    """A host whose text of a call that completed reads as a failure under the one contract of the tool texts."""
+
+    async def project(self, spec, result, args):
+        return "Tool error (probe.read_nothing): the probe read nothing.", {}
+
+
+def test_a_calls_message_records_how_it_ended():
+    """Done, done without results, failed with the code of its failure, refused with a policy's code, and
+    completed with a text that fails under the contract: failed with the code its text names."""
+    from inqtrix.harness.contracts.markers import recorded_call_end
+    from inqtrix.harness.contracts.progress import FactKey
+
+    async def not_found(payload, call):
+        raise OperationError.domain("probe.not_found", "No such probe.")
+
+    done, _ = _tool(_answer("Probe read.", facts={FactKey.RESULTS: 2, FactKey.SOURCES: 1}))
+    empty, _ = _tool(_answer("Nothing found.", facts={FactKey.RESULTS: 0}))
+    failed, _ = _tool(not_found)
+    refused, _ = _tool(_answer("never"), host=_Host(refusal="Tool blocked: not in this tier."))
+    read_nothing, _ = _tool(_answer("unused", facts={FactKey.RESULTS: 0}), host=_FailureTextHost())
+
+    ended = [recorded_call_end(_call(tool)) for tool in (done, empty, failed, refused, read_nothing)]
+
+    assert [(end["operation_id"], end["outcome"], end["facts"]) for end in ended] == [
+        ("probe.read", "ok", {"results": 2, "sources": 1}),
+        ("probe.read", "empty", {"results": 0}),
+        ("probe.read", "resource_unavailable", {}),
+        ("probe.read", "policy_denied", {}),
+        ("probe.read", "resource_unavailable", {"results": 0}),
+    ]

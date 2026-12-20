@@ -16,9 +16,10 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.context import ExecutionContext
 from inqtrix.harness.contracts.evidence import SourceKind
-from inqtrix.harness.contracts.progress import ProgressReporter
+from inqtrix.harness.contracts.progress import FactKey, ProgressReporter, ProgressSpec
 from inqtrix.harness.contracts.workflows import ChildCalls
 
 
@@ -62,6 +63,7 @@ class TrustedArtifact(StrEnum):
     EDITOR_READ_RECEIPT = "editor_read_receipt"
     SKILL_ACTIVATION = "skill_activation"
     CANVAS_WRITE = "canvas_write"
+    EVIDENCE_IDS = "evidence_ids"
 
 
 class IconKey(StrEnum):
@@ -75,6 +77,22 @@ class IconKey(StrEnum):
     DOCUMENT = "document"
     CANVAS = "canvas"
     GENERIC = "generic"
+
+
+class TargetKind(StrEnum):
+    """What a target argument names, for the approval card: the namespace its title is looked up in.
+
+    A ``field`` is the model's own words and stands as sent; any other value stands under the
+    title the run knows in its kind's namespace, else as sent.
+    """
+
+    DOCUMENT = "document"
+    FIELD = "field"
+    REPORT = "report"
+    SKILL = "skill"
+    EDITOR_DOCUMENT = "editor_document"
+    CANVAS_DOCUMENT = "canvas_document"
+    CONTEXT_SOURCE = "context_source"
 
 
 class GateMode(StrEnum):
@@ -127,14 +145,12 @@ class GateState:
         granted_tools: The tools granted for the run, as far as the grants count in this segment.
         knowledge_scope_picked: Whether the user picked the run's knowledge boundary.
         knowledge_search_granted: Whether the search of the project knowledge is granted for the run.
-        knowledge_batch_granted: Whether a batch whose card named the collections is granted for the run.
         collaboration_documents: The editor documents the run last read in collaboration mode.
     """
 
     granted_tools: frozenset[str] = frozenset()
     knowledge_scope_picked: bool = False
     knowledge_search_granted: bool = False
-    knowledge_batch_granted: bool = False
     collaboration_documents: frozenset[str] = frozenset()
 
 
@@ -277,9 +293,13 @@ class Presentation:
             under the run's archive names no document.
         gate_context: The facts the approval card shows beside the request: the condition an
             argument names, such as ``recency`` or ``answer_form``, or the run's ``knowledge_scope``.
-        target_args: The arguments that name what the call reads, such as a document or a field;
-            the approval card lists every value they hold, uncut, a document under the title the
-            run knows.
+        target_args: The arguments that name what the call reads or writes, each with its kind
+            (:class:`TargetKind`); the approval card lists every value they hold, uncut, under its
+            kind, looked up only where that kind lives.
+        progress: The stages and the unit a call's progress reports in; ``None`` declares none.
+        phase_hint: The phase of the run a call belongs to; ``None`` names none.
+        writes_document: A call writes a document: while the model writes such a call, the run's
+            model turn shows that it writes a document.
     """
 
     label_key: str
@@ -293,7 +313,10 @@ class Presentation:
     preview: PreviewFn | None = None
     artifact_arg: str = ""
     gate_context: frozenset[str] = frozenset()
-    target_args: tuple[str, ...] = ()
+    target_args: tuple[tuple[str, TargetKind], ...] = ()
+    progress: ProgressSpec | None = None
+    phase_hint: str | None = None
+    writes_document: bool = False
 
 
 @dataclass(frozen=True)
@@ -353,6 +376,7 @@ class OperationResult:
         artifact_refs: The documents the call wrote.
         warnings: The remarks the model reads after the text, one line each.
         interrupt_payload: What a deferred call hands the person it waits for.
+        facts: What the call counted, by fact: the one source of the facts its finished event carries.
     """
 
     status: InvocationStatus
@@ -363,6 +387,7 @@ class OperationResult:
     artifact_refs: tuple[str, ...] = ()
     warnings: tuple[OperationWarning, ...] = ()
     interrupt_payload: Mapping[str, object] | None = None
+    facts: Mapping[FactKey, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,7 +397,8 @@ class HandlerContext:
     Attributes:
         ctx: The segment's context.
         invocation: The call.
-        progress: The call's progress, already bound to it.
+        progress: The call's progress, bound to it for as long as its handler runs: the segment's
+            publisher where the call has an event path, else a reporter that only marks its span.
         children: The call's children, started once and awaited through the segment's child-run port;
             ``None`` where the segment has no such port.
     """
@@ -403,6 +429,7 @@ class OperationSpec:
         effect: What the operation changes.
         idempotent: Whether a second attempt repeats no effect.
         execution_kind: How the operation runs.
+        budget_purpose: The purpose bound while the handler runs.
         approval: When a call waits for an approval.
         handler: The handler.
         presentation: How the interface shows it.
@@ -419,6 +446,7 @@ class OperationSpec:
     effect: Effect
     idempotent: bool
     execution_kind: ExecutionKind
+    budget_purpose: BudgetPurpose
     approval: ApprovalRule
     handler: OperationHandler
     presentation: Presentation

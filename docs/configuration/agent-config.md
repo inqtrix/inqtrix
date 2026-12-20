@@ -82,10 +82,16 @@ Precedence, highest wins:
 | Field | Default (s) | Purpose |
 |-------|-------------|---------|
 | `max_total_seconds` | `3600` | Outer active-run budget. See [Timeouts and errors](../observability/forensic-cookbook.md#timeouts-and-errors). |
-| `reasoning_timeout` | `600` | Logical reasoning-operation budget, shared by at most three attempts. |
+| `reasoning_timeout` | `600` | Logical reasoning-operation budget, shared by all attempts. See [Provider capacity](providers.md#provider-capacity). |
 | `editor_assistant_timeout` | `600` | Logical editor-operation budget, independent from research reasoning. |
-| `search_timeout` | `600` | Logical search-operation budget, shared by at most three attempts. |
-| `claim_extract_timeout` | `600` | Logical claim-extraction budget, shared by at most three attempts. |
+| `search_timeout` | `600` | Logical search-operation budget, shared by all attempts. See [Provider capacity](providers.md#provider-capacity). |
+| `claim_extract_timeout` | `600` | Logical claim-extraction budget, shared by all attempts. See [Provider capacity](providers.md#provider-capacity). |
+
+For native runs the server also limits active time across the run and its children.
+The first allowance is at most two hours. Waiting for input or approval pauses
+the clock. When a checkpointed agent asks to continue, it waits for an explicit
+choice. The server reports the initial allowance and operator ceiling in
+`/v1/capabilities` under `agent.budget`. See [server settings](settings-and-env.md#agent-platform-agentplatformsettings).
 
 ### Risk scoring
 
@@ -150,7 +156,7 @@ Server callers can override a whitelisted subset of fields per request via `body
 - `max_rounds`, `min_rounds`
 - `confidence_stop`
 - `report_profile`
-- `depth`, `agent_tier`
+- `tier`, `budget_checkpoint`
 - `max_total_seconds`
 - `first_round_queries`
 - `skip_search`

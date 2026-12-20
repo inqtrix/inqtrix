@@ -254,7 +254,7 @@ def test_the_plugins_load_and_register_without_langchain() -> None:
         stub = object()
         registry = PluginRegistry()
         statuses = bootstrap(registry, PluginPorts(
-            segment_host=stub, context_sources=stub, knowledge=stub, search=stub,
+            context_sources=stub, knowledge=stub, search=stub,
             editor_documents=stub, editor_patches=stub, skills=stub,
             analysis_sources=types.SimpleNamespace(document_limit=3),
         ))

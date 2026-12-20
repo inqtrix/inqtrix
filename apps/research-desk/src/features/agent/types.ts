@@ -119,6 +119,11 @@ export type AgentArtifactMetaWire = {
   updated_at: number
 }
 
+/** What a revision of an artifact records: the status its write left the
+ * row in, or one of the answer's own, `draft` (the answer a reviewed run
+ * shows before its review) and `interrupted` (the text a stop cut off). */
+export type AgentArtifactRevisionStatus = 'writing' | 'ready' | 'draft' | 'interrupted'
+
 /** Artifact detail (`GET .../artifacts/{id}?revision=`). */
 export type AgentArtifactDetailWire = AgentArtifactMetaWire & {
   content_markdown: string
@@ -126,7 +131,7 @@ export type AgentArtifactDetailWire = AgentArtifactMetaWire & {
    * for their typed source-read lineage; older servers may omit it. */
   payload?: Record<string, unknown>
   refs: Record<string, unknown>[]
-  revisions: { revision: number; created_by: string; created_at: number; status: string }[]
+  revisions: { revision: number; created_by: string; created_at: number; status: AgentArtifactRevisionStatus }[]
 }
 
 /** Agent-session rows (shape-identical to knowledge sessions). */
@@ -180,4 +185,37 @@ export type AgentPatchWire = {
   note: string
   /** CURRENT document revision — the FE applies against fresh state. */
   document_revision: number
+}
+
+
+export type AgentInputLimits = {
+  max_messages: number
+  max_message_bytes: number
+  max_total_bytes: number
+  max_sources: number
+  max_followup_characters: number
+}
+
+export type InputSpace = { messages: number; bytes: number }
+
+export type SendAgentInput = {
+  client_key: string
+  target_run_id: string
+  delivery: 'next_step' | 'next_turn'
+  text: string
+  source_refs: { kind: 'canvas'; id: string; revision: number }[]
+  replaces_input_id?: string
+  options?: Pick<import('@/features/researchRuns/types').CreateResearchRunRequest,
+    'stack' | 'autonomy' | 'agentOverrides' | 'knowledgeFilters' | 'responseForm' | 'sourcePolicy' | 'uiLanguage' | 'timeZone'>
+}
+
+export type AgentInputReceipt = Pick<SendAgentInput, 'client_key' | 'delivery' | 'text'> & {
+  session_id: string
+  input_id: string
+  target_run_id: string | null
+  sequence: number
+  source_refs: { artifact_id: string; revision: number }[]
+  followup_run_id: string | null
+  state: 'pending' | 'claimed' | 'consumed' | 'cancelled'
+  hold_reason: string | null
 }

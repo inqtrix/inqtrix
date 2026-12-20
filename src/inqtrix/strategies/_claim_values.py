@@ -18,7 +18,8 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
-from inqtrix.text import NEGATION_TOKENS, STOPWORDS, norm_match_token, number_spans, tokenize
+from inqtrix.harness.contracts.shortening import number_spans
+from inqtrix.text import NEGATION_TOKENS, STOPWORDS, norm_match_token, tokenize
 
 _MONTHS: dict[str, int] = {
     "januar": 1, "jänner": 1, "january": 1, "jan": 1,

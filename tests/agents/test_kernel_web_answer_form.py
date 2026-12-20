@@ -87,7 +87,7 @@ def _run(
     return {
         "replies": replies,
         "settled": [
-            event["data"]["status"] for event in events
+            event["data"]["outcome"] for event in events
             if event["type"] == "inqtrix.agent.tool.finished" and event["data"]["tool"] == "web_instant"
         ],
         "ledger": ledger,
@@ -106,7 +106,7 @@ def test_a_search_without_a_form_is_the_search_it_was(provider: type, arguments:
     run = _run(search, [{"query": _QUESTION, **arguments}])
     (parameters,) = run["ledger"].values()
     assert search.calls == [{"query": _QUESTION, "answer_form": NOT_HANDED}]
-    assert (run["settled"], "answer_form" in parameters, "answer form" in run["replies"][0]) == (["success"], False, False)
+    assert (run["settled"], "answer_form" in parameters, "answer form" in run["replies"][0]) == (["ok"], False, False)
 
 
 @pytest.mark.parametrize("form", ["table", "timeline"])
@@ -127,7 +127,7 @@ def test_a_provider_that_names_no_form_searches_as_usual_and_the_model_is_told()
     run = _run(search, [{"query": _QUESTION, "answer_form": "table"}])
     (parameters,) = run["ledger"].values()
     assert search.calls == [{"query": _QUESTION, "answer_form": NOT_HANDED}]
-    assert (run["settled"], parameters["answer_form"], parameters["answer_form_sent"]) == (["success"], "table", False)
+    assert (run["settled"], parameters["answer_form"], parameters["answer_form_sent"]) == (["ok"], "table", False)
     assert run["replies"][0].startswith(
         "Note: the search provider takes no answer form, so the answer below comes in its usual form, "
         "not as the table that was asked for.\n\n"
@@ -140,7 +140,7 @@ def test_a_name_that_is_no_form_runs_no_search(form: str) -> None:
     recorded under a form nobody knows."""
     search = FormSearch()
     run = _run(search, [{"query": _QUESTION, "answer_form": form}])
-    assert (search.calls, run["settled"], run["ledger"]) == ([], ["error"], {})
+    assert (search.calls, run["settled"], run["ledger"]) == ([], ["invalid_input"], {})
     assert "table" in run["replies"][0] and "timeline" in run["replies"][0]
 
 
@@ -153,7 +153,7 @@ def test_an_approver_sees_a_name_that_is_no_form_before_the_tool_refuses_it() ->
     (action,) = asked["approvals"][0]["payload"]["actions"]
     assert (action["args"], asked["settled"], search.calls) == ({"query": _QUESTION, "answer_form": "list"}, [], [])
     run = _run(search, [{"query": _QUESTION, "answer_form": "list"}], autonomy="balanced", approved=True)
-    assert (run["edit_status"], search.calls, run["settled"], run["ledger"]) == (200, [], ["error"], {})
+    assert (run["edit_status"], search.calls, run["settled"], run["ledger"]) == (200, [], ["invalid_input"], {})
 
 
 def test_the_same_question_in_another_form_is_a_search_of_its_own() -> None:

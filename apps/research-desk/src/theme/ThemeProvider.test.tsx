@@ -83,7 +83,7 @@ describe('the last picks on this device', () => {
       'inqtrix.researchDesk.lastResearchProfile': 'gruendlich',
     }],
     ['unknown values', {
-      'inqtrix.researchDesk.lastAgentTier': 'standard',
+      'inqtrix.researchDesk.lastAgentTier': 'turbo',
       'inqtrix.researchDesk.lastResearchProfile': 'turbo',
     }],
   ])('reads %s as no pick', (_label, values) => {

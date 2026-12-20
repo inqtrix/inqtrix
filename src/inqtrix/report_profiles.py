@@ -175,6 +175,8 @@ class ReportProfileTuning:
     evaluate_evidence_record_char_limit: int
     evaluate_evidence_total_char_budget: int
     min_report_eligible_evidence: int
+    extraction_calls_per_query: int = 1
+    """Planned claim extraction calls per search result, excluding transport retries."""
 
 
 _COMPACT_ANSWER_SECTIONS = (

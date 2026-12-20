@@ -157,6 +157,18 @@ def test_emit_progress_explicit_info_for_neutral_status():
     assert events[0][1]["severity"] == "info"
 
 
+def test_temporary_capacity_reports_the_wait_without_a_fictitious_error_count():
+    events = []
+    state = initial_state(
+        "Was ist neu?",
+        run_event_sink=lambda kind, payload: events.append((kind, payload)),
+    )
+    with _provider_retry_progress_context(object(), state, kind="model", operation_label="Bericht"):
+        report_retry("model", {"provider": "Model", "attempt": 4, "max_attempts": 3,
+                               "delay_seconds": 2.5, "status_code": 429})
+    assert events[0][1]["message"] == "Anbieter ausgelastet (Bericht). Nächster Versuch frühestens in 2.5 s."
+
+
 def test_provider_retry_context_emits_warning_progress():
     """Provider retry observers must surface immediately in the live UI."""
     events = []

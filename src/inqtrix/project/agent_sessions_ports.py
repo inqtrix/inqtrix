@@ -17,10 +17,17 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from inqtrix.harness.contracts.events import INPUT_CONSUMED_EVENT, PendingEvent
+from inqtrix.harness.contracts.ports import INPUT_MESSAGE_PREFIX, InputAction
 from inqtrix.storage.scoped_upsert import ResourceScope
 from inqtrix.project.session_titles import TitleSource
+
+
+if TYPE_CHECKING:
+    from inqtrix.harness.contracts.ports import AgentInput
+    from inqtrix.project.agent_inputs import InputSpace, Submission
 
 
 class AgentSessionNotFound(KeyError):
@@ -85,9 +92,57 @@ class AgentSession:
     title_source: TitleSource = "manual"
 
 
+FOLLOWUP_BATCH = 32
+
+
+@dataclass(frozen=True)
+class Followup:
+    """Oldest pending assignment and the exact completion that permits its admission."""
+
+    row: AgentInput
+    predecessor: str
+    tenant_id: str
+    author: uuid.UUID | None
+    workspace_id: str | None
+    options: dict[str, Any] = field(repr=False)
+
+    def matches(self, kind, mode, parent_id, session_id, tenant, author, workspace) -> bool:
+        return (kind == "agent" and mode == "agent_kernel" and not parent_id
+                and session_id == self.row.session_id and tenant == self.tenant_id
+                and author == self.author and workspace == self.workspace_id)
+
+    @property
+    def charge_id(self) -> str:
+        return f"agent-input:{self.row.input_id}:runs"
+
+
 @runtime_checkable
 class AgentSessionStore(Protocol):
     """Persistence port for agent sessions."""
+
+    async def due_followups(self, session_id: str | None) -> list[Followup]:
+        """One eligible order per session, bounded for recovery."""
+        ...
+
+    async def hold_followups(self, order: Followup, reason: str) -> None:
+        """Hold this chain only if the same order still leads it."""
+        ...
+
+    async def submit_input(
+        self, owner: AgentSession, submission: Submission, options: dict[str, Any],
+    ) -> AgentInput:
+        """Append or replay one message under the session's admission lock."""
+        ...
+
+    async def replay_input(self, owner: AgentSession, submission: Submission) -> AgentInput | None:
+        """Recover an existing receipt before resolving mutable follow-up settings."""
+        ...
+
+    async def cancel_input(self, owner: AgentSession, input_id: str) -> AgentInput: ...
+
+    async def list_inputs(
+        self, owner: AgentSession, after: int, limit: int, target_run_id: str | None,
+    ) -> tuple[list[AgentInput], InputSpace | None]: ...
 
     async def claim_session(
         self,
@@ -135,8 +190,8 @@ class AgentSessionStore(Protocol):
         ``items_json`` settings body."""
         ...
 
-    async def get_session(self, session_id: str) -> AgentSession:
-        """One session with its ``items_json``, or
+    async def get_session(self, session_id: str, *, metadata_only: bool = False) -> AgentSession:
+        """One session, omitting ``items_json`` for metadata reads, or
         :class:`AgentSessionNotFound`."""
         ...
 
@@ -193,3 +248,37 @@ class AgentSessionStore(Protocol):
     ) -> None:
         """Delete a group; its sessions orphan to ungrouped."""
         ...
+
+
+def input_hold_reason(status: str, stopping: bool, *, hint: bool, eligible: bool) -> str | None:
+    """Classify a message the same way on either side of the terminal commit."""
+    if stopping or status == "cancelled":
+        return "stopped"
+    if status == "failed":
+        return "failed"
+    if status == "completed":
+        if hint:
+            return "too_late"
+        if not eligible:
+            return "no_confirmed_predecessor"
+    return None
+
+
+def input_transition(action: InputAction, attempt: int, now: float) -> dict[str, Any]:
+    """The columns of an attempt-bound transition, shared by both stores."""
+    if action == "release":
+        return {"state": "pending", "run_attempt": None}
+    if action == "consume":
+        return {"state": "consumed", "run_attempt": attempt, "consumed_at": now}
+    return {"state": "claimed", "run_attempt": attempt}
+
+
+def input_events(ctx, ids: tuple[str, ...], changed: set[str]) -> list[PendingEvent]:
+    """One receipt per saved hint in the original order, without the message body."""
+    return [
+        PendingEvent(
+            INPUT_CONSUMED_EVENT, {"input_id": key, "message_id": INPUT_MESSAGE_PREFIX + key},
+            segment_id=ctx.segment_id, attempt=ctx.attempt,
+        )
+        for key in ids if key in changed
+    ]

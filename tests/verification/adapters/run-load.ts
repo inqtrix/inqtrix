@@ -23,7 +23,13 @@ import {
 import type { RunContext } from '../run-context.ts'
 
 const ENGINE = 'run-load' as const
-const STAGES = ['smoke', 'l05', 'l1', 'l2'] as const
+const STAGES = ['smoke', 'l05', 'l1', 'l2', 'l1-live', 'fairness'] as const
+/** The disturbances `INQTRIX_RUN_LOAD_FAULT` may name, as the engine knows them (`run-load-lib.mjs`). */
+const FAULTS: ReadonlyMap<string, string> = new Map([
+  ['valkey-loss-worker-stop', 'The Valkey of the job queue restarts empty half way through the plateau, and a worker stops 30 s after it is back.'],
+  ['valkey-restart', 'The Valkey of the job queue restarts half way through the plateau.'],
+  ['worker-stop', 'One worker is stopped half way through the plateau.'],
+])
 const ACCOUNT_SUFFIX = /^\d{1,4}@example\.invalid$/
 const ERASURE_CONCURRENCY = 8
 // The product refuses to erase an account while one of its runs still stops.
@@ -221,6 +227,7 @@ export const runLoadAdapter: VerificationAdapter = {
     const project = context.environment.INQTRIX_RUN_LOAD_PROJECT?.trim()
     const baseline = context.environment.INQTRIX_RUN_LOAD_BASELINE?.trim()
     const fault = context.environment.INQTRIX_RUN_LOAD_FAULT?.trim()
+    const viewerReference = context.environment.INQTRIX_RUN_LOAD_VIEWER_REFERENCE?.trim()
     return [
       repositoryFileCheck(context, ENGINE, 'engine-entrypoint', 'tests/load/run-load/run-load.mjs'),
       repositoryFileCheck(context, ENGINE, 'engine-library', 'tests/load/run-load/run-load-lib.mjs'),
@@ -237,9 +244,15 @@ export const runLoadAdapter: VerificationAdapter = {
       baseline
         ? configuredFileCheck(context, ENGINE, 'baseline-report', baseline, 'INQTRIX_RUN_LOAD_BASELINE')
         : passed(ENGINE, 'baseline-report', 'No base report is set; the baseline scenario stays not_run.'),
-      !fault || fault === 'worker-stop'
-        ? passed(ENGINE, 'fault', fault ? 'One worker is stopped half way through the plateau.' : 'No fault is set; its scenario stays not_run.')
-        : failed(ENGINE, 'fault', 'INQTRIX_RUN_LOAD_FAULT must be worker-stop.'),
+      viewerReference
+        ? configuredFileCheck(context, ENGINE, 'viewer-reference', viewerReference, 'INQTRIX_RUN_LOAD_VIEWER_REFERENCE')
+        : passed(ENGINE, 'viewer-reference', 'No report at one viewer per run is set; the reads per wake stand as a warning.'),
+      stage === 'fairness' && (fault || baseline || context.environment.INQTRIX_RUN_LOAD_RELOAD_WAVE?.trim())
+        ? failed(ENGINE, 'isolated-pressure', 'The paired windows require an undisturbed stack without a baseline.')
+        : passed(ENGINE, 'isolated-pressure', 'Provider pressure runs separately.'),
+      !fault || FAULTS.has(fault)
+        ? passed(ENGINE, 'fault', (fault && FAULTS.get(fault)) || 'No fault is set; its scenario stays not_run.')
+        : failed(ENGINE, 'fault', `INQTRIX_RUN_LOAD_FAULT must be one of: ${[...FAULTS.keys()].join(', ')}.`),
       fault && baseline
         ? failed(ENGINE, 'fault-without-base', 'A run with a fault says nothing about the base; set only one of the two.')
         : passed(ENGINE, 'fault-without-base', 'A fault and a base are not combined.'),

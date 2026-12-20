@@ -13,7 +13,7 @@ For the **server/Stack-mode path**, list the LLM providers and pick the search p
 | Role | Provider class | Module | Backend |
 |------|----------------|--------|---------|
 | LLM | `AnthropicLLM` | `providers/anthropic.py` | Anthropic Messages API |
-| LLM | `AzureOpenAILLM` | `providers/azure.py` | Azure OpenAI Chat Completions |
+| LLM | `AzureOpenAILLM` | `providers/azure.py` | Azure OpenAI Responses API; Chat Completions for a model without a card |
 | LLM | `BedrockLLM` | `providers/bedrock.py` | Amazon Bedrock Converse API |
 | Search | `PerplexitySearch` | `providers/perplexity.py` | Perplexity Agent API (TTL cache) |
 | Search | `AzureFoundryWebSearch` | `providers/azure_web_search.py` | Azure Foundry Web Search agent |
@@ -155,8 +155,8 @@ These shapes follow the Claude API documentation, the Bedrock user guide and the
 
 ### Retry behaviour
 
-- HTTP 408/409/500/502/503/504, 529 (overloaded), transient transport failures, and HTTP 429 all share one counter of at most 3 total attempts (`MAX_PROVIDER_ATTEMPTS`) with exponential backoff and jitter; any of them honours a `retry-after` header, and a wait that would end at or past the call's deadline is not taken: the call ends with that failure. This is the retry loop every built-in adapter shares, and each request is one attempt of it.
-- After the last attempt an HTTP 429 is translated to `AgentRateLimited`; it is never raised on the first 429.
+- HTTP 408/409/500/502/503/504, 529 and transient transport failures use the shared [retry policy](#provider-capacity).
+- An HTTP 429 pauses requests to the same deployment. An exhausted wait allowance or a permanent quota rejection ends the call.
 - Other errors: raise `AnthropicAPIError` with status code, error type, message and request-id.
 
 Every retry consults the run deadline so retries do not push the run past `MAX_TOTAL_SECONDS`.
@@ -231,7 +231,7 @@ AzureOpenAILLM(
 #### Key parameters
 
 - `azure_endpoint` / `base_url` — exactly one of the two is required; passing neither or both raises `ValueError`. `azure_endpoint` is the resource URL in the form `https://<resource>.openai.azure.com/`; `base_url` is the full v1 base URL `https://<resource>.openai.azure.com/openai/v1/`. Either form is normalised to the `/openai/v1/` shape. An Azure AI Project endpoint (`.../api`) is rejected (different API surface).
-- `default_model` — **deployment name**, not the underlying model name. Must match a deployment in the target resource. The placeholder default `"gpt-4o"` almost always needs to be overridden. Name each deployment after its model id (`gpt-6.1-terra`, `gpt-5.4`): the model card is found by that name, and with it the context window, the prices and the request rules, including the Responses API for GPT-6 and GPT-5.6. A configured model without a card gets one `CONFIG` warning at start and runs over Chat Completions.
+- `default_model` — **deployment name**, not the underlying model name. Must match a deployment in the target resource. The placeholder default `"gpt-4o"` almost always needs to be overridden. Name each deployment after its model id (`gpt-6.1-terra`, `gpt-5.4`): the model card is found by that name, and with it the context window, the prices and the request rules, including the Responses API that every OpenAI model with a card runs on (see [Models on the Responses API](#models-on-the-responses-api)). A configured model without a card gets one `CONFIG` warning at start and runs over Chat Completions.
 - `plan_model`, `answer_model`, `direct_chat_model` — further per-role overrides, same fallback rule as the other role models.
 - `tier_high_model`, `tier_mid_model`, `tier_fast_model` — tier routing. Nodes map to a tier via `inqtrix.model_routing.NODE_TIER_ASSIGNMENT`; an empty tier and a per-role override both fall back to `default_model`.
 - `tier_high_effort`, `tier_mid_effort`, `tier_fast_effort` — per-tier reasoning effort, resolved per call and forwarded by the adapter.
@@ -249,13 +249,14 @@ deployment, not the effort. Point it at a cheaper deployment when cost
 matters, but note that a graded effort on a non-reasoning deployment is
 rejected by Azure with HTTP 400 — the provider emits a construction-time
 warning for known non-reasoning deployment names in `claim_extract_model`. A
-per-call or per-tier effort overrides the constructor value. `"none"` sends
-`reasoning_effort: "none"` when the model card lists `none` (GPT-6 and GPT-5.6
-think at `medium` when the field is missing). A model whose card has reasoning
-levels but no `none` (GPT-6 Astra, GPT-6.1 Sol, the Pro models, GPT-5 mini and
-nano) cannot be switched off: `"none"` runs it at its weakest level, with one
-`CONFIG` warning, because a missing field would run it at its default. Every
-other deployment gets no `reasoning_effort` for `"none"`:
+per-call or per-tier effort overrides the constructor value. `"none"` sends the
+effort `none` (`reasoning.effort` on the Responses API) when the model card
+lists `none` (GPT-6 and GPT-5.6 think at `medium` when the field is missing). A
+model whose card has reasoning levels but no `none` (GPT-6 Astra, GPT-6.1 Sol,
+the Pro models, GPT-5 mini and nano) cannot be switched off: `"none"` runs it at
+its weakest level, with one `CONFIG` warning, because a missing field would run
+it at its default. Every other deployment gets no `reasoning_effort` for
+`"none"`:
 
 ```python
 AzureOpenAILLM(
@@ -273,18 +274,20 @@ AzureOpenAILLM(
 provider validates the value set. The constructor's `default_reasoning_effort`
 goes out as configured; the card rules below apply to per-call and per-tier
 efforts. For a deployment with an OpenAI model card
-it also knows which levels the model takes over Chat Completions: the card's
-levels without `max`, which Chat Completions refuses ("Supported values are:
-'none', 'low', 'medium', 'high', and 'xhigh'"). A level outside that set, from
-a per-run override or a skill, runs at the strongest allowed level below it
-(`max` at `xhigh`), with one `CONFIG` warning per model, and the model picker
-does not offer it; a level below the weakest one runs at `none` where the card
-knows it and at the weakest level where it does not. The trace of the call
-shows both: `inqtrix.request.reasoning_effort` for the level asked for and
+it also knows which levels the model takes: the levels of its card, which the
+Responses API carries in full, `max` included where the card lists it. A level
+outside that set, from a per-run override or a skill, runs at the strongest
+allowed level below it (`max` at `xhigh` on a card that ends at `xhigh`), with
+one `CONFIG` warning per model, and the model picker does not offer it; a level
+below the weakest one runs at `none` where the card knows it and at the weakest
+level where it does not. The trace of the call shows both:
+`inqtrix.request.reasoning_effort` for the level asked for and
 `inqtrix.request.reasoning_effort.sent` for the level the request carried. For
 deployments without a card, per-value-per-model compatibility is handled by
 Azure (it returns HTTP 400 with a clear message when a deployment rejects a
-value).
+value). Such a deployment runs over Chat Completions, which refuses `max`
+("Supported values are: 'none', 'low', 'medium', 'high', and 'xhigh'"), so the
+adapter sends it at most `xhigh`.
 
 #### Per-model caveats
 
@@ -306,21 +309,27 @@ Reasoning models reject `temperature` while they reason. Setting `temperature` t
 
 ### Models on the Responses API
 
-Chat Completions is the adapter's path for every model. Some newer models refuse
-function tools while they reason over it: Azure answers "Function tools with
+Every OpenAI model with a card runs on the Responses API: its card carries
+`openai=OpenAIRules()`, and the adapter sends every call of the model through
+it. Some models need it: Azure answers "Function tools with
 reasoning_effort are not supported … in /v1/chat/completions. To use function
 tools, use /v1/responses or set reasoning_effort to 'none'" for GPT-6 and GPT-5.6,
-and the Pro models offer no Chat Completions at all. Their model cards say
-`openai=OpenAIRules(api="responses")`, and the adapter sends every call of such a
-model through the Responses API instead: the agent's tool calls keep their
-reasoning, and `max` is available. The rest of Inqtrix sees the same answers as
-from Chat Completions.
+and the Pro models offer no Chat Completions at all. Every other OpenAI model with
+a card, down to GPT-5.4 Mini and GPT-4.1, takes the same path, so that each
+carries its reasoning from one tool call to the next and can use `max` where its
+card lists it. An Azure deployment of them must offer the Responses API (the
+`/openai/v1` endpoint). The rest of Inqtrix sees the same answers as from Chat
+Completions.
 
-Chat Completions stays a full path for the whole agent: every model whose card
-does not say otherwise, such as `gpt-5.4` and `gpt-5.4-mini`, runs tool calls,
-structured answers and reasoning efforts there as before. Only two things are
-Responses-only: `max`, and reasoning handed from one turn to the next; over Chat
-Completions a model reasons afresh in each turn.
+Chat Completions is the path of every model without a card (any other
+OpenAI-compatible endpoint, or a deployment not named after its model id): tool
+calls, structured answers and reasoning efforts run there as before. It has no
+answer stream: the answer arrives in one piece when the model has finished (a
+streamed chat turn of such a model comes as one block, named once per model in a
+`CONFIG` warning), and a streamed answer needs the Responses path. Two more
+things are Responses-only:
+`max`, and reasoning handed from one turn to the next; over Chat Completions a
+model reasons afresh in each turn.
 
 - Requests go out with `store=false`: Azure keeps no response.
 - The answer's output items travel with the assistant turn as its provider
@@ -345,14 +354,27 @@ Completions a model reasons afresh in each turn.
 - Parameters both APIs know pass through; `verbosity` becomes `text.verbosity`.
   An `include` or `reasoning` in `request_params` (for example
   `{"summary": "auto"}`) is merged with what this path needs, the encrypted
-  reasoning and the call's effort; `store` is always `false` here, and
+  reasoning and the call's effort. A card without reasoning levels (GPT-4.1)
+  names a model that never reasons, so its requests ask for no encrypted
+  reasoning. `store` is always `false` here, and
   `store=true` gets one `CONFIG` warning per model. A Chat Completions-only
   parameter in `request_params` (`seed`, `stop`, `n`, `logit_bias`, …) fails
   with a `ValueError` naming it and the model before any request goes out.
-- A Responses answer that reports `failed` raises the same error as the
-  matching HTTP failure (rate limit, server error, bad request), so it is
-  retried and mapped the same way. Failure log lines name the API
-  (`api=responses` or `api=chat_completions`).
+- A chat turn streams (`astream_chat`): the answer text and the arguments of
+  each tool call arrive while the model writes them, the output items, the usage
+  and the finish once the answer is complete. Reasoning never reaches the text,
+  its summaries neither (a `reasoning.summary` in `request_params`). A stream
+  that ends without its closing event (`response.completed`,
+  `response.incomplete`, `response.failed` or `error`) broke in transit: it is
+  sent again while none of its parts has reached the caller; once one has, the
+  stream ends with `StreamInterrupted` instead, because that part may already
+  stand before the user.
+- A Responses answer that reports `failed`, and a stream that ends with
+  `response.failed` or an `error` event, raise the same error as the matching
+  HTTP failure (rate limit, server error, bad request), so they are retried and
+  mapped the same way; a wait their message names ("try again in 7s", "retry
+  after 6 seconds") counts as that failure's `Retry-After`. Failure log lines
+  name the API (`api=responses` or `api=chat_completions`).
 - An Azure deployment must be named after the model id (as for the model
   picker) for its card, and with it the Responses path, to apply. A deployment
   without a card stays on Chat Completions.
@@ -389,9 +411,30 @@ Responses API.
 - `ValueError` (constructor) — invalid `default_reasoning_effort` value, or `temperature` together with `default_reasoning_effort`.
 - `AgentRateLimited` — HTTP 429 or token-per-minute quota exceeded.
 
-SDK retries are disabled for LLM calls. The provider retries rate limits (429), transient 408/409/500/502/503/504/529 and SDK timeout/connection errors itself, three attempts in total within the call's deadline, waiting as long as a `Retry-After` asks when that wait ends before the deadline, so attempts are visible in logs and live progress.
+SDK retries are disabled for LLM calls. The shared policy handles temporary throttling, transient HTTP errors, SDK timeouts and connection failures. A positive, finite `retry-after-ms` value takes precedence over `Retry-After` in seconds or HTTP date form. The next attempt waits at least that long if the deadline permits a retry. Without a usable hint, retries use exponential backoff with jitter.
 
 Calls go through the async OpenAI client on the process loop, one client per adapter and event loop, so connections are reused; the sync methods (`complete`, `chat`, ...) wait for that call, the async twins (`acomplete`, `achat`, ...) await it. The OpenAI SDK runs on `httpx2` since openai 3.x and trusts the operating system's certificate store. `SSL_CERT_FILE` or `SSL_CERT_DIR` replace that store for its calls: the bundle they name holds the private certificate authority and every public root the calls still need. A `proxy_url` builds the SDK's `httpx2` client with that proxy.
+
+## Provider capacity
+
+Set `INQTRIX_PROVIDER_LIMITS` to the same JSON on all API and worker replicas. The outer key names the adapter. The inner key is the actual model deployment or search service, independent of the task or model tier. Each entry takes one or both positive integer limits. For example, the following configuration allows twelve concurrent requests and 120 starts in any rolling minute for one model, and 90 searches per minute for one Foundry agent.
+
+```json
+{
+  "AzureOpenAI": {"my-deployment": {"max_concurrent": 12, "requests_per_minute": 120}},
+  "AzureFoundryWebSearch": {"foundry-web:search-agent@latest": {"requests_per_minute": 90}}
+}
+```
+
+Other built-in keys are `Anthropic`, `Bedrock`, `PerplexitySearch`, `AzureOpenAIEmbeddings`, `OpenAICompatibleEmbeddings` and `CohereRerank`. Use the exact deployed name. For Foundry, replace `latest` with the configured version when pinned. The project scopes the agent. The retired `INQTRIX_AZURE_FOUNDRY_MAX_CONCURRENCY` only produces a startup warning. Migrate its value to a shared `max_concurrent` only if that value matches the intended total across all replicas.
+
+Omitting a deployment leaves its fixed limits unset. Even without a fixed limit, a temporary HTTP 429 or Bedrock throttle pauses that deployment across callers. A Valkey queue shares admission and cooldown across replicas. If Valkey is unavailable, the service warns and enforces limits per process until it reconnects. A memory queue always enforces them locally. Choose limits according to provider quotas and measured demand. Increasing the local setting cannot increase a provider's quota.
+
+Closing a segment cancels requests still waiting for admission. A grant returned before dispatch frees both its slot and its minute allowance. A request that reached the provider counts toward its rate limit even if the provider responded with HTTP 429.
+
+Each request has a separate usage receipt. Transport errors and model corrections share up to three attempts, with lower limits for some operations. A temporary throttle does not spend that allowance. An explicit quota exhaustion stops retries. Calls never replay a stream after delivering output.
+
+The run deadline covers both admission and execution. Time waiting for a slot or cooldown does not spend the operation's execution timeout. Without an outer deadline, all capacity waits together have at most one additional operation timeout. Ordinary retries and their backoff still share the execution timeout.
 
 ## Amazon Bedrock
 
@@ -453,7 +496,7 @@ At construction the provider logs one line naming how its calls authenticate (th
 
 ### Retry and rate-limit behaviour
 
-- `ThrottlingException`, `ModelTimeoutException`, `InternalServerException`, `ServiceUnavailableException`, `ModelNotReadyException` and transport failures (connection closed, endpoint unreachable, read or connect timeout): up to 3 total attempts (`MAX_PROVIDER_ATTEMPTS`) inside one logical-operation deadline, with exponential backoff + jitter. This is the retry loop every built-in adapter shares, and each Converse call is one attempt of it. A `ThrottlingException` after the last attempt is translated to `AgentRateLimited` so upstream handlers treat it the same as an Anthropic 429.
+- `ThrottlingException` uses the [shared capacity wait](#provider-capacity). `ModelTimeoutException`, `InternalServerException`, `ServiceUnavailableException`, `ModelNotReadyException` and transport failures use the shared limit of three ordinary attempts.
 - Other Bedrock `ClientError` responses: raised as `BedrockAPIError` with the mapped HTTP-ish status code.
 - Retries respect the run deadline so retries cannot push past `MAX_TOTAL_SECONDS`.
 
@@ -557,7 +600,7 @@ Minimal response example:
 
 - Searches go through the async Perplexity client on the process loop, one client per adapter and event loop; `search()` waits for that call, `asearch()` awaits it.
 - Hidden Perplexity SDK retries are disabled (`max_retries=0`). The adapter runs Inqtrix' own visible retry loop — at most 3 total attempts inside one logical-operation deadline — so every attempt is logged and surfaced in live progress.
-- HTTP 429 / quota: raise `AgentRateLimited`.
+- HTTP 429 uses the [shared capacity wait](#provider-capacity).
 - Other API errors degrade to an empty `GroundedSearchResult` with a visible
   non-fatal notice so the search node can continue and report partial failure.
 
@@ -614,7 +657,7 @@ The adapter collects Responses-API tool output and normalises it into a `Grounde
 
 ### Errors and degradation
 
-- `AzureFoundryWebSearchAPIError` exists and is exported, but this adapter never raises it. HTTP 429 becomes `AgentRateLimited`; every other `APIStatusError` is turned into a non-fatal notice with the mapped status code (`provider_timeout` on 408, `upstream_5xx` on 5xx, otherwise `provider_error`) and an empty result.
+- `AzureFoundryWebSearchAPIError` exists and is exported, but this adapter never raises it. HTTP 429 follows the [shared capacity policy](#provider-capacity). Every other `APIStatusError` is turned into a non-fatal notice with the mapped status code (`provider_timeout` on 408, `upstream_5xx` on 5xx, otherwise `provider_error`) and an empty result.
 - An answer the agent did not finish (`status: incomplete`, for example `incomplete_details.reason: content_filter`) is no grounded answer: the adapter logs a WARNING with the reason and returns an empty result with a notice (`content_filter`, otherwise `incomplete_answer`) and the call's usage, because the call is billed. The kernel's web tool then reports the restriction to the model; a research run keeps the query with its notice.
 - Any other exception is caught by a final `except Exception` block, recorded as a non-fatal notice, and the adapter returns a fresh empty `GroundedSearchResult()`. The node keeps running with no citations; the iteration log records the fallback. `AgentCancelled` and `AgentTimeout` are re-raised instead — a cancelled or timed-out run must never degrade into a fake empty result.
 

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from inqtrix.harness import KeyedLocks, dispatch, invocation_for
+from inqtrix.harness.contracts.budget import BudgetPurpose, bind_budget_purpose, current_budget_purpose
 from inqtrix.harness.contracts.errors import (
     AuthorizationRevoked,
     ErrorCode,
@@ -26,8 +27,8 @@ from inqtrix.harness.contracts.errors import (
     domain_error_code,
     restriction_text,
 )
-from inqtrix.harness.contracts.ports import ArtifactPublicationFenced
-from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT
+from inqtrix.harness.contracts.ports import RunAttemptFenced
+from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT, EmittedEvent, EventOutcome
 from inqtrix.harness.contracts.operations import Effect, InvocationStatus, OperationResult
 from inqtrix.harness.contracts.telemetry import (
     INQTRIX_TOOL_CAPABILITY,
@@ -45,6 +46,7 @@ from tests.harness.dispatch_probe import (
     segment,
     spec,
 )
+from tests.harness.progress_probe import probe_publisher
 
 UNKNOWN_OUTCOME = (
     "Tool error (outcome_unknown): This call may already have taken effect; check before repeating it. "
@@ -159,12 +161,12 @@ async def test_a_revocation_during_the_call_ends_it_as_no_tool_text():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("status", "ends_as"), [("cancel_requested", OperationError), ("running", ArtifactPublicationFenced)])
+@pytest.mark.parametrize(("status", "ends_as"), [("cancel_requested", OperationError), ("running", RunAttemptFenced)])
 async def test_a_write_the_store_refused_for_a_stop_ends_as_a_stopped_call(status, ends_as):
     """The stop can reach the store before the process: read as any other failure, the run would end failed, not stopped."""
 
     async def handler(payload, call):
-        raise ArtifactPublicationFenced(expected_attempt=1, current_attempt=1, status=status)
+        raise RunAttemptFenced(expected_attempt=1, current_attempt=1, status=status)
 
     with pytest.raises(ends_as) as caught:
         await dispatch(catalog(spec("probe.read", handler)), "probe.read", {"text": "x"}, invocation("probe.read"), segment())
@@ -238,17 +240,25 @@ async def test_a_failure_returned_instead_of_raised_is_an_invalid_result():
 
 @pytest.mark.asyncio
 async def test_each_call_reports_progress_under_its_own_invocation():
-    calls = []
-    registry = catalog(spec("probe.read", answering(calls=calls)))
+    publisher, _clock, sent = probe_publisher()
+
+    async def handler(payload, call):
+        call.progress.update(done=len(payload.text))
+        return completed(ProbeOut(text=payload.text))
+
+    registry = catalog(spec("probe.read", handler))
     ctx = segment()
 
     await asyncio.gather(
-        dispatch(registry, "probe.read", {"text": "a"}, invocation("probe.read", call_id="call_a"), ctx),
-        dispatch(registry, "probe.read", {"text": "b"}, invocation("probe.read", call_id="call_b"), ctx),
+        dispatch(registry, "probe.read", {"text": "a"}, invocation("probe.read", call_id="call_a"), ctx, progress=publisher.invocation),
+        dispatch(registry, "probe.read", {"text": "bb"}, invocation("probe.read", call_id="call_b"), ctx, progress=publisher.invocation),
     )
+    await publisher.pump()
 
-    assert sorted(call.progress.invocation_id for call in calls) == ["call_a", "call_b"]
-    assert calls[0].progress is not calls[1].progress
+    assert sorted((frame.scope_id, frame.operation_id, frame.done) for frame in sent.frames) == [
+        ("call_a", "probe.read", 1),
+        ("call_b", "probe.read", 2),
+    ]
 
 
 class _Span:
@@ -375,7 +385,8 @@ async def test_a_call_that_is_not_idempotent_leaves_its_marker_right_before_the_
     seen_by_the_handler = []
 
     async def handler(payload, call):
-        seen_by_the_handler.append(list(events.emitted))
+        # The marker is written, not only queued, when the handler starts.
+        seen_by_the_handler.append(list(events.emitted[: events.flushed]))
         return completed(ProbeOut(text=payload.text))
 
     registry = catalog(spec("probe.write", handler, effect=Effect.WRITE, idempotent=False))
@@ -409,19 +420,16 @@ async def test_an_idempotent_call_leaves_no_marker():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", [False, None], ids=["dropped", "no-answer"])
-async def test_a_marker_the_stream_did_not_take_runs_no_handler(answer):
+@pytest.mark.parametrize("outcome", [EventOutcome.SUPERSEDED, EventOutcome.DROPPED_TERMINAL])
+async def test_a_marker_the_stream_did_not_take_runs_no_handler(outcome):
     """A superseded worker's marker is dropped without an error; run anyway, its write would repeat under the new attempt."""
-
-    class _Dropped:
-        async def emit(self, event_type, data):
-            return answer
-
     calls = []
     registry = catalog(spec("probe.write", answering(calls=calls), effect=Effect.WRITE, idempotent=False))
 
     with pytest.raises(OperationError) as refused:
-        await dispatch(registry, "probe.write", {"text": "x"}, invocation("probe.write"), segment(events=_Dropped()))
+        await dispatch(
+            registry, "probe.write", {"text": "x"}, invocation("probe.write"), segment(events=ProbeEvents(outcome))
+        )
 
     assert (refused.value.code, calls) == (ErrorCode.CANCELLED, [])
 
@@ -429,7 +437,10 @@ async def test_a_marker_the_stream_did_not_take_runs_no_handler(answer):
 @pytest.mark.asyncio
 async def test_a_marker_that_cannot_be_written_runs_no_handler():
     class _StoreDown:
-        async def emit(self, event_type, data):
+        def emit(self, event_type, data):
+            return EmittedEvent()
+
+        async def flush(self):
             raise RuntimeError("The event store did not answer.")
 
     calls = []
@@ -529,3 +540,22 @@ async def test_a_stop_while_a_write_waits_for_its_lock_starts_no_call():
 
     assert caught.value.code is ErrorCode.CANCELLED
     assert (calls, events.emitted) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_parallel_handlers_charge_their_own_purpose_and_restore_the_caller():
+    async def echo(payload, call):
+        await asyncio.sleep(0)
+        return completed(ProbeOut(text=current_budget_purpose().value))
+
+    reads = dataclasses.replace(spec("probe.read", echo), budget_purpose=BudgetPurpose.EXTRACTION)
+    finds = dataclasses.replace(spec("probe.find", echo), budget_purpose=BudgetPurpose.SEARCH)
+    registry = catalog(reads, finds)
+    with bind_budget_purpose(BudgetPurpose.REVIEW):
+        ctx = segment()
+        results = await asyncio.gather(*(
+            dispatch(registry, op, {"text": "x"}, invocation(op, call_id=op), ctx)
+            for op in ("probe.read", "probe.find")
+        ))
+        assert [result.output.text for result in results] == ["extraction", "search"]
+        assert current_budget_purpose() is BudgetPurpose.REVIEW

@@ -217,6 +217,7 @@ def test_make_cors_kwargs_parses_comma_separated_origins():
     assert "Authorization" in kwargs["allow_headers"]
     assert "X-Inqtrix-Expected-User-Id" in kwargs["allow_headers"]
     assert "X-Inqtrix-Workspace-Id" in kwargs["allow_headers"]
+    assert "Retry-After" in kwargs["expose_headers"]
     assert kwargs["allow_credentials"] is True
 
 

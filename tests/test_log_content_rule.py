@@ -127,23 +127,6 @@ def test_a_failed_role_child_is_named_by_its_error_type() -> None:
 # --------------------------------------------------------------------- #
 
 
-def test_a_review_without_verdict_logs_reason_transport_and_length(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    from inqtrix.agents.kernel.review_pass import TRANSPORT_ROLE, Review, reader_detail
-
-    with caplog.at_level(logging.WARNING, logger="inqtrix"):
-        reader_detail(Review(transport=TRANSPORT_ROLE, reason="schema_invalid", detail=f"{{{MARKER}}}"), "de")
-        reader_detail(Review(transport=TRANSPORT_ROLE, reason="no_such_reason", detail=MARKER), "en")
-
-    lines = _warnings(caplog)
-    assert len(lines) == 2
-    assert all(MARKER not in line for line in lines)
-    assert "schema_invalid" in lines[0] and TRANSPORT_ROLE in lines[0]
-    assert "detail_chars=11" in lines[0]
-    assert "no_such_reason" in lines[1]
-
-
 def test_identifiers_the_model_wrote_into_review_prose_are_counted(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -371,22 +354,3 @@ def test_a_skill_point_check_names_the_skill_by_its_id(caplog: pytest.LogCapture
     lines = [line for line in _warnings(caplog) if "SkillPointCheck for skill" in line]
     assert len(lines) == 2
     assert all("skl_1" in line and MARKER not in line for line in lines)
-
-
-# --------------------------------------------------------------------- #
-# Reader sentences promise no raw text in the log
-# --------------------------------------------------------------------- #
-
-
-def test_review_reader_sentences_promise_the_reason_not_the_details() -> None:
-    from inqtrix.i18n import MESSAGES
-
-    texts = [
-        text
-        for key, columns in MESSAGES.items()
-        if key.startswith("review_unavailable_")
-        for text in columns.values()
-    ]
-    assert texts
-    promises = ("Einzelheiten", "details", "Rohtext", "raw text")
-    assert not [text for text in texts if any(word in text for word in promises)]

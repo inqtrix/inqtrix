@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import httpx
 
 from inqtrix.providers.attempts import observe_retries
@@ -49,14 +50,11 @@ def test_anthropic_llm_parses_response_and_tracks_tokens(monkeypatch):
 
     monkeypatch.setattr(llm, "_arequest_json", async_double(fake_request_json))
 
-    state = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
-    response = llm.complete_with_metadata("Frage", state=state)
+    response = llm.complete_with_metadata("Frage")
 
     assert response.content == "Hallo Welt"
     assert response.prompt_tokens == 12
     assert response.completion_tokens == 7
-    assert state["total_prompt_tokens"] == 12
-    assert state["total_completion_tokens"] == 7
 
 
 def test_anthropic_complete_passes_max_output_tokens(monkeypatch):
@@ -183,13 +181,7 @@ def test_anthropic_temperature_and_thinking_raises():
 
 
 def test_anthropic_effort_in_output_config_with_thinking(monkeypatch):
-    """Regression: 'effort' must be wrapped in output_config, NOT top-level.
-
-    Live test against the Anthropic Messages API showed that a top-level
-    ``effort`` field gets rejected with HTTP 400
-    "effort: Extra inputs are not permitted". The correct form is
-    ``output_config: {"effort": "..."}``.
-    """
+    """The Messages API takes ``effort`` inside ``output_config`` with thinking enabled."""
     llm = AnthropicLLM(
         api_key="key",
         thinking={"type": "adaptive"},
@@ -465,6 +457,7 @@ def test_anthropic_thinking_adjusts_max_tokens(monkeypatch):
     assert captured["payload"]["max_tokens"] == _THINKING_MIN_MAX_TOKENS
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_anthropic_retries_transient_http_error_before_success(monkeypatch):
     import inqtrix.providers.base as base_module
 
@@ -494,6 +487,7 @@ def test_anthropic_retries_transient_http_error_before_success(monkeypatch):
     assert observed[0]["progress_emitted"] is True
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_anthropic_error_includes_request_id_and_body_details(monkeypatch):
     import pytest
     import inqtrix.providers.base as base_module

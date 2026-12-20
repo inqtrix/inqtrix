@@ -1,9 +1,10 @@
 """Bedrock tool calling through a real Converse client and botocore's own checks.
 
-No live call checked these shapes (operator decision: Bedrock is proven offline
-only). Every request goes through a real ``bedrock-runtime`` client, so botocore
+Every request goes through a ``bedrock-runtime`` client, so botocore
 validates it against the Converse service model before the ``Stubber`` answers;
-the ``Stubber`` validates each scripted answer against the same model.
+the ``Stubber`` validates each scripted answer against the same model. A streamed
+turn goes through the same client (``_StreamWire``): its request is validated
+the same way, and each scripted event against the shape of the stream's events.
 """
 
 from __future__ import annotations
@@ -12,20 +13,30 @@ import base64
 import copy
 import json
 import logging
+import threading
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import pytest
+from botocore.awsrequest import AWSResponse
+from botocore.exceptions import EventStreamError
 from botocore.stub import Stubber
+from botocore.validate import validate_parameters
 
-from inqtrix.exceptions import (
+from inqtrix.harness.contracts.errors import (
     AgentRequiredToolCallMissing,
     AgentStructuredOutputError,
     AgentToolArgumentsError,
 )
 from inqtrix.providers import _claude
-from inqtrix.providers.base import PROVIDER_STATE_FIELD
+from inqtrix.harness.contracts.model import PROVIDER_STATE_FIELD
 from inqtrix.providers.bedrock import BedrockLLM
+from inqtrix.providers.gateway import turn_from_reply
 from tests._process_loop import run_on_configured_loop
+from tests.providers._stream_contract import assemble
+
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
 
 OPUS_4_6 = "eu.anthropic.claude-opus-4-6-v1:0"
 OPUS_5_5 = "eu.anthropic.claude-opus-5-5-v1:0"
@@ -83,6 +94,124 @@ class _Wire:
         for response in responses:
             self.stubber.add_response("converse", response)
         self.stubber.activate()
+
+
+class _Events:
+    """A scripted ConverseStream answer: its events in order, then the failure that ends it, if any.
+
+    *before* runs on the reading thread before each event, with its index. The answer notes the
+    thread that read each event and whether it was closed.
+    """
+
+    def __init__(
+        self,
+        *events: dict[str, Any],
+        end: BaseException | None = None,
+        before: Callable[[int], object] = lambda _index: None,
+    ) -> None:
+        self.events = list(events)
+        self.end = end
+        self.before = before
+        self.threads: list[str] = []
+        self.closed = threading.Event()
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        for index, event in enumerate(self.events):
+            self.before(index)
+            self.threads.append(threading.current_thread().name)
+            yield event
+        if self.end is not None:
+            raise self.end
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+class _StreamWire:
+    """Records each validated Converse and ConverseStream request; each gets the next scripted answer.
+
+    The Stubber cannot script a stream: it validates an answer as one structure, and a stream is a
+    sequence of them. Here a Converse answer is validated as the Stubber validates it, each event of a
+    stream against the shape of the stream's events, and an exception event must name an exception of
+    that shape.
+    """
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        llm: BedrockLLM,
+        *,
+        streams: Sequence[_Events] = (),
+        answers: Sequence[dict[str, Any]] = (),
+    ) -> None:
+        self.requests: list[tuple[str, dict[str, Any]]] = []
+        client = llm._client
+        # One client for every deadline rung, so no call leaves the wire.
+        monkeypatch.setattr(llm, "_build_client", lambda read_timeout: client)
+        llm._clients_by_read_timeout.clear()
+        service = client.meta.service_model
+        for answer in answers:
+            validate_parameters(answer, service.operation_model("Converse").output_shape)
+        shape = service.operation_model("ConverseStream").output_shape.members["stream"]
+        for stream in streams:
+            for event in stream.events:
+                validate_parameters(event, shape)
+            if isinstance(stream.end, EventStreamError):
+                assert shape.members[stream.end.response["Error"]["Code"]].metadata.get("exception")
+        self._answers: dict[str, list[Any]] = {"Converse": list(answers), "ConverseStream": list(streams)}
+        for operation in self._answers:
+            client.meta.events.register(f"before-parameter-build.bedrock-runtime.{operation}", self._record)
+            client.meta.events.register(f"before-call.bedrock-runtime.{operation}", self._answer)
+
+    def _record(self, params: dict[str, Any], model: Any, **_: Any) -> None:
+        self.requests.append((model.name, copy.deepcopy(params)))
+
+    def _answer(self, model: Any, **_: Any) -> tuple[AWSResponse, dict[str, Any]]:
+        scripted = self._answers[model.name]
+        assert scripted, f"No {model.name} answer was scripted."
+        answer = scripted.pop(0)
+        return AWSResponse(None, 200, {}, None), ({"stream": answer} if model.name == "ConverseStream" else answer)
+
+
+def _parts(value: str) -> list[str]:
+    """*value* in three parts, as a stream cuts it; a short one in fewer."""
+    size = -(-len(value) // 3)
+    return [value[start:start + size] for start in range(0, len(value), size)]
+
+
+def _converse_events(response: dict[str, Any]) -> list[dict[str, Any]]:
+    """The ConverseStream events Bedrock sends for *response*.
+
+    Each block in parts between its start and its stop, a reasoning block's signature after its text,
+    then the stop reason, and the usage last.
+    """
+    events: list[dict[str, Any]] = [{"messageStart": {"role": "assistant"}}]
+    for index, block in enumerate(response["output"]["message"]["content"]):
+        if "toolUse" in block:
+            use = block["toolUse"]
+            events.append({"contentBlockStart": {
+                "start": {"toolUse": {"toolUseId": use["toolUseId"], "name": use["name"]}},
+                "contentBlockIndex": index,
+            }})
+            deltas = [{"toolUse": {"input": part}} for part in _parts(json.dumps(use["input"], ensure_ascii=False))]
+        elif "text" in block:
+            deltas = [{"text": part} for part in _parts(block["text"])]
+        elif "redactedContent" in block["reasoningContent"]:
+            deltas = [{"reasoningContent": {"redactedContent": block["reasoningContent"]["redactedContent"]}}]
+        else:
+            reasoning = block["reasoningContent"]["reasoningText"]
+            deltas = [{"reasoningContent": {"text": part}} for part in _parts(reasoning["text"])]
+            deltas.append({"reasoningContent": {"signature": reasoning["signature"]}})
+        events += [{"contentBlockDelta": {"delta": delta, "contentBlockIndex": index}} for delta in deltas]
+        events.append({"contentBlockStop": {"contentBlockIndex": index}})
+    events.append({"messageStop": {"stopReason": response["stopReason"]}})
+    events.append({"metadata": {"usage": response["usage"], "metrics": {"latencyMs": response["metrics"]["latencyMs"]}}})
+    return events
+
+
+def _stream_exception(member: str, message: str) -> EventStreamError:
+    """What botocore raises for an exception event of a stream: the event's member of the stream is its code."""
+    return EventStreamError({"Error": {"Code": member, "Message": message}}, "ConverseStream")
 
 
 def _llm(model: str = OPUS_4_6, **kwargs: Any) -> BedrockLLM:
@@ -227,6 +356,31 @@ def test_a_reasoning_block_goes_back_unchanged_with_its_tool_turn(
     assert wire.requests[1]["messages"][1]["content"] == [reasoning_block, _tool_use()]
 
 
+@pytest.mark.parametrize("reasoning_block", [REASONING, REDACTED], ids=["reasoning_text", "redacted_content"])
+@pytest.mark.asyncio
+async def test_a_streamed_reasoning_block_goes_back_unchanged_with_its_tool_turn(
+    monkeypatch: pytest.MonkeyPatch, reasoning_block: dict[str, Any]
+) -> None:
+    """The stream puts the reasoning of a tool turn together from its parts; the next request sends it
+    back byte for byte, in its place before the call."""
+    llm = _llm()
+    wire = _StreamWire(
+        monkeypatch,
+        llm,
+        streams=[_Events(*_converse_events(_response(reasoning_block, _tool_use())))],
+        answers=[_response(_text("Fertig."), stop_reason="end_turn")],
+    )
+    first = turn_from_reply(await assemble(llm.astream_chat(_conversation(), tools=TOOLS, reasoning_effort="high")))
+    # A checkpoint holds the state, so it must be plain JSON.
+    assert json.loads(json.dumps(first.provider_state)) == first.provider_state
+
+    await llm.achat(_after_lookup(first), tools=TOOLS, reasoning_effort="high")
+
+    [(streamed, _), (answered, sent)] = wire.requests
+    assert (streamed, answered) == ("ConverseStream", "Converse")
+    assert sent["messages"][1]["content"] == [reasoning_block, _tool_use()]
+
+
 def test_redacted_reasoning_is_base64_text_in_the_provider_state(monkeypatch: pytest.MonkeyPatch) -> None:
     llm = _llm()
     _Wire(monkeypatch, llm, [_response(REDACTED, _tool_use())])
@@ -313,6 +467,12 @@ def test_returned_reasoning_on_a_model_without_prefix_binding_sends_no_binding(m
     }
 
 
+def test_the_tool_choice_warning_names_configured_models_at_startup(caplog):
+    _llm(selectable_models=[OPUS_4_6, OPUS_5_5])
+    assert caplog.text.count("Converse has no tool_choice 'none'") == 2
+    assert OPUS_4_6 in caplog.text and OPUS_5_5 in caplog.text
+
+
 def test_tool_choice_none_becomes_auto_with_one_warning_per_model(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -395,12 +555,15 @@ def test_a_text_answer_where_a_call_was_required_raises_for_the_correction(monke
 @pytest.mark.parametrize(
     "stop_reason", ["guardrail_intervened", "content_filtered", "malformed_model_output", "malformed_tool_use"]
 )
-def test_an_answer_bedrock_could_not_use_is_a_visible_error(monkeypatch: pytest.MonkeyPatch, stop_reason: str) -> None:
+def test_an_answer_bedrock_could_not_use_is_a_visible_error(
+    monkeypatch: pytest.MonkeyPatch, stop_reason: str, standalone_provider_calls,
+) -> None:
     llm = _llm()
     _Wire(monkeypatch, llm, [_response(_text("Teil"), stop_reason=stop_reason)])
 
     with pytest.raises(AgentStructuredOutputError, match=stop_reason):
         llm.chat(_conversation(), tools=TOOLS)
+    assert standalone_provider_calls.measured == [(120, 30)]
 
 
 @pytest.mark.parametrize("stop_reason", ["max_tokens", "model_context_window_exceeded"])
@@ -459,23 +622,31 @@ def test_the_adapter_offers_tool_calls_for_claude_models_only() -> None:
     assert llm.supports_tool_calls(model="amazon.nova-pro-v1:0") is False
 
 
-def test_the_kernel_shows_the_missed_obligation_again_and_takes_the_call(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_kernel_shows_the_missed_obligation_again_and_takes_the_call(
+    standalone_provider_calls, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
     from langchain_core.messages import HumanMessage
 
-    from inqtrix.agents.kernel.chat_bridge import build_tool_chat_model
-    from inqtrix.agents.kernel.model_recovery import KernelModelRecoveryMiddleware
+    from inqtrix.harness.runtime.model_bridge import build_tool_chat_model
+    from inqtrix.harness.runtime.recovery import KernelModelRecoveryMiddleware
 
     llm = _llm(OPUS_5_5)
     wire = _Wire(monkeypatch, llm, [
         _response(_text("Die Antwort lautet a."), stop_reason="end_turn"),
         _response(_tool_use(name="submit_result", arguments={"answer": "a"})),
     ])
-    booked: list[tuple[int, int]] = []
-    model = build_tool_chat_model(llm.achat, usage_hook=lambda i, o: booked.append((i, o))).bind_tools(
+    model = build_tool_chat_model(llm.achat).bind_tools(
         [TOOLS[1]["function"]], tool_choice="any"
     )
-    request = ModelRequest(model=model, messages=[HumanMessage(content="Gib das Ergebnis zurück.")], state={})
+    from langgraph.runtime import Runtime
+
+    from tests._process_loop import test_segment
+
+    request = ModelRequest(
+        model=model, messages=[HumanMessage(content="Gib das Ergebnis zurück.")], state={},
+        runtime=Runtime(context=test_segment().segment_context()),
+    )
 
     async def answer(current: Any) -> Any:
         return ModelResponse(result=[await model.ainvoke(current.messages)])
@@ -486,4 +657,4 @@ def test_the_kernel_shows_the_missed_obligation_again_and_takes_the_call(monkeyp
     assert second[1] == {"role": "assistant", "content": [{"text": "Die Antwort lautet a."}]}
     assert "must end with a call to one of these tools: submit_result" in json.dumps(second[2])
     assert response.result[-1].tool_calls[0]["name"] == "submit_result"
-    assert booked == [(120, 30), (120, 30)]
+    assert standalone_provider_calls.measured == [(120, 30), (120, 30)]

@@ -48,6 +48,13 @@ REPORT_FACTS = ("round", "revision", "accounting")
 predates the record."""
 
 
+def outcome_id(run_id: str) -> str:
+    """The key of the outcome record of the run *run_id*: one per run, so a
+    later record of the run replaces the one before; the review's closing
+    transcript line names it."""
+    return f"{run_id}:outcome"
+
+
 def build_outcome(
     state: Mapping[str, Any],
     *,
@@ -177,7 +184,7 @@ def build_outcome(
         if finding.get("recheck") != "held"
     )
     record: dict[str, Any] = {
-        "outcome_id": f"{run_id}:outcome",
+        "outcome_id": outcome_id(run_id),
         "final": final,
         "review": review,
         "round": int(last_review.get("round") or 0),

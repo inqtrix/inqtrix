@@ -1,40 +1,38 @@
 import { useContext } from 'react'
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react'
 
-import { BookOpen, Database, FileText, MessagesSquare, PenLine, Sparkles } from '@/components/icons'
+import { BookOpen, Clock3, Database, FileText, MessagesSquare, PenLine, Sparkles } from '@/components/icons'
 import { useLocale } from '@/i18n/LocaleProvider'
+import { toneChip } from '@/lib/tone'
 import { cn } from '@/lib/utils'
 
 import type { CommandPillKind } from './CommandPill'
 import { CommandPillStateContext, commandPillKey } from './commandPillState'
 
 const PILL_CLASS: Record<CommandPillKind, string> = {
-  knowledge: 'border-brand/35 bg-brand-subtle text-brand',
-  responseForm: 'border-brand/35 bg-brand-subtle text-brand',
-  skill: 'border-success/35 bg-success-subtle text-success',
+  followup: toneChip.brand,
+  knowledge: toneChip.brand,
+  responseForm: toneChip.brand,
+  skill: toneChip.success,
   // The chat's rule tone and glyph, so a rule reads the same everywhere.
-  rule: 'border-success/35 bg-success-subtle text-success',
+  rule: toneChip.success,
   // The chat's report and file tones, so a document reads the same everywhere.
-  report: 'border-brand/35 bg-brand-subtle text-brand',
-  canvas: 'border-brand/35 bg-brand-subtle text-brand',
-  editTarget: 'border-file/35 bg-file-subtle text-file',
+  report: toneChip.brand,
+  canvas: toneChip.brand,
+  editTarget: toneChip.file,
 }
 
 /** A capsule whose document is gone. */
-const WARNING_CLASS = 'border-warning/50 bg-warning-subtle text-warning'
+const WARNING_CLASS = toneChip.warning
 
-function PillIcon({ kind, label }: { kind: CommandPillKind; label: string }) {
-  if (kind === 'skill') return <Sparkles aria-hidden="true" className="size-3 shrink-0" />
-  if (kind === 'rule') return <BookOpen aria-hidden="true" className="size-3 shrink-0" />
-  if (kind === 'knowledge') return <Database aria-hidden="true" className="size-3 shrink-0" />
-  if (kind === 'editTarget') return <PenLine aria-hidden="true" className="size-3 shrink-0" />
-  if (kind === 'report' || kind === 'canvas') {
-    return <FileText aria-hidden="true" className="size-3 shrink-0" />
-  }
-  // The response form names itself: the chat form gets the chat glyph.
-  return label.toLowerCase() === 'chat'
-    ? <MessagesSquare aria-hidden="true" className="size-3 shrink-0" />
-    : <FileText aria-hidden="true" className="size-3 shrink-0" />
+function pillIcon(kind: CommandPillKind, id: string) {
+  if (kind === 'followup') return Clock3
+  if (kind === 'skill') return Sparkles
+  if (kind === 'rule') return BookOpen
+  if (kind === 'knowledge') return Database
+  if (kind === 'editTarget') return PenLine
+  if (kind === 'responseForm' && id === 'chat') return MessagesSquare
+  return FileText
 }
 
 /** What a screen reader hears for a pill: its kind, its title and how it
@@ -46,6 +44,7 @@ function pillAriaLabel(
 ): string {
   const composer = t.agent.composer
   const templates: Record<CommandPillKind, string> = {
+    followup: composer.pillAriaFollowup,
     canvas: composer.pillAriaCanvas,
     editTarget: composer.pillAriaEditTarget,
     knowledge: composer.pillAriaKnowledge,
@@ -73,7 +72,9 @@ export function CommandPillView({ node }: NodeViewProps) {
   const state = useContext(CommandPillStateContext)
   const kind = String(node.attrs.pillKind) as CommandPillKind
   const label = String(node.attrs.pillLabel)
-  const key = commandPillKey(kind, String(node.attrs.pillId ?? ''))
+  const id = String(node.attrs.pillId ?? '')
+  const Icon = pillIcon(kind, id)
+  const key = commandPillKey(kind, id)
   const unavailable = state.unavailable.includes(key)
   const note = state.notes?.[key] ?? null
   const named = unavailable
@@ -87,10 +88,10 @@ export function CommandPillView({ node }: NodeViewProps) {
       <span
         aria-label={pillAriaLabel(kind, named, t)}
         className={cn(
-          'mx-0.5 inline-flex max-w-full select-none items-center gap-1 rounded-[0.35rem] border px-1.5 py-px text-[0.85em] font-medium leading-tight',
+          'mx-0.5 inline-flex max-w-full select-none items-center gap-1 rounded-full px-2 t-list leading-5',
           unavailable
             ? WARNING_CLASS
-            : PILL_CLASS[kind] ?? 'border-border bg-muted text-muted-foreground',
+            : PILL_CLASS[kind] ?? 'bg-muted text-muted-foreground',
         )}
         contentEditable={false}
         data-command-pill-kind={kind}
@@ -99,8 +100,9 @@ export function CommandPillView({ node }: NodeViewProps) {
         role="img"
         title={label}
       >
-        <PillIcon kind={kind} label={label} />
-        <span className="min-w-0 max-w-[16rem] truncate">{label}</span>
+        <Icon aria-hidden="true" className="icon-sm shrink-0" />
+        {/* The label supplies the baseline for the surrounding sentence. */}
+        <span className="min-w-0 max-w-[16rem] self-baseline truncate">{label}</span>
         {unavailable && (
           <span className="shrink-0 font-normal">· {t.agent.composer.pillUnavailable}</span>
         )}

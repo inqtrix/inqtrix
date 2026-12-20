@@ -33,7 +33,7 @@ def test_snapshot_reports_the_knowledge_boundary_choice() -> None:
     payload = execution_payload(
         effective_mode="agent_kernel",
         response_form="chat",
-        depth="normal",
+        tier="standard",
         model="m",
         reasoning_effort=None,
         source_policy=SourcePolicy(),
@@ -45,7 +45,7 @@ def test_snapshot_reports_the_knowledge_boundary_choice() -> None:
     assert payload["knowledge_collection_count"] == 3
     # Default: older call sites publish the honest "inherited" boundary.
     assert execution_payload(
-        effective_mode="agent_kernel", response_form="chat", depth="normal", model="m",
+        effective_mode="agent_kernel", response_form="chat", tier="standard", model="m",
         reasoning_effort=None, source_policy=SourcePolicy(), consent_reason="x",
     )["knowledge_scope"] == "inherited"
 

@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from inqtrix import aio
 from inqtrix.harness.contracts.context import ExecutionContext
 from inqtrix.providers.base import ChatTurn, ToolCallRequest
-from tests._catalog import answering_plugin, declared_catalog, install, kernel_tools
+from tests._catalog import answering_plugin, declared_catalog, kernel_tools, replace_plugin
 from tests.agents.test_kernel_read_tools_policy import (
     RecordingSearch,
     ScriptedToolLLM,
@@ -103,7 +103,7 @@ def _recorded_knowledge_search(
         searches.append((threading.get_ident(), context.run_id, query))
         return _Output(query=query)
 
-    install(monkeypatch, answering_plugin(
+    replace_plugin(monkeypatch, answering_plugin(
         "knowledge", {"knowledge.search": _handler}, models={"knowledge.search": (_Input, _Output)},
     ))
     return searches

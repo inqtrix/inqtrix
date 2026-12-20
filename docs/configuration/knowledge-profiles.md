@@ -13,7 +13,6 @@ exactly like the pre-profile pipeline (`standard`).
 
 ```text
 Question
-  │  (profile "auto": zero-cost heuristic picks schnell/standard/gruendlich)
   ▼
 Resolve plan  =  requested profile ∩ operator ceiling (env)
   ▼
@@ -53,29 +52,6 @@ terminates the answer with a typed, visible cause; it never becomes a
 plain-answer fallback. `schnell` saves the gate call, the rerank roundtrip,
 and any second retrieval pass — that is the entire latency win.
 
-`auto` routes per question with zero-cost heuristics and NEVER picks `tief`.
-The rules are pure length and regex arithmetic evaluated without a provider
-call, and the first match wins:
-
-| Order | Test | Result | Reason string |
-|---|---|---|---|
-| 1 | A strong enumeration marker: `sowie`, `jeweils`, `bzw`, `ausserdem`/`außerdem`, `sowohl`, `vergleich…`, `unterschied…` | `gruendlich` | `strong_enumeration_marker` |
-| 2 | Two or more `?` | `gruendlich` | `multiple_questions` |
-| 3 | More than 240 characters | `gruendlich` | `long_question` |
-| 4 | Two or more standalone `und` | `gruendlich` | `repeated_und` |
-| 5 | Under 80 characters **and** at most one `?` | `schnell` | `short_simple` |
-| 6 | Anything else | `standard` | `default` |
-
-A plain `und` is deliberately not a marker on its own: ordinary German
-compounds ("Sicherheits- und Risikomanagement") would otherwise route nearly
-every question to `gruendlich`, which is why repeated `und` is counted
-separately in rule 4. Because the widening rules run first, a short question
-carrying two question marks resolves to `gruendlich`, not `schnell`.
-
-The chosen profile and the reason string travel in the
-`inqtrix.knowledge.profile.resolved` event as the telemetry on which a
-later LLM-escalation decision will be grounded.
-
 ## Choosing a profile
 
 | Situation | Profile | Why |
@@ -84,7 +60,6 @@ later LLM-escalation decision will be grounded.
 | Everyday phrasing against a corpus that uses the same everyday vocabulary | `standard` | One gate round catches the case where the first retrieval missed, without paying for a bridge or a fan-out. |
 | Everyday phrasing against legal, regulatory, or technical documents | `gruendlich` | The vocabulary bridge targets exactly this failure: the user writes "wie lange behalten", the document says "Aufbewahrungsfrist". |
 | One question covering several aspects, or a structured result is wanted | `tief` | Decomposition stops one aspect from crowding out the rest, and it is the only profile that both doubles the evidence width and structures the answer. |
-| Mixed traffic where cost matters | `auto` | Picks between `schnell` / `standard` / `gruendlich` from question shape alone — no LLM call and no added latency. Never picks `tief`. |
 
 **Two defaults, deliberately.** A request that names no profile runs
 `standard`, and `/v1/capabilities` publishes `default_profile: "standard"`
@@ -150,8 +125,7 @@ POST /v1/runs   (or /v1/chat/completions)
 }
 ```
 
-Valid `profile` values: `schnell`, `standard`, `gruendlich`, `tief`,
-`auto`. An unknown value fails the request with HTTP 400 naming the
+Valid `profile` values: `schnell`, `standard`, `gruendlich`, `tief`. An unknown value fails the request with HTTP 400 naming the
 valid set — a typo never silently runs a different profile.
 
 `top_k` (per-query retrieval width) and `final_k` (the number of

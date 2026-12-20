@@ -185,7 +185,6 @@ function turnActions(sessionId: string, runId: string, turn: DemoTurn): Research
     turn.question,
     'autonomous',
     failed ? 'failed' : 'completed',
-    'normal',
     responseForm,
     sourcePolicy,
     undefined,
@@ -202,7 +201,7 @@ function turnActions(sessionId: string, runId: string, turn: DemoTurn): Research
       ...base.snapshot,
       execution: demoExecutionBlock({
         autonomy: 'autonomous',
-        depth: 'normal',
+        tier: turn.tier ?? 'standard',
         modelSelection: turn.model ? { effort: null, model: turn.model, tier: null } : undefined,
         responseForm,
         sourcePolicy,

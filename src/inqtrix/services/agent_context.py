@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
+from inqtrix.agents.presets import main_effort, tier_unavailable_reason
+from inqtrix.harness.contracts.budget import BudgetCheckpoint, BudgetMeter
+from inqtrix.model_cards import resolve_model_card
+from inqtrix.harness.contracts.tiers import TierId
 from inqtrix.execution_authority import requested_knowledge_scope
 from inqtrix.harness.contracts.binding import RETIRED_WORKFLOWS
 from inqtrix.knowledge.profiles import EVIDENCE_K_MAX, parse_knowledge_profile
@@ -53,6 +57,33 @@ class ResolvedAgentContext:
     agent_overrides: dict[str, Any]
     mode: str
     knowledge_filters: dict[str, Any]
+    budget_checkpoint: BudgetCheckpoint | None = None
+
+    def followup_choices(self) -> dict[str, Any]:
+        """Resolve the same default model and tier when accepting and starting an order."""
+        from inqtrix.model_routing import describe_resolution
+
+        agent = self.agent_settings
+        models = getattr(getattr(self.providers, "llm", None), "models", None)
+        route = describe_resolution(
+            self.mode, models, agent.model_tier or None, requested_model=agent.model,
+            requested_effort=main_effort(agent.tier, agent.effort),
+        ) if models is not None or agent.model else {}
+        return {"tier": agent.tier, "model": route.get("model", ""),
+                "effort": route.get("effort", ""), "model_tier": agent.model_tier}
+
+
+def check_run_choices(question: str, max_length: int, autonomy: str | None, allow_autonomous: bool) -> None:
+    """Apply the effective question limit and the operator's permission switch."""
+    if len(question) > max_length:
+        raise HTTPException(400, detail={"error": {
+            "message": f"Question too long ({len(question)} characters, max. {max_length})",
+            "type": "invalid_request_error",
+        }})
+    if autonomy == "autonomous" and not allow_autonomous:
+        raise HTTPException(403, detail={"error": {
+            "message": "The autonomous permission mode is turned off on this server.", "type": "autonomy_not_allowed",
+        }})
 
 
 def _validate_int_knowledge_filter(
@@ -115,6 +146,17 @@ class AgentContextResolver:
         self._registry = registry
         self._stacks = stacks or {}
         self._default_stack = default_stack
+        self.max_tier = TierId(settings.agent.max_tier)
+        self.default_tier = TierId(settings.agent.tier)
+        if self.max_tier == TierId.DIREKT:
+            raise ValueError("AGENT_MAX_TIER must allow at least one agent tier.")
+        reason = tier_unavailable_reason(self.default_tier, self.max_tier)
+        if reason == "operator_disabled":
+            log.warning("CONFIG: AGENT_TIER=%s exceeds AGENT_MAX_TIER=%s. Using the maximum as default.",
+                        self.default_tier, self.max_tier)
+            self.default_tier = self.max_tier
+        elif reason:
+            raise ValueError(f"AGENT_TIER is unavailable: {reason}")
 
     # -- stack resolution ------------------------------------------------ #
 
@@ -183,7 +225,7 @@ class AgentContextResolver:
             }},
         )
 
-    def _parse_mode_payload(self, body: dict[str, Any]) -> str | None:
+    def _parse_mode_payload(self, body: dict[str, Any], *, child: bool) -> str | None:
         """Validate the optional top-level run mode against the registry.
 
         A retired mode is refused before the registry decides, with the
@@ -194,7 +236,7 @@ class AgentContextResolver:
         raw_mode = body.get("mode")
         if raw_mode is None:
             return None
-        registered = self._registry.ids()
+        registered = self._registry.ids(roots_only=not child)
         listing = " or ".join(f"'{mode_id}'" for mode_id in registered)
         if isinstance(raw_mode, str) and raw_mode in RETIRED_WORKFLOWS:
             raise HTTPException(
@@ -274,7 +316,7 @@ class AgentContextResolver:
 
     # -- full resolution --------------------------------------------------- #
 
-    def resolve(self, body: dict[str, Any]) -> ResolvedAgentContext:
+    def resolve(self, body: dict[str, Any], *, child: bool = False) -> ResolvedAgentContext:
         """Resolve stack, per-request overrides, and explicit run mode."""
         stack_name, stack_bundle = self.resolve_request_stack(body)
         active_providers = (
@@ -300,7 +342,7 @@ class AgentContextResolver:
                             f"Model {overrides.model!r} is not offered by the provider {stack_name!r}; "
                             f"it offers {', '.join(sorted(offered))}."
                         ),
-                        "type": "invalid_request_error",
+                        "type": "model_unavailable",
                     }},
                 )
         agent_overrides = (
@@ -308,13 +350,22 @@ class AgentContextResolver:
             if overrides is not None
             else {}
         )
-        requested_mode = self._parse_mode_payload(body)
+        requested_mode = self._parse_mode_payload(body, child=child)
         agent_settings = apply_overrides(base_agent_settings, overrides)
         agent_settings, mode = self._resolve_mode_settings(
             agent_settings=agent_settings,
             overrides=overrides,
             requested_mode=requested_mode,
         )
+        if mode == "agent_kernel" or (overrides and overrides.tier is not None):
+            tier = overrides.tier if overrides and overrides.tier else self.default_tier
+            reason = tier_unavailable_reason(tier, self.max_tier)
+            if reason:
+                raise HTTPException(status_code=400, detail={"error": {
+                    "message": "The selected agent tier is unavailable.",
+                    "type": "tier_unavailable", "reason_code": reason,
+                }})
+            agent_settings = agent_settings.model_copy(update={"tier": tier, "max_tier": self.max_tier})
         self._assert_mode_registered(mode)
         raw_filters = body.get("knowledge_filters")
         if raw_filters is not None and not isinstance(raw_filters, dict):
@@ -360,7 +411,7 @@ class AgentContextResolver:
                     "type": "invalid_request_error",
                 }},
             ) from exc
-        return ResolvedAgentContext(
+        resolved = ResolvedAgentContext(
             stack_name=stack_name,
             providers=active_providers,
             strategies=active_strategies,
@@ -368,7 +419,22 @@ class AgentContextResolver:
             agent_overrides=agent_overrides,
             mode=mode,
             knowledge_filters=dict(raw_filters or {}),
+            budget_checkpoint=overrides.budget_checkpoint if overrides else None,
         )
+        point = resolved.budget_checkpoint
+        if point and (mode != "agent_kernel" or child):
+            raise HTTPException(status_code=400, detail={"error": {
+                "message": "A budget checkpoint requires a root agent assignment.", "type": "invalid_request_error",
+            }})
+        if point and point.meter == BudgetMeter.COST_MICROS:
+            if not self._settings.agent_platform.max_cost_micros_per_run or not resolve_model_card(
+                resolved.followup_choices()["model"]
+            ):
+                raise HTTPException(status_code=400, detail={"error": {
+                    "message": "A cost checkpoint requires a configured cost ceiling and a priced model.",
+                    "type": "cost_checkpoint_unavailable",
+                }})
+        return resolved
 
     def chat_settings_for_question(
         self,

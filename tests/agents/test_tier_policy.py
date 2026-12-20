@@ -1,110 +1,49 @@
-"""Contracts of the Stufen ladder (tier_policy + its consumers).
-
-What these tests pin: the policy table drives the web budgets and the
-kernel's blocked tools deterministically (published == enforced), the legacy
-``tier=None`` path stays byte-identical, and the override seam bridges
-tier -> depth without ever touching model selection.
-"""
+"""Offered agent tiers, their plugin plans and the settings accepted on the wire."""
 
 from __future__ import annotations
 
-from typing import get_args
-
 import pytest
-from fastapi import HTTPException
 
-from inqtrix.agents.tier_policy import (
-    AGENT_TIERS,
-    TIER_POLICIES,
-    VERIFY_LEVELS,
-    resolve_tier_policy,
-    resolve_verify_level,
-    review_required,
-    tier_capabilities_payload,
-)
-from inqtrix.agents.web_execution_policy import ResearchProfile, derive_web_research_policy
-from inqtrix.services.overrides import (
-    apply_overrides,
-    parse_overrides_payload,
-)
-from inqtrix.settings import AgentSettings
+from inqtrix.agents.presets import TIER_PRESETS, blocked_kernel_tools, review_required, tiers_manifest
+from inqtrix.harness.contracts.tiers import TierId
+from tests._catalog import declared_catalog
 
 
 def test_web_policy_per_tier_matches_the_table():
-    schnell = derive_web_research_policy(depth="normal", tier="schnell")
-    assert schnell.profile is None
-
-    gruendlich = derive_web_research_policy(depth="normal", tier="gruendlich")
-    assert gruendlich.profile == "schnell"
-
-    tief = derive_web_research_policy(depth="deep", tier="tief")
-    assert tief.profile == "compact"
-
-
-def test_web_policy_without_tier_keeps_depth_profiles():
-    assert derive_web_research_policy(depth="deep") == (
-        derive_web_research_policy(depth="deep", tier=None)
-    )
-    normal = derive_web_research_policy(depth="normal")
-    assert normal.profile == "compact"
-
-
-def test_overrides_bridge_tier_into_depth_and_reject_contradictions():
-    base = AgentSettings()
-    tief = apply_overrides(
-        base, parse_overrides_payload({"agent_tier": "tief"})
-    )
-    assert tief.agent_tier == "tief"
-    assert tief.depth == "deep"
-    schnell = apply_overrides(
-        base, parse_overrides_payload({"agent_tier": "schnell"})
-    )
-    assert schnell.depth == "normal"
-    # The CONSISTENT pair replays fine (worker resume body).
-    replay = parse_overrides_payload(
-        {"agent_tier": "tief", "depth": "deep"}
-    )
-    assert replay is not None and replay.agent_tier == "tief"
-    with pytest.raises(HTTPException) as denied:
-        parse_overrides_payload({"agent_tier": "tief", "depth": "normal"})
-    assert denied.value.status_code == 400
-    with pytest.raises(HTTPException):
-        parse_overrides_payload({"agent_tier": "extrem"})
+    catalog = declared_catalog()
+    assert catalog.plans_for(TierId.SCHNELL)["web_research"].profile is None
+    assert catalog.plans_for(TierId.GRUENDLICH)["web_research"].profile == "compact"
+    assert catalog.plans_for(TierId.TIEF)["web_research"].profile == "deep"
+    assert catalog.plans_for(TierId.STANDARD)["web_research"].profile == "schnell"
 
 
 def test_capabilities_payload_mirrors_the_policy_table():
-    payload = tier_capabilities_payload()
-    assert [entry["id"] for entry in payload] == list(AGENT_TIERS)
+    catalog = declared_catalog()
+    payload = tiers_manifest(catalog, maximum=TierId.TIEF, token_cap=0, cost_cap=0)
+    assert [entry["id"] for entry in payload] == list(TierId)
     for entry in payload:
-        policy = TIER_POLICIES[entry["id"]]  # type: ignore[index]
-        # The rounds are the table's: the kernel enforces only a zero.
-        assert entry["clarification_rounds"] == policy.clarification_rounds
-        assert entry["response_form"] == policy.response_form
-        assert entry["web_instant_budget"] == policy.web_instant_budget
-        assert entry["knowledge_search_budget"] == policy.knowledge_search_budget
-        # No human-readable display text in the manifest: the server
-        # cannot know the reader's language, and it published a German
-        # latency window that the English composer printed verbatim.
-        # Tier wording belongs to the surface's own translations.
-        assert "latency_hint" not in entry
-        if entry["web_child_profile"] is not None:
-            assert entry["web_child_profile"] in get_args(ResearchProfile)
+        tier = TierId(entry["id"])
+        preset = TIER_PRESETS[tier]
+        assert entry["clarification_rounds"] == preset.interaction.clarification_rounds
+        assert entry["response_form"] == preset.response_form
+        assert entry["plans"] == {k: v.model_dump(mode="json") for k, v in catalog.plans_for(tier).items()}
+        assert not {"latency_hint", "mission"} & entry.keys()
+        assert entry["verify"] == preset.quality.verify
+        assert review_required(entry["verify"]) is (tier in {TierId.GRUENDLICH, TierId.TIEF, TierId.ULTRA})
 
 
 def test_schnell_caps_both_source_searches_at_one():
-    """The seconds-scale tier promises ONE web search; a wider step ceiling
-    (read allowance) would otherwise be spent on repeated knowledge
-    searches, so the knowledge search is capped the same way and both caps
-    are published."""
-    schnell = TIER_POLICIES["schnell"]
-    assert (schnell.web_instant_budget, schnell.knowledge_search_budget) == (1, 1)
-    for tier in ("gruendlich", "tief"):
-        assert TIER_POLICIES[tier].knowledge_search_budget is None
+    catalog = declared_catalog()
+    quick = catalog.plans_for(TierId.SCHNELL)
+    assert quick["web_research"].operation_caps["web.search.instant"] == 1
+    assert quick["knowledge"].operation_caps["knowledge.search"] == 1
+    for tier in [TierId.GRUENDLICH, TierId.TIEF]:
+        assert "knowledge.search" not in catalog.plans_for(tier)["knowledge"].operation_caps
 
 
 def test_unknown_tier_fails_loudly():
     with pytest.raises(ValueError):
-        resolve_tier_policy("extrem")
+        TierId("extrem")
 
 
 def test_the_kernel_tools_a_stufe_removes_are_derived_from_the_table():
@@ -112,48 +51,30 @@ def test_the_kernel_tools_a_stufe_removes_are_derived_from_the_table():
     no child at all, a batch included, and the kernel tools a Stufe removes
     are DERIVED from the table — never a second list. ``write_canvas`` is
     never removed: a document on request is possible in every Stufe."""
-    from inqtrix.agents.tier_policy import blocked_kernel_tools
-
-    assert all("mission" not in entry for entry in tier_capabilities_payload())
-    assert blocked_kernel_tools(TIER_POLICIES["schnell"]) == frozenset(
+    assert blocked_kernel_tools(TIER_PRESETS["schnell"]) == frozenset(
         {"ask_user", "run_web_research", "delegate_batch", "analyze_document"}
     )
-    assert blocked_kernel_tools(TIER_POLICIES["gruendlich"]) == frozenset()
-    assert blocked_kernel_tools(TIER_POLICIES["tief"]) == frozenset()
+    assert blocked_kernel_tools(TIER_PRESETS["gruendlich"]) == frozenset()
+    assert blocked_kernel_tools(TIER_PRESETS["tief"]) == frozenset()
     assert all(
-        "write_canvas" not in blocked_kernel_tools(TIER_POLICIES[t])
-        for t in AGENT_TIERS
+        "write_canvas" not in blocked_kernel_tools(TIER_PRESETS[t])
+        for t in TierId
     )
 
 
-def test_the_review_promise_of_a_stufe_comes_from_the_published_table():
-    """One predicate answers "does this run verify?".
+@pytest.mark.parametrize("tier,maximum,higher", [
+    ("schnell", "standard", True), ("schnell", "schnell", False),
+    ("standard", "gruendlich", True), ("standard", "standard", False),
+    ("gruendlich", "tief", True), ("tief", "ultra", False),
+])
+def test_the_partial_answer_only_suggests_an_available_tier(tier, maximum, higher):
+    from inqtrix.agents.kernel.algorithm import _partial_limit_answer
+    from inqtrix.agents.limit_contract import AgentLimitGate
+    from inqtrix.agents.presets import has_higher_tier
 
-    Derived from the table rather than from a second list: a Stufe whose
-    published ``verify`` level says it reviews must actually review, or the
-    contract in ``/v1/capabilities`` is a claim instead of a rule.
-    """
-    for tier in AGENT_TIERS:
-        level = TIER_POLICIES[tier].verify
-        assert level in VERIFY_LEVELS
-        assert review_required(level) is (level != "labels")
-        assert resolve_verify_level(tier, legacy="labels") == level
-    # The default Stufe of the composer is one that verifies — that is the
-    # promise the surface makes to every user who changes nothing.
-    assert review_required(TIER_POLICIES["gruendlich"].verify) is True
-    assert review_required(TIER_POLICIES["schnell"].verify) is False
-
-
-def test_a_run_without_a_stufe_keeps_the_caller_s_legacy_level():
-    """No Stufe, no table: the caller's pre-Stufen semantics stay exact.
-
-    Same rule as ``derive_web_research_policy`` for the neighbouring field.
-    A tiers-aware client always sends a Stufe, so this path carries only
-    requests that predate the ladder.
-    """
-    assert resolve_verify_level("", legacy="standard") == "standard"
-    assert resolve_verify_level(None, legacy="labels") == "labels"
-    # A Stufe always wins over the legacy argument.
-    assert resolve_verify_level("schnell", legacy="escalating") == "labels"
-
-
+    gate = AgentLimitGate(kind="tool_calls", current=1, ceiling=1, proposed=1, used=1)
+    receipt = _partial_limit_answer(
+        gate, [], language="de", higher_tier=has_higher_tier(TierId(tier), TierId(maximum)),
+    )
+    assert ("höheren Stufe" in receipt) is higher
+    assert "grenze" in receipt.lower()

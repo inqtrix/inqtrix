@@ -59,7 +59,6 @@ function run(overrides: Partial<AgentRunRecord> = {}): AgentRunRecord {
     phase: 'execution',
     question: 'Welche Pflichten bringt der EU AI Act für den Mittelstand?',
     runId: 'run-1',
-    station: 'execution',
     status: 'running',
     stepLog: [],
     touchedArtifacts: [],
@@ -155,7 +154,7 @@ describe('the sidebar and the place', () => {
     expect(holdsResearch(null, sessions)).toBe(false)
   })
 
-  it('lists the marked sessions with what their research reported last; a review role is no research', () => {
+  it('lists the marked sessions with what their researches reported together; a review role is no research', () => {
     const runs = {
       'run-1': run({
         agentTier: 'gruendlich',
@@ -183,8 +182,9 @@ describe('the sidebar and the place', () => {
       depth: 'gruendlich', end: 'running', id: 'agent:session-1', origin: 'agent', sessionId: 'session-1',
       title: 'Pflichten im Mittelstand',
     })
+    // Both researches count; a report is no surer than its least sure part.
     expect(entry.figures).toMatchObject({
-      claims: 6, confidence: 8, minutes: 2, rounds: 2, searches: 6, sources: 6,
+      claims: 6, confidence: 4, minutes: 2, rounds: 3, searches: 6, sources: 9,
       tiers: { low: 0, mainstream: 0, primary: 4, stakeholder: 0, unknown: 2 },
     })
     expect(researchTimeGroups([entry], Date.parse('2026-11-25T09:00:00.000Z')).map((group) => group.key)).toEqual(['running'])
@@ -234,13 +234,14 @@ describe('the page of a running research', () => {
     const at = (snapshot: AgentChildProgressRecord['snapshot'], runStatus = 'running') => [run({ children: { a: child({ runStatus, snapshot }) } })]
     const first = { claim_status_counts: { verified: 2 }, completed_rounds: 1, confidence: 5, executed_queries: 4, total_sources: 9 }
     const second = { active_round: 2, claim_status_counts: { verified: 5 }, completed_rounds: 2, confidence: 8, executed_queries: 7, total_sources: 15 }
+    const reported = (snapshot: AgentChildProgressRecord['snapshot']) => child({ snapshot })
     // The run counts the round, then still judges its finds: the round ends
     // with its last state before the next one begins.
-    rememberRound('s', { ...first, claim_status_counts: { verified: 1 }, confidence: 0, total_sources: 12 })
-    rememberRound('s', first)
+    rememberRound('s', reported({ ...first, claim_status_counts: { verified: 1 }, confidence: 0, total_sources: 12 }))
+    rememberRound('s', reported(first))
     // Once round 2 searches, what it finds is round 2's.
-    rememberRound('s', { ...first, active_round: 2, total_sources: 100 })
-    rememberRound('s', second)
+    rememberRound('s', reported({ ...first, active_round: 2, total_sources: 100 }))
+    rememberRound('s', reported(second))
     expect(researchCourse('s', at({ ...second, current_node: 'answer', sections_total: 4, writing_section: 1 }))).toEqual([
       { kind: 'classified', state: 'done' },
       { confidence: 5, kind: 'round', round: 1, state: 'done', yield: { claims: 2, queries: 4, sources: 9 } },
@@ -254,5 +255,79 @@ describe('the page of a running research', () => {
     expect(researchCourse('u', at({ current_node: 'analyze', max_rounds: 3 }))).toEqual([{ kind: 'classified', state: 'running' }])
     expect(researchNow(at({ current_node: 'analyze', max_rounds: 3 })).activity).toBe('classifies')
     expect(researchCourse('u', [run()])).toEqual([])
+  })
+})
+
+describe('a research that delegated several researches', () => {
+  // Two researches one after the other: the tiles showed the second one's
+  // figures alone, and the course began again at "round 1" when it started.
+  const first = child({
+    childRunId: 'first',
+    runStatus: 'completed',
+    snapshot: {
+      claim_status_counts: { unverified: 1, verified: 3 }, completed_rounds: 2, confidence: 8, done: true,
+      executed_queries: 12, source_tier_counts: { primary: 4, unknown: 1 }, total_sources: 5,
+    },
+    startedAt: 10,
+    updatedAt: 20,
+  })
+  const second = child({
+    childRunId: 'second',
+    currentNode: 'search',
+    snapshot: {
+      active_round: 2, claim_status_counts: { attributed: 1, verified: 2 }, completed_rounds: 1, confidence: 6,
+      executed_queries: 7, source_tier_counts: { mainstream: 2, primary: 1 }, total_sources: 3,
+    },
+    startedAt: 30,
+    updatedAt: 40,
+  })
+  // The one heard from last is listed first: neither tiles nor course may depend on it.
+  const delegating = run({ children: { second, first } })
+
+  it('counts the figures of every research of the session together', () => {
+    const [entry] = agentResearchEntries(
+      { 'session-1': session({ kind: 'deep-research', runIds: ['run-1'] }) },
+      ['session-1'],
+      { 'run-1': delegating },
+      Date.parse('2026-11-25T08:02:01.000Z'),
+    )
+    expect(entry.figures).toMatchObject({
+      claimStates: { attributed: 1, contested: 0, unverified: 1, verified: 5 },
+      claims: 7,
+      confidence: 6,
+      rounds: 3,
+      searches: 19,
+      sources: 8,
+      tiers: { low: 0, mainstream: 2, primary: 5, stakeholder: 0, unknown: 1 },
+    })
+  })
+
+  it('adds up what the phases of every research counted, the one heard from last as any other', () => {
+    const counted = run({
+      children: {
+        second: child({ childRunId: 'second', counts: { claims: 3, queries: 7, rounds: 1, sources: 3 }, updatedAt: 40 }),
+        first: child({ childRunId: 'first', counts: { claims: 4, queries: 12, rounds: 2, sources: 5 }, updatedAt: 20 }),
+      },
+    })
+    const [entry] = agentResearchEntries(
+      { 'session-1': session({ kind: 'deep-research', runIds: ['run-1'] }) },
+      ['session-1'],
+      { 'run-1': counted },
+      Date.parse('2026-11-25T08:02:01.000Z'),
+    )
+
+    expect(entry.figures).toMatchObject({ claims: 7, rounds: 3, searches: 19, sources: 8 })
+  })
+
+  it('shows the course of each research under its number, in the order they began', () => {
+    const steps = researchCourse('several', [delegating]).map((step) => (
+      step.kind === 'subtask' ? `subtask ${step.number} ${step.state}`
+        : step.kind === 'round' ? `round ${step.round} ${step.state}`
+          : `${step.kind} ${step.state}`
+    ))
+    expect(steps).toEqual([
+      'subtask 1 done', 'classified done', 'round 1 done', 'round 2 done', 'report done',
+      'subtask 2 running', 'classified done', 'round 1 done', 'round 2 running',
+    ])
   })
 })

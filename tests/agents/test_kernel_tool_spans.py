@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
+from inqtrix.harness.contracts.budget import BudgetMeter
 import pytest
 
 pytest.importorskip("langchain")
@@ -28,9 +29,9 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.errors import GraphInterrupt, ParentCommand
 from langgraph.types import Command, Interrupt
 
-from inqtrix.agents.harness import build_kernel_agent
-from inqtrix.agents.kernel.chat_bridge import build_tool_chat_model
-from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
+from inqtrix.harness.runtime.graph_build import build_kernel_agent
+from inqtrix.harness.runtime.model_bridge import build_tool_chat_model
+from inqtrix.harness.contracts.errors import AgentCancelled, BudgetExhausted
 from inqtrix.observability import content as content_module
 from inqtrix.observability import otel as otel_module
 from inqtrix.observability.content import ContentCapturePolicy
@@ -48,14 +49,15 @@ from tests.agents.test_harness_kernel_contract import (
     _tool_call_turn,
     echo_tool,
 )
-from tests._process_loop import AwaitedRunnable, run_on_configured_loop
+from tests._process_loop import AwaitedRunnable, limited, run_on_configured_loop
+from inqtrix.agents.prompts import KERNEL_TODO_TEXTS
 
 
 # -- shared helpers ---------------------------------------------------------- #
 
 
 def _span_middleware() -> Any:
-    from inqtrix.agents.kernel.middleware import KernelToolSpanMiddleware
+    from inqtrix.harness.runtime.middleware.spans import KernelToolSpanMiddleware
 
     return KernelToolSpanMiddleware()
 
@@ -76,9 +78,13 @@ def _request(
     *,
     registered: bool = True,
 ) -> SimpleNamespace:
+    from inqtrix.agents.kernel.tool_spans import KernelToolSpans
+
     return SimpleNamespace(
         tool_call={"name": name, "args": dict(args or {}), "id": call_id},
         tool=object() if registered else None,
+        # The segment's context, as the graph hands it to the tool node: the kernel's recorder.
+        runtime=SimpleNamespace(context=SimpleNamespace(spans=KernelToolSpans())),
     )
 
 
@@ -113,9 +119,10 @@ def _production_kernel(provider: Any, tools: list[Any]) -> Any:
         system_prompt="Test.",
         interrupt_on=gate_table("balanced"),
         checkpointer=MemorySaver(),
-        max_tool_calls=30,
+        tool_budget=True,
         context_keep_messages=20,
-    ))
+        todo_texts=KERNEL_TODO_TEXTS,
+    ), context=limited(30))
 
 
 def _user_input(question: str) -> dict[str, Any]:
@@ -451,22 +458,21 @@ def test_a_stop_that_cancels_the_runs_task_ends_the_call_cancelled(recording, mo
 def test_cancel_and_token_budget_stops_are_distinct_and_never_error(
     recording, monkeypatch
 ):
-    """A token-budget stop is a cancellation subclass, but the span keeps
-    them apart: a cancel is ``cancelled`` without a level, a budget stop is
+    """The span distinguishes stops. A cancel is ``cancelled`` without a level, a budget stop is
     ``budget_exceeded`` at WARNING. Neither sets ERROR or records the
     exception, and both leave as the identical object."""
     from opentelemetry.trace import StatusCode
 
     _capture(monkeypatch, on=False)
     cancel = AgentCancelled("MARKER-C")
-    budget = AgentTokenBudgetExceeded("MARKER-B", usage={"prompt_tokens": 1})
+    budget = BudgetExhausted(BudgetMeter.INPUT_TOKENS, 100, 101)
     middleware = _span_middleware()
     for stop in (cancel, budget):
 
         def raises(request: Any, stop: Exception = stop) -> Any:
             raise stop
 
-        with pytest.raises(AgentCancelled) as excinfo:
+        with pytest.raises(type(stop)) as excinfo:
             _wrapped(middleware, _request(), raises)
         assert excinfo.value is stop
 
@@ -477,7 +483,7 @@ def test_cancel_and_token_budget_stops_are_distinct_and_never_error(
     assert exceeded.attributes["langfuse.observation.level"] == "WARNING"
     assert (
         exceeded.attributes["langfuse.observation.status_message"]
-        == "token_budget_exceeded"
+        == "budget_exhausted"
     )
     for span in (cancelled, exceeded):
         assert span.status.status_code is StatusCode.UNSET
@@ -563,10 +569,10 @@ def test_result_shapes_are_read_and_an_unreadable_result_is_said(
     (dict entries included, which the tool node does not convert) and inside
     a list result. A result without one is not reported as completed: the
     span says it could not read the result, and one WARNING says so."""
-    from inqtrix.agents.kernel import middleware as middleware_module
+    from inqtrix.agents.kernel import tool_spans as tool_spans_module
 
     _capture(monkeypatch, on=False)
-    monkeypatch.setattr(middleware_module, "_tool_span_warned", set())
+    monkeypatch.setattr(tool_spans_module, "_tool_span_warned", set())
     as_dict = Command(
         update={
             "messages": [
@@ -599,6 +605,24 @@ def test_result_shapes_are_read_and_an_unreadable_result_is_said(
     assert len(warnings) == 1
 
 
+def test_a_result_the_trace_cannot_read_never_breaks_the_call(recording, monkeypatch, caplog):
+    """Reading a result for the trace never fails the call: where the reading itself raises (a
+    Command whose update holds an entry no message can be made of), the call returns its own
+    result, and the span says it could not read it."""
+    from inqtrix.agents.kernel import tool_spans as tool_spans_module
+
+    _capture(monkeypatch, on=False)
+    monkeypatch.setattr(tool_spans_module, "_tool_span_warned", set())
+    broken = Command(update={"messages": [object()]})
+    with caplog.at_level(logging.WARNING, logger="inqtrix"):
+        returned = _wrapped(_span_middleware(), _request(), lambda request: broken)
+
+    assert returned is broken
+    (span,) = _tool_spans(recording)
+    assert "inqtrix.outcome" not in span.attributes
+    assert span.attributes["inqtrix.tool.result_unreadable"] is True
+
+
 def test_a_non_interrupt_bubble_up_passes_without_an_outcome(
     recording, monkeypatch, caplog
 ):
@@ -607,10 +631,10 @@ def test_a_non_interrupt_bubble_up_passes_without_an_outcome(
     one WARNING says the observation has none."""
     from opentelemetry.trace import StatusCode
 
-    from inqtrix.agents.kernel import middleware as middleware_module
+    from inqtrix.agents.kernel import tool_spans as tool_spans_module
 
     _capture(monkeypatch, on=False)
-    monkeypatch.setattr(middleware_module, "_tool_span_warned", set())
+    monkeypatch.setattr(tool_spans_module, "_tool_span_warned", set())
     bubble = ParentCommand(Command(goto="elsewhere"))
 
     def raises(request: Any) -> Any:
@@ -671,10 +695,10 @@ def test_tool_span_telemetry_failure_never_breaks_the_call_and_warns_once(
     """A failing content write never fails the tool call: the call returns
     its own result, the outcome is still recorded, and the failure is one
     WARNING per process."""
-    from inqtrix.agents.kernel import middleware as middleware_module
+    from inqtrix.agents.kernel import tool_spans as tool_spans_module
 
     _capture(monkeypatch, on=True)
-    monkeypatch.setattr(middleware_module, "_tool_span_warned", set())
+    monkeypatch.setattr(tool_spans_module, "_tool_span_warned", set())
 
     def broken(*args: Any, **kwargs: Any) -> Any:
         # Not a ValueError: the guard holds for any telemetry exception.
@@ -730,7 +754,7 @@ def _finished(row: dict[str, Any], facts: SimpleNamespace) -> dict[str, Any]:
 
 
 def _rejected_at_the_gate(row: dict[str, Any], facts: SimpleNamespace) -> bool:
-    return _finished(row, facts).get("status") == "error" and any(
+    return _finished(row, facts).get("outcome") == "declined" and any(
         approval["kind"] == "tool"
         and approval["decision"] == "reject"
         and any(
@@ -744,7 +768,7 @@ def _rejected_at_the_gate(row: dict[str, Any], facts: SimpleNamespace) -> bool:
 def _parallel_write_todos(row: dict[str, Any], facts: SimpleNamespace) -> bool:
     return (
         row["tool"] == "write_todos"
-        and _finished(row, facts).get("status") == "error"
+        and _finished(row, facts).get("outcome") == "invalid_input"
         and sum(1 for other in facts.started if other["tool"] == "write_todos") > 1
     )
 

@@ -100,7 +100,7 @@ describe('mermaid diagram config', () => {
     expect(MERMAID_GANTT_WIDTH).toBe(640)
     expect(config.sequence.diagramMarginX).toBe(24)
     expect(config.sequence.mirrorActors).toBe(false)
-    expect(config.flowchart).toMatchObject({ curve: 'basis', nodeSpacing: 44, padding: 4, rankSpacing: 52 })
+    expect(config.flowchart).toMatchObject({ curve: 'basis', nodeSpacing: 32, padding: 4, rankSpacing: 28 })
     // Grammars with their own type sizes speak at the surface's scale.
     expect(config.gantt.fontSize).toBe(14)
     expect(config.sequence).toMatchObject({ actorFontSize: 14, messageFontSize: 14, noteFontSize: 14 })

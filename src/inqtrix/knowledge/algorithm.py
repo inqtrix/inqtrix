@@ -30,15 +30,17 @@ from typing import TYPE_CHECKING, Any
 from inqtrix import aio
 from inqtrix.legacy_lane import LegacyLaneRunner
 from inqtrix.i18n import t
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.results import RunResult, RunRequest
-from inqtrix.harness.contracts.workflows import WorkflowDefinition
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.workflows import PhaseReporter, WorkflowDefinition, WorkflowPhase
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.execution_failures import RunExecutionFailure
-from inqtrix.providers.base import INCOMPLETE_FINISH_REASONS, provider_cancel_scope
+from inqtrix.providers.base import provider_cancel_scope
+from inqtrix.harness.contracts.model import INCOMPLETE_FINISH_REASONS
 from inqtrix.i18n import detect_ui_language_confident
 from inqtrix.knowledge.contextualize import contextualize_followup_question
 from inqtrix.knowledge.evidence import KnowledgeEvidenceProjector
-from inqtrix.untrusted_content import untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence
 from inqtrix.knowledge.gate import GateDecision, evaluate_evidence
 from inqtrix.knowledge.grounding import (
     GroundingFailureCode,
@@ -69,9 +71,10 @@ from inqtrix.knowledge.stores.ports import (
     RetrievalCandidate,
     RetrievalCandidateBatch,
 )
-from inqtrix.model_routing import resolve_effort, resolve_model
+from inqtrix.model_routing import describe_resolution
 from inqtrix.markdown_text import normalize_agent_markdown
-from inqtrix.observability.context import bind_purpose
+from inqtrix.providers.attempts import call_on_loop
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.prompt_language import resolve_answer_language
 from inqtrix.prompts import build_knowledge_answer_prompt
 
@@ -86,6 +89,34 @@ _PROMPT_RESERVED_TOKENS = 4_000
 # quote-unverified grounding rejection (attempt 2 of 2). Never silent —
 # the retry is announced via progress event, log line, and span attempt.
 _ANSWER_GROUNDING_ATTEMPTS = 2
+
+KNOWLEDGE_PHASES = (
+    WorkflowPhase(
+        phase_id="contextualize", label_key="knowledge.phases.contextualize", budget_purpose=BudgetPurpose.EXTRACTION,
+        routing_node="knowledge_contextualize",
+        optional=True,
+    ),
+    WorkflowPhase(
+        phase_id="decompose", label_key="knowledge.phases.decompose", budget_purpose=BudgetPurpose.PLANNING,
+        routing_node="knowledge_decompose", optional=True,
+    ),
+    WorkflowPhase(
+        phase_id="retrieve", label_key="knowledge.phases.retrieve", budget_purpose=BudgetPurpose.EXTRACTION,
+        routing_node="knowledge_rerank",
+    ),
+    WorkflowPhase(
+        phase_id="gate", label_key="knowledge.phases.gate", budget_purpose=BudgetPurpose.JUDGE,
+        routing_node="knowledge_gate", optional=True,
+    ),
+    WorkflowPhase(
+        phase_id="answer", label_key="knowledge.phases.answer", budget_purpose=BudgetPurpose.ANSWER,
+        routing_node="knowledge_answer",
+    ),
+)
+"""The phases of a knowledge run, at the steps its models route: a follow-up is first made a standalone
+question, a deep profile splits it, the knowledge base is searched and reranked, the gate judges the
+evidence (a further round searches again in ``retrieve``), and the answer is written. Choosing the
+collections and checking the quotes run without a model and are no phase of their own."""
 
 KNOWLEDGE_ANSWER_INCOMPLETE = "knowledge_answer_incomplete"
 """Terminal failure type when the answer provider delivered no complete
@@ -348,7 +379,7 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
             context.agent_settings.model_tier or ""
         ).strip() or None
         gate_model = (
-            resolve_model("knowledge_gate", provider_models, requested_tier)
+            describe_resolution("knowledge_gate", provider_models, requested_tier)["model"]
             or None
             if provider_models is not None
             else None
@@ -391,9 +422,9 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
             context.agent_settings.model_tier or ""
         ).strip() or None
         decompose_model = (
-            resolve_model(
+            describe_resolution(
                 "knowledge_decompose", provider_models, requested_tier
-            )
+            )["model"]
             or None
             if provider_models is not None
             else None
@@ -422,6 +453,7 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
         request: RunRequest,
         emit,
         usage_accumulator: dict[str, int],
+        phases: PhaseReporter,
     ) -> tuple[str, dict[str, Any]]:
         """Resolve the retrieval query for a conversational Knowledge turn.
 
@@ -433,6 +465,7 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
             emit: Event sink used to expose the contextualization decision.
             usage_accumulator: Mutable prompt/completion-token totals for this
                 pre-retrieval step.
+            phases: The run's phases; the rewrite runs as ``contextualize``.
 
         Returns:
             A tuple of the query text used by retrieval and a compact state
@@ -451,30 +484,31 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
             context.agent_settings.model_tier or ""
         ).strip() or None
         contextualize_model = (
-            resolve_model(
+            describe_resolution(
                 "knowledge_contextualize", provider_models, requested_tier
-            )
+            )["model"]
             or None
             if provider_models is not None
             else None
         )
-        result, usage = contextualize_followup_question(
-            llm,
-            question=request.question,
-            history=request.history,
-            model=contextualize_model,
-            timeout=context.agent_settings.reasoning_timeout,
-        )
-        usage_accumulator["prompt_tokens"] += usage["prompt_tokens"]
-        usage_accumulator["completion_tokens"] += usage["completion_tokens"]
-        emit(
-            "inqtrix.knowledge.contextualized",
-            {
-                "used_history": True,
-                "rewritten": result.rewritten,
-                "marker": result.marker,
-            },
-        )
+        with phases.phase("contextualize"):
+            result, usage = contextualize_followup_question(
+                llm,
+                question=request.question,
+                history=request.history,
+                model=contextualize_model,
+                timeout=context.agent_settings.reasoning_timeout,
+            )
+            usage_accumulator["prompt_tokens"] += usage["prompt_tokens"]
+            usage_accumulator["completion_tokens"] += usage["completion_tokens"]
+            emit(
+                "inqtrix.knowledge.contextualized",
+                {
+                    "used_history": True,
+                    "rewritten": result.rewritten,
+                    "marker": result.marker,
+                },
+            )
         return result.question, {
             "used_history": True,
             "rewritten": result.rewritten,
@@ -515,6 +549,8 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
         emit = context.event_sink or (lambda _event, _payload: None)
         started = time.monotonic()
         llm = context.providers.llm
+        # Each step a model routes runs as its phase; its rows go where the run's events go.
+        phases = context.phases(KNOWLEDGE_PHASES)
 
         def _check_cancel() -> None:
             token = context.cancel_token
@@ -575,7 +611,7 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
             with operation_span("knowledge.contextualize"):
                 query_question, contextualization_state = (
                     self._run_query_contextualization(
-                        llm, context, request, emit, contextualize_usage
+                        llm, context, request, emit, contextualize_usage, phases
                     )
                 )
 
@@ -590,7 +626,6 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
         # threads/workers; per-request flags on `self` would race.
         plan = resolve_run_plan(
             requested_profile,
-            question=query_question,
             ceiling=self._ceiling,
         )
         emit(
@@ -602,8 +637,6 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
                     if plan.requested_profile is not None
                     else None
                 ),
-                "auto_selected": plan.auto_selected,
-                "auto_reason": plan.auto_reason,
                 "rerank": plan.rerank,
                 "gate_rounds": plan.gate_rewrite_rounds,
                 "grounding": plan.grounding_enabled,
@@ -640,7 +673,7 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
         decompose_usage = {"prompt_tokens": 0, "completion_tokens": 0}
         sub_queries: tuple[str, ...] = ()
         if plan.decompose and collection_ids != []:
-            with operation_span("knowledge.decompose") as decompose_span:
+            with phases.phase("decompose"), operation_span("knowledge.decompose") as decompose_span:
                 sub_queries = self._run_decomposition(
                     llm, context, query_question, emit, decompose_usage
                 )
@@ -744,44 +777,45 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
                 emit("inqtrix.knowledge.retrieval.degraded", payload)
             return batch
 
-        if collection_ids == []:
-            candidates = RetrievalCandidateBatch()
-        elif sub_queries:
-            # Round-robin across the original question and every sub-query so
-            # each aspect contributes; each list is per-query `top_k`, the union
-            # is capped at the profile's wider `final_k`.
-            result_lists = [_retrieve(query_question)] + [
-                _retrieve(sub_query) for sub_query in sub_queries
+        with phases.phase("retrieve"):
+            if collection_ids == []:
+                candidates = RetrievalCandidateBatch()
+            elif sub_queries:
+                # Round-robin across the original question and every sub-query so
+                # each aspect contributes; each list is per-query `top_k`, the union
+                # is capped at the profile's wider `final_k`.
+                result_lists = [_retrieve(query_question)] + [
+                    _retrieve(sub_query) for sub_query in sub_queries
+                ]
+                candidates = interleave_candidates(result_lists, limit=final_k)
+            else:
+                # No decomposition: a single query must fill the evidence budget
+                # itself, so retrieve `final_k` directly.
+                candidates = _retrieve(query_question, final_k)
+            initial_retrieval_warnings = [
+                warning.as_dict(include_message=False)
+                for warning in project_retrieval_exclusion_warnings(
+                    candidates.exclusions
+                )
             ]
-            candidates = interleave_candidates(result_lists, limit=final_k)
-        else:
-            # No decomposition: a single query must fill the evidence budget
-            # itself, so retrieve `final_k` directly.
-            candidates = _retrieve(query_question, final_k)
-        initial_retrieval_warnings = [
-            warning.as_dict(include_message=False)
-            for warning in project_retrieval_exclusion_warnings(
-                candidates.exclusions
+            emit(
+                "inqtrix.knowledge.retrieval.completed",
+                {
+                    "candidate_count": len(candidates),
+                    "top_k": top_k,
+                    "final_k": final_k,
+                    "final_k_overridden": final_k_overridden,
+                    # Coverage: how many documents are in scope — ALL are searched
+                    # (the filter is collection-level), so this confirms the answer
+                    # considered every indexed document.
+                    "collection_document_count": _scoped_document_count(
+                        knowledge, collection_ids
+                    ),
+                    "embedding_model": knowledge.embeddings.default_model,
+                    "degradations": retrieval_degradations,
+                    "warnings": initial_retrieval_warnings,
+                },
             )
-        ]
-        emit(
-            "inqtrix.knowledge.retrieval.completed",
-            {
-                "candidate_count": len(candidates),
-                "top_k": top_k,
-                "final_k": final_k,
-                "final_k_overridden": final_k_overridden,
-                # Coverage: how many documents are in scope — ALL are searched
-                # (the filter is collection-level), so this confirms the answer
-                # considered every indexed document.
-                "collection_document_count": _scoped_document_count(
-                    knowledge, collection_ids
-                ),
-                "embedding_model": knowledge.embeddings.default_model,
-                "degradations": retrieval_degradations,
-                "warnings": initial_retrieval_warnings,
-            },
-        )
         context_window = getattr(llm, "context_window_tokens", None)
         budget_chars = max(
             _EVIDENCE_BUDGET_FLOOR_CHARS,
@@ -808,7 +842,7 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
         gate_state: dict[str, Any] = {"enabled": plan.gate_enabled}
         gate_usage = {"prompt_tokens": 0, "completion_tokens": 0}
         if plan.gate_enabled and used_candidates:
-            with operation_span(
+            with phases.phase("gate"), operation_span(
                 "knowledge.gate", {"inqtrix.gate.round": 0}
             ) as gate_span:
                 decision = self._run_gate(
@@ -843,10 +877,12 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
                 rounds_used += 1
                 queries_run.append(decision.rewritten_query)
                 before = len(candidates)
-                second = _retrieve(decision.rewritten_query, final_k)
-                candidates = merge_candidates(
-                    candidates, second, limit=final_k
-                )
+                # A further round searches again: ``retrieve`` is entered again.
+                with phases.phase("retrieve"):
+                    second = _retrieve(decision.rewritten_query, final_k)
+                    candidates = merge_candidates(
+                        candidates, second, limit=final_k
+                    )
                 if len(candidates) == before:
                     # The rewrite surfaced NO new evidence (merge dedupes on
                     # chunk id) — the corpus is exhausted for this question, so
@@ -864,7 +900,7 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
                 evidence_block, used_candidates = _render_evidence_block(
                     candidates, max_chars=budget_chars
                 )
-                with operation_span(
+                with phases.phase("gate"), operation_span(
                     "knowledge.gate",
                     {"inqtrix.gate.round": rounds_used},
                 ) as rewrite_gate_span:
@@ -958,354 +994,206 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
             {"language": answer_language.code},
             "knowledge_no_relevant_content",
         )
-        if not used_candidates:
-            answer = no_evidence_answer
-            usage: dict[str, Any] = {"prompt_tokens": 0, "completion_tokens": 0}
-        else:
-            provider_models = getattr(llm, "models", None)
-            requested_tier = (
-                context.agent_settings.model_tier or ""
-            ).strip() or None
-            requested_model = (context.agent_settings.model or "").strip()
-            requested_effort = (context.agent_settings.effort or "").strip()
-            if requested_model:
-                model: str | None = requested_model
-                effort: str | None = requested_effort or None
-            elif provider_models is not None:
-                model = (
-                    resolve_model(
-                        "knowledge_answer", provider_models, requested_tier
-                    )
-                    or None
-                )
-                effort = (
-                    resolve_effort(
-                        "knowledge_answer", provider_models, requested_tier
-                    )
-                    or None
-                )
+        # Writing the answer, its quote check and a visible regeneration included, is the run's last phase.
+        with phases.phase("answer"):
+            if not used_candidates:
+                answer = no_evidence_answer
+                usage: dict[str, Any] = {"prompt_tokens": 0, "completion_tokens": 0}
             else:
-                model = None
-                effort = None
-            # Evidence excerpts are projected ONCE: prompt labels K1..Kn and
-            # every grounding attempt must verify against the same surfaces.
-            evidence_excerpts = (
-                [
-                    KnowledgeEvidenceProjector.project(
-                        candidate, reference_id=f"K{index}"
-                    ).excerpt
-                    for index, candidate in enumerate(
-                        used_candidates, start=1
-                    )
-                ]
-                if plan.grounding_enabled
-                else []
-            )
-            usage = {"prompt_tokens": 0, "completion_tokens": 0}
-            attempts_state: list[dict[str, Any]] = []
-            unverified: list[QuoteCheck] = []
-            failed_quote_texts: tuple[str, ...] = ()
-            report: GroundingReport | None = None
-            for attempt in range(1, _ANSWER_GROUNDING_ATTEMPTS + 1):
-                _check_cancel()
-                prompt = build_knowledge_answer_prompt(
-                    request.question,
-                    evidence_block,
-                    language=answer_language.code,
-                    directive=answer_language.directive,
-                    history=request.history,
-                    grounding=plan.grounding_enabled,
-                    report=plan.report,
-                    unverified_quotes=failed_quote_texts,
+                provider_models = getattr(llm, "models", None)
+                requested_tier = (
+                    context.agent_settings.model_tier or ""
+                ).strip() or None
+                requested_model = (context.agent_settings.model or "").strip()
+                requested_effort = (context.agent_settings.effort or "").strip()
+                if requested_model:
+                    model: str | None = requested_model
+                    effort: str | None = requested_effort or None
+                elif provider_models is not None:
+                    selection = describe_resolution("knowledge_answer", provider_models, requested_tier)
+                    model = selection["model"] or None
+                    effort = selection["effort"] or None
+                else:
+                    model = None
+                    effort = None
+                gateway = ModelGateway(
+                    llm, timeout_seconds=context.agent_settings.reasoning_timeout,
+                    requested_model=model or "", requested_effort=effort or "",
                 )
-                try:
-                    with bind_purpose("knowledge_answer"):
-                        response = llm.complete_with_metadata(
-                            prompt,
-                            model=model,
-                            reasoning_effort=effort,
-                            timeout=context.agent_settings.reasoning_timeout,
+                # Evidence excerpts are projected ONCE: prompt labels K1..Kn and
+                # every grounding attempt must verify against the same surfaces.
+                evidence_excerpts = (
+                    [
+                        KnowledgeEvidenceProjector.project(
+                            candidate, reference_id=f"K{index}"
+                        ).excerpt
+                        for index, candidate in enumerate(
+                            used_candidates, start=1
                         )
-                except AgentCancelled:
-                    # A run cancellation is not a provider failure — the
-                    # graceful-terminal fallback below must never turn a
-                    # cancelled run into a grounding verdict.
-                    raise
-                except Exception as exc:
-                    if attempt == 1 or report is None:
+                    ]
+                    if plan.grounding_enabled
+                    else []
+                )
+                usage = {"prompt_tokens": 0, "completion_tokens": 0}
+                attempts_state: list[dict[str, Any]] = []
+                unverified: list[QuoteCheck] = []
+                failed_quote_texts: tuple[str, ...] = ()
+                report: GroundingReport | None = None
+                for attempt in range(1, _ANSWER_GROUNDING_ATTEMPTS + 1):
+                    _check_cancel()
+                    prompt = build_knowledge_answer_prompt(
+                        request.question,
+                        evidence_block,
+                        language=answer_language.code,
+                        directive=answer_language.directive,
+                        history=request.history,
+                        grounding=plan.grounding_enabled,
+                        report=plan.report,
+                        unverified_quotes=failed_quote_texts,
+                    )
+                    try:
+                        response = call_on_loop(gateway.complete_text("knowledge_answer", prompt))
+                    except AgentCancelled:
+                        # A run cancellation is not a provider failure — the
+                        # graceful-terminal fallback below must never turn a
+                        # cancelled run into a grounding verdict.
                         raise
-                    # The regeneration call itself failed (throttle,
-                    # timeout, overflow). Attempt 1's typed grounding
-                    # rejection stays the graceful terminal outcome —
-                    # raising here would discard its booked usage and
-                    # turn a fail-closed verdict into a hard crash.
-                    log.warning(
-                        "Answer regeneration failed (error_type=%s); the initial "
-                        "grounding failure remains the terminal outcome.",
-                        type(exc).__name__,
-                    )
-                    failure_code = report.failure_code
-                    if failure_code is None:
-                        raise
-                    message = grounding_failure_message(
-                        failure_code,
-                        language=answer_language.code or "",
-                    )
-                    answer = message
-                    terminal_failure = {
-                        "type": failure_code.value,
-                        "message": message,
-                    }
-                    break
-                answer = normalize_agent_markdown(response.content)
-                # Additive across attempts: both calls are real spend and
-                # the quota booking reads this one sum per run.
-                usage["prompt_tokens"] += (
-                    getattr(response, "prompt_tokens", 0) or 0
-                )
-                usage["completion_tokens"] += (
-                    getattr(response, "completion_tokens", 0) or 0
-                )
-                finish_reason = (
-                    str(getattr(response, "finish_reason", "") or "")
-                    .strip()
-                    .lower()
-                )
-                incomplete = finish_reason in INCOMPLETE_FINISH_REASONS
-                if incomplete or not answer.strip():
-                    # The provider stopped before the completion was finished
-                    # (output budget, content filter) or returned no text at
-                    # all: a provider outcome, never a grounding verdict — the
-                    # grounding gate judges what the model wrote, and nothing
-                    # usable was written.  Consumed usage stays booked; no
-                    # retry (a second call against a backend that just failed
-                    # is a decision, not a repair).
-                    reason = finish_reason if incomplete else "empty"
-                    log.warning(
-                        "knowledge answer incomplete: the provider delivered "
-                        "no publishable completion (finish_reason=%s, "
-                        "content_chars=%d, completion_tokens=%s, "
-                        "reasoning_tokens=%s, request_max_tokens=%s, "
-                        "attempt=%d)",
-                        finish_reason or "none",
-                        len(response.content or ""),
-                        getattr(response, "completion_tokens", None),
-                        getattr(response, "reasoning_tokens", None),
-                        getattr(response, "request_max_tokens", None),
-                        attempt,
-                    )
-                    if report is not None and report.failure_code is not None:
-                        # The regeneration delivered nothing: attempt 1's
-                        # typed grounding rejection stays the terminal
-                        # outcome, exactly as when the regeneration call
-                        # itself fails.
-                        message = grounding_failure_message(
-                            report.failure_code,
-                            language=answer_language.code or "",
-                        )
-                        terminal_failure = {
-                            "type": report.failure_code.value,
-                            "message": message,
-                        }
-                    else:
-                        message = _answer_incomplete_message(
-                            language=answer_language.code or "",
-                            reason=reason,
-                        )
-                        terminal_failure = {
-                            "type": KNOWLEDGE_ANSWER_INCOMPLETE,
-                            "message": message,
-                        }
-                    answer = message
-                    break
-                if not plan.grounding_enabled:
-                    break
-                previous_report = report
-                # Verification runs against the chunks' SOURCE text:
-                # a "verbatim, verified" quote must exist in the cited
-                # document, not in the contextualization prefix or the
-                # rendering scaffolding the prompt carries.
-                with operation_span("knowledge.grounding") as ground_span:
-                    report = check_grounding(answer, evidence_excerpts)
-                    if ground_span is not None:
-                        verified = sum(
-                            1 for quote in report.quotes if quote.verified
-                        )
-                        ground_span.set_attribute(
-                            "inqtrix.grounding.attempt", attempt
-                        )
-                        ground_span.set_attribute(
-                            "inqtrix.grounding.quotes_artifact_tolerated",
-                            sum(
-                                1
-                                for quote in report.quotes
-                                if quote.artifact_tolerated
-                            ),
-                        )
-                        ground_span.set_attribute(
-                            "inqtrix.grounding.status", report.status.value
-                        )
-                        ground_span.set_attribute(
-                            "inqtrix.grounding.quotes_total",
-                            len(report.quotes),
-                        )
-                        ground_span.set_attribute(
-                            "inqtrix.grounding.quotes_verified", verified
-                        )
-                        ground_span.set_attribute(
-                            "inqtrix.grounding.format_repaired",
-                            bool(report.format_repaired),
-                        )
-                        if report.failure_code is not None:
-                            ground_span.set_attribute(
-                                "inqtrix.grounding.failure_code",
-                                report.failure_code.value,
-                            )
-                answer = normalize_agent_markdown(report.answer)
-                unverified = [
-                    quote for quote in report.quotes if not quote.verified
-                ]
-                attempts_state.append(
-                    {
-                        "status": report.status.value,
-                        "failure_code": (
-                            report.failure_code.value
-                            if report.failure_code is not None
-                            else None
-                        ),
-                        "format_repaired": report.format_repaired,
-                        "quotes_total": len(report.quotes),
-                        "quotes_verified": len(report.quotes)
-                        - len(unverified),
-                        "quotes": [
-                            {
-                                "label": quote.label,
-                                "text": quote.text,
-                                "verified": quote.verified,
-                                "artifact_tolerated": quote.artifact_tolerated,
-                            }
-                            for quote in report.quotes
-                        ],
-                    }
-                )
-                if report.status is GroundingStatus.NO_EVIDENCE:
-                    if previous_report is None:
-                        # The answer declares that no excerpt answers the
-                        # question: the same honest no-evidence answer as
-                        # without excerpts, with no references, and never
-                        # the model's own answer section.
+                    except Exception as exc:
+                        if attempt == 1 or report is None:
+                            raise
+                        # The regeneration call itself failed (throttle,
+                        # timeout, overflow). Attempt 1's typed grounding
+                        # rejection stays the graceful terminal outcome —
+                        # raising here would discard its booked usage and
+                        # turn a fail-closed verdict into a hard crash.
                         log.warning(
-                            "Knowledge-Grounding: the answer declares that no excerpt "
-                            "answers the question; returning an explicit no-evidence "
-                            "answer.",
+                            "Answer regeneration failed (error_type=%s); the initial "
+                            "grounding failure remains the terminal outcome.",
+                            type(exc).__name__,
                         )
-                        answer = no_evidence_answer
-                        used_candidates = []
-                        terminal_failure = None
+                        failure_code = report.failure_code
+                        if failure_code is None:
+                            raise
+                        message = grounding_failure_message(
+                            failure_code,
+                            language=answer_language.code or "",
+                        )
+                        answer = message
+                        terminal_failure = {
+                            "type": failure_code.value,
+                            "message": message,
+                        }
                         break
-                    # A regeneration that declares no evidence never turns
-                    # the first attempt's quote failure into a refusal: that
-                    # verdict stays the outcome, as when the regeneration
-                    # fails or comes back incomplete.
-                    log.warning(
-                        "Knowledge-Grounding: the regeneration declares no evidence; "
-                        "the first attempt's verdict remains the outcome.",
+                    answer = normalize_agent_markdown(response.content)
+                    # Additive across attempts: both calls are real spend and
+                    # the quota booking reads this one sum per run.
+                    usage["prompt_tokens"] += (
+                        getattr(response, "prompt_tokens", 0) or 0
                     )
-                    report = previous_report
+                    usage["completion_tokens"] += (
+                        getattr(response, "completion_tokens", 0) or 0
+                    )
+                    finish_reason = (
+                        str(getattr(response, "finish_reason", "") or "")
+                        .strip()
+                        .lower()
+                    )
+                    incomplete = finish_reason in INCOMPLETE_FINISH_REASONS
+                    if incomplete or not answer.strip():
+                        # The provider stopped before the completion was finished
+                        # (output budget, content filter) or returned no text at
+                        # all: a provider outcome, never a grounding verdict — the
+                        # grounding gate judges what the model wrote, and nothing
+                        # usable was written.  Consumed usage stays booked; no
+                        # retry (a second call against a backend that just failed
+                        # is a decision, not a repair).
+                        reason = finish_reason if incomplete else "empty"
+                        log.warning(
+                            "knowledge answer incomplete: the provider delivered "
+                            "no publishable completion (finish_reason=%s, "
+                            "content_chars=%d, completion_tokens=%s, "
+                            "reasoning_tokens=%s, request_max_tokens=%s, "
+                            "attempt=%d)",
+                            finish_reason or "none",
+                            len(response.content or ""),
+                            getattr(response, "completion_tokens", None),
+                            getattr(response, "reasoning_tokens", None),
+                            getattr(response, "request_max_tokens", None),
+                            attempt,
+                        )
+                        if report is not None and report.failure_code is not None:
+                            # The regeneration delivered nothing: attempt 1's
+                            # typed grounding rejection stays the terminal
+                            # outcome, exactly as when the regeneration call
+                            # itself fails.
+                            message = grounding_failure_message(
+                                report.failure_code,
+                                language=answer_language.code or "",
+                            )
+                            terminal_failure = {
+                                "type": report.failure_code.value,
+                                "message": message,
+                            }
+                        else:
+                            message = _answer_incomplete_message(
+                                language=answer_language.code or "",
+                                reason=reason,
+                            )
+                            terminal_failure = {
+                                "type": KNOWLEDGE_ANSWER_INCOMPLETE,
+                                "message": message,
+                            }
+                        answer = message
+                        break
+                    if not plan.grounding_enabled:
+                        break
+                    previous_report = report
+                    # Verification runs against the chunks' SOURCE text:
+                    # a "verbatim, verified" quote must exist in the cited
+                    # document, not in the contextualization prefix or the
+                    # rendering scaffolding the prompt carries.
+                    with operation_span("knowledge.grounding") as ground_span:
+                        report = check_grounding(answer, evidence_excerpts)
+                        if ground_span is not None:
+                            verified = sum(
+                                1 for quote in report.quotes if quote.verified
+                            )
+                            ground_span.set_attribute(
+                                "inqtrix.grounding.attempt", attempt
+                            )
+                            ground_span.set_attribute(
+                                "inqtrix.grounding.quotes_artifact_tolerated",
+                                sum(
+                                    1
+                                    for quote in report.quotes
+                                    if quote.artifact_tolerated
+                                ),
+                            )
+                            ground_span.set_attribute(
+                                "inqtrix.grounding.status", report.status.value
+                            )
+                            ground_span.set_attribute(
+                                "inqtrix.grounding.quotes_total",
+                                len(report.quotes),
+                            )
+                            ground_span.set_attribute(
+                                "inqtrix.grounding.quotes_verified", verified
+                            )
+                            ground_span.set_attribute(
+                                "inqtrix.grounding.format_repaired",
+                                bool(report.format_repaired),
+                            )
+                            if report.failure_code is not None:
+                                ground_span.set_attribute(
+                                    "inqtrix.grounding.failure_code",
+                                    report.failure_code.value,
+                                )
+                    answer = normalize_agent_markdown(report.answer)
                     unverified = [
                         quote for quote in report.quotes if not quote.verified
                     ]
-                if report.publishable:
-                    terminal_failure = None
-                    break
-                if (
-                    attempt < _ANSWER_GROUNDING_ATTEMPTS
-                    and report.failure_code
-                    is GroundingFailureCode.QUOTE_UNVERIFIED
-                ):
-                    # One visible regeneration, never a silent retry: the
-                    # progress step, this log line, and the event announce
-                    # it before the second model call runs.
-                    failed_quote_texts = tuple(
-                        quote.text for quote in unverified
-                    )
-                    log.warning(
-                        "Knowledge-Grounding: %d of %d quotes are unsupported; visible "
-                        "answer regeneration (attempt %d/%d).",
-                        len(unverified),
-                        len(report.quotes),
-                        attempt + 1,
-                        _ANSWER_GROUNDING_ATTEMPTS,
-                    )
-                    emit(
-                        "inqtrix.knowledge.answer.retry",
+                    attempts_state.append(
                         {
-                            "attempt": attempt + 1,
-                            "quotes_total": len(report.quotes),
-                            "quotes_unverified": len(unverified),
-                        },
-                    )
-                    continue
-                failure_code = report.failure_code
-                if failure_code is None:  # defensive: rejected => code
-                    raise RuntimeError(
-                        "Knowledge grounding rejected without a failure code"
-                    )
-                message = grounding_failure_message(
-                    failure_code,
-                    language=answer_language.code or "",
-                )
-                # Never expose the rejected model completion.  Returning a
-                # safe diagnostic together with the established terminal
-                # failure marker preserves usage/audit data while every
-                # native/chat/Agent adapter can reject the result through
-                # the ONE RunResult terminal-failure contract.
-                answer = message
-                terminal_failure = {
-                    "type": failure_code.value,
-                    "message": message,
-                }
-                log.warning(
-                    "Knowledge-Grounding rejected (failure_code=%s, quotes_total=%d, "
-                    "quotes_unverified=%d).",
-                    failure_code.value,
-                    len(report.quotes),
-                    len(unverified),
-                )
-                break
-            if plan.grounding_enabled and report is not None:
-                # A declared absence carries no quote verdict: the receipt
-                # names it by its marker with an empty status, so stored
-                # results stay readable after a rollback, and no
-                # ``grounding.checked`` is emitted, as without excerpts.
-                declared_absence = report.status is GroundingStatus.NO_EVIDENCE
-                grounding_state.update(
-                    marker=report.marker,
-                    status=None if declared_absence else report.status.value,
-                    failure_code=(
-                        report.failure_code.value
-                        if report.failure_code is not None
-                        else None
-                    ),
-                    format_repaired=report.format_repaired,
-                    quotes_total=len(report.quotes),
-                    quotes_verified=len(report.quotes) - len(unverified),
-                    quotes=[
-                        {
-                            "label": quote.label,
-                            "text": quote.text,
-                            "verified": quote.verified,
-                            "artifact_tolerated": quote.artifact_tolerated,
-                        }
-                        for quote in report.quotes
-                    ],
-                    attempts=attempts_state,
-                )
-                if not declared_absence:
-                    emit(
-                        "inqtrix.knowledge.grounding.checked",
-                        {
-                            "marker": report.marker,
                             "status": report.status.value,
                             "failure_code": (
                                 report.failure_code.value
@@ -1316,17 +1204,156 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
                             "quotes_total": len(report.quotes),
                             "quotes_verified": len(report.quotes)
                             - len(unverified),
-                        },
+                            "quotes": [
+                                {
+                                    "label": quote.label,
+                                    "text": quote.text,
+                                    "verified": quote.verified,
+                                    "artifact_tolerated": quote.artifact_tolerated,
+                                }
+                                for quote in report.quotes
+                            ],
+                        }
                     )
-                if report.publishable:
-                    for quote in report.quotes:
-                        published_quotes.setdefault(quote.label, []).append(
+                    if report.status is GroundingStatus.NO_EVIDENCE:
+                        if previous_report is None:
+                            # The answer declares that no excerpt answers the
+                            # question: the same honest no-evidence answer as
+                            # without excerpts, with no references, and never
+                            # the model's own answer section.
+                            log.warning(
+                                "Knowledge-Grounding: the answer declares that no excerpt "
+                                "answers the question; returning an explicit no-evidence "
+                                "answer.",
+                            )
+                            answer = no_evidence_answer
+                            used_candidates = []
+                            terminal_failure = None
+                            break
+                        # A regeneration that declares no evidence never turns
+                        # the first attempt's quote failure into a refusal: that
+                        # verdict stays the outcome, as when the regeneration
+                        # fails or comes back incomplete.
+                        log.warning(
+                            "Knowledge-Grounding: the regeneration declares no evidence; "
+                            "the first attempt's verdict remains the outcome.",
+                        )
+                        report = previous_report
+                        unverified = [
+                            quote for quote in report.quotes if not quote.verified
+                        ]
+                    if report.publishable:
+                        terminal_failure = None
+                        break
+                    if (
+                        attempt < _ANSWER_GROUNDING_ATTEMPTS
+                        and report.failure_code
+                        is GroundingFailureCode.QUOTE_UNVERIFIED
+                    ):
+                        # One visible regeneration, never a silent retry: the
+                        # progress step, this log line, and the event announce
+                        # it before the second model call runs.
+                        failed_quote_texts = tuple(
+                            quote.text for quote in unverified
+                        )
+                        log.warning(
+                            "Knowledge-Grounding: %d of %d quotes are unsupported; visible "
+                            "answer regeneration (attempt %d/%d).",
+                            len(unverified),
+                            len(report.quotes),
+                            attempt + 1,
+                            _ANSWER_GROUNDING_ATTEMPTS,
+                        )
+                        emit(
+                            "inqtrix.knowledge.answer.retry",
                             {
+                                "attempt": attempt + 1,
+                                "quotes_total": len(report.quotes),
+                                "quotes_unverified": len(unverified),
+                            },
+                        )
+                        continue
+                    failure_code = report.failure_code
+                    if failure_code is None:  # defensive: rejected => code
+                        raise RuntimeError(
+                            "Knowledge grounding rejected without a failure code"
+                        )
+                    message = grounding_failure_message(
+                        failure_code,
+                        language=answer_language.code or "",
+                    )
+                    # Never expose the rejected model completion.  Returning a
+                    # safe diagnostic together with the established terminal
+                    # failure marker preserves usage/audit data while every
+                    # native/chat/Agent adapter can reject the result through
+                    # the ONE RunResult terminal-failure contract.
+                    answer = message
+                    terminal_failure = {
+                        "type": failure_code.value,
+                        "message": message,
+                    }
+                    log.warning(
+                        "Knowledge-Grounding rejected (failure_code=%s, quotes_total=%d, "
+                        "quotes_unverified=%d).",
+                        failure_code.value,
+                        len(report.quotes),
+                        len(unverified),
+                    )
+                    break
+                if plan.grounding_enabled and report is not None:
+                    # A declared absence carries no quote verdict: the receipt
+                    # names it by its marker with an empty status, so stored
+                    # results stay readable after a rollback, and no
+                    # ``grounding.checked`` is emitted, as without excerpts.
+                    declared_absence = report.status is GroundingStatus.NO_EVIDENCE
+                    grounding_state.update(
+                        marker=report.marker,
+                        status=None if declared_absence else report.status.value,
+                        failure_code=(
+                            report.failure_code.value
+                            if report.failure_code is not None
+                            else None
+                        ),
+                        format_repaired=report.format_repaired,
+                        quotes_total=len(report.quotes),
+                        quotes_verified=len(report.quotes) - len(unverified),
+                        quotes=[
+                            {
+                                "label": quote.label,
                                 "text": quote.text,
                                 "verified": quote.verified,
                                 "artifact_tolerated": quote.artifact_tolerated,
                             }
+                            for quote in report.quotes
+                        ],
+                        attempts=attempts_state,
+                    )
+                    if not declared_absence:
+                        emit(
+                            "inqtrix.knowledge.grounding.checked",
+                            {
+                                "marker": report.marker,
+                                "status": report.status.value,
+                                "failure_code": (
+                                    report.failure_code.value
+                                    if report.failure_code is not None
+                                    else None
+                                ),
+                                "format_repaired": report.format_repaired,
+                                "quotes_total": len(report.quotes),
+                                "quotes_verified": len(report.quotes)
+                                - len(unverified),
+                            },
                         )
+                    if report.publishable:
+                        for quote in report.quotes:
+                            published_quotes.setdefault(quote.label, []).append(
+                                {
+                                    "text": quote.text,
+                                    "verified": quote.verified,
+                                    "artifact_tolerated": quote.artifact_tolerated,
+                                }
+                            )
 
         usage["prompt_tokens"] += (
             contextualize_usage["prompt_tokens"]
@@ -1398,8 +1425,6 @@ class KnowledgeAlgorithm(LegacyLaneRunner):
                         if plan.requested_profile is not None
                         else None
                     ),
-                    "auto_selected": plan.auto_selected,
-                    "auto_reason": plan.auto_reason,
                     "degraded_stages": list(plan.degraded_stages),
                 },
                 "knowledge_retrieval": {
@@ -1439,4 +1464,5 @@ def knowledge_workflow(runner: KnowledgeAlgorithm) -> WorkflowDefinition:
         supports_chat_completions=True,
         terminal_node="knowledge",
         runner=runner,
+        phases=KNOWLEDGE_PHASES,
     )

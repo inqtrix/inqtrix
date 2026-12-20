@@ -19,7 +19,7 @@ from inqtrix.prompt_language import (
 )
 from inqtrix.citation_labels import CITATION_FORMAT
 from inqtrix.agents.critic_phase import SOURCE_BASIS_PREFIX
-from inqtrix.untrusted_content import (
+from inqtrix.harness.contracts.untrusted_content import (
     neutralize_fence_delimiters,
     untrusted_fence,
 )
@@ -27,7 +27,9 @@ from inqtrix.agents.evidence_context import (
     INTERNAL_SOURCE_SCHEME,
 )
 from inqtrix.agents.report_quality import IDENTIFIER_FAMILIES
-from inqtrix.agents.tier_policy import resolve_tier_policy
+from inqtrix.agents.presets import TIER_PRESETS
+from inqtrix.harness.contracts.budget import BudgetMeter
+from inqtrix.harness.contracts.tiers import TierId
 from inqtrix.harness.contracts.operations import render_tool_names
 from inqtrix.prompts import evidence_fidelity_block
 from inqtrix.quote_limits import CITE_QUOTE_MIN_WORDS
@@ -400,8 +402,8 @@ _KERNEL_CLARIFICATION_RULES = (
     "answers and there is no reasonable default assumption — then the "
     "question is the BETTER work, not a weakness. In every other case you "
     "do NOT ask: when you do ask, give 2-4 likely options and a default "
-    "assumption. At most two clarification rounds per assignment; after "
-    "that you work with your best assumption and name it visibly in the "
+    "assumption. Respect the assignment's clarification limit. Once it is "
+    "reached, work with your best assumption and name it visibly in the "
     "answer. In auto mode you prefer the visibly named assumption over a "
     "clarifying question."
 )
@@ -465,6 +467,9 @@ KERNEL_TODO_TOOL_DESCRIPTION = (
     "make anyway. Each item has content and a status: pending, in_progress or completed."
 )
 """The description of the planner's tool, in place of the library's."""
+
+KERNEL_TODO_TEXTS = (KERNEL_TODO_SYSTEM_PROMPT, KERNEL_TODO_TOOL_DESCRIPTION)
+"""The system prompt and the tool description of a conversation's to-do planner, as the runtime builds it."""
 
 
 def _tool_notes(guidance: Sequence[str]) -> str:
@@ -1308,6 +1313,10 @@ def build_canvas_context_section(context: "CanvasContext", *, tool_names: Mappin
     return "\n\n".join(lines)
 
 
+REPORT_TITLE_SOURCE = "report-titles"
+"""The titles of attached runs are stored questions, separate from canvas titles."""
+
+
 def attached_report_title(report: Mapping[str, Any]) -> str:
     """An attached report's title as the first message and the report's own
     tool answer show it, each inside a fence.
@@ -1350,8 +1359,7 @@ def build_kernel_user_message(
     memory_briefing: str = "",
     response_form: str = "",
     autonomy: str = "",
-    depth: str = "",
-    tier: str = "",
+    tier: str = TierId.STANDARD,
     skills_block: str = "",
     tool_directives_line: str = "",
     canvas_context_section: str = "",
@@ -1396,6 +1404,15 @@ def build_kernel_user_message(
         answer_language.directive,
         date_line(today(time_zone)),
     ]
+    preset = TIER_PRESETS[TierId(tier)]
+    rounds = preset.interaction.clarification_rounds
+    if tier != TierId.SCHNELL:
+        sections.append(
+            f"Tier: {tier}. Subtasks: up to {preset.limits.children_parallel} at once, "
+            f"{preset.limits.limits[BudgetMeter.CHILDREN]} in total."
+        )
+    if rounds:
+        sections.append(f"Clarification rounds for this assignment: {rounds}.")
     session_context = build_agent_session_context_sections(
         tool_names=tool_names,
         history_block=history_block,
@@ -1406,6 +1423,17 @@ def build_kernel_user_message(
     )
     if session_context:
         sections.append(session_context)
+    if (history_block or prior_evidence_count or artifact_registry
+            or attached_reports or canvas_context_section or target_document_id):
+        sections.append(
+            "Displayed source numbers are local to one answer or document. "
+            "When the user refers to a numbered source, use only its supplied mapping to evidence labels. "
+            + (
+                "If the document or mapping is ambiguous or missing, do not guess. State what is unclear."
+                if rounds == 0
+                else "If the document or mapping is ambiguous or missing, ask which source they mean."
+            )
+        )
     if memory_briefing:
         # Long-term memory is CONTEXT, never evidence OR authority:
         # non-citable, and fenced because memories are distilled from
@@ -1432,10 +1460,10 @@ def build_kernel_user_message(
             "Mode: auto — prefer visibly named assumptions over clarifying "
             "questions."
         )
-    if depth == "deep":
+    if preset.quality.verify == "escalating":
         sections.append(
             render_tool_names(
-                "Deep mode: thoroughness before speed. Prefer "
+                "Prioritize thoroughness. Prefer "
                 "{tool:web.research} (thorough) over {tool:web.search.instant}; name "
                 "assumptions explicitly and support every factual statement "
                 "with evidence. Before finalisation, an additional "
@@ -1489,11 +1517,9 @@ def build_kernel_user_message(
             )
         )
     if tier == "gruendlich":
-        # The middle of the ladder: this names the rungs the model has.
         sections.append(
             render_tool_names(
-                "Tier: gruendlich (thorough) — the middle of the ladder. ONE "
-                "evidence question → {tool:web.search.instant}; ONE topic with several "
+                "ONE evidence question → {tool:web.search.instant}; ONE topic with several "
                 "aspects or a comparison → {tool:web.research}; several "
                 "GENUINELY independent strands → {tool:agent.delegate}, one "
                 "assignment per strand: mode research for a web research, mode "
@@ -1510,11 +1536,7 @@ def build_kernel_user_message(
         )
     if pinned_form:
         sections.append(render_tool_names(SKILL_FORM_LINES[pinned_form], tool_names))
-    elif (
-        tier
-        and not form_decided
-        and resolve_tier_policy(tier).response_form == "canvas"
-    ):
+    elif not form_decided and preset.response_form == "canvas":
         # The tier table publishes the output form; without a form the user
         # chose, the kernel's message asks for it here. The kernel is
         # prompt-driven: the form the run delivered is read from its result.
@@ -1570,7 +1592,7 @@ def build_kernel_user_message(
                     f"{str(report.get('report_id') or '')}: {attached_report_title(report)}"
                     for report in attached_reports
                 ),
-                "artifact-titles",
+                REPORT_TITLE_SOURCE,
             )
         )
     if canvas_context_section:

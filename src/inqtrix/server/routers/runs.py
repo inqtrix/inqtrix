@@ -8,22 +8,22 @@ directly — it already is the repository surface.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from functools import partial
-from queue import Empty
 from typing import TYPE_CHECKING, Mapping
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from inqtrix import aio
+from inqtrix.runs.admission import ADMISSION_RETRY_SECONDS
+from inqtrix.observability.capacity import capacity_monitor
 from inqtrix.auth.principal import (
     Principal,
     UserContext,
-    resolve_live_principal,
 )
-from inqtrix.core.constants import (
+from inqtrix.auth.principal_generation import PrincipalChangedError
+from inqtrix.constants import (
     AGENT_MODE_IDS,
     AGENT_SOURCE_ACCESS,
     AGENT_SOURCE_IDS,
@@ -51,25 +51,21 @@ from inqtrix.harness.contracts.results import (
 )
 from inqtrix.content.skills import SkillNotFound
 from inqtrix.exceptions import RunCleanupFailed
-from inqtrix.execution_authority import (
-    KNOWLEDGE_SCOPE_ALL,
-    knowledge_store_required,
-    requested_knowledge_scope,
-)
-from inqtrix.knowledge.stores.ports import CollectionNotFound
 from inqtrix.project.agent_sessions_ports import AgentSessionNotFound
 from inqtrix.project.knowledge_sessions_ports import KnowledgeSessionNotFound
-from inqtrix.quota.models import QuotaDimension
+from inqtrix.quota.models import QuotaDimension, QuotaExceeded
 from inqtrix.result import merge_knowledge_result_payload
 from inqtrix.server.metrics import record_admission_rejected
 from inqtrix.server.routers import (
-    quota_admission,
-    quota_record,
+    pin_run_collections,
+    quota_error_response,
     stack_error_response,
 )
-from inqtrix.runs.shared import replay_after
+from inqtrix.runs.shared import EVENT_PAGE_LIMIT
+from inqtrix.server.event_stream import event_stream_response, live_frames
 from inqtrix.server.stream_authorization import (
-    GenerationGatedFrameAuthorization,
+    live_user_context,
+    viewer_frame_gate,
 )
 from inqtrix.exceptions import RunNotFound
 from inqtrix.runs.records import (
@@ -85,8 +81,7 @@ from inqtrix.pagination import (
     decode_cursor,
     list_envelope,
 )
-from inqtrix.services.agent_context import StackResolutionError
-from inqtrix.services.system_runtime import knowledge_availability
+from inqtrix.services.agent_context import StackResolutionError, check_run_choices
 from inqtrix.services.request_parsing import (
     error_response,
     format_history,
@@ -98,6 +93,7 @@ from inqtrix.services.request_parsing import (
     workspace_id_from_request,
 )
 from inqtrix.harness.contracts.events import (
+    EVENT_CONTRACT_VERSION,
     RUN_CANCELLED_EVENT,
     RUN_COMPLETED_EVENT,
     RUN_FAILED_EVENT,
@@ -115,8 +111,47 @@ TERMINAL_EVENTS = {
     RUN_CANCELLED_EVENT,
 }
 
+MAX_EVENT_SEQUENCE = 2**63 - 1
+"""The largest sequence a run's event log can hold (a signed 64-bit column)."""
 
-_SERVER_SET_RUN_FIELDS = frozenset({"work_profile", "handover"})
+
+def event_sequence(raw: str) -> int | None:
+    """*raw* as an event cursor, or ``None`` when it is no sequence number.
+
+    Only ASCII digits up to the largest sequence count: a wrong cursor is
+    the client's error and never a replay from the start.
+    """
+    digits = raw.lstrip("0")
+    if not (raw.isascii() and raw.isdigit()) or len(digits) > len(str(MAX_EVENT_SEQUENCE)):
+        return None
+    cursor = int(digits or "0")
+    return cursor if cursor <= MAX_EVENT_SEQUENCE else None
+
+
+def _event_cursor(req: Request) -> int | None:
+    """The sequence a replay starts after, or ``None`` for a cursor that is no sequence number.
+
+    ``?after`` wins over the ``Last-Event-ID`` header; without either the
+    replay starts at the beginning.
+    """
+    raw = req.query_params.get("after")
+    if raw is None:
+        raw = req.headers.get("last-event-id")
+    if raw is None:
+        return 0
+    return event_sequence(raw)
+
+
+def live_marker(run_id: str) -> dict[str, object]:
+    """The frame between a run's replay and its live frames; it names the event contract version."""
+    return {
+        "type": STREAM_LIVE_EVENT,
+        "run_id": run_id,
+        "event_contract_version": EVENT_CONTRACT_VERSION,
+    }
+
+
+_SERVER_SET_RUN_FIELDS = frozenset({"work_profile", "handover", "workflow_input"})
 """Request fields that turn a run into an internal role of another run. Only
 server code sets them, on the child submission seam."""
 
@@ -168,16 +203,13 @@ def build_router(container: "AppContainer") -> APIRouter:
     router = APIRouter()
     settings = container.settings
     resolver = container.resolver
-    lanes = container.execution_lanes
     run_service = container.run_service
     run_store = container.run_store
-    quota_service = container.quota_service
     principal_dep = container.principal_dependency
     users = getattr(container.auth_provider, "users", None)
     user_context_dep = container.user_context_dependency
     share_service = container.share_service
     workspace_admin = container.workspace_admin
-    knowledge_service = container.knowledge_service
     skill_service = container.skill_service
 
     @router.post("/v1/runs")
@@ -232,88 +264,14 @@ def build_router(container: "AppContainer") -> APIRouter:
 
         is_agent = resolved.mode in AGENT_MODE_IDS
 
-        # Pin every knowledge-capable run to a concrete collection set at
-        # submission. Explicit ids are strict (one invisible id denies the
-        # whole request); an omitted set becomes every collection visible to
-        # this actor. The ids ride the durable request/checkpoint and are
-        # re-authorized at execution safepoints. A resumed segment can
-        # therefore fail closed on lost access but can never silently gain a
-        # newly visible source or continue with a reduced corpus.
         try:
-            requested_scope, requested_collections = requested_knowledge_scope(
-                resolved.knowledge_filters
+            await pin_run_collections(container, resolved, visible_to)
+            check_run_choices(
+                question, resolved.agent_settings.max_question_length, body.get("autonomy") if is_agent else None,
+                settings.agent_platform.allow_autonomous,
             )
-        except ValueError as exc:
-            return error_response(400, str(exc), "invalid_request_error")
-        # The session switch ("/wissen", scope "all") is the user's explicit
-        # choice exactly like a chip: it resolves to every collection the
-        # caller may see and is pinned under that identity. An unscoped
-        # principal (auth mode none/apikey) has no visibility boundary to
-        # resolve; its runs keep the tenant-wide view they always had —
-        # recorded as the explicit switch, never widened beyond it.
-        explicit_scope = requested_scope is not None
-        # The persisted scope label names the boundary that actually
-        # executes: the switch only when no chip narrowed it. A request
-        # carrying both keys is pinned to its chips and must not report
-        # "all" afterwards.
-        if requested_scope == KNOWLEDGE_SCOPE_ALL:
-            resolved.knowledge_filters["scope"] = KNOWLEDGE_SCOPE_ALL
-        else:
-            resolved.knowledge_filters.pop("scope", None)
-        # Persist WHOSE choice the pinned scope is. The pin below
-        # resolves both cases to a concrete id list, so afterwards the
-        # list alone can no longer tell "user picked these collections"
-        # from "we filled in everything visible" — and the balanced gate
-        # asks about exactly that difference. Written unconditionally so
-        # a missing key means a row persisted before this flag existed
-        # and fails closed to False.
-        resolved.knowledge_filters["explicit"] = explicit_scope
-        if knowledge_store_required(
-            mode=resolved.mode, explicit_scope=explicit_scope
-        ):
-            # The same derivation the capability manifest publishes decides
-            # before any cost: an explicit knowledge request while the store
-            # is not configured or does not answer its bounded probe is
-            # refused with the reason, not started and failed at the first
-            # tool call. Only the vector-store probe runs here.
-            knowledge_available, knowledge_reason = await knowledge_availability(
-                container
-            )
-            if not knowledge_available:
-                record_admission_rejected("knowledge_store_unavailable")
-                return error_response(
-                    503,
-                    "The knowledge store is not available; the run was not "
-                    "started. Retry when the store is back or remove the "
-                    "knowledge scope.",
-                    "knowledge_store_unavailable",
-                    reason=knowledge_reason,
-                )
-        if (
-            knowledge_service is not None
-            and visible_to is not None
-            and (explicit_scope or resolved.mode == "knowledge" or is_agent)
-        ):
-            try:
-                resolved.knowledge_filters["collection_ids"] = (
-                    await knowledge_service.resolve_ask_scope(
-                        requested_collections or None,
-                        visible_to=visible_to,
-                    )
-                )
-            except CollectionNotFound:
-                return error_response(
-                    404, "Collection not found", "not_found"
-                )
-
-        if len(question) > resolved.agent_settings.max_question_length:
-            return error_response(
-                400,
-                (
-                    f'Question too long ({len(question)} characters, max. {resolved.agent_settings.max_question_length})'
-                ),
-                "invalid_request_error",
-            )
+        except HTTPException as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.detail)
 
         history = format_history(
             messages, max_messages=settings.server.max_messages_history
@@ -332,16 +290,6 @@ def build_router(container: "AppContainer") -> APIRouter:
                 400,
                 "autonomy must be strict, balanced or autonomous.",
                 "invalid_request_error",
-            )
-        if (
-            is_agent
-            and autonomy == "autonomous"
-            and not settings.agent_platform.allow_autonomous
-        ):
-            return error_response(
-                403,
-                "The autonomous permission mode is turned off on this server.",
-                "autonomy_not_allowed",
             )
         session_id = body.get("session_id")
         if session_id is not None and (
@@ -633,22 +581,16 @@ def build_router(container: "AppContainer") -> APIRouter:
                     404, "Session not found", "not_found"
                 )
 
-        # Quota admission: one run counts as one run-unit, AND the run is
-        # the highest LLM-token consumer — so a caller already over their
-        # monthly token budget is blocked here too (the run's token spend
-        # is recorded post-hoc at completion; admission is the only gate
-        # that works regardless of which process executes the run).
-        # Blocked callers never enter the queue (429 before any cost).
-        for dimension in (QuotaDimension.RUNS, QuotaDimension.LLM_TOKENS):
-            denied = await quota_admission(quota_service, principal, dimension)
-            if denied is not None:
-                return denied
-
         try:
+            remaining = (
+                await container.quota_service.check(principal, QuotaDimension.LLM_TOKENS)
+                if container.quota_service is not None else None
+            )
             # A sync service on its way to the store: not on the loop, which
             # the store needs, and not on the short-work lane.
             summary = await aio.run_legacy_segment(partial(
                 run_service.submit,
+                remaining_tokens=remaining,
                 question=question,
                 history=history,
                 messages=messages,
@@ -678,34 +620,29 @@ def build_router(container: "AppContainer") -> APIRouter:
                 ui_language=ui_language,
                 time_zone=time_zone_from_request(body),
             ))
-        except RunPerUserLimit:
-            # THEIR cap, not the shared queue: the caller can free
-            # capacity by finishing/cancelling their own runs.
-            record_admission_rejected("per_user_limit")
-            return error_response(
+        except QuotaExceeded as exc:
+            return quota_error_response(exc)
+        except RunQueueFull as exc:
+            personal = isinstance(exc, RunPerUserLimit)
+            reason = "per_user_limit" if personal else "queue_full"
+            record_admission_rejected(reason)
+            if not personal:
+                capacity_monitor().record("queue_full", limit=settings.server.run_queue_max_size)
+            response = error_response(
                 429,
-                ("Your personal concurrent research limit has been reached. Please wait "
-                "until your own jobs finish."),
-                "rate_limit_error",
-                reason="per_user_limit",
+                ("Your personal concurrent research limit has been reached. Please wait until your own jobs finish."
+                 if personal else "Too many queued research jobs. Please wait."),
+                "rate_limit_error", reason=reason,
             )
-        except RunQueueFull:
-            record_admission_rejected("queue_full")
-            return error_response(
-                429,
-                "Too many queued research jobs. Please wait.",
-                "rate_limit_error",
-                reason="queue_full",
-            )
+            response.headers["Retry-After"] = str(ADMISSION_RETRY_SECONDS)
+            return response
         except RunSessionActive:
             return error_response(
                 409,
-                "An agent run is already active in this session.",
+                "An agent run is active or a follow-up is pending in this session.",
                 "session_run_active",
             )
-        # Booked only once the run is accepted into the queue: the
-        # run's LLM-token spend is booked separately at completion.
-        await quota_record(quota_service, principal, QuotaDimension.RUNS, 1)
+        capacity_monitor().record("queue_full", recovered=True, limit=settings.server.run_queue_max_size)
         return JSONResponse(status_code=202, content=summary)
 
     @router.post("/v1/runs/import")
@@ -866,6 +803,9 @@ def build_router(container: "AppContainer") -> APIRouter:
                 workspace_id=workspace_id,
                 visible_to=visible_to,
             )
+            # The private handoff is available only through the bound child port.
+            if "workflow_output" in stored_result:
+                stored_result = {key: value for key, value in stored_result.items() if key != "workflow_output"}
             from inqtrix.evidence import project_web_search_payload
 
             return await aio.run_blocking(
@@ -994,27 +934,28 @@ def build_router(container: "AppContainer") -> APIRouter:
         principal: Principal = Depends(principal_dep),
         visible_to: UserContext | None = Depends(user_context_dep),
     ):
-        """Stream buffered and live native run events as SSE.
+        """Stream a run's stored and live events as SSE.
 
-        ``?after=<sequence>`` filters the REPLAY to events newer than
-        the given sequence (reconnect semantics); the live
-        tail is unaffected.
+        The replay starts after a cursor: ``?after=<sequence>``, else the
+        ``Last-Event-ID`` header, else the start; a cursor that is no
+        sequence number answers 400. Every frame carries ``prev_sequence``
+        (see :class:`~inqtrix.runs.shared.FrameChain`). The stream ends
+        after the replay when the run's row says the run has ended. The
+        live frames come from the run store's tail, one read per run for
+        every viewer of this process: its stored events, its progress and
+        its answer as the model writes it. Each passes the frame gate.
         """
-        after_raw = req.query_params.get("after")
-        after: int | None = None
-        if after_raw is not None:
-            try:
-                after = int(after_raw)
-            except ValueError:
-                return error_response(
-                    400,
-                    "after must be an event sequence number (integer)",
-                    "invalid_request_error",
-                )
+        after = _event_cursor(req)
+        if after is None:
+            return error_response(
+                400,
+                f"The event cursor must be a sequence number from 0 to {MAX_EVENT_SEQUENCE}.",
+                "invalid_request_error",
+            )
         # Decided BEFORE the subscribe: the JSON polling fallback is a
-        # one-shot replay read — subscribing it as a live viewer would
-        # spawn a throwaway poller thread per poll and count every ~3s
-        # poll as a join in the inqtrix_stream_concurrent_viewers histogram.
+        # one-shot replay read — subscribing it as a live viewer would join
+        # the tail for nothing and count every ~3s poll as a join in the
+        # inqtrix_stream_concurrent_viewers histogram.
         wants_json = req.query_params.get("format") == "json"
         try:
             workspace_id = workspace_id_from_request(req)
@@ -1023,6 +964,12 @@ def build_router(container: "AppContainer") -> APIRouter:
                 workspace_id=workspace_id,
                 visible_to=visible_to,
                 stream=not wants_json,
+                after=after,
+                limit=clamp_limit(
+                    req.query_params.get("limit"),
+                    default=EVENT_PAGE_LIMIT,
+                    maximum=EVENT_PAGE_LIMIT,
+                ),
             )
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content=exc.detail)
@@ -1031,56 +978,38 @@ def build_router(container: "AppContainer") -> APIRouter:
 
         async def _full_frame_check() -> bool:
             try:
-                current = await resolve_live_principal(principal_dep, req)
-                if (
-                    current.user_id != principal.user_id
-                    or current.kind != principal.kind
-                    or current.tenant_id != principal.tenant_id
-                    or current.session_id != principal.session_id
-                    or current.pat_id != principal.pat_id
-                    or current.scopes != principal.scopes
-                ):
-                    return False
-                live_visible_to = (
-                    await container.permission_service.resolve_user_context(
-                        current
-                    )
+                live_visible_to = await live_user_context(
+                    principal_dep, req, principal, container.permission_service
                 )
                 await run_store.aget(
                     run_id,
                     workspace_id=workspace_id,
                     visible_to=live_visible_to,
                 )
-            except (HTTPException, RunNotFound):
+            except (HTTPException, PrincipalChangedError, RunNotFound):
+                # A sign-in as another user ends the stream as quietly as a revocation does.
                 return False
             return True
 
-        # One shared gate with the indexing twin: the full chain above
-        # re-runs only when the user's commit-ordered authorization
-        # generation moved or the bounded ceiling elapsed. Principals
-        # without a generation keep the full chain per frame.
-        _frame_gate = GenerationGatedFrameAuthorization(
-            full_check=_full_frame_check,
-            read_generation=(
-                (
-                    lambda: container.permission_service
-                    .authorization_generation(
-                        tenant_id=principal.tenant_id,
-                        user_id=principal.user_id,
-                    )
-                )
-                if principal.user_id is not None
-                else None
-            ),
+        # One shared gate with the indexing and bundled twins: a decision
+        # holds for a quarter of a second, and the full chain above re-runs
+        # only when the user's commit-ordered authorization generation moved
+        # or the bounded ceiling elapsed. Principals without a generation run
+        # the full chain at each decision. A revocation thus ends a flowing
+        # stream within a quarter of a second, at the first frame after it.
+        _frame_gate = viewer_frame_gate(
+            container.permission_service, principal, _full_frame_check
         )
 
         async def _authorized_frame() -> bool:
             return await _frame_gate.allowed()
 
-        # The polling fallback returns the SAME replay buffer through
-        # ``?format=json`` as an immediate JSON page instead of a
-        # stream — for clients behind SSE-buffering proxies. One event
-        # pipeline, one auth path; ``terminal`` tells the poller to stop.
+        # The polling fallback returns the SAME replay through
+        # ``?format=json`` as an immediate JSON page instead of a stream —
+        # for clients behind SSE-buffering proxies. One event pipeline, one
+        # auth path. ``next_after`` is the cursor of the next page,
+        # ``has_more`` says one follows at once, and ``terminal`` (never
+        # together with ``has_more``) tells the poller to stop.
         if wants_json:
             try:
                 # One-shot request: a fresh gate would run the full chain
@@ -1089,29 +1018,26 @@ def build_router(container: "AppContainer") -> APIRouter:
                     return error_response(
                         404, "Run not found", "not_found"
                     )
-                events = list(replay_after(subscription.replay, after))
-                terminal = bool(
-                    subscription.replay
-                    and subscription.replay[-1].get("type")
-                    in TERMINAL_EVENTS
-                )
+                events = [subscription.link(event) for event in subscription.replay]
             finally:
                 subscription.close()
-            return {"object": "list", "data": events, "terminal": terminal}
+            return {
+                "object": "list",
+                "data": events,
+                "terminal": subscription.terminal,
+                "has_more": subscription.has_more,
+                "next_after": events[-1]["sequence"] if events else after,
+            }
 
         async def _event_generator():
             try:
-                for event in replay_after(subscription.replay, after):
+                for event in subscription.replay:
                     if not await _authorized_frame():
                         return
-                    yield format_sse_event(event)
-                # Terminal detection must use the UNFILTERED replay: a
-                # reconnect with ``after`` at/past the terminal event
-                # would otherwise wait forever on a stream that emits
-                # nothing more.
-                if subscription.replay and (
-                    subscription.replay[-1].get("type") in TERMINAL_EVENTS
-                ):
+                    yield format_sse_event(subscription.link(event))
+                # The run's row decides: a reconnect at or past the terminal
+                # event replays nothing and still ends here at once.
+                if subscription.terminal:
                     return
                 # Replay/live boundary marker. Everything before this frame
                 # was served from the buffer — HISTORY the client renders in
@@ -1121,49 +1047,15 @@ def build_router(container: "AppContainer") -> APIRouter:
                 # right after the replay never emit it. Without the marker a
                 # reload into a running run replayed its whole event history
                 # one frame at a time and the UI animated every line as if it
-                # were new.
-                yield format_sse_event(
-                    {"type": STREAM_LIVE_EVENT, "run_id": run_id}
-                )
-                loop = asyncio.get_running_loop()
-                next_heartbeat = loop.time() + 5.0
-                while True:
-                    if await req.is_disconnected():
-                        return
-                    try:
-                        # Reader lane, not the shared default pool: a
-                        # busy AI call must never delay event delivery.
-                        event = await loop.run_in_executor(
-                            lanes.streams,
-                            partial(subscription.queue.get, True, 0.5),
-                        )
-                    except Empty:
-                        if loop.time() >= next_heartbeat:
-                            if not await _authorized_frame():
-                                return
-                            # SSE comments keep proxy/client readers active
-                            # without creating a second event vocabulary or
-                            # consuming sequence numbers.
-                            yield ": keepalive\n\n"
-                            next_heartbeat = loop.time() + 5.0
-                        continue
-                    if not await _authorized_frame():
-                        return
-                    yield format_sse_event(event)
-                    next_heartbeat = loop.time() + 5.0
-                    if event.get("type") in TERMINAL_EVENTS:
-                        return
+                # were new. It names the event contract version, so a page
+                # left open while the server was rolled out learns on its
+                # next stream that its frames no longer fit.
+                yield format_sse_event(live_marker(run_id))
+                async for frame in live_frames(subscription, req, _authorized_frame, TERMINAL_EVENTS):
+                    yield frame
             finally:
                 subscription.close()
 
-        return StreamingResponse(
-            _event_generator(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
+        return event_stream_response(_event_generator(), on_end=subscription.close)
 
     return router

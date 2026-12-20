@@ -46,12 +46,19 @@ class _Store:
         self.rows: list[dict[str, Any]] = []
         self.status = "running"
         self.error: dict[str, Any] | None = None
+        self.parent_run_id = "run_parent"
 
     async def achildren(self, run_id: str) -> list[dict[str, Any]]:
         return list(self.rows)
 
     async def aget(self, run_id: str, *, visible_to: Any = None) -> dict[str, Any]:
-        return {"run_id": run_id, "mode": "research", "status": self.status, "error": self.error}
+        return {
+            "run_id": run_id,
+            "mode": "research",
+            "status": self.status,
+            "error": self.error,
+            "parent_run_id": self.parent_run_id,
+        }
 
 
 class _Runs:
@@ -77,7 +84,8 @@ class _Resolver:
     def __init__(self) -> None:
         self.payloads: list[dict[str, Any]] = []
 
-    def resolve(self, payload: dict[str, Any]) -> Any:
+    def resolve(self, payload: dict[str, Any], *, child: bool = False) -> Any:
+        assert child
         self.payloads.append(payload)
         return SimpleNamespace(knowledge_filters=dict(payload.get("knowledge_filters") or {}))
 
@@ -90,7 +98,6 @@ def _port(runs: _Runs, resolver: _Resolver, **parent: Any) -> ServiceChildRunPor
         "model_overrides": {},
         "knowledge_scope_explicit": False,
         "knowledge_scope": None,
-        "depth": "",
         "answer_language_code": "",
     }
     return ServiceChildRunPort(run_service=runs, resolver=resolver, **{**fields, **parent})
@@ -129,22 +136,20 @@ def test_a_full_run_queue_starts_nothing_and_says_so() -> None:
     assert runs.submissions == []
 
 
-@pytest.mark.parametrize(
-    ("tier", "depth", "priced"),
-    [("tief", "", {"agent_tier": "tief"}), ("", "deep", {"depth": "deep"}), ("", "normal", {})],
-    ids=["tier", "deep without tier", "default"],
-)
-def test_a_role_child_is_priced_like_the_run_that_ordered_it(tier: str, depth: str, priced: dict[str, str]) -> None:
-    """The role inherits the commissioning tier instead of the server default.
+def test_a_child_cannot_request_a_different_execution_tier() -> None:
+    from pydantic import ValidationError
 
-    A review commissioned by a "tief" run must not start at the server's
-    default depth: the tier the user selected would reach the parent and
-    stop at the handover, so the deepest runs would verify on the
-    shallowest budget. A run that names no tier keeps the depth path. A role
-    honours the parent's model settings, gates nothing and asks nobody.
-    """
+    with pytest.raises(ValidationError, match="tier"):
+        ChildRequest.model_validate({
+            "origin_key": "call_1", "workflow_id": "research", "question": "Q", "tier": "tief",
+        })
+
+
+@pytest.mark.parametrize("tier", ["standard", "gruendlich", "tief"])
+def test_a_role_child_is_priced_like_the_run_that_ordered_it(tier: str) -> None:
+    priced = {"tier": tier}
     runs, resolver = _Runs(), _Resolver()
-    port = _port(runs, resolver, depth=depth, model_overrides={"model": "parent-model"})
+    port = _port(runs, resolver, model_overrides={"model": "parent-model"})
     handover = WorkHandover(goal="Prüfe jede Ausgabe.", assignment="Fasse die Fristen zusammen.")
     asyncio.run(
         port.submit_once(
@@ -190,7 +195,7 @@ def test_a_knowledge_child_searches_the_parents_collections_with_its_profile_in_
     assert (filters["profile"], filters["collection_ids"]) == ("gruendlich", ["col_a", "col_b"])
     assert submission["ui_language"] == "en"
     assert submission["autonomy"] == "balanced"
-    assert resolver.payloads[0]["agent_overrides"] == {"model": "parent-model", "agent_tier": "tief"}
+    assert resolver.payloads[0]["agent_overrides"] == {"model": "parent-model", "tier": "tief"}
 
 
 @pytest.mark.parametrize("window", ["week", None], ids=["window", "no window"])
@@ -208,7 +213,7 @@ def test_a_research_child_carries_a_time_window_only_where_one_was_named(window:
     (submission,) = runs.submissions
     assert ("web_recency" in submission, submission.get("web_recency")) == (window is not None, window)
     assert "ui_language" not in submission
-    assert resolver.payloads[0]["agent_overrides"] == {"agent_tier": "tief", "report_profile": "standard"}
+    assert resolver.payloads[0]["agent_overrides"] == {"tier": "tief", "report_profile": "standard"}
 
 
 @pytest.mark.parametrize("workflow_id", ["research", "knowledge"])
@@ -292,7 +297,7 @@ def test_a_child_inherits_tier_autonomy_and_source_access_from_the_rules_of_the_
         "strict",
         {"web": "disabled", "knowledge": "available"},
     )
-    assert resolver.payloads[0]["agent_overrides"] == {"agent_tier": "tief"}
+    assert resolver.payloads[0]["agent_overrides"] == {"tier": "tief"}
 
 
 def test_a_kernel_child_without_a_role_is_refused_with_its_reason() -> None:
@@ -310,3 +315,26 @@ def test_a_kernel_child_without_a_role_is_refused_with_its_reason() -> None:
     assert (refused.value.code, "role" in refused.value.message, runs.submissions) == (
         ErrorCode.POLICY_DENIED, True, [],
     )
+
+
+def test_the_outcome_of_a_child_of_another_run_is_refused() -> None:
+    """A run reads only its own children: a child id of another run is no result of this one."""
+    runs = _Runs()
+    runs.run_store.parent_run_id = "run_other"
+
+    with pytest.raises(OperationError) as refused:
+        asyncio.run(_port(runs, _Resolver()).outcome(PARENT, "run_child_1"))
+
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+
+
+@pytest.mark.parametrize("attempt", [4, None])
+def test_the_port_hands_the_attempt_of_the_segment_to_the_run_service(attempt: int | None) -> None:
+    """The store checks the parent's claim where the child is created; the port only carries the attempt."""
+    runs = _Runs()
+    port = _port(runs, _Resolver(), fence_attempt=attempt)
+
+    asyncio.run(port.submit_once(PARENT, ChildRequest(origin_key="call_1", workflow_id="research", question="Q")))
+
+    (submission,) = runs.submissions
+    assert submission["expected_parent_attempt"] == attempt

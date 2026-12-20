@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+from functools import partial
+
+from inqtrix.harness.runtime.segment import segment_of_call
+import dataclasses
+
 import json
 import asyncio
 import time
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 from inqtrix.harness.contracts.events import (
     MODEL_RECOVERY_EVENT,
+    NARRATION_EVENT,
 )
 
 pytest.importorskip("langchain")
@@ -25,24 +31,24 @@ from langgraph.types import Command
 from openai import BadRequestError, InternalServerError
 from openai.types.chat import ChatCompletion
 
-from inqtrix.agents.harness import build_kernel_agent
-from inqtrix.agents.kernel.algorithm import (
-    _checkpointed_tool_call_count,
-    _kernel_chat,
-    _checkpointed_usage,
-)
-from inqtrix.agents.kernel.chat_bridge import build_tool_chat_model
-from inqtrix.agents.kernel.deps import KernelDeps, bound_kernel_deps, set_kernel_deps
-from inqtrix.agents.context_archive import archived_result_pointer
-from inqtrix.agents.context_sources import SOURCE_COVERAGE, SourceCoverageRecord
-from inqtrix.agents.kernel.model_recovery import KernelModelRecoveryMiddleware
-from inqtrix.exceptions import (
+from inqtrix.harness.runtime.graph_build import build_kernel_agent
+from inqtrix.providers.attempts import count_attempts
+from inqtrix.agents.kernel.algorithm import kernel_chat
+from inqtrix.harness.runtime.transcript import checkpointed_tool_calls
+from inqtrix.harness.runtime.model_bridge import build_tool_chat_model
+from langgraph.runtime import Runtime
+
+from inqtrix.agents.kernel.deps import KernelDeps
+from inqtrix.agents.context_archive import runtime_texts
+from inqtrix.harness.contracts.sources import SOURCE_COVERAGE, SourceCoverageRecord, archived_result_pointer
+from inqtrix.harness.runtime.recovery import KernelModelRecoveryMiddleware
+from inqtrix.exceptions import AgentProviderTimeout
+from inqtrix.harness.contracts.errors import (
     AgentCancelled,
     AgentContextArchiveError,
     AgentModelCapacityError,
-    AgentProviderTimeout,
-    AgentToolArgumentsError,
     AgentStructuredOutputError,
+    AgentToolArgumentsError,
     ModelCapacityReason,
 )
 from inqtrix.providers.base import current_provider_attempt_budget
@@ -50,14 +56,20 @@ from inqtrix.providers.base import provider_cancel_scope
 from inqtrix.providers.gateway import ModelGateway
 from inqtrix.providers.azure import AzureOpenAIAPIError, AzureOpenAILLM
 from inqtrix.settings import AgentPlatformSettings
-from inqtrix.untrusted_content import (
+from inqtrix.harness.contracts.untrusted_content import (
     UNTRUSTED_FENCE_CLOSE,
     UNTRUSTED_FENCE_OPEN,
     untrusted_fence,
 )
-from tests._process_loop import AwaitedRunnable, run_on_configured_loop
+from tests._catalog import declared_tool_names, declared_trusted_tools, kernel_segment
+from tests.harness.runtime.test_compaction import _summary_args
+from tests._process_loop import AwaitedRunnable, limited, run_on_configured_loop
 from tests._sdk_doubles import serve_sdk_calls
 from tests.agents._agent_helpers import record_events
+from inqtrix.agents.prompts import KERNEL_TODO_TEXTS
+
+
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
 
 
 def wire(*calls, text="", tokens=(11, 7)):
@@ -122,25 +134,32 @@ def provider(*responses):
     return result
 
 
-def agent(llm, tools, *, saver=None, usage=None, gate=None):
-    """The kernel graph as a run builds it: its model calls go through the bound run's gateway, here over *llm*."""
-    context = bound_kernel_deps() or deps(llm, [], [])
+TEXTS = runtime_texts(declared_tool_names(), declared_trusted_tools())
+"""How the declared catalog names the way back to the run archive."""
+
+
+def budget(context, tokens):
+    """Hold the segment's model input to *tokens*, as its model route says."""
+    context.context_input_budget = tokens
+    context.model_route = dataclasses.replace(context.model_route, input_budget=tokens or None)
+
+
+def agent(llm, tools, *, context=None, saver=None, gate=None):
+    """The kernel graph as a run builds it: its model calls go through the gateway of *context*, here over *llm*."""
+    context = context if context is not None else deps(llm, [], [])
     serve(context, llm)
-    set_kernel_deps(context)
     return AwaitedRunnable(build_kernel_agent(
         build_tool_chat_model(
-            _kernel_chat,
-            usage_hook=(lambda p, c: usage.append((p, c)))
-            if usage is not None
-            else None,
+            partial(kernel_chat, segment_of=segment_of_call),
         ),
         tools=tools,
         system_prompt="Answer the task.",
         checkpointer=saver,
         interrupt_on=gate,
-        max_tool_calls=10,
+        tool_budget=True,
         context_keep_messages=2,
-    ))
+        todo_texts=KERNEL_TODO_TEXTS,
+    ), context=context.segment_context)
 
 
 def deps(llm, archives, events):
@@ -158,8 +177,12 @@ def deps(llm, archives, events):
         reasoning_effort=None,
         timeout=20,
         question="Prüfe die Daten.",
+        tool_names=declared_tool_names(),
+        trusted_tools=declared_trusted_tools(),
+        tool_call_limit=10,
     )
     record_events(context, events)
+    kernel_segment(context)
     serve(context, llm)
 
     stored: dict[str, str] = {}
@@ -178,7 +201,10 @@ def deps(llm, archives, events):
 def serve(context, llm):
     """Let the run of *context* reach its model over a gateway on *llm*, with the adapter's default model."""
     context.model_gateway = ModelGateway(llm, models=None, platform=context.platform, timeout_seconds=context.timeout)
-    context.model_route = context.model_gateway.route("agent_kernel")
+    # The route carries the compaction trigger, as the kernel's resolved route does; the test names it.
+    context.model_route = dataclasses.replace(
+        context.model_gateway.route("agent_kernel"), context_trigger=context.context_trigger_tokens or None
+    )
 
 
 def _recovered(request, handler):
@@ -190,12 +216,6 @@ def _recovered(request, handler):
     return run_on_configured_loop(KernelModelRecoveryMiddleware().awrap_model_call(request, awaited))
 
 
-@pytest.fixture(autouse=True)
-def clear_context():
-    yield
-    set_kernel_deps(None)
-
-
 def test_a_model_turn_in_its_runs_cancel_scope_stops_its_retries(monkeypatch):
     """The kernel run binds its cancel probe at its entry; a model turn inside stops."""
     from inqtrix.providers import base
@@ -204,7 +224,6 @@ def test_a_model_turn_in_its_runs_cancel_scope_stops_its_retries(monkeypatch):
     llm = provider()
     context = deps(llm, [], [])
     context.cancel_token = cancel
-    set_kernel_deps(context)
     monkeypatch.setattr(base, "_retry_delay_seconds", lambda *_: 0.001)
     attempts = []
 
@@ -217,12 +236,14 @@ def test_a_model_turn_in_its_runs_cancel_scope_stops_its_retries(monkeypatch):
 
     llm._client.chat.completions.create.side_effect = create
     with base.provider_cancel_scope(cancel.is_set), pytest.raises(AgentCancelled):
-        run_on_configured_loop(_kernel_chat([{"role": "user", "content": "Check cancellation."}]))
+        run_on_configured_loop(
+            kernel_chat([{"role": "user", "content": "Check cancellation."}], segment_of=context.segment_context)
+        )
     assert len(attempts) == 1
 
 
-def test_argument_repair_preserves_raw_batch_and_gates_the_corrected_call():
-    executed, usage = [], []
+def test_argument_repair_preserves_raw_batch_and_gates_the_corrected_call(standalone_provider_calls):
+    executed = []
 
     @tool
     def record_tool(text: str) -> str:
@@ -242,7 +263,7 @@ def test_argument_repair_preserves_raw_batch_and_gates_the_corrected_call():
     saver = MemorySaver()
     config = {"configurable": {"thread_id": "argument-repair-gate"}}
     graph = agent(
-        llm, [record_tool], saver=saver, usage=usage, gate={"record_tool": True}
+        llm, [record_tool], saver=saver, gate={"record_tool": True}
     )
     parked = graph.invoke({"messages": [("user", "Record MARKE2.")]}, config)
     assert parked["__interrupt__"]
@@ -258,14 +279,13 @@ def test_argument_repair_preserves_raw_batch_and_gates_the_corrected_call():
         "call_sibling",
     ]
     before = graph.get_state(config)
-    assert _checkpointed_tool_call_count(before) == 3
-    assert _checkpointed_usage(before) == {"prompt_tokens": 22, "completion_tokens": 14}
+    assert checkpointed_tool_calls(before) == 3
+    assert standalone_provider_calls.measured == [(11, 7), (11, 7)]
     resumed_provider = provider(wire(text="Accepted MARKE2."))
     rebuilt = agent(
         resumed_provider,
         [record_tool],
         saver=saver,
-        usage=usage,
         gate={"record_tool": True},
     )
     result = rebuilt.invoke(
@@ -274,14 +294,11 @@ def test_argument_repair_preserves_raw_batch_and_gates_the_corrected_call():
     assert executed == ["MARKE2"]
     assert result["messages"][-1].content == "Accepted MARKE2."
     assert resumed_provider._client.chat.completions.create.call_count == 1
-    assert usage == [(11, 7), (11, 7), (11, 7)]
-    assert _checkpointed_usage(rebuilt.get_state(config)) == {
-        "prompt_tokens": 33,
-        "completion_tokens": 21,
-    }
+    assert standalone_provider_calls.measured == [(11, 7), (11, 7), (11, 7)]
+    assert standalone_provider_calls.measured == [(11, 7)] * 3
 
 
-def test_malformed_calls_stop_after_three_attempts_without_executing_tools():
+def test_malformed_calls_stop_after_three_attempts_without_executing_tools(standalone_provider_calls):
     executed = []
 
     @tool
@@ -301,14 +318,13 @@ def test_malformed_calls_stop_after_three_attempts_without_executing_tools():
         return wire(requested(f"bad{count}", "record_tool", "[1, 2]"))
 
     llm._client.chat.completions.create.side_effect = broken
-    usage = []
     with pytest.raises(AgentToolArgumentsError):
-        agent(llm, [record_tool], usage=usage).invoke(
+        agent(llm, [record_tool]).invoke(
             {"messages": [("user", "Record a value.")]}
         )
     assert count == 3
     assert executed == []
-    assert usage == [(11, 7), (11, 7), (11, 7)]
+    assert standalone_provider_calls.measured == [(11, 7), (11, 7), (11, 7)]
 
 
 def test_transport_retries_and_argument_repair_share_three_attempts(monkeypatch):
@@ -348,7 +364,7 @@ def test_empty_model_turn_never_reuses_an_older_answer():
 
 
 def test_rejected_calls_cannot_escape_the_tool_limit_through_a_text_answer():
-    from inqtrix.agents.kernel.middleware import (
+    from inqtrix.harness.runtime.middleware.tool_budget import (
         KernelToolBudgetExceeded,
         KernelToolBudgetMiddleware,
     )
@@ -361,8 +377,9 @@ def test_rejected_calls_cannot_escape_the_tool_limit_through_a_text_answer():
         ],
     )
     with pytest.raises(KernelToolBudgetExceeded):
-        run_on_configured_loop(KernelToolBudgetMiddleware(1).aafter_model(
-            {"messages": [rejected, AIMessage(content="Done.")]}, None
+        run_on_configured_loop(KernelToolBudgetMiddleware().aafter_model(
+            {"messages": [rejected, AIMessage(content="Done.")]},
+            SimpleNamespace(context=limited(1)()),
         ))
 
 
@@ -375,8 +392,6 @@ def test_large_user_instruction_is_not_replaced_by_a_filesystem_pointer():
 
 
 def test_shared_graph_keeps_repair_state_and_usage_isolated():
-    from inqtrix.agents.kernel.deps import kernel_deps
-
     # Both first attempts are in flight together; the provider calls run on
     # the process loop, so they meet there.
     rendezvous = asyncio.Barrier(2)
@@ -384,7 +399,8 @@ def test_shared_graph_keeps_repair_state_and_usage_isolated():
     seen = {"LEFT": [], "RIGHT": []}
 
     async def respond(**kwargs):
-        key = kernel_deps().run_id
+        # The graph's context names the segment of the call.
+        key = segment_of_call().product.run_id
         seen[key].append(kwargs["messages"])
         attempt = current_provider_attempt_budget().used
         if attempt == 1:
@@ -402,10 +418,12 @@ def test_shared_graph_keeps_repair_state_and_usage_isolated():
         # Each segment is a task of its own on the one loop, with its own deps.
         context = deps(llm, [], [])
         context.run_id = key
-        set_kernel_deps(context)
         config = {"configurable": {"thread_id": key}}
-        result = await graph.runnable.ainvoke({"messages": [("user", key)]}, config)
-        return result, _checkpointed_usage(await graph.runnable.aget_state(config))
+        with count_attempts() as attempts:
+            result = await graph.runnable.ainvoke(
+                {"messages": [("user", key)]}, config, context=context.segment_context()
+            )
+        return result, {"prompt_tokens": attempts.totals["input_tokens"], "completion_tokens": attempts.totals["output_tokens"]}
 
     async def both():
         return await asyncio.gather(invoke("LEFT"), invoke("RIGHT"))
@@ -419,14 +437,17 @@ def test_shared_graph_keeps_repair_state_and_usage_isolated():
     assert "bad_left" not in json.dumps(seen["RIGHT"])
 
 
-def test_proactive_summary_usage_survives_checkpoint_rebuild():
-    llm = provider(wire(text="Older facts retained."), wire(text="Answer."))
+def _summary_wire(state):
+    return wire(requested("summary", "CompactionSummary", json.dumps(_summary_args(state))))
+
+
+def test_proactive_summary_usage_survives_checkpoint_rebuild(standalone_provider_calls):
+    llm = provider(_summary_wire("Older facts retained."), wire(text="Answer."))
     context = deps(llm, [], [])
     context.context_trigger_tokens = 1
-    set_kernel_deps(context)
     saver = MemorySaver()
     config = {"configurable": {"thread_id": "summary-usage"}}
-    graph = agent(llm, [], saver=saver)
+    graph = agent(llm, [], saver=saver, context=context)
     graph.invoke(
         {
             "messages": [
@@ -442,17 +463,11 @@ def test_proactive_summary_usage_survives_checkpoint_rebuild():
         config,
     )
     assert llm._client.chat.completions.create.call_count == 2
-    assert _checkpointed_usage(graph.get_state(config)) == {
-        "prompt_tokens": 22,
-        "completion_tokens": 14,
-    }
+    assert standalone_provider_calls.measured == [(11, 7)] * 2
     context.context_trigger_tokens = 0
-    rebuilt = agent(provider(wire(text="Continued.")), [], saver=saver)
+    rebuilt = agent(provider(wire(text="Continued.")), [], saver=saver, context=context)
     rebuilt.invoke({"messages": [("user", "Continue.")]}, config)
-    assert _checkpointed_usage(rebuilt.get_state(config)) == {
-        "prompt_tokens": 33,
-        "completion_tokens": 21,
-    }
+    assert standalone_provider_calls.measured == [(11, 7)] * 3
 
 
 def test_every_compaction_keeps_the_assignment_as_an_instruction():
@@ -475,15 +490,14 @@ def test_every_compaction_keeps_the_assignment_as_an_instruction():
         return planted
 
     llm = provider(
-        wire(text="Summary one."),
+        _summary_wire("Summary one."),
         wire(requested("call_note", "note_tool", "{}")),
-        wire(text=f"Summary two, quoting the note: {planted}"),
+        _summary_wire(f"Summary two, quoting the note: {planted}"),
         wire(text="Done."),
     )
     context = deps(llm, [], [])
     context.context_trigger_tokens = 1
-    set_kernel_deps(context)
-    agent(llm, [note_tool]).invoke(
+    agent(llm, [note_tool], context=context).invoke(
         {
             "messages": [
                 ("user", assignment),
@@ -519,9 +533,8 @@ def test_proactive_summary_stops_when_the_original_cannot_be_archived():
         return []
 
     context.append_context_archive_chunked = nothing_stored
-    set_kernel_deps(context)
     with pytest.raises(AgentContextArchiveError):
-        agent(llm, []).invoke(
+        agent(llm, [], context=context).invoke(
             {
                 "messages": [
                     ("user", "Older question."),
@@ -575,10 +588,11 @@ def test_async_model_retries_observe_the_callers_cancel_scope(monkeypatch):
 
     monkeypatch.setattr(base, "_retry_delay_seconds", lambda *args: 0)
     llm._client.chat.completions.create.side_effect = fail_then_complete
-    set_kernel_deps(deps(llm, [], []))
-    model = build_tool_chat_model(_kernel_chat)
+    context = deps(llm, [], [])
+    model = build_tool_chat_model(partial(kernel_chat, segment_of=context.segment_context))
     request = ModelRequest(
-        model=model, messages=[HumanMessage(content="Answer.")], state={}
+        model=model, messages=[HumanMessage(content="Answer.")], state={},
+        runtime=Runtime(context=context.segment_context()),
     )
 
     async def run():
@@ -615,7 +629,7 @@ def test_output_configuration_access_and_unknown_failures_are_not_retried(error,
 _READ_CANVAS = {"name": "read_canvas", "description": "Read archive", "parameters": {"type": "object", "properties": {}}}
 
 
-def test_context_recovery_keeps_original_tool_data_and_survives_rebuild():
+def test_context_recovery_keeps_original_tool_data_and_survives_rebuild(standalone_provider_calls):
     body = "MARKE3 " + "source data " * 12_000 + " TAILFACT"
     archives, events = [], []
 
@@ -635,10 +649,9 @@ def test_context_recovery_keeps_original_tool_data_and_survives_rebuild():
         wire(text="Recovered."),
     )
     context = deps(llm, archives, events)
-    set_kernel_deps(context)
     saver = MemorySaver()
     config = {"configurable": {"thread_id": "context-repair"}}
-    graph = agent(llm, [large_tool, read_canvas], saver=saver)
+    graph = agent(llm, [large_tool, read_canvas], saver=saver, context=context)
     graph.invoke({"messages": [("user", "Keep all source data.")]}, config)
     snapshot = graph.get_state(config)
     original = next(
@@ -658,16 +671,13 @@ def test_context_recovery_keeps_original_tool_data_and_survives_rebuild():
         "[Result of large_tool not shown: the input would not fit with it, and you have not "
         "seen it yet. Full text: read_canvas(artifact_id='art_recovery_1').]"
     )
-    assert _checkpointed_usage(snapshot) == {
-        "prompt_tokens": 22,
-        "completion_tokens": 14,
-    }
+    assert standalone_provider_calls.measured == [(11, 7)] * 2
     assert any(kind == MODEL_RECOVERY_EVENT for kind, _ in events)
     # A rebuilt graph meets the same largest result, clears it again and names
     # the same archive part. The model answered in between, so the result now
     # counts as answered: without state the path cannot know it was hidden.
     followup = provider(capacity_error(), wire(text="Continued."))
-    rebuilt = agent(followup, [large_tool, read_canvas], saver=saver)
+    rebuilt = agent(followup, [large_tool, read_canvas], saver=saver, context=context)
     rebuilt.invoke({"messages": [("user", "Continue.")]}, config)
     sent_again = followup._client.chat.completions.create.call_args.kwargs["messages"]
     assert next(m["content"] for m in sent_again if m["role"] == "tool") == (
@@ -704,8 +714,8 @@ def test_a_cleared_result_the_model_has_not_seen_keeps_nothing_of_its_text():
         capacity_error(),
         wire(text="Done."),
     )
-    set_kernel_deps(deps(llm, archives, events))
-    graph = agent(llm, [large_tool, read_canvas], saver=MemorySaver())
+    context = deps(llm, archives, events)
+    graph = agent(llm, [large_tool, read_canvas], context=context, saver=MemorySaver())
     graph.invoke(
         {"messages": [("user", "Keep all source data.")]},
         {"configurable": {"thread_id": "cleared-result"}},
@@ -722,11 +732,10 @@ def test_a_cleared_result_the_model_has_not_seen_keeps_nothing_of_its_text():
 def test_context_recovery_names_the_kept_original_without_archiving_again():
     archives, events = [], []
     context = deps(None, archives, events)
-    context.context_input_budget = 1600
-    set_kernel_deps(context)
+    budget(context, 1600)
     part = f"{context.context_archive_prefix}_kept"
-    original = "Source data. " * 600 + "\n\n" + archived_result_pointer(part)
-    request = ModelRequest(
+    original = "Source data. " * 600 + "\n\n" + archived_result_pointer(TEXTS.archive_pointer(part))
+    request = ModelRequest(runtime=Runtime(context=context.segment_context()),
         model=MagicMock(),
         messages=[
             HumanMessage(content="Task"),
@@ -810,7 +819,6 @@ def test_context_recovery_requires_a_readable_archive_and_live_authority(mode):
             raise capacity_error()
 
         llm._client.chat.completions.create.side_effect = cancel_at_overflow
-    set_kernel_deps(context)
     expected = {
         "archive_failed": AgentContextArchiveError,
         "cancelled": AgentCancelled,
@@ -819,7 +827,7 @@ def test_context_recovery_requires_a_readable_archive_and_live_authority(mode):
     }.get(mode, AgentModelCapacityError)
     with pytest.raises(expected):
         agent(
-            llm, [large_tool] + ([] if mode == "no_reader" else [read_canvas])
+            llm, [large_tool] + ([] if mode == "no_reader" else [read_canvas]), context=context
         ).invoke({"messages": [("user", "Read the data.")]})
     assert archives == []
     assert not any(kind == MODEL_RECOVERY_EVENT for kind, _ in events)
@@ -829,12 +837,11 @@ def test_context_recovery_requires_a_readable_archive_and_live_authority(mode):
 def test_input_budget_keeps_the_full_tool_result_or_clears_it_without_a_model_call(limit, cleared):
     archives, events = [], []
     context = deps(None, archives, events)
-    context.context_input_budget = limit
-    set_kernel_deps(context)
+    budget(context, limit)
     model = MagicMock()
     original = "Source data. " * 300 + "Final budget: 1200 EUR."
     message = ToolMessage(content=original, tool_call_id="data")
-    request = ModelRequest(model=model, messages=[message],
+    request = ModelRequest(runtime=Runtime(context=context.segment_context()), model=model, messages=[message],
         system_message=SystemMessage(content="System context. " * 280), state={},
         tools=[_READ_CANVAS])
     handed_over = []
@@ -860,11 +867,10 @@ def test_input_budget_keeps_the_full_tool_result_or_clears_it_without_a_model_ca
 def test_an_input_that_does_not_fit_even_cleared_fails_without_a_model_call():
     archives, events = [], []
     context = deps(None, archives, events)
-    context.context_input_budget = 100
-    set_kernel_deps(context)
+    budget(context, 100)
     model = MagicMock()
     original = "Complete tool data " * 1000
-    request = ModelRequest(model=model, messages=[HumanMessage(content="Task " * 200), ToolMessage(content=original, tool_call_id="data")], state={},
+    request = ModelRequest(runtime=Runtime(context=context.segment_context()), model=model, messages=[HumanMessage(content="Task " * 200), ToolMessage(content=original, tool_call_id="data")], state={},
         tools=[_READ_CANVAS])
     handler = MagicMock()
     with pytest.raises(AgentModelCapacityError, match="original content was retained"):
@@ -876,9 +882,8 @@ def test_an_input_that_does_not_fit_even_cleared_fails_without_a_model_call():
 def test_the_users_answers_are_never_cleared_to_make_room():
     archives, events = [], []
     context = deps(None, archives, events)
-    context.context_input_budget = 100
-    set_kernel_deps(context)
-    request = ModelRequest(model=MagicMock(), messages=[ToolMessage(content="Answer: " + "only 2025 " * 400, tool_call_id="q", name="ask_user")], state={},
+    budget(context, 100)
+    request = ModelRequest(runtime=Runtime(context=context.segment_context()), model=MagicMock(), messages=[ToolMessage(content="Answer: " + "only 2025 " * 400, tool_call_id="q", name="ask_user")], state={},
         tools=[_READ_CANVAS])
     handler = MagicMock()
     with pytest.raises(AgentModelCapacityError, match="original content was retained"):
@@ -912,20 +917,23 @@ def test_the_input_budget_clears_what_the_model_has_seen_before_what_it_has_not(
     """The model answered the first search; the second, larger one it has not seen yet."""
     archives, events = [], []
     context = deps(None, archives, events)
-    context.context_input_budget = limit
-    set_kernel_deps(context)
+    budget(context, limit)
     prefix = context.context_archive_prefix
     seen = (
         "Evidence [K1], reference_id: ref_0000000000000001\n" + "Seen data. " * 400
-        + "\n\n" + archived_result_pointer(f"{prefix}_seen")
+        + "\n\n" + archived_result_pointer(TEXTS.archive_pointer(f"{prefix}_seen"))
     )
     unseen = (
         "Evidence [K2], reference_id: ref_0000000000000002\n" + "Unseen data. " * 1200
-        + "\n\n" + archived_result_pointer(f"{prefix}_unseen")
+        + "\n\n" + archived_result_pointer(TEXTS.archive_pointer(f"{prefix}_unseen"))
     )
-    request = ModelRequest(
+    context.evidence_refs = {"ref_0000000000000001": {"label": "K1"}, "ref_0000000000000002": {"label": "K2"}}
+    results = [*_searched("first", seen), *_searched("second", unseen)]
+    results[1].artifact = {"evidence_ids": ["ref_0000000000000001"]}
+    results[3].artifact = {"evidence_ids": ["ref_0000000000000002"]}
+    request = ModelRequest(runtime=Runtime(context=context.segment_context()),
         model=MagicMock(),
-        messages=[HumanMessage(content="Task"), *_searched("first", seen), *_searched("second", unseen)],
+        messages=[HumanMessage(content="Task"), *results],
         state={},
         tools=[_READ_CANVAS],
     )
@@ -934,8 +942,7 @@ def test_the_input_budget_clears_what_the_model_has_seen_before_what_it_has_not(
 
     assert first.content == (
         "[Result of search_project_knowledge cleared from this view to save input. "
-        f"Full text: read_canvas(artifact_id='{prefix}_seen'). Evidence labels in it: [K1]. "
-        "Reference ids in it: ref_0000000000000001.]"
+        f"Full text: read_canvas(artifact_id='{prefix}_seen'). Run evidence: [K1] = ref_0000000000000001.]"
     )
     # Nothing of a result the model has not seen yet invites a citation.
     assert second.content == (
@@ -953,14 +960,13 @@ def test_the_input_budget_passes_over_a_result_it_cannot_clear():
     """The largest result has no reader in this call; a smaller window can be read again."""
     archives, events = [], []
     context = deps(None, archives, events)
-    context.context_input_budget = 4500
-    set_kernel_deps(context)
+    budget(context, 4500)
     window = SourceCoverageRecord(
         kind="conversation_source", source_id="s1", version="v:abc", total=9, read_ranges=[(0, 9)]
     )
     args = {"source_id": "s1", "offset": 0, "max_chars": 20000}
     large = "Search data. " * 1200
-    request = ModelRequest(
+    request = ModelRequest(runtime=Runtime(context=context.segment_context()),
         model=MagicMock(),
         messages=[
             HumanMessage(content="Task"),
@@ -992,9 +998,8 @@ def test_a_result_no_placeholder_can_shrink_is_never_archived():
     """The answer cannot give way and the short result would not shrink: nothing is written."""
     archives, events = [], []
     context = deps(None, archives, events)
-    context.context_input_budget = 100
-    set_kernel_deps(context)
-    request = ModelRequest(
+    budget(context, 100)
+    request = ModelRequest(runtime=Runtime(context=context.segment_context()),
         model=MagicMock(),
         messages=[
             ToolMessage(content="Answer: " + "only 2025 " * 400, tool_call_id="q", name="ask_user"),
@@ -1010,7 +1015,7 @@ def test_a_result_no_placeholder_can_shrink_is_never_archived():
 
 def test_model_response_checkpoints_source_receipts_outside_message_history():
     from types import SimpleNamespace
-    from inqtrix.agents.context_sources import SOURCE_RECEIPT
+    from inqtrix.harness.contracts.sources import SOURCE_RECEIPT
 
     context = deps(None, [], [])
     context.remember_source_receipt({"owner_origin_run_ids": ["earlier_run"]})
@@ -1018,8 +1023,7 @@ def test_model_response_checkpoints_source_receipts_outside_message_history():
         async def validate_receipt(self, context, receipt):
             assert receipt["owner_origin_run_ids"] == ["earlier_run"]
     context.source_service = Sources()
-    set_kernel_deps(context)
-    request = ModelRequest(model=MagicMock(), messages=[HumanMessage(content="Current task")], state={})
+    request = ModelRequest(runtime=Runtime(context=context.segment_context()), model=MagicMock(), messages=[HumanMessage(content="Current task")], state={})
     result = _recovered(request,
         lambda current: ModelResponse(result=[AIMessage(content="Answer")]))
     assert result.command.update[SOURCE_RECEIPT]["owner_origin_run_ids"] == ["earlier_run"]
@@ -1030,9 +1034,8 @@ def test_model_response_checkpoints_source_receipts_outside_message_history():
 
 
 def test_a_rejected_batch_keeps_what_its_turn_read_from_the_cache():
-    from inqtrix.agents.kernel.chat_bridge import counted_usage_of_message
-    from inqtrix.agents.kernel.model_recovery import _rejected_messages
-    from inqtrix.exceptions import AgentToolArgumentsError
+    from inqtrix.harness.runtime.recovery import _rejected_messages
+    from inqtrix.harness.contracts.errors import AgentToolArgumentsError
     from inqtrix.providers.base import ChatTurn
 
     error = AgentToolArgumentsError(
@@ -1056,4 +1059,138 @@ def test_a_rejected_batch_keeps_what_its_turn_read_from_the_cache():
     rejected = _rejected_messages(error, used=set())[0]
 
     assert rejected.usage_metadata["input_tokens"] == 1000
-    assert counted_usage_of_message(rejected) == (50, 10)
+    assert rejected.usage_metadata["input_token_details"]["cache_read"] == 950
+    assert rejected.usage_metadata["output_tokens"] == 10
+
+
+def test_a_recovery_is_told_through_the_segments_narrate():
+    """The line goes through the segment's own narrate, the one place its form changes for every reader."""
+    archives, events = [], []
+    context = deps(None, archives, events)
+    budget(context, 1600)
+    told: list[dict] = []
+
+    async def narrate(**line):
+        told.append(line)
+
+    part = f"{context.context_archive_prefix}_kept"
+    original = "Source data. " * 600 + "\n\n" + archived_result_pointer(TEXTS.archive_pointer(part))
+    request = ModelRequest(
+        runtime=Runtime(context=dataclasses.replace(context.segment_context(), narrate=narrate)),
+        model=MagicMock(),
+        messages=[
+            HumanMessage(content="Task"),
+            AIMessage(content="", tool_calls=[{"id": "data", "name": "search_project_knowledge", "args": {"query": "budget"}}]),
+            ToolMessage(content=original, tool_call_id="data", name="search_project_knowledge"),
+        ],
+        state={},
+        tools=[_READ_CANVAS],
+    )
+
+    _recovered(request, lambda current: ModelResponse(result=[AIMessage(content="Done.")]))
+
+    reasons = [event["reason"] for kind, event in events if kind == MODEL_RECOVERY_EVENT]
+    assert reasons
+    # A change the runtime made, by the template of its reason.
+    assert [(line["kind"], line["template_key"]) for line in told] == [
+        ("change", f"kernel_recovery_{reason}") for reason in reasons
+    ]
+    assert not any(kind == NARRATION_EVENT for kind, _ in events)
+
+
+def test_a_recovered_result_is_kept_whole_and_privately_where_the_run_has_context_sources():
+    """With context sources the exact message is kept privately; otherwise its text goes in, in parts."""
+    kept: list[tuple] = []
+    sourced = MagicMock(context_sources_available=True)
+    sourced.append_private_context_archive = AsyncMock(side_effect=lambda *args: kept.append(args) or "src_1")
+    sourced.append_context_archive_chunked = AsyncMock(return_value=["open_part"])
+    from inqtrix.harness.contracts.model import public_message_dump
+
+    # The runtime hands the product the message's public form, never the framework's object.
+    encoded = public_message_dump(ToolMessage(content="Source data.", tool_call_id="data", name="read_context"))
+
+    assert run_on_configured_loop(KernelDeps.keep_result(sourced, encoded)) == "src_1"
+    assert kept[0][0] == "Model context recovery" and kept[0][3] == "message_json"
+    assert kept[0][2] == [encoded]
+
+    plain = MagicMock(context_sources_available=False)
+    plain.append_context_archive_chunked = AsyncMock(return_value=["run_part1", "run_part2"])
+    assert run_on_configured_loop(KernelDeps.keep_result(plain, encoded)) == "run_part1"
+
+
+# -- a stream that broke after its answer began ------------------------------ #
+
+
+def _broken() -> Exception:
+    from inqtrix.harness.contracts.errors import StreamInterrupted
+
+    return StreamInterrupted("Scripted call broke after its answer began.", original=ConnectionError("reset"))
+
+
+def test_a_turn_broken_after_its_output_began_runs_once_more_unchanged():
+    """The same turn runs again as a new model run, which its stream shows as the next attempt of its message;
+    the run is told why, once."""
+    events: list = []
+    context = deps(None, [], events)
+    request = ModelRequest(
+        runtime=Runtime(context=context.segment_context()), model=MagicMock(),
+        messages=[HumanMessage(content="Task")], state={},
+    )
+    seen: list = []
+
+    def handler(current):
+        seen.append(list(current.messages))
+        if len(seen) == 1:
+            raise _broken()
+        return ModelResponse(result=[AIMessage(content="Neu.")])
+
+    result = _recovered(request, handler)
+
+    assert len(seen) == 2 and seen[0] == seen[1]
+    assert [event["reason"] for kind, event in events if kind == MODEL_RECOVERY_EVENT] == ["stream_interrupted"]
+    assert [message.content for message in getattr(result, "model_response", result).result] == ["Neu."]
+
+
+def test_a_turn_that_keeps_breaking_ends_when_its_attempts_are_spent():
+    from inqtrix.harness.contracts.errors import StreamInterrupted
+    from inqtrix.providers.base import MAX_PROVIDER_ATTEMPTS
+
+    context = deps(None, [], [])
+    request = ModelRequest(
+        runtime=Runtime(context=context.segment_context()), model=MagicMock(),
+        messages=[HumanMessage(content="Task")], state={},
+    )
+    calls: list = []
+
+    def handler(current):
+        calls.append(current)
+        raise _broken()
+
+    with pytest.raises(StreamInterrupted):
+        _recovered(request, handler)
+    assert len(calls) == MAX_PROVIDER_ATTEMPTS
+
+
+def test_a_refused_streamed_turn_keeps_what_it_read_from_the_cache():
+    """A streamed turn arrives as the harness's reply, which names its usage ``input_tokens`` and
+    ``output_tokens``; the repair keeps it as the block path's turn keeps it."""
+    from inqtrix.harness.contracts.errors import AgentRequiredToolCallMissing
+    from inqtrix.harness.contracts.model import ModelReply
+    from inqtrix.harness.runtime.recovery import _missing_call_messages, _rejected_messages
+
+    turn = ModelReply(text="Antwort.", input_tokens=1000, output_tokens=10, cache_read_tokens=950)
+    refused = AgentToolArgumentsError(
+        "high-model",
+        turn=turn,
+        raw_tool_calls=({"id": "call_1", "function": {"name": "echo", "arguments": "{"}},),
+        validation_errors=("Arguments are not valid JSON.",),
+    )
+    missing = AgentRequiredToolCallMissing("high-model", turn=turn, tool_names=("echo",))
+
+    rejected = _rejected_messages(refused, used=set())[0]
+    answered = _missing_call_messages(missing)[0]
+
+    assert rejected.usage_metadata["input_tokens"] == answered.usage_metadata["input_tokens"] == 1000
+    assert rejected.usage_metadata == answered.usage_metadata
+    assert rejected.usage_metadata["input_token_details"]["cache_read"] == 950
+    assert rejected.usage_metadata["output_tokens"] == 10

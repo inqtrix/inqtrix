@@ -13,11 +13,14 @@ from tests._catalog import declared_tool_names
 import json
 import re
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from inqtrix.harness.contracts.model import ModelRoute
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.agents.kernel import review_pass
 from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.kernel.evidence_read import project_review_sources
@@ -35,7 +38,13 @@ from inqtrix.agents.kernel.review_pass import (
     request_review,
     revise_outputs,
 )
-from inqtrix.agents.kernel.review_edits import FINDING_REASONS, FindingResult, changed_units, label_bases
+from inqtrix.agents.kernel.review_edits import (
+    FINDING_REASONS,
+    FindingResult,
+    changed_units,
+    is_counted,
+    label_bases,
+)
 from inqtrix.agents.phase_models import (
     DeepReviewVerdict,
     DeepRevisionBundle,
@@ -43,7 +52,7 @@ from inqtrix.agents.phase_models import (
 from inqtrix.harness.contracts.context import PolicySnapshot
 from inqtrix.harness.contracts.results import HandoverOutput, ReleasedSource, WorkHandover
 from inqtrix.harness.contracts.workflows import ChildRequest
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.prompt_language import AnswerLanguage
 from tests._catalog import kernel_system_prompt
 
@@ -146,17 +155,22 @@ def _host(
     port: RolePort | None = None,
 ) -> ReviewHost:
     sink = events if events is not None else []
+    gateway = ModelGateway(llm if llm is not None else CallLLM([]), models=None, platform=None, timeout_seconds=1)
     return ReviewHost(
         children=port if port is not None else RolePort(),
-        # The rules of the run under review: its workflow declares the role's.
-        execution=SimpleNamespace(run_id="run_mission", policy=PolicySnapshot(child_workflows=frozenset({"agent_kernel"}))),
+        # The rules of the run under review: its workflow declares the role's; its segment sends no progress.
+        execution=SimpleNamespace(
+            run_id="run_mission", policy=PolicySnapshot(child_workflows=frozenset({"agent_kernel"})), progress=None,
+        ),
         run_service=SimpleNamespace(run_store=ChildStore(children)),
         emit=lambda event, payload: sink.append((event, payload)),
         visible_to=None,
-        llm=llm if llm is not None else CallLLM([]),
-        timeout=1.0,
-        revision_call=ModelCall("agent_synthesis", "write-model", "medium", 128_000),
-        review_call=ModelCall("agent_deep_review", "review-model", "high", 128_000),
+        revision_call=ModelCall(gateway, ModelRoute(
+            "agent_kernel", "write-model", effort="medium", context_trigger=128_000, timeout_seconds=1,
+        )),
+        review_call=ModelCall(gateway, ModelRoute(
+            "agent_deep_review", "review-model", effort="high", context_trigger=128_000, timeout_seconds=1,
+        )),
         role_available=role_available,
     )
 
@@ -494,6 +508,12 @@ CALL_RECORDS = [
         "title": "Freigabeentscheidung dieses Laufs zu ‚web_search‘", "source_run_id": "run_kernel",
         "scope": "run_approval", "values": {"decision": "rejected", "tools": ["web_search"]},
     },
+    {
+        "basis_id": "diagnostic:run_kernel:editor_proposal:call_1",
+        "title": "Vorschlag dieses Laufs für ‚Quartalsbericht‘", "source_run_id": "run_kernel",
+        "scope": "run_editor_proposal",
+        "values": {"document_id": "ed_q", "content_mode": "markdown", "edits": []},
+    },
 ]
 """What a run did, not what it read: the calls it made and the user's decisions on them."""
 
@@ -657,29 +677,30 @@ def test_a_registered_prefix_inside_a_longer_token_is_not_replaced():
     assert review_pass.readable("ref_kd1 geht.", names, "de") == "„Hinweisblatt“ geht."
 
 
-def test_an_untitled_canvas_is_named_without_its_artifact_id():
+def _sent_findings(**lists: Any) -> list[tuple[str, dict[str, Any]]]:
+    """What :func:`review_pass.emit_review_findings` sends for *lists*, with a
+    guard that marks every text it saw."""
+    sent: list[tuple[str, dict[str, Any]]] = []
+    review_pass.emit_review_findings(
+        lambda event_type, payload: sent.append((event_type, payload)),
+        guard=lambda text: f"«{text}»",
+        **lists,
+    )
+    return sent
+
+
+def test_the_findings_go_out_as_their_own_type_with_quote_and_target_through_the_guard():
+    """The review's substance is its own type, and data only: each finding
+    with the passage it objects to and the output it stands in, the finding
+    in reader words. ``finding`` and ``quote`` are the model's text and pass
+    the run's reader guard. No label, no line and no canvas title ride
+    along: the desk writes its own words, and the artifact id is a machine
+    field no surface shows."""
+    from pydantic import ValidationError
+
+    from inqtrix.harness.contracts.review import ReviewFindingsPayload
+
     subject = _named_subject(canvas_title="")
-    assessment = _named_assessment(
-        subject,
-        complete=False,
-        findings=[{
-            "target": "artifact", "artifact_id": "art_memo",
-            "kind": "output_requirement", "finding": "Platzhalter entfernen.",
-            "quote": "Offen.", "basis_ids": [],
-        }],
-    )
-    activity = review_pass.findings_activity(
-        assessment, "de", titles={"art_memo": ""},
-    )
-    assert "art_memo" not in activity["detail"]
-    # "Canvas Canvas ohne Titel" — the name already carries the word.
-    assert activity["detail"] == "Canvas ohne Titel: Platzhalter entfernen."
-
-
-def test_findings_activity_projects_the_finding_and_keeps_the_quote_verbatim():
-    """The finding is prose a reader reads; the quote is the output's own
-    text and must stay byte-identical or the surface cannot find it."""
-    subject = _named_subject()
     basis = f"source:{_reference_id(NAMED_KNOWLEDGE)}"
     assessment = _named_assessment(
         subject,
@@ -691,17 +712,66 @@ def test_findings_activity_projects_the_finding_and_keeps_the_quote_verbatim():
             "basis_ids": [basis],
         }],
     )
-    activity = review_pass.findings_activity(
-        assessment, "de", titles={"art_memo": "Memo"},
+    sent = _sent_findings(findings=review_pass.review_findings(assessment, "de"))
+    assert sent == [("inqtrix.agent.review.findings", {
+        "findings": [{
+            "target": "art_memo",
+            "finding": "«Die Frist steht so nicht in [K1] „Hinweisblatt Meldewege“.»",
+            "quote": "«Die Meldung erfolgt binnen 24 Stunden [K1].»",
+            "marked": False,
+        }],
+        "unapplied": [],
+        "revision": None,
+    })]
+    with pytest.raises(ValidationError):
+        ReviewFindingsPayload.model_validate({**sent[0][1], "label": "Verifikation: 1 Befund"})
+    # The verdict's own number orders the findings inside the pass; no reader reads it, so it stays there.
+    with pytest.raises(ValidationError):
+        ReviewFindingsPayload.model_validate(
+            {**sent[0][1], "findings": [{**sent[0][1]["findings"][0], "finding_id": "finding_1"}]}
+        )
+
+
+def test_a_finding_the_revision_left_standing_goes_out_with_its_reason_code():
+    """Why a finding was not applied is a code of the closed set the desk
+    words itself, never a sentence; the finding is the model's text and
+    passes the run's reader guard."""
+    applied = FindingResult(
+        finding_id="finding_1", output_id="chat", kind="output_requirement", criterion=None,
+        finding="Absatz gliedern.", quote="Erste Antwort.", state="applied",
     )
-    assert activity["detail"] == (
-        "Canvas „Memo“: Die Frist steht so nicht in [K1] „Hinweisblatt Meldewege“."
+    named = replace(
+        applied, finding_id="finding_2", finding="Gliederung ergänzen.",
+        state="named", reason="write_conflict",
     )
-    assert activity["findings"] == [{
-        "quote": "Die Meldung erfolgt binnen 24 Stunden [K1].",
-        "finding": "Die Frist steht so nicht in [K1] „Hinweisblatt Meldewege“.",
-        "target": "art_memo",
-    }]
+    results = [applied, named]
+    sent = _sent_findings(
+        unapplied=review_pass.unapplied_findings(results, {}, "de"),
+        revision=review_pass.revision_state(results),
+    )
+    assert sent == [("inqtrix.agent.review.findings", {
+        "findings": [],
+        "unapplied": [{
+            "target": "chat", "finding": "«Gliederung ergänzen.»", "reason": "write_conflict",
+        }],
+        "revision": "partially_discarded",
+    })]
+
+
+REVIEW_FINDING_REASONS = Path(__file__).resolve().parents[1] / "fixtures" / "review_finding_reasons.json"
+"""The reason codes the desk words for a finding a revision left standing;
+``reviewFindingReasons.parity.test.ts`` holds a text in each language of
+the desk against the same file."""
+
+
+def test_the_desk_reads_every_code_a_finding_left_standing_can_carry():
+    """A finding the revision left standing is counted
+    (:func:`~inqtrix.agents.kernel.review_edits.is_counted`); the two
+    reasons that ask for no revision never stand among them. Every other
+    code reaches the desk as a code, so the desk must know each one."""
+    assert json.loads(REVIEW_FINDING_REASONS.read_text(encoding="utf-8"))["codes"] == [
+        code for code in FINDING_REASONS if is_counted(code)
+    ]
 
 
 def test_the_raw_verdict_keeps_its_basis_ids():
@@ -836,24 +906,6 @@ def test_a_basis_id_the_verdict_never_declared_is_still_kept_out_of_the_text(cap
     assert "basis id(s) it never declared" in caplog.text
     assert "source:ref_ungenannt" not in caplog.text
     assert "diagnostic:run_mission:t9" not in caplog.text
-
-
-def test_a_malformed_review_result_reaches_the_reader_as_one_sentence(caplog):
-    """The raw text of a schema failure is model debris, not a reader line."""
-    review = Review(
-        transport=TRANSPORT_ROLE, reason="schema_invalid",
-        detail='{"complete": "kaputt", "basis": "source:ref_kd1"}',
-    )
-    with caplog.at_level("WARNING", logger="inqtrix"):
-        activity = review_pass.unavailable_activity(review, "de")
-    assert "source:ref_kd1" not in caplog.text
-    assert "reason=schema_invalid" in caplog.text
-    assert f"detail_chars={len(review.detail)}" in caplog.text
-    assert activity["reason"] == "schema_invalid"
-    assert activity["detail"] == (
-        "Die Prüfung lieferte kein auswertbares Ergebnis; der Grund steht "
-        "im Serverprotokoll."
-    )
 
 
 def test_both_review_transports_carry_the_reader_naming_rule():
@@ -1032,56 +1084,17 @@ def test_every_way_a_review_can_fail_has_a_sentence_in_both_languages():
     "Not verified" and "verification never ran" are the same absence on the
     wire; only the reason tells them apart. A failure mode without a
     sentence would reach the reader as silence in one language and as
-    English runtime text in the other.
+    English runtime text in the other. The sentence is a template of the
+    transcript line, which the desk words in both languages
+    (``narrationTemplates.parity.test.ts`` over the fixture the catalog is
+    held equal to).
     """
-    from inqtrix.i18n import MESSAGES
+    from inqtrix.harness.contracts.narration import NARRATION_TEMPLATES
 
     for reason in sorted(_review_failure_reasons()):
-        key = f"kernel_review_{reason}"
-        assert key in MESSAGES, f"a review failure without a reader sentence: {reason}"
-        assert set(MESSAGES[key]) >= {"de", "en"}, key
-
-
-def test_an_exhausted_budget_is_its_own_reason_and_not_model_debris(caplog):
-    """Exhaustion is distinguishable from a model error, a schema error and a cancel.
-
-    Its raw text is the runtime's own English limit line ("33 requested,
-    maximum 30"), which said nothing to a German reader and, worse, read
-    like the review had malfunctioned. The reason stays typed so the parent
-    can tell what happened; the sentence says what a person can act on.
-    """
-    from inqtrix.agents.work_profiles import WORK_RESULT_BUDGET_EXHAUSTED
-
-    review = Review(
-        transport=TRANSPORT_ROLE,
-        reason=WORK_RESULT_BUDGET_EXHAUSTED,
-        detail="Kernel tool budget exceeded: 33 requested, maximum 30.",
-    )
-    with caplog.at_level("WARNING", logger="inqtrix"):
-        activity = review_pass.unavailable_activity(review, "de")
-    assert f"reason={WORK_RESULT_BUDGET_EXHAUSTED}" in caplog.text
-    assert "33 requested, maximum 30" not in caplog.text
-    assert activity["reason"] == WORK_RESULT_BUDGET_EXHAUSTED
-    assert activity["detail"] == (
-        "Die Prüfung erreichte ihr Budget, bevor sie ein Urteil abgeben "
-        "konnte; der Grund steht im Serverprotokoll."
-    )
-    # Distinct from the neighbouring states, in the machine field and in the
-    # reader sentence alike.
-    schema = review_pass.unavailable_activity(
-        replace(review, reason="schema_invalid"), "de"
-    )
-    failed = review_pass.unavailable_activity(
-        replace(review, reason="failed"), "de"
-    )
-    assert len({activity["detail"], schema["detail"], failed["detail"]}) == 3
-    # One label heads every reason, so it claims only what all of them share:
-    # a review that reached its budget did run.
-    assert activity["label"] == schema["label"] == failed["label"]
-    assert activity["label"] == "Verifikation geschuldet, ohne verwertbares Urteil beendet"
-    assert review_pass.unavailable_activity(review, "en")["label"] == (
-        "Verification was owed and ended without a usable verdict"
-    )
+        assert f"kernel_review_{reason}" in NARRATION_TEMPLATES, (
+            f"a review failure without a reader sentence: {reason}"
+        )
 
 
 # -- what the handover says about the size of the subject ------------------- #
@@ -1131,63 +1144,56 @@ def test_the_review_role_inherits_the_tier_of_the_run_that_ordered_it():
         with pytest.raises(AwaitingReview):
             request_review(_host(children=[], port=port), _subject())
     (request,) = port.requests
-    assert (request.workflow_id, request.role, request.tier) == ("agent_kernel", "review", None)
+    assert (request.workflow_id, request.role) == ("agent_kernel", "review")
+    assert "tier" not in request.model_dump()
 
 
-def test_a_tier_that_owes_no_verification_needs_no_reason():
-    """Counter-case to the named reason: a waiver is a contract, not a failure.
+class SettledRoleStore(ChildStore):
+    """The run store of a review whose role ended: the role's row in *status*, and the verdict it stored."""
 
-    The two absences look identical on the wire, so they are told apart by
-    what the run says about itself: the waiver names the level it publishes
-    and carries no reason, because nothing went wrong.
-    """
-    waived = review_pass.waived_activity("labels", tier="schnell", language="de")
-    unavailable = review_pass.unavailable_activity(
-        Review(transport=TRANSPORT_ROLE, reason="unavailable", detail="Timeout"), "de"
+    def __init__(self, status: str, verdict: dict[str, Any]) -> None:
+        super().__init__([])
+        self.status = status
+        self.verdict = verdict
+
+    def get(self, run_id: str, *, visible_to: Any = None) -> dict[str, Any]:
+        return {"run_id": run_id, "status": self.status}
+
+    def result(self, run_id: str, *, visible_to: Any = None) -> dict[str, Any]:
+        return {"work_result": {"profile": "review", "status": "completed", "value": self.verdict, "read_before_result": []}}
+
+
+@pytest.mark.parametrize("status, outcome", [("completed", "ok"), ("cancelled", "cancelled")])
+def test_the_review_roles_end_keeps_the_last_position_of_its_row_and_counts_no_facts(status, outcome):
+    """The role's end is no operation's result: it counts no facts and names no warning. It keeps where the
+    segment's last frame of the role's row stood, and a role its reader stopped ends stopped, never failed."""
+    from inqtrix.harness.contracts.events import TOOL_FINISHED_EVENT
+    from inqtrix.harness.contracts.progress import FinalProgress, ToolFinishedPayload
+    from tests._process_loop import run_on_configured_loop
+    from tests.harness.progress_probe import probe_publisher
+
+    publisher, _clock, sent = probe_publisher()
+    with publisher.bind("invocation", review_pass.REVIEW_ROLE_ORIGIN) as row:
+        row.update(done=2, total=6)
+    run_on_configured_loop(publisher.pump())
+    events: list[Any] = []
+    host = replace(
+        _host(children=[], events=events),
+        execution=SimpleNamespace(
+            run_id="run_mission", policy=PolicySnapshot(child_workflows=frozenset({"agent_kernel"})), progress=publisher,
+        ),
+        run_service=SimpleNamespace(run_store=SettledRoleStore(status, _verdict())),
     )
-    assert waived["verify"] == "labels"
-    assert "reason" not in waived
-    assert waived["kind"] != unavailable["kind"]
-    assert unavailable["reason"] == "unavailable"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(review_pass, "choose_transport", lambda host, subject: TRANSPORT_ROLE)
+        request_review(host, _subject())
 
-
-def test_no_reason_lets_the_runtimes_own_language_reach_the_reader(caplog):
-    """The surface a fall-through would leak through.
-
-    `reader_detail` is what a German reader sees when a review delivered no
-    verdict. Handing back `review.detail` for any reason without a sentence
-    of its own would put the runtime's English there, e.g. "Kernel tool
-    budget exceeded: 33 requested, maximum 30." A new reason must not
-    reopen that: it gets the generic sentence, and the log says a sentence
-    is missing.
-    """
-    from inqtrix.agents.kernel import review_pass as rp
-    from inqtrix.i18n import MESSAGES
-
-    reasons = sorted(
-        key[len("review_unavailable_"):]
-        for key in MESSAGES
-        if key.startswith("review_unavailable_") and key != "review_unavailable_generic"
-    )
-    # Every reason the role path ends with has its sentence; "unavailable" is a role that could not start.
-    assert {"unavailable", "failed", "result_missing", "schema_invalid", "budget_exhausted"} <= set(reasons)
-    for reason in reasons:
-        detail = rp.reader_detail(
-            Review(transport=TRANSPORT_ROLE, reason=reason, detail="Raw runtime English."),
-            "de",
-        )
-        assert detail == MESSAGES[f"review_unavailable_{reason}"]["de"]
-        assert "Raw runtime English." not in detail
-
-    with caplog.at_level("WARNING", logger="inqtrix"):
-        unknown = rp.reader_detail(
-            Review(transport=TRANSPORT_ROLE, reason="timed_out", detail="Raw runtime English."),
-            "de",
-        )
-    assert unknown == MESSAGES["review_unavailable_generic"]["de"]
-    assert "no reader sentence exists" in caplog.text
-    assert "Raw runtime English." not in caplog.text
-    assert "detail_chars=20" in caplog.text
+    [finished] = [payload for event, payload in events if event == TOOL_FINISHED_EVENT]
+    ended = ToolFinishedPayload.model_validate(finished)
+    last = sent.frames[-1]
+    assert (ended.invocation_id, ended.tool, ended.outcome) == (review_pass.REVIEW_ROLE_ORIGIN, "review_role", outcome)
+    assert ended.final_progress == FinalProgress(stage=last.stage, done=last.done, total=last.total, unit=last.unit)
+    assert (dict(ended.result_facts), ended.warnings) == ({}, ())
 
 
 # -- one result per finding ---------------------------------------------------- #
@@ -1368,7 +1374,7 @@ def test_an_unknown_criterion_counts_as_none_and_says_so(raw, criteria, expected
     assert (assessment.located[0]["criterion"], "counts as none" in caplog.text) == expected
 
 
-def test_the_findings_activity_lists_what_was_located():
+def test_the_findings_list_what_was_located():
     """A quote that never anchored is model text, not the output's own."""
     subject = _subject()
     assessment = assess_review(Review(verdict=DeepReviewVerdict.model_validate(_verdict(
@@ -1379,10 +1385,8 @@ def test_the_findings_activity_lists_what_was_located():
             _finding("Kein solcher Satz.", finding="Absatz fehlt."),
         ],
     ))), subject)
-    activity = review_pass.findings_activity(assessment, "de", titles={"art_memo": "Memo"})
-    assert (
-        activity["label"], len(activity["findings"]), "Absatz fehlt." in activity["detail"],
-    ) == ("Verifikation: 2 Befunde", 2, False)
+    findings = review_pass.review_findings(assessment, "de")
+    assert [entry.quote for entry in findings] == ["Die Frist beträgt 30 Tage [W1].", "Fehler."]
 
 
 def test_the_revision_reads_only_the_bases_of_located_findings():
@@ -4281,30 +4285,6 @@ def test_a_criterion_without_a_reader_text_reads_as_written():
     assert "Kriterium offen: Höchstens 300 Wörter — 412 Wörter." in texts
 
 
-@pytest.mark.parametrize(("titles", "language", "expected"), [
-    pytest.param({}, "de", "Bedingung fehlt.", id="chat-only-de"),
-    pytest.param({}, "en", "Bedingung fehlt.", id="chat-only-en"),
-    pytest.param({"art_memo": "Memo"}, "de", "In der Antwort: Bedingung fehlt.", id="with-canvas-de"),
-    pytest.param({"art_memo": "Memo"}, "en", "In the answer: Bedingung fehlt.", id="with-canvas-en"),
-])
-def test_a_chat_finding_names_its_target_only_when_there_is_a_choice(
-    titles: dict[str, str], language: str, expected: str,
-) -> None:
-    """The regression: every finding read "Chat: …" — a mode name the reader
-    never chose. A run with one output needs no target; beside a canvas the
-    chat answer is named in reader words."""
-    from types import SimpleNamespace
-
-    assessment = SimpleNamespace(
-        located=[{"output_id": "chat", "finding": "Bedingung fehlt.", "quote": "X."}],
-        results=[],
-        names={},
-    )
-    activity = review_pass.findings_activity(assessment, language, titles=titles)
-    assert activity["detail"] == expected
-    assert "Chat:" not in activity["detail"]
-
-
 # -- knowledge mode: a run without any stored evidence ----------------------
 
 
@@ -4539,11 +4519,11 @@ def test_a_finding_only_the_providers_summary_could_check_leaves_its_passage_mar
     assessment = assess_review(review, subject)
     assert (assessment.status, assessment.located) == ("open", [])
     assert [(r.state, r.reason) for r in assessment.results] == [("named", "provider_context_only")]
-    activity = review_pass.findings_activity(assessment, "de", titles={})
-    assert [(item["quote"], item.get("marked")) for item in activity["findings"]] == [
+    findings = review_pass.review_findings(assessment, "de")
+    assert [(entry.quote, entry.marked) for entry in findings] == [
         ("Der Bonus beträgt 16 Prozent. [W1]", True),
     ]
-    assert review_pass.unapplied_activity(assessment.results, assessment.names, "de") is None
+    assert review_pass.unapplied_findings(assessment.results, assessment.names, "de") == []
 
 
 # -- every statement of the delivered text has its state ---------------------- #
@@ -5012,3 +4992,40 @@ def test_the_revision_writes_under_the_runs_decision(decision):
     llm = CallLLM([DeepRevisionBundle(edits=[{"finding_id": "finding_1", "replacement": "## Fristen\n\nFehler."}])])
     revise_outputs(_host(llm), subject, assess_review(review, subject), output_bundle="{}")
     assert llm.calls[0]["prompt"].split("\n", 1)[0] == decision.directive
+
+
+def test_every_reason_a_review_can_end_without_a_verdict_has_a_narration_template():
+    """A review that gives no verdict names its reason in the transcript by the template ``kernel_review_<reason>``.
+
+    The reasons are the words the review pass gives itself (``ended(...)`` and ``Review(reason=...)``), the
+    reason a role child settles with (``failed``) and every failed status a role's work result may store
+    (``WORK_RESULT_*``). A reason without a template would fail the line's check inside the review's own path.
+    """
+    import ast
+    import inspect
+
+    from inqtrix.agents import work_profiles
+    from inqtrix.harness.contracts.narration import NARRATION_TEMPLATES
+
+    literal: set[str] = set()
+    for node in ast.walk(ast.parse(inspect.getsource(review_pass))):
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "id", getattr(node.func, "attr", ""))
+        first = node.args[0] if node.args else None
+        if name == "ended" and isinstance(first, ast.Constant) and isinstance(first.value, str):
+            literal.add(first.value)
+        if name == "Review":
+            literal.update(
+                keyword.value.value
+                for keyword in node.keywords
+                if keyword.arg == "reason" and isinstance(keyword.value, ast.Constant)
+            )
+    stored = {
+        value
+        for name, value in vars(work_profiles).items()
+        if name.startswith("WORK_RESULT_") and value != work_profiles.WORK_RESULT_COMPLETED
+    }
+    reasons = literal | stored | {"failed"}
+    assert reasons >= {"context", "failed", "unavailable", "result_missing", "schema_invalid", "budget_exhausted"}
+    assert sorted(reason for reason in reasons if f"kernel_review_{reason}" not in NARRATION_TEMPLATES) == []

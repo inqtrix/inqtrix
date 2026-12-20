@@ -33,6 +33,10 @@ Key design decisions mirror :mod:`inqtrix.providers.anthropic`:
   thinking tokens inside ``maxTokens``.  The provider auto-raises
   the budget to a safe minimum when thinking is enabled.
 
+* **Streamed turns** — :meth:`BedrockLLM.astream_chat` sends the chat
+  turn over ConverseStream. boto3 reads the stream on a thread of the
+  provider lane, and each event crosses to the loop through a queue.
+
 Requires ``boto3``::
 
     uv sync
@@ -40,6 +44,7 @@ Requires ``boto3``::
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -47,6 +52,9 @@ import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+from dataclasses import dataclass
 from typing import Any
 
 from inqtrix import aio
@@ -54,13 +62,11 @@ from inqtrix.constants import (
     DEFAULT_LLM_MAX_OUTPUT_TOKENS,
     REASONING_TIMEOUT,
 )
-from inqtrix.exceptions import (
-    AgentModelCapacityError,
-    AgentRateLimited,
-    AgentRequiredToolCallMissing,
-    BedrockAPIError,
-)
+from inqtrix.exceptions import AgentRateLimited, BedrockAPIError
+from inqtrix.harness.contracts.errors import AgentModelCapacityError, AgentRequiredToolCallMissing
+from inqtrix.harness.contracts.model import ModelDelta, UsageBlock
 from inqtrix.providers._bedrock_messages import (
+    StreamedTurn,
     chat_turn,
     converse_tool_choice,
     to_converse,
@@ -79,9 +85,13 @@ from inqtrix.providers._claude import (
     with_block_binding,
 )
 from inqtrix.providers.attempts import (
+    AttemptSettlement,
+    AttemptUsage,
     AsyncNativeLLMProvider,
+    IncompleteStreamError,
     call_with_retries,
     estimate_request_tokens,
+    stream_with_retries,
 )
 from inqtrix.providers.base import (
     ChatTurn,
@@ -90,13 +100,10 @@ from inqtrix.providers.base import (
     _check_deadline,
     _operation_deadline,
     model_capacity_reason,
-    extract_usage_tokens,
-    cache_usage_details,
     parse_structured_response_content,
 )
 from inqtrix.providers._schema import strictify_json_schema
 from inqtrix.settings import ModelSettings
-from inqtrix.state import track_tokens
 
 import boto3  # type: ignore[import-untyped]
 import botocore.session  # type: ignore[import-untyped]
@@ -107,6 +114,7 @@ from botocore.exceptions import (  # type: ignore[import-untyped]
     ConnectionClosedError,
     ConnectionError as BotoConnectionError,
     EndpointConnectionError,
+    EventStreamError,
     ReadTimeoutError,
 )
 from botocore.tokens import FrozenAuthToken  # type: ignore[import-untyped]
@@ -154,6 +162,8 @@ _RETRYABLE_BEDROCK_TRANSPORT_ERRORS = (
     ReadTimeoutError,
     ConnectTimeoutError,
 )
+_CALL_ERRORS = (ClientError, *_RETRYABLE_BEDROCK_TRANSPORT_ERRORS)
+"""What a failed Converse call raises once its attempts are spent; :meth:`BedrockLLM._call_error` maps it."""
 
 # ---------------------------------------------------------------------------
 # Transport-client cache
@@ -193,6 +203,14 @@ _STRUCTURED_OUTPUT_MODEL_FRAGMENTS: tuple[str, ...] = (
 )
 
 
+def _warn_tool_choice(model: str) -> None:
+    if model and _first_warning("BedrockLLM", model, "tool_choice_none"):
+        log.warning(
+            "CONFIG: BedrockLLM: Converse has no tool_choice 'none'; "
+            "model=%s gets 'auto' on such turns.",
+            model,
+        )
+
 
 def _model_supports_structured_output(model: str) -> bool:
     """Return True when the Bedrock model id advertises JSON-schema output."""
@@ -230,6 +248,50 @@ def _retry_request_id(exc: BaseException) -> str:
     if not isinstance(response, dict):
         return ""
     return str((response.get("ResponseMetadata") or {}).get("RequestId") or "")
+
+
+def _status_error(client: Any, exc: EventStreamError) -> Exception:
+    """An exception event of a ConverseStream as the error its code raises before a stream began.
+
+    botocore names such an event by its member of the stream (``throttlingException``). The same
+    failure as an HTTP status is the modeled error (``ThrottlingException``) with that status, which
+    the retry rule and the error mapping of a Converse call read. An event the service model does not
+    name stays as it came.
+    """
+    error = exc.response.get("Error") or {}
+    stream = client.meta.service_model.operation_model("ConverseStream").output_shape.members["stream"]
+    shape = stream.members.get(str(error.get("Code") or ""))
+    if shape is None or shape.error_code is None:
+        return exc
+    status_error = client.exceptions.from_code(shape.error_code)(
+        {
+            "Error": {"Code": shape.error_code, "Message": str(error.get("Message") or "")},
+            "ResponseMetadata": {"HTTPStatusCode": (shape.metadata.get("error") or {}).get("httpStatusCode")},
+        },
+        "ConverseStream",
+    )
+    status_error.__cause__ = exc
+    return status_error
+
+
+@dataclass(frozen=True)
+class _ChatRequest:
+    """The Converse request of one chat turn, and what its answer has to give.
+
+    Attributes:
+        params: The request's parameters, the same for Converse and ConverseStream.
+        instruction: The instruction that stands in for a forced tool, when the model cannot be
+            forced; the answer must then call one of *tool_names*.
+        tool_names: The names of the tools the request offers.
+    """
+
+    params: dict[str, Any]
+    instruction: str | None
+    tool_names: tuple[str, ...]
+
+    @property
+    def model(self) -> str:
+        return str(self.params["modelId"])
 
 
 class BedrockLLM(
@@ -375,12 +437,13 @@ class BedrockLLM(
                 "api_key and profile_name are mutually exclusive: a Bedrock API "
                 "key replaces the AWS credentials of a profile."
             )
+        configured_models = [
+            default_model, classify_model, claim_extract_model, evaluate_model,
+            plan_model, answer_model, direct_chat_model, tier_high_model,
+            tier_mid_model, tier_fast_model, *(selectable_models or []),
+        ]
         if temperature is not None:
-            rejecting = models_rejecting_sampling([
-                default_model, classify_model, claim_extract_model, evaluate_model,
-                plan_model, answer_model, direct_chat_model, tier_high_model,
-                tier_mid_model, tier_fast_model, *(selectable_models or []),
-            ])
+            rejecting = models_rejecting_sampling(configured_models)
             if rejecting:
                 raise ValueError(
                     "temperature is not accepted by "
@@ -454,6 +517,8 @@ class BedrockLLM(
             claim_extract_model=self._claim_extract_model,
             evaluate_model=evaluate_model,
         )
+        for model in configured_models:
+            _warn_tool_choice(model)
         for warning in self._effort_config_warnings:
             log.warning(warning)
         self._log_authentication(profile=profile_name, region_name=region_name)
@@ -679,60 +744,78 @@ class BedrockLLM(
         becomes ``AgentRateLimited``.
         """
         use_model = str(params.get("modelId") or self._default_model)
-        operation_deadline = _operation_deadline(timeout, deadline)
+        options = self._attempt_options(
+            params, model=use_model, timeout=timeout, deadline=deadline, operation=operation
+        )
 
-        async def send() -> dict[str, Any]:
-            client, _read_timeout = self._client_for_deadline(operation_deadline)
+        async def send(settlement: AttemptSettlement) -> dict[str, Any]:
+            client, _read_timeout = self._client_for_deadline(settlement.deadline)
             response = await aio.run_provider_blocking(client.converse, **params)
-            return response if isinstance(response, dict) else {}
+            result = response if isinstance(response, dict) else {}
+            settlement.finish_reason = str(result.get("stopReason") or "")
+            settlement.usage = self._attempt_usage(result)
+            return result
 
         try:
             # The requests run on the provider lane of the process loop. A
             # caller on a loop of its own (a library user's asyncio, a
             # notebook) hands the whole call over, as every provider without
             # an async client does.
-            return await aio.on_process_loop(call_with_retries(
-                send,
-                provider_label="Bedrock",
-                model=use_model,
-                operation=operation,
-                deadline=operation_deadline,
-                outer_deadline=deadline,
-                timeout_label="Bedrock call",
-                configured_timeout_seconds=timeout,
-                error_code_for=_retry_error_code,
-                request_id_for=_retry_request_id,
-                transient_for=_is_transient,
-                estimated_input_tokens=estimate_request_tokens(params),
-                max_output_tokens=int(params.get("inferenceConfig", {}).get("maxTokens") or 0) or None,
-            ))
-        except ClientError as exc:
-            details = self._extract_error_details(exc)
-            if details.get("error_code") == "ThrottlingException":
-                raise AgentRateLimited(use_model, exc) from exc
-            api_error = self._build_api_error(
-                model=use_model, details=details, original=exc)
-            if (capacity_reason := model_capacity_reason(api_error)) is not None:
-                log.warning(
-                    "ALGO-FAIL model_capacity "
-                    "(model=%s, error_type=%s)",
-                    use_model,
-                    type(api_error).__name__,
-                )
-                raise AgentModelCapacityError(
-                    use_model,
-                    "llm_complete",
-                    str(api_error),
-                    reason=capacity_reason,
-                    original=api_error,
-                ) from exc
-            raise api_error from exc
-        except _RETRYABLE_BEDROCK_TRANSPORT_ERRORS as exc:
-            raise self._build_api_error(
-                model=use_model,
+            return await aio.on_process_loop(call_with_retries(send, **options))
+        except _CALL_ERRORS as exc:
+            raise self._call_error(exc, use_model) from exc
+
+    @staticmethod
+    def _attempt_options(
+        params: dict[str, Any], *, model: str, timeout: float, deadline: float | None, operation: str
+    ) -> dict[str, Any]:
+        """The options of the one retry loop for a Converse request; ``deadline`` is the operation's."""
+        return {
+            "provider_label": "Bedrock",
+            "model": model,
+            "operation": operation,
+            "deadline": _operation_deadline(timeout, deadline),
+            "outer_deadline": deadline,
+            "timeout_label": "Bedrock call",
+            "configured_timeout_seconds": timeout,
+            "error_code_for": _retry_error_code,
+            "request_id_for": _retry_request_id,
+            "transient_for": _is_transient,
+            "estimated_input_tokens": estimate_request_tokens(params),
+            "max_output_tokens": int(params.get("inferenceConfig", {}).get("maxTokens") or 0) or None,
+        }
+
+    def _call_error(self, exc: Exception, model: str) -> Exception:
+        """The error a Converse call ends with once its attempts are spent.
+
+        A ``ThrottlingException`` is :class:`AgentRateLimited`, a request too large for the model
+        :class:`AgentModelCapacityError`, any other failure :class:`BedrockAPIError`.
+        """
+        if not isinstance(exc, ClientError):
+            return self._build_api_error(
+                model=model,
                 details={"error_code": type(exc).__name__},
                 original=exc,
-            ) from exc
+            )
+        details = self._extract_error_details(exc)
+        if details.get("error_code") == "ThrottlingException":
+            return AgentRateLimited(model, exc)
+        api_error = self._build_api_error(model=model, details=details, original=exc)
+        if (capacity_reason := model_capacity_reason(api_error)) is not None:
+            log.warning(
+                "ALGO-FAIL model_capacity "
+                "(model=%s, error_type=%s)",
+                model,
+                type(api_error).__name__,
+            )
+            return AgentModelCapacityError(
+                model,
+                "llm_complete",
+                str(api_error),
+                reason=capacity_reason,
+                original=api_error,
+            )
+        return api_error
 
     # ------------------------------------------------------------------ #
     # Response extraction
@@ -758,22 +841,8 @@ class BedrockLLM(
         return "".join(parts)
 
     @staticmethod
-    def _extract_usage(response: dict[str, Any]) -> tuple[int, int]:
-        prompt_tokens, completion_tokens = extract_usage_tokens(
-            response,
-            input_keys=("inputTokens",),
-            output_keys=("outputTokens",),
-        )
-        details = BedrockLLM._cache_usage(response)
-        return prompt_tokens + sum(value or 0 for value in details.values()), completion_tokens
-
-    @staticmethod
-    def _cache_usage(payload: dict[str, Any]) -> dict[str, int | None]:
-        # Converse inputTokens excludes cache reads and writes.
-        return cache_usage_details(
-            payload.get("usage"), read_key="cacheReadInputTokens",
-            creation_key="cacheWriteInputTokens",
-        )
+    def _attempt_usage(payload: dict[str, Any]) -> AttemptUsage:
+        return AttemptUsage.from_native(payload.get("usage"), converse=True)
 
     # ------------------------------------------------------------------ #
     # LLMProvider interface
@@ -838,7 +907,6 @@ class BedrockLLM(
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
     ) -> str:
@@ -850,7 +918,6 @@ class BedrockLLM(
             model: Optional per-call Bedrock model override. When omitted,
                 the provider uses ``self._default_model``.
             timeout: Per-call timeout budget in seconds.
-            state: Optional mutable agent state for token tracking.
             deadline: Optional absolute monotonic deadline for the full
                 run.
 
@@ -869,7 +936,6 @@ class BedrockLLM(
             model=model,
             max_output_tokens=max_output_tokens,
             timeout=timeout,
-            state=state,
             deadline=deadline,
             reasoning_effort=reasoning_effort,
         )
@@ -883,7 +949,6 @@ class BedrockLLM(
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
     ) -> LLMResponse:
@@ -904,8 +969,6 @@ class BedrockLLM(
             timeout: Per-call timeout budget in seconds. Bedrock uses the
                 provider's retry loop instead of a dedicated per-request
                 timeout field.
-            state: Optional mutable agent state that receives token counts
-                through ``track_tokens()`` when provided.
             deadline: Optional absolute monotonic deadline for the full
                 run.
 
@@ -950,12 +1013,13 @@ class BedrockLLM(
             operation="complete",
         )
 
-        prompt_tokens, completion_tokens = self._extract_usage(raw)
+        usage = self._attempt_usage(raw)
         response = LLMResponse(
             content=self._extract_text(raw),
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            **self._cache_usage(raw),
+            prompt_tokens=usage.input_tokens or 0,
+            completion_tokens=usage.output_tokens or 0,
+            cache_read_tokens=usage.cache_read_tokens,
+            cache_creation_tokens=usage.cache_creation_tokens,
             model=use_model,
             finish_reason=str(raw.get("stopReason") or raw.get("stop_reason") or ""),
             raw=raw,
@@ -963,8 +1027,6 @@ class BedrockLLM(
                 params.get("inferenceConfig", {}).get("maxTokens") or 0
             ),
         )
-        if state is not None:
-            track_tokens(state, response)
         return response
 
     def supports_tool_calls(self, *, model: str | None = None) -> bool:
@@ -998,7 +1060,7 @@ class BedrockLLM(
         ``required`` forces a tool where the model and the request's thinking allow
         it; elsewhere the turn gets ``auto`` and an instruction in the system
         prompt, and a text answer raises
-        :class:`~inqtrix.exceptions.AgentRequiredToolCallMissing` for the kernel's
+        :class:`~inqtrix.harness.contracts.errors.AgentRequiredToolCallMissing` for the kernel's
         bounded correction. Converse has no ``none`` choice: such a turn gets
         ``auto`` with one WARNING per model, and the kernel's admission still
         refuses a call it does not allow. On a model whose thinking blocks are
@@ -1018,6 +1080,156 @@ class BedrockLLM(
         """
         if deadline is not None:
             _check_deadline(deadline)
+        request = self._chat_request(
+            messages, tools=tools, model=model, max_output_tokens=max_output_tokens,
+            reasoning_effort=reasoning_effort, tool_choice=tool_choice,
+        )
+        raw = await self._aconverse(
+            params=request.params, timeout=timeout, deadline=deadline, operation="chat"
+        )
+        return self._turn(raw, request)
+
+    def supports_streaming(self, *, model: str | None = None) -> bool:
+        """Whether :meth:`astream_chat` delivers a turn while the model writes.
+
+        It does for every model, over ConverseStream.
+        """
+        return True
+
+    async def astream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        max_output_tokens: int | None = None,
+        timeout: float = REASONING_TIMEOUT,
+        deadline: float | None = None,
+        reasoning_effort: str | None = None,
+        tool_choice: str | None = None,
+    ) -> AsyncIterator[ModelDelta]:
+        """The turn of :meth:`achat` in parts while the model writes, over ConverseStream.
+
+        The same request as :meth:`achat`, the same errors and the same turn. Text and tool calls
+        arrive as the model writes them, a reasoning block once it is complete
+        (:class:`~inqtrix.providers._bedrock_messages.StreamedTurn`); the usage and then the finish
+        come last, after the stream ended with Bedrock's ``metadata``. An exception event in the stream
+        is the status error of its code, as an HTTP status before any stream would be; a stream
+        that ends before its ``messageStop`` is incomplete
+        (:class:`~inqtrix.providers.attempts.IncompleteStreamError`). Each request is one attempt
+        of the shared retry loop (:func:`~inqtrix.providers.attempts.stream_with_retries`), read on
+        the provider lane (:meth:`_converse_events`).
+        """
+        if deadline is not None:
+            _check_deadline(deadline)
+        request = self._chat_request(
+            messages, tools=tools, model=model, max_output_tokens=max_output_tokens,
+            reasoning_effort=reasoning_effort, tool_choice=tool_choice,
+        )
+        options = self._attempt_options(
+            request.params, model=request.model, timeout=timeout, deadline=deadline, operation="chat"
+        )
+        answers: list[StreamedTurn] = []
+
+        async def send(settlement: AttemptSettlement) -> AsyncIterator[ModelDelta]:
+            answer = StreamedTurn(request.model)
+            answers.append(answer)
+            async with aclosing(self._converse_events(request.params, settlement.deadline)) as events:
+                async for event in events:
+                    settlement.accepted = True
+                    parts = answer.parts(event)
+                    if answer.usage is not None:
+                        settlement.finish_reason = answer.stop_reason or ""
+                        settlement.usage = self._attempt_usage(answer.response())
+                    for part in parts:
+                        yield part
+            if answer.stop_reason is None:
+                raise IncompleteStreamError("Bedrock ended the stream before its messageStop.")
+
+        try:
+            async with aclosing(stream_with_retries(send, **options)) as parts:
+                async for part in parts:
+                    yield part
+        except _CALL_ERRORS as exc:
+            raise self._call_error(exc, request.model) from exc
+        raw = answers[-1].response()
+        if answers[-1].usage is not None:
+            yield ModelDelta(kind="usage", usage=self._usage(raw))
+        turn = self._turn(raw, request)
+        yield ModelDelta(kind="finish", finish_reason=turn.finish_reason, model=turn.model)
+
+    async def _converse_events(self, params: dict[str, Any], deadline: float) -> AsyncIterator[dict[str, Any]]:
+        """The events of one ConverseStream request, read on the provider lane, handed to this loop in order.
+
+        boto3 reads a stream on its thread, and a read waits for as long as the model takes, so each
+        event crosses to this loop through a queue. Closing this stream ends the wait at once: the
+        thread reads no further event and closes the response as soon as its read returns, at the
+        latest at the client's read timeout. An exception event is the status error of its code
+        (:func:`_status_error`); a read that breaks ends the stream before its ``messageStop``.
+        """
+        loop = asyncio.get_running_loop()
+        handed: asyncio.Queue[tuple[dict[str, Any] | None, BaseException | None]] = asyncio.Queue()
+        stop = threading.Event()
+
+        def hand_over(event: dict[str, Any] | None, error: BaseException | None = None) -> None:
+            aio.call_on(loop, handed.put_nowait, (event, error))
+
+        def read() -> None:
+            if stop.is_set():
+                return
+            try:
+                client, _read_timeout = self._client_for_deadline(deadline)
+                stream = client.converse_stream(**params)["stream"]
+            except Exception as exc:  # noqa: BLE001 — the request's failure ends it on the loop
+                hand_over(None, exc)
+                return
+            try:
+                for event in stream:
+                    if stop.is_set():
+                        return
+                    hand_over(event)
+                hand_over(None)
+            except EventStreamError as exc:
+                hand_over(None, _status_error(client, exc))
+            except Exception as exc:  # noqa: BLE001 — a read that broke ends the stream unfinished
+                incomplete = IncompleteStreamError("Bedrock's stream broke before its messageStop.")
+                incomplete.__cause__ = exc
+                hand_over(None, incomplete)
+            finally:
+                stream.close()
+
+        async def start() -> None:
+            aio.run_provider_blocking(read)
+
+        # The provider lane is the process loop's: a caller on a loop of its own starts the read
+        # there, as a Converse call does, and gets the events on its own loop.
+        await aio.on_process_loop(start())
+        try:
+            while True:
+                event, error = await handed.get()
+                if error is not None:
+                    raise error
+                if event is None:
+                    return
+                yield event
+        finally:
+            stop.set()
+
+    def _chat_request(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None,
+        model: str | None,
+        max_output_tokens: int | None,
+        reasoning_effort: str | None,
+        tool_choice: str | None,
+    ) -> _ChatRequest:
+        """The Converse request of one chat turn, as :meth:`achat` describes it.
+
+        Raises:
+            ValueError: The conversation has no Converse form.
+        """
         use_model = model or self._default_model
         thinking_cfg, effort_value = self._call_thinking_and_effort(
             reasoning_effort, use_model=use_model
@@ -1030,12 +1242,8 @@ class BedrockLLM(
             tool_names=tool_names,
             forced_allowed=tool_forcing_allowed(use_model, thinking_cfg),
         )
-        if none_as_auto and _first_warning("BedrockLLM", use_model, "tool_choice_none"):
-            log.warning(
-                "CONFIG: BedrockLLM: Converse has no tool_choice 'none'; "
-                "model=%s gets 'auto' on such turns.",
-                use_model,
-            )
+        if none_as_auto:
+            _warn_tool_choice(use_model)
         if instruction:
             system = with_instruction(system, instruction)
         thinking_cfg, bound = with_block_binding(
@@ -1060,23 +1268,32 @@ class BedrockLLM(
         params.update(self._model_request_fields(
             thinking_cfg, effort_value, beta=THINKING_BINDING_BETA if bound else None
         ))
+        return _ChatRequest(params, instruction, tuple(tool_names))
 
-        raw = await self._aconverse(
-            params=params, timeout=timeout, deadline=deadline, operation="chat"
-        )
-        prompt_tokens, completion_tokens = self._extract_usage(raw)
+    def _turn(self, raw: dict[str, Any], request: _ChatRequest) -> ChatTurn:
+        """The kernel's turn of a Converse answer to *request*; the errors of :meth:`achat` when it is unusable."""
+        usage = self._attempt_usage(raw)
         turn = chat_turn(
             raw,
-            model=use_model,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cache=self._cache_usage(raw),
+            model=request.model,
+            prompt_tokens=usage.input_tokens or 0,
+            completion_tokens=usage.output_tokens or 0,
+            cache={"cache_read_tokens": usage.cache_read_tokens, "cache_creation_tokens": usage.cache_creation_tokens},
         )
-        if instruction and not turn.tool_calls:
+        if request.instruction and not turn.tool_calls:
             raise AgentRequiredToolCallMissing(
-                use_model, turn=turn, tool_names=tuple(tool_names)
+                request.model, turn=turn, tool_names=request.tool_names
             )
         return turn
+
+    @classmethod
+    def _usage(cls, raw: dict[str, Any]) -> UsageBlock:
+        """The usage of a Converse answer as a stream reports it, counted as :meth:`_turn` counts it."""
+        usage = cls._attempt_usage(raw)
+        return UsageBlock(
+            input_tokens=usage.input_tokens or 0, output_tokens=usage.output_tokens or 0,
+            cache_read_tokens=usage.cache_read_tokens, cache_creation_tokens=usage.cache_creation_tokens,
+        )
 
     def supports_structured_output(self, *, model: str | None = None) -> bool:
         """Return whether the selected Bedrock model supports JSON schemas.
@@ -1102,7 +1319,6 @@ class BedrockLLM(
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
     ) -> StructuredLLMResponse:
@@ -1121,7 +1337,6 @@ class BedrockLLM(
             timeout: Per-call timeout accepted for interface parity; the
                 Bedrock client uses its configured read timeout and the
                 shared retry loop.
-            state: Optional mutable token-accounting state.
             deadline: Optional absolute monotonic deadline.
 
         Returns:
@@ -1182,7 +1397,7 @@ class BedrockLLM(
             operation="structured_response",
         )
 
-        prompt_tokens, completion_tokens = self._extract_usage(raw)
+        usage = self._attempt_usage(raw)
         content = self._extract_text(raw)
         response = StructuredLLMResponse(
             parsed=parse_structured_response_content(
@@ -1191,9 +1406,10 @@ class BedrockLLM(
                 schema_name=schema_name,
             ),
             content=content,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            **self._cache_usage(raw),
+            prompt_tokens=usage.input_tokens or 0,
+            completion_tokens=usage.output_tokens or 0,
+            cache_read_tokens=usage.cache_read_tokens,
+            cache_creation_tokens=usage.cache_creation_tokens,
             model=use_model,
             finish_reason=str(raw.get("stopReason") or raw.get("stop_reason") or ""),
             raw=raw,
@@ -1202,8 +1418,6 @@ class BedrockLLM(
             ),
             schema_name=schema_name,
         )
-        if state is not None:
-            track_tokens(state, response)
         return response
 
     def is_available(self) -> bool:

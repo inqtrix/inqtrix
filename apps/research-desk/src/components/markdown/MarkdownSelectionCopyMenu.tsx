@@ -26,6 +26,8 @@ type CopiedMode = 'markdown' | 'plain' | null
 
 type MarkdownSelectionCopyMenuProps = ComponentPropsWithoutRef<'div'> & {
   markdown: string
+  /** Keep a provisional body mounted without offering selection actions. */
+  enabled?: boolean
   /** Mark the wrapped body as model-generated. Emits `data-ai-generated` /
    * `data-ai-producer` so a script, an extension, or an archiving tool can
    * identify generated text without parsing prose. Passed explicitly rather
@@ -52,6 +54,7 @@ type MarkdownSelectionCopyMenuProps = ComponentPropsWithoutRef<'div'> & {
 export function MarkdownSelectionCopyMenu({
   action,
   aiGenerated,
+  enabled = true,
   children,
   className,
   markdown,
@@ -103,6 +106,7 @@ export function MarkdownSelectionCopyMenu({
   }, [markdown])
 
   useEffect(() => {
+    if (!enabled) return
     document.addEventListener('selectionchange', refreshSelection)
     document.addEventListener('mouseup', refreshSelection)
     document.addEventListener('keyup', refreshSelection)
@@ -120,7 +124,7 @@ export function MarkdownSelectionCopyMenu({
         window.clearTimeout(copiedTimeoutRef.current)
       }
     }
-  }, [refreshSelection])
+  }, [enabled, refreshSelection])
 
   async function copySelectedText(mode: Exclude<CopiedMode, null>) {
     const value = mode === 'markdown' ? menu?.markdownText : menu?.plainText
@@ -148,7 +152,7 @@ export function MarkdownSelectionCopyMenu({
       ref={rootRef}
     >
       {children}
-      {menu && createPortal(
+      {enabled && menu && createPortal(
         <div
           className="fixed z-(--layer-overlay) flex items-center gap-1 inqtrix-menu-surface p-1"
           onMouseDown={(event) => event.preventDefault()}

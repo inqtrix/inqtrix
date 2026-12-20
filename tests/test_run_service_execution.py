@@ -16,6 +16,10 @@ from inqtrix import aio
 from inqtrix.harness.contracts.segments import CancelSignal
 
 
+from inqtrix.harness.contracts.budget import BudgetMeter
+from inqtrix.harness.contracts.errors import BudgetExhausted
+
+
 class _Handle:
     run_id = "run-terminal-type"
     parked = False
@@ -39,7 +43,8 @@ class _Handle:
     async def cancel(self, reason: str) -> None:
         self.calls.append(("cancel", reason))
 
-    async def fail(self, message: str, *, error_type: str) -> None:
+    async def fail(self, message: str, *, error_type: str, meter: str | None = None, detail_code: str = "") -> None:
+        self.meter = meter
         self.calls.append((error_type, message))
 
 
@@ -48,7 +53,9 @@ class _Algorithm:
         self._reason = reason
 
     def run(self, _request, *, runtime, context) -> RunResult:
-        del runtime, context
+        del runtime
+        if self._reason == "budget":
+            raise BudgetExhausted(BudgetMeter.INPUT_TOKENS, 10, 11)
         return RunResult(
             answer="",
             raw={
@@ -148,7 +155,7 @@ class _CompletedHandle(_Handle):
     async def total_elapsed_seconds(self) -> float:
         return self._total_elapsed
 
-    async def emit_answer(self, answer: str) -> None:
+    async def emit_answer(self, answer: str, **_kwargs) -> None:
         assert answer == "Done"
 
     async def complete(self, result: dict, snapshot=None) -> None:
@@ -178,12 +185,13 @@ def _execute(handle: _Handle, *, reason: str) -> None:
 def test_token_budget_cancellation_is_a_typed_failure() -> None:
     handle = _Handle()
 
-    _execute(handle, reason="token_budget_exceeded")
+    _execute(handle, reason="budget")
 
+    assert handle.meter == "input_tokens"
     assert handle.calls == [
         (
-            "token_budget_exceeded",
-            "The run reached the server-side token budget.",
+            "budget_exhausted",
+            "Budget exhausted: input_tokens.",
         )
     ]
 
@@ -191,7 +199,7 @@ def test_token_budget_cancellation_is_a_typed_failure() -> None:
 def test_client_cancel_wins_even_when_a_global_token_cap_is_active() -> None:
     handle = _Handle(cancelled=True)
 
-    _execute(handle, reason="token_budget_exceeded")
+    _execute(handle, reason="budget")
 
     assert handle.calls == [("cancel", "client_requested_cancel")]
 
@@ -280,7 +288,7 @@ def test_completed_knowledge_result_persists_safe_receipt_and_snapshot() -> None
 
 def test_agent_cancelled_exception_terminalizes_as_client_cancel() -> None:
     """An algorithm raising AgentCancelled ends as a CANCELLED run."""
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
     from inqtrix.execution_failures import terminate_native_run
 
     handle = _Handle()
@@ -345,8 +353,8 @@ class _TerminalFailureAlgorithm:
 @pytest.mark.parametrize(
     ("handle", "algorithm", "expected"),
     [
-        (_Handle(), _Algorithm("token_budget_exceeded"), "status=failed, failure_code=token_budget_exceeded"),
-        (_Handle(cancelled=True), _Algorithm("token_budget_exceeded"), "status=cancelled"),
+        (_Handle(), _Algorithm("budget"), "status=failed, failure_code=budget_exhausted, error_type=BudgetExhausted"),
+        (_Handle(cancelled=True), _Algorithm("budget"), "status=cancelled"),
         (_Handle(), _Algorithm("user_stopped"), "status=cancelled"),
         (_CompletedHandle(total_elapsed=1.0), _CompletedAlgorithm(), "status=completed"),
     ],
@@ -395,7 +403,7 @@ def test_an_exception_ends_its_segment_by_its_class(
     caplog: pytest.LogCaptureFixture, exc, terminal: str, expected: str
 ) -> None:
     """The frame writes the end of a body that raised itself, by the exception's class."""
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
 
     raised = exc if exc is not None else AgentCancelled("stop")
     handle = _Handle()
@@ -464,7 +472,7 @@ class _FencedPublisher:
     """A publisher whose publication a stop fenced off, as the durable store does."""
 
     async def publish(self, _handle, _answer, **_fields) -> None:
-        from inqtrix.exceptions import AgentCancelled
+        from inqtrix.harness.contracts.errors import AgentCancelled
 
         raise AgentCancelled("The run was stopped while its answer was published.")
 

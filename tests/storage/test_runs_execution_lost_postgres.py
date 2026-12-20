@@ -3,9 +3,10 @@
 A run row that stays ``queued``/``running`` while no process executes it
 is a dead end: clients poll a spinner forever, cancel requests are never
 observed, and the row holds an admission slot. These tests pin the three
-ways out — the retried worker-side terminal write, the read-triggered
-lost-execution fence, and the fail-first stuck-row failsafe — plus the
-guards that keep owned, parked, and queue-mode rows untouched.
+ways out — the retried worker-side terminal write, the lost-execution
+fence of the recovery step, and the fail-first stuck-row failsafe of the
+sweep — plus the guards that keep owned, parked, and queue-mode rows
+untouched. No read runs any of them.
 
 Every store gets its OWN engine (it drives its own event loop, and
 asyncpg pools are loop-affine); the test's own assertions use
@@ -57,7 +58,7 @@ WORKER_CONTRACTS = {
 class _SilentQueue:
     """A dispatch channel nobody consumes (queue-mode store shape)."""
 
-    async def enqueue(self, *, run_id: str, tenant_id: str) -> None:
+    async def enqueue(self, *, run_id: str, tenant_id: str, lane) -> None:
         del run_id, tenant_id
 
     def ack(self, message_id: str) -> None:
@@ -159,8 +160,10 @@ def _reset_restart_sweep_throttle(store) -> None:
 
 
 async def wait_for_status(store, run_id, statuses, timeout=10.0):
+    """Wait for *statuses* while the recovery step runs as on its clock; a read alone recovers nothing."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        await store.arecover()
         summary = await store.aget(run_id)
         if summary["status"] in statuses:
             return summary
@@ -352,10 +355,10 @@ async def test_owned_run_is_never_fenced(store, zero_grace):
         summary = await _submit(store, _work)
         run_id = summary["run_id"]
         await wait_for_status(store, run_id, {"running"})
-        _reset_fence_throttle(store)
-        assert (await store.aget(run_id))["status"] == "running"
-        _reset_fence_throttle(store)
-        assert (await store.aget(run_id))["status"] == "running"
+        for _ in range(2):
+            _reset_fence_throttle(store)
+            await store.arecover()
+            assert (await store.aget(run_id))["status"] == "running"
     finally:
         release.set()
     await wait_for_status(store, run_id, {"completed"})
@@ -379,6 +382,7 @@ async def test_waiting_rows_are_not_fence_candidates(store, zero_grace):
         )
     )
     _reset_fence_throttle(store)
+    await store.arecover()
     assert (await store.aget(run_id))["status"] == "waiting_for_approval"
 
 
@@ -437,7 +441,7 @@ async def test_lost_agent_child_wakes_parent_which_converges(
 
     A parent parked on its children survives a lost child as QUEUED (the
     wake), and — its closure being gone in no-queue mode — converges
-    through the fence itself on the next read instead of hanging.
+    through the fence itself on the next recovery step instead of hanging.
     """
     parent_id = f"run_parent_{uuid.uuid4().hex}"
     child_id = f"run_child_{uuid.uuid4().hex}"
@@ -589,7 +593,7 @@ async def test_the_restart_sweep_never_ends_a_run_this_process_created():
         await _seed_run(own_parked, status="waiting_for_approval", age_seconds=0, mode="agent_kernel", kind="agent")
         await _seed_run(own_queued, status="queued", age_seconds=0, queued_since_age=0)
 
-        await store.asweep()
+        await store.arecover()
 
         assert await _statuses(earlier, own_parked, own_queued) == {
             earlier: "failed",
@@ -609,11 +613,11 @@ async def test_a_run_created_while_the_clock_lags_the_store_still_counts_as_its_
         store._own_rows_since = time.time() + 30
         run_id = (await _submit(store, lambda handle: handle.wait("waiting_for_approval")))["run_id"]
         await wait_for_status(store, run_id, {"waiting_for_approval"})
-        # A sweep retried later in this process.
+        # A restart sweep retried later in this process.
         store._sweep_orphans = True
         _reset_restart_sweep_throttle(store)
 
-        await store.asweep()
+        await store.arecover()
 
         assert (await store.aget(run_id))["status"] == "waiting_for_approval"
     finally:
@@ -631,16 +635,16 @@ async def test_a_restart_sweep_that_rolled_back_is_retried_after_its_interval(mo
     parked = f"run_parked_{uuid.uuid4().hex}"
     await _seed_run(parked, status="waiting_for_approval", age_seconds=30, mode="agent_kernel", kind="agent")
     store = _build_store()
-    original = PostgresRunStore._delete_retained_runs_db
+    original = PostgresRunStore._recover_orphans_db
     failures = {"left": 1}
 
     async def fail_once(self, *args, **kwargs):
         if failures["left"]:
             failures["left"] -= 1
-            raise RuntimeError("synthetic cleanup failure")
+            raise RuntimeError("synthetic restart failure")
         return await original(self, *args, **kwargs)
 
-    monkeypatch.setattr(PostgresRunStore, "_delete_retained_runs_db", fail_once)
+    monkeypatch.setattr(PostgresRunStore, "_recover_orphans_db", fail_once)
     try:
         with caplog.at_level(logging.WARNING, logger="inqtrix.runs.postgres_store"):
             await store.astart()
@@ -649,11 +653,11 @@ async def test_a_restart_sweep_that_rolled_back_is_retried_after_its_interval(mo
         assert store._sweep_orphans is True
 
         # Within the interval a later pass leaves the sweep alone.
-        await store.asweep()
+        await store.arecover()
         assert await _statuses(parked) == {parked: "waiting_for_approval"}
 
         _reset_restart_sweep_throttle(store)
-        await store.asweep()
+        await store.arecover()
         assert await _statuses(parked) == {parked: "failed"}
         assert store._sweep_orphans is False
     finally:
@@ -661,8 +665,8 @@ async def test_a_restart_sweep_that_rolled_back_is_retried_after_its_interval(mo
 
 
 @pytest.mark.asyncio
-async def test_a_request_that_fails_after_the_sweep_leaves_it_to_a_later_pass():
-    """The caller's own error rolls the sweep back with its transaction; nothing is lost."""
+async def test_a_read_leaves_a_pending_restart_sweep_to_the_periodic_sweep():
+    """A read never runs the restart sweep, whether it succeeds or fails; the periodic sweep does."""
     parked = f"run_parked_{uuid.uuid4().hex}"
     await _seed_run(parked, status="waiting_for_input", age_seconds=30, mode="agent_kernel", kind="agent")
     store = _build_store()
@@ -673,7 +677,7 @@ async def test_a_request_that_fails_after_the_sweep_leaves_it_to_a_later_pass():
         assert store._sweep_orphans is True
 
         _reset_restart_sweep_throttle(store)
-        await store.asweep()
+        await store.arecover()
         assert await _statuses(parked) == {parked: "failed"}
     finally:
         await store.aclose()
@@ -712,6 +716,7 @@ async def test_queue_mode_never_fences(zero_grace):
     try:
         assert store._recovers_orphans is False
         _reset_fence_throttle(store)
+        await store.arecover()
         assert (await store.aget(run_id))["status"] == "running"
     finally:
         await store.aclose()
@@ -730,7 +735,9 @@ async def test_stuck_row_failsafe_fails_first_and_deletes_later():
     )
     store = await _started_store(queue=_SilentQueue())
     try:
-        final = await wait_for_status(store, run_id, {"failed"})
+        await store.asweep()
+        final = await store.aget(run_id)
+        assert final["status"] == "failed"
         assert final["error"]["type"] == "execution_lost"
         assert await _failed_event_count(run_id) == 1
         rows = await _db_fetch(
@@ -742,13 +749,35 @@ async def test_stuck_row_failsafe_fails_first_and_deletes_later():
             .where(runs.c.run_id == run_id)
             .values(finished_at=time.time() - 400)
         )
-        await store.alist()
+        await store.asweep()
         rows = await _db_fetch(
             select(runs.c.run_id).where(runs.c.run_id == run_id)
         )
         assert rows == [], (
             "terminal retention must delete the aged failed row"
         )
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stuck_row_failsafe_spares_a_run_that_started_working_just_now():
+    # Created long ago, waited, and began working a minute ago: the age
+    # counts from the latest start, not from creation.
+    run_id = f"run_revived_{uuid.uuid4().hex}"
+    await _seed_run(
+        run_id,
+        status="running",
+        age_seconds=8 * 86_400,
+        active_started_age=60,
+    )
+    store = await _started_store(queue=_SilentQueue())
+    try:
+        await store.asweep()
+        rows = await _db_fetch(
+            select(runs.c.status).where(runs.c.run_id == run_id)
+        )
+        assert rows[0].status == "running"
     finally:
         await store.aclose()
 
@@ -822,7 +851,7 @@ async def test_queued_ttl_fails_unconsumed_run_with_typed_error():
     )
     store = await _started_store(queue=_SilentQueue())
     try:
-        await store.alist()
+        await store.asweep()
         rows = await _db_fetch(
             select(runs.c.run_id, runs.c.status, runs.c.error).where(
                 runs.c.run_id.in_((stale_id, fresh_id))
@@ -855,7 +884,7 @@ async def test_a_run_waits_at_most_two_hours_in_the_queue():
     )
     store = await _started_store(queue=_SilentQueue())
     try:
-        await store.alist()
+        await store.asweep()
         rows = await _db_fetch(
             select(runs.c.run_id, runs.c.status, runs.c.error).where(
                 runs.c.run_id.in_((expired_id, waiting_id, resumed_id))
@@ -889,7 +918,7 @@ async def test_stale_queued_feed_keys_on_queued_since():
     )
     store = await _started_store(queue=_SilentQueue())
     try:
-        stale = dict(await store.astale_queued_runs(older_than_seconds=120))
+        stale = {rid for rid, _, _ in await store.aqueued_dispatches(older_than_seconds=120)}
         assert stale_id in stale
         assert resumed_id not in stale, (
             "an old submit freshly re-queued is NOT a stale dispatch"

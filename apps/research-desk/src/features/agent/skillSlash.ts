@@ -26,19 +26,13 @@ export function detectSkillSlash(
   }
 }
 
-/** The composer's direct commands: `/web` switches the session's web search
- * on, `/wissen` switches the session's project knowledge on (every visible
- * collection, until the knowledge glyph switches it off), `/canvas` pins the
- * response form to the canvas document. They are neither skills nor tool
- * hints, and never a second depth control.
- *
- * There is no `/chat` counterpart: the agent never raises a canvas
- * unasked, so there is no canvas to escape. The response form in the
- * run-setup menu still offers `chat` explicitly. */
+/** Source and format commands can also be the last word of the request.
+ * Delivery actions always require a separate, explicit selection. */
 export const COMPOSER_COMMAND_OPTIONS = [
   { id: 'web', token: 'web' },
-  { id: 'wissen', token: 'wissen' },
+  { id: 'knowledge', token: 'knowledge' },
   { id: 'canvas', token: 'canvas' },
+  { id: 'chat', token: 'chat' },
 ] as const
 
 export type ComposerCommandId = (typeof COMPOSER_COMMAND_OPTIONS)[number]['id']

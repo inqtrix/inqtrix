@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from inqtrix.core.constants import MODEL_NAME
+from inqtrix.constants import MODEL_NAME
 from inqtrix.legal import ai_disclosure_metadata, legal_metadata
 from inqtrix.version import __display_version__
 from inqtrix.runtime_logging import unwrap_provider

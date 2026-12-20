@@ -16,7 +16,7 @@ import asyncio
 
 import pytest
 
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.plugins.knowledge.operations import (
     KnowledgeSearchInput,
     KnowledgeSearchOutput,
@@ -26,14 +26,14 @@ from inqtrix.plugins.knowledge.operations import (
 from inqtrix.auth.principal import Principal
 from tests._catalog import answering_whole
 from tests._segments import SegmentsHost
-from tests._process_loop import run_on_configured_loop
+from tests._process_loop import run_on_configured_loop, with_runtime
 
 HOST = SegmentsHost()
 ANON = HOST.open(principal=Principal(user_id=None, kind="anonymous"))
 
 
 def _search_handler(service: object):
-    return build_handlers(service, HOST)["knowledge.search"]  # type: ignore[arg-type]
+    return build_handlers(service)["knowledge.search"]  # type: ignore[arg-type]
 
 
 class _UnusedService:
@@ -69,7 +69,7 @@ def _answering(output: KnowledgeSearchOutput):
     async def search(_payload, _context) -> KnowledgeSearchOutput:
         return output
 
-    return answering_whole("knowledge", {"knowledge.search": search}, host=HOST)
+    return answering_whole("knowledge", {"knowledge.search": search})
 
 
 def _run_tool(output: KnowledgeSearchOutput) -> str:
@@ -88,13 +88,9 @@ def _run_tool(output: KnowledgeSearchOutput) -> str:
         plugin_registry=registry,
         execution=ANON,
     )
-    try:
-        set_kernel_deps(deps)
-        return run_on_configured_loop(search.ainvoke({
-            "type": "tool_call", "id": "call_empty", "name": "search_project_knowledge", "args": {"query": "Frist?"},
-        })).content
-    finally:
-        set_kernel_deps(None)
+    return run_on_configured_loop(search.ainvoke(with_runtime({
+        "type": "tool_call", "id": "call_empty", "name": "search_project_knowledge", "args": {"query": "Frist?"},
+    }, deps.segment_context()))).content
 
 
 EMPTY_STORE = KnowledgeSearchOutput(

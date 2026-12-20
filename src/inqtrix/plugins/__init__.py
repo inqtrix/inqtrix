@@ -16,7 +16,7 @@ from inqtrix.harness import PluginRegistry, builtins_manifest
 from inqtrix.harness.contracts.plugins import PluginFactory, PluginStatus
 from inqtrix.plugins.canvas.manifest import FACTORY as CANVAS
 from inqtrix.plugins.context.manifest import FACTORY as CONTEXT
-from inqtrix.plugins.documents.manifest import FACTORY as DOCUMENTS
+from inqtrix.plugins.documents.manifest import FACTORY as DOCUMENTS, document_workflow as document_workflow
 from inqtrix.plugins.editor.manifest import FACTORY as EDITOR
 from inqtrix.plugins.knowledge.manifest import FACTORY as KNOWLEDGE
 from inqtrix.plugins.skills.manifest import FACTORY as SKILLS
@@ -33,11 +33,10 @@ here, never at runtime."""
 class PluginPorts:
     """What the composition root hands the plugins; ``None`` is a missing port.
 
-    The ports are the services the plugins' handlers call, and the segment host
-    answers what a call still asks the host for in its segment.
+    The ports are the services the plugins' handlers call; what a call still asks
+    the host for in its segment comes with the call's context (``ExecutionContext.host``).
 
     Attributes:
-        segment_host: The host of the segment that runs a call.
         context_sources: The sources of the executing conversation
             (``plugins.context.ports.ContextSourcesPort``).
         knowledge: The knowledge service.
@@ -49,7 +48,6 @@ class PluginPorts:
             (``plugins.documents.ports.AnalysisSourcesPort``).
     """
 
-    segment_host: Any = None
     context_sources: Any = None
     knowledge: Any = None
     search: Any = None

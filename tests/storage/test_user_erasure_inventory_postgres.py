@@ -182,6 +182,27 @@ def test_a_mention_of_the_user_is_actually_found() -> None:
     ).rows == 0
 
 
+def test_session_inputs_are_counted_with_their_authors_session() -> None:
+    async def content(session):
+        owner, other = uuid.uuid4(), uuid.uuid4()
+        await ensure_canonical_users(session, [owner, other], tenant_id=TENANT)
+        for user in (owner, other):
+            session_id = str(uuid.uuid4())
+            await session.execute(sa.insert(_tables()["agent_sessions"]).values(
+                id=session_id, tenant_id=TENANT, created_by_user_id=user,
+                created_at=_NOW, updated_at=_NOW,
+            ))
+            await session.execute(sa.insert(_tables()["agent_inputs"]).values(
+                input_id=f"inp_{uuid.uuid4()}", tenant_id=TENANT, session_id=session_id,
+                author_user_id=user, client_key=uuid.uuid4(), request_digest=_HASH,
+                sequence=1, delivery="next_step", text="Clarify.", created_at=_NOW,
+            ))
+        return owner
+
+    line = _line(_run(_seeded(content)), "agent_inputs", "author_user_id")
+    assert (line.rows, line.disposition, line.aggregate) == (1, Disposition.DELEGATE, "agent_session")
+
+
 def test_the_preview_counts_a_users_own_document() -> None:
     owner = uuid.uuid4()
 

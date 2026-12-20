@@ -15,7 +15,7 @@ from vcr.errors import CannotOverwriteExistingCassetteException
 from inqtrix.providers.azure import AzureOpenAILLM
 from tests.replay.engine.body_matcher import normalized_body
 
-pytestmark = pytest.mark.replay
+pytestmark = [pytest.mark.replay, pytest.mark.usefixtures("standalone_provider_calls")]
 
 _URL = "http://localhost:4000/canary"
 _PROMPT = "Was ist Inqtrix?"

@@ -808,11 +808,14 @@ class ResearchAgent:
         A cancelled caller sets the run's cancel probe, so the graph stops at
         its next checkpoint instead of running on for nobody.
         """
+        from inqtrix.auth.principal import ANONYMOUS_PRINCIPAL
         from inqtrix.graph import run
+        from inqtrix.harness.contracts.budget import BudgetPurpose
+        from inqtrix.services.provider_budget import standalone_call
 
         providers, strategies, settings = components
         try:
-            return await aio.run_legacy_segment(
+            work = await standalone_call(
                 functools.partial(
                     run,
                     question,
@@ -822,8 +825,11 @@ class ResearchAgent:
                     strategies=strategies,
                     settings=settings,
                     cancel_event=cancel_event,
-                )
+                ),
+                subject=ANONYMOUS_PRINCIPAL,
+                purpose=BudgetPurpose.AGENT_TURN,
             )
+            return await aio.run_legacy_segment(work)
         except asyncio.CancelledError:
             cancel_event.set()
             raise
@@ -910,21 +916,6 @@ class ResearchAgent:
             else:
                 search = create_search_provider(full_settings)
 
-        # Attach model metadata for providers that don't expose it
-        # (e.g. AnthropicLLM, custom LLMProvider implementations).
-        if llm is not None and not hasattr(llm, "models"):
-            from inqtrix.providers.base import ConfiguredLLMProvider
-
-            llm = ConfiguredLLMProvider(
-                llm,
-                ModelSettings(
-                    reasoning_model="",
-                    classify_model="",
-                    claim_extract_model="",
-                    evaluate_model="",
-                ),
-            )
-
         # Library callers inject providers directly; instrument them
         # exactly like the factory path so spans, call metrics and
         # ledger rows do not depend on the construction route. The
@@ -945,6 +936,10 @@ class ResearchAgent:
         from inqtrix.strategies import create_default_strategies, resolve_claim_extract_model
 
         served_llm = self._providers.llm
+        # Keep the library's model discovery surface on the served object.
+        # An empty selection leaves the provider's own default in charge.
+        if not hasattr(served_llm, "models"):
+            served_llm.models = ModelSettings()
         defaults = create_default_strategies(
             settings,
             llm=served_llm,

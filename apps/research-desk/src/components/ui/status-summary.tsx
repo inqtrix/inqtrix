@@ -11,7 +11,7 @@ import { cn } from '@/lib/utils'
 export function SummaryGroup({ children, label }: { children: ReactNode; label: string }) {
   return (
     <div>
-      <div className="px-2.5 pb-0.5 pt-1.5 t-caption text-muted-foreground/60">{label}</div>
+      <div className="px-2.5 pb-0.5 pt-1.5 t-caption text-muted-foreground">{label}</div>
       <div className="grid gap-0.5">{children}</div>
     </div>
   )

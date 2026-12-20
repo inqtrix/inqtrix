@@ -1,10 +1,110 @@
 @layer components {
+  @media (prefers-reduced-motion: no-preference) {
+    .agent-to-end {
+      animation: agent-to-end var(--motion-control);
+    }
+  }
 
   /* Agent Desk composer — source availability, one-message directives and
      execution settings stay distinct while sharing one compact footer. The
      container follows the actual timeline width, including a split Canvas. */
   .agent-composer-container {
     container: agent-composer / inline-size;
+  }
+
+  /* Anchor the buttons to the bottom of the same editor in both layouts.
+     The hidden settings must also leave the tab order. */
+  .agent-composer-body {
+    border-radius: var(--radius-2xl);
+    padding: 0.375rem 0.625rem calc(var(--size-control-sm) + 0.625rem);
+  }
+
+  .agent-composer-footer {
+    position: absolute;
+    inset-inline: 0.625rem;
+    bottom: 0.375rem;
+  }
+
+  .agent-composer-container:is([data-answer], [data-resting]:not(:focus-within, :has([data-state='open']))) {
+    .agent-composer-body {
+      border-radius: var(--radius-pill);
+      padding: 0.375rem;
+    }
+
+    .agent-inline-input-shell {
+      width: auto;
+      margin-inline: 2rem;
+    }
+
+    .agent-inline-input-shell .agent-inline-input {
+      min-height: 1.75rem;
+      padding-block: 0.125rem;
+    }
+
+    .agent-inline-input-shell > .pointer-events-none {
+      top: 0.125rem;
+    }
+
+    .agent-composer-footer {
+      inset-inline: 0.4375rem;
+      bottom: 0.4375rem;
+      pointer-events: none;
+    }
+
+    .agent-composer-footer button:enabled {
+      pointer-events: auto;
+    }
+  }
+
+  /* Keep menu triggers focusable for focus return from a portal. Focus
+     within the form reveals the toolbar immediately, including on Tab. */
+  .agent-composer-container[data-resting]:not(:focus-within, :has([data-state='open'])) {
+    .agent-execution-capsule,
+    .agent-execution-capsule button,
+    .agent-composer-primary > :not(:first-child) {
+      max-height: 0;
+      overflow: hidden;
+      opacity: 0;
+    }
+  }
+
+  .agent-composer-container[data-hint] .agent-composer-primary > :not(:first-child) {
+    visibility: hidden;
+  }
+
+  .agent-composer-container[data-answer] {
+    .agent-composer-primary,
+    .agent-execution-capsule {
+      visibility: hidden;
+    }
+
+    .agent-composer-body .agent-inline-input-shell {
+      margin-inline-start: 0.25rem;
+    }
+  }
+
+  .agent-inline-input-shell > .pointer-events-none {
+    color: var(--muted-foreground);
+    top: 0.5rem;
+    inset-inline-end: 0.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .agent-composer-body {
+      transition: padding var(--motion-control), border-radius var(--motion-control),
+        box-shadow var(--motion-control), border-color var(--motion-control);
+    }
+
+    .agent-inline-input-shell {
+      transition: margin var(--motion-control);
+    }
+
+    .agent-inline-input-shell .agent-inline-input {
+      transition: min-height var(--motion-control), padding var(--motion-control);
+    }
   }
 
   .agent-source-toggle {
@@ -146,7 +246,7 @@
     transform: rotate(7deg) scale(1.06);
   }
 
-  @container agent-composer (max-width: 703px) {
+  @container agent-composer (max-width: 479px) {
     .agent-run-setup-label,
     .agent-model-trigger-label,
     .agent-model-trigger > svg:last-child {
@@ -170,10 +270,6 @@
     .agent-composer-primary,
     .agent-composer-actions {
       gap: 0.25rem;
-    }
-
-    .agent-composer-quota .t-mono {
-      display: none;
     }
   }
 
@@ -389,4 +485,8 @@
   100% {
     background-position: 145% 0;
   }
+}
+@keyframes agent-to-end {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
 }

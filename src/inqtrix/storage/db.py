@@ -425,6 +425,14 @@ async def _finalize_tenant_session(
             raise
 
 
+def validate_tenant_scope(tenant_id: str, app_role: str) -> None:
+    """Check the transaction scope before either database driver opens the transaction."""
+    if not tenant_id.strip():
+        raise ValueError("tenant_id must be non-empty for a tenant session")
+    if app_role and not _SAFE_ROLE_PATTERN.fullmatch(app_role):
+        raise ValueError(f"app_role has an unsafe identifier shape: {app_role!r}")
+
+
 @asynccontextmanager
 async def tenant_session(
     session_factory: async_sessionmaker[AsyncSession],
@@ -454,10 +462,7 @@ async def tenant_session(
             not match the conservative identifier pattern (defense
             against SQL injection through configuration).
     """
-    if not tenant_id.strip():
-        raise ValueError("tenant_id must be non-empty for a tenant session")
-    if app_role and not _SAFE_ROLE_PATTERN.fullmatch(app_role):
-        raise ValueError(f"app_role has an unsafe identifier shape: {app_role!r}")
+    validate_tenant_scope(tenant_id, app_role)
     session = session_factory()
     transaction = session.begin()
     session_entered = False

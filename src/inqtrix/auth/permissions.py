@@ -459,9 +459,9 @@ class AuthorizationService:
         """Commit-ordered per-user generation, or None when unsupported.
 
         None means the membership backend has no generation (memory mode,
-        api-key principals): frame gates then fall back to the full
-        authorization chain on every frame — today's behavior, never a
-        silently weaker check.
+        api-key principals): frame gates then run the full authorization
+        chain at every decision, the first frame after each quarter of a
+        second — never a silently weaker check.
         """
         reader = getattr(self._members, "authorization_generation", None)
         if reader is None:

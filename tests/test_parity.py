@@ -311,7 +311,19 @@ class TestLlmCompareAnalysis:
         assert "Question" in user_prompt
         assert "Confidence" in user_prompt
 
-    def test_generate_llm_analysis_report_uses_selected_model(self):
+    def test_generate_llm_analysis_report_uses_selected_model(self, monkeypatch):
+        from inqtrix.harness.contracts.budget import current_budget_guard, current_capacity_subject
+        from inqtrix.auth.principal import ANONYMOUS_PRINCIPAL
+
+        original = _StubAnalysisLLM.complete
+
+        def observe(self, *args, **kwargs):
+            assert current_budget_guard() is not None
+            assert current_capacity_subject() == ANONYMOUS_PRINCIPAL
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(_StubAnalysisLLM, "complete", observe)
+
         question = QuestionSpec(
             id="q001",
             question="Question",

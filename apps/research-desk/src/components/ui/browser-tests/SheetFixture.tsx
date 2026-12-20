@@ -1,6 +1,5 @@
 import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import '@fontsource-variable/inter/index.css'
 
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'

@@ -1,21 +1,21 @@
-"""The concurrent-viewer histogram feeding the shared-poller decision.
+"""The concurrent-viewer histogram, observed where a viewer joins the process tail.
 
-A shared event poller per entity is worth building only if multiple
-viewers per run occur in practice. This instrument is that evidence
-gate: each new subscription observes the concurrency its entity just
-reached — per job kind, deliberately without entity ids.
+Each join observes the concurrency its run or job just reached — per job
+kind, deliberately without entity ids — for the run streams and the
+indexing streams alike.
 """
 
 from __future__ import annotations
 
+import asyncio
 import threading
-from types import SimpleNamespace
+from typing import Any
 
 from inqtrix.observability.metrics_defs import (
     active_metrics,
     set_active_metrics,
 )
-from inqtrix.runs.durable_store import DurableJobStoreBase
+from inqtrix.runs.indexing_memory import IndexingJobStore
 
 
 class _Recorder:
@@ -26,117 +26,153 @@ class _Recorder:
         self.observed.append((job_kind, concurrent))
 
 
-class _InertThread:
-    def start(self) -> None:
-        return None
+def _held_jobs(store: IndexingJobStore, count: int) -> tuple[list[str], threading.Event]:
+    """*count* jobs of their own collections that stay open until the test releases them."""
+    release = threading.Event()
+
+    def held(handle: Any) -> None:
+        assert release.wait(timeout=30)
+        handle.complete()
+
+    job_ids = [
+        store.submit(
+            collection_id=f"kc_viewers_{index}",
+            collection_name="Viewers",
+            embedding_model="stub-embed-8",
+            work=held,
+        )["job_id"]
+        for index in range(count)
+    ]
+    return job_ids, release
 
 
-def _store_stub() -> SimpleNamespace:
-    return SimpleNamespace(
-        _lock=threading.Lock(),
-        _closing=False,
-        _closed=False,
-        _subscriptions=set(),
-        _job_kind="Test job",
+def _indexing_store() -> IndexingJobStore:
+    return IndexingJobStore(
+        max_concurrent=1, max_queue_size=5, completed_ttl_seconds=30, event_buffer_size=10, history_limit=10
     )
 
 
-class _Subscription:
-    """Hashable stand-in (SimpleNamespace defines __eq__ and loses __hash__)."""
+def test_each_join_of_a_job_stream_observes_the_job_concurrency() -> None:
+    """The indexing stream's viewers join the store's tail, which feeds the histogram per join."""
+    store = _indexing_store()
+    (job_a, job_b), release = _held_jobs(store, 2)
 
-    def __init__(self, entity_id: str) -> None:
-        self.entity_id = entity_id
+    async def joins() -> None:
+        first = await store.asubscribe(job_a)
+        second = await store.asubscribe(job_a)
+        other = await store.asubscribe(job_b)
+        first.close()
+        third = await store.asubscribe(job_a)
+        for stream in (second, other, third):
+            stream.close()
 
-
-def _subscribe(store, entity_id: str) -> None:
-    DurableJobStoreBase._start_subscription(
-        store, _Subscription(entity_id), _InertThread()
-    )
-
-
-def test_each_join_observes_the_entity_concurrency() -> None:
     recorder = _Recorder()
     previous = active_metrics()
     set_active_metrics(recorder)  # type: ignore[arg-type]
     try:
-        store = _store_stub()
-        _subscribe(store, "run_a")
-        _subscribe(store, "run_a")
-        _subscribe(store, "run_b")
-        _subscribe(store, "run_a")
+        asyncio.run(joins())
     finally:
         set_active_metrics(previous)
+        release.set()
     assert recorder.observed == [
-        ("Test job", 1),
-        ("Test job", 2),
-        ("Test job", 1),
-        ("Test job", 3),
+        ("Durable indexing job", 1),
+        ("Durable indexing job", 2),
+        ("Durable indexing job", 1),
+        ("Durable indexing job", 2),
     ], (
-        "the histogram must see the concurrency the entity reached at "
-        "each join — per entity, never summed across entities"
+        "the histogram must see the concurrency the job reached at "
+        "each join — per job, never summed across jobs"
     )
 
 
-def test_without_active_metrics_subscription_still_registers() -> None:
+def test_without_active_metrics_a_job_stream_still_joins_its_tail() -> None:
+    store = _indexing_store()
+    (job_id,), release = _held_jobs(store, 1)
+
+    async def join() -> int:
+        stream = await store.asubscribe(job_id)
+        try:
+            return store.tail.viewers(job_id)
+        finally:
+            stream.close()
+
     previous = active_metrics()
     set_active_metrics(None)
     try:
-        store = _store_stub()
-        _subscribe(store, "run_a")
+        assert asyncio.run(join()) == 1
     finally:
         set_active_metrics(previous)
-    assert len(store._subscriptions) == 1
+        release.set()
 
 
-class _ConstructorStore:
-    """Records registrations; never starts the poller thread."""
+def test_each_join_of_the_run_tail_observes_the_run_concurrency() -> None:
+    """The run stream's viewers join the process tail, which feeds the same histogram per join."""
+    import asyncio
 
-    def __init__(self) -> None:
-        self.registered: list[tuple] = []
+    from inqtrix.runs.event_tail import TailHub, TailKey
 
-    def _start_subscription(self, subscription, thread) -> None:
-        self.registered.append((subscription, thread))
+    async def no_rows(*_args) -> list:
+        return []
 
+    async def joins() -> None:
+        hub = TailHub(no_rows, job_kind="Native run")
+        try:
+            first = hub.join(TailKey("default", "run_a"), head=0)
+            hub.join(TailKey("default", "run_a"), head=0)
+            hub.join(TailKey("default", "run_b"), head=0)
+            first.leave()
+            hub.join(TailKey("default", "run_a"), head=0)
+        finally:
+            await hub.aclose()
 
-def _polling_subscription(store, *, stream: bool | None):
-    from inqtrix.runs.durable_store import PollingJobSubscription
-
-    kwargs = {} if stream is None else {"stream": stream}
-    return PollingJobSubscription(
-        store,
-        "run_a",
-        "default",
-        [{"sequence": 1, "type": "inqtrix.run.progress"}],
-        terminal_events=frozenset({"inqtrix.run.completed"}),
-        thread_label="test-events",
-        **kwargs,
-    )
-
-
-def test_one_shot_replay_read_never_registers_a_viewer() -> None:
-    """``stream=False`` (the JSON polling fallback) is a replay read.
-
-    Registration is what feeds the viewer histogram AND spawns the
-    poller thread; a ~3s polling cadence counted as stream joins would
-    drown the 5b evidence gate in per-poll artifacts and read genuine
-    overlap as 1. Killing mutant: dropping ``and stream`` from the
-    constructor's registration gate.
-    """
-    store = _ConstructorStore()
-    subscription = _polling_subscription(store, stream=False)
-    assert store.registered == [], (
-        "a one-shot replay read must never register as a stream viewer"
-    )
-    assert subscription._thread is None, "and must not build a poller thread"
+    recorder = _Recorder()
+    previous = active_metrics()
+    set_active_metrics(recorder)  # type: ignore[arg-type]
+    try:
+        asyncio.run(joins())
+    finally:
+        set_active_metrics(previous)
+    assert recorder.observed == [
+        ("Native run", 1),
+        ("Native run", 2),
+        ("Native run", 1),
+        ("Native run", 2),
+    ]
 
 
-def test_streaming_subscription_default_still_registers() -> None:
-    # Control for the flag: the default (indexing store passes nothing)
-    # keeps the pre-flag behavior — non-terminal replay registers once.
-    store = _ConstructorStore()
-    subscription = _polling_subscription(store, stream=None)
-    assert len(store.registered) == 1
-    assert subscription._thread is not None
+def test_a_json_read_of_a_run_joins_no_tail() -> None:
+    """``stream=False`` reads one page and never counts as a viewer of the run."""
+    import asyncio
+
+    from inqtrix.runs.memory_store import RunStore
+    from tests._run_bodies import on_lane
+
+    store = RunStore(max_concurrent=1, max_queue_size=1, completed_ttl_seconds=30, event_buffer_size=10)
+    release = threading.Event()
+    run_id = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="q",
+        stack_name="default",
+        work=on_lane(lambda handle: (release.wait(5), handle.complete({}))),
+    )["run_id"]
+
+    async def read_once() -> tuple[int, int]:
+        page = await store.asubscribe(run_id, stream=False)
+        try:
+            after_the_page = store.tail.viewers(run_id)
+        finally:
+            page.close()
+        streamed = await store.asubscribe(run_id)
+        try:
+            return after_the_page, store.tail.viewers(run_id)
+        finally:
+            streamed.close()
+
+    try:
+        assert asyncio.run(read_once()) == (0, 1)
+    finally:
+        release.set()
 
 
 def test_the_real_histogram_carries_no_entity_labels() -> None:

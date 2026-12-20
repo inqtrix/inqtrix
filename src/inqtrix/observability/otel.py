@@ -32,7 +32,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Iterator, Mapping
 
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 
 if TYPE_CHECKING:  # pragma: no cover — typing only
     from opentelemetry.sdk.trace import TracerProvider
@@ -209,6 +209,33 @@ def shutdown_tracing() -> None:
         log.warning("Tracing flush failed.", exc_info=True)
 
 
+def record_run_wait(
+    run_id: str, reason: str, since: float, until: float, carrier: Mapping[str, Any] | None,
+) -> None:
+    """Close a parked interval in the original trace, without keeping a span alive across workers."""
+    if _otel_trace is None or not carrier:
+        return
+    from inqtrix.observability import semconv
+    from inqtrix.observability.propagation import TELEMETRY_FIELD, extract_context
+
+    try:
+        context = extract_context({TELEMETRY_FIELD: carrier})
+        if context is None:
+            return
+        tracer = _otel_trace.get_tracer("inqtrix.worker")
+        span = tracer.start_span(
+            "inqtrix.run.wait", context=context, start_time=int(since * 1e9),
+            attributes={
+                semconv.INQTRIX_RUN_ID: run_id,
+                semconv.INQTRIX_WAITING_FOR: reason,
+                semconv.observation_metadata_key("waiting_for"): reason,
+            },
+        )
+        span.end(end_time=int(max(since, until) * 1e9))
+    except Exception:  # noqa: BLE001 — telemetry never changes a committed decision
+        log.warning("Could not record a completed run wait.")
+
+
 @contextmanager
 def run_execute_span(
     *,
@@ -277,6 +304,8 @@ def operation_span(
     *,
     tracer_provider: Any | None = None,
     record_exceptions: bool = True,
+    root: bool = False,
+    start_time: int | None = None,
 ) -> Iterator[Any]:
     """Generic span for a service-start boundary (chat, indexing, ...).
 
@@ -285,7 +314,9 @@ def operation_span(
     injectable for tests. An exception escaping the span is recorded by its
     projection (:func:`projected_exceptions`); a span whose caller
     classifies exceptions itself passes ``record_exceptions=False`` and
-    records nothing here.
+    records nothing here. ``start_time`` (Unix nanoseconds) starts the span
+    before the block, where its work began before the block could open.
+    A root starts an independent trace while retaining the other context values.
     """
     if _otel_trace is None:
         yield None
@@ -293,14 +324,40 @@ def operation_span(
     tracer = _otel_trace.get_tracer(
         "inqtrix.runs", tracer_provider=tracer_provider
     )
+    context = None
+    if root:
+        from opentelemetry.trace import INVALID_SPAN, set_span_in_context
+
+        context = set_span_in_context(INVALID_SPAN)
     with tracer.start_as_current_span(
         name,
+        context=context,
         attributes=dict(attributes or {}),
+        start_time=start_time,
         record_exception=False,
         set_status_on_exception=False,
     ) as span, (
         projected_exceptions(span) if record_exceptions else nullcontext()
     ):
+        yield span
+
+
+@contextmanager
+def phase_span(phase_id: str, purpose: str, *, start_time: int | None = None) -> Iterator[Any]:
+    """The named span of one block of a workflow phase, ``phase.<phase_id>``, with *purpose* bound.
+
+    Every provider call inside the block that binds no purpose of its own is attributed to
+    *purpose*; a call that binds one keeps it. A stop of the run inside is no error
+    (:func:`projected_exceptions`). The run's phase reporter opens it for each block of a phase.
+    *start_time* (Unix nanoseconds) starts the span where the block's work began before the block could
+    open: the kernel's answer turn is known as one only once it ended.
+    """
+    from inqtrix.observability import semconv
+    from inqtrix.observability.context import bind_purpose
+
+    with operation_span(
+        f"phase.{phase_id}", {semconv.INQTRIX_PHASE: phase_id}, start_time=start_time
+    ) as span, bind_purpose(purpose):
         yield span
 
 
@@ -312,7 +369,7 @@ def projected_exceptions(span: Any) -> Iterator[None]:
     exception's text into the event and the status: the same exceptions
     (``Exception``, not a ``GeneratorExit`` or other ``BaseException``),
     recorded by :func:`record_projected_exception`. A stop of the run the
-    step saw itself (:class:`~inqtrix.exceptions.AgentCancelled`) is no
+    step saw itself (:class:`~inqtrix.harness.contracts.errors.AgentCancelled`) is no
     error: the span carries ``inqtrix.outcome`` ``cancelled``, as a provider
     generation the stop cut off does. The exception itself propagates
     unchanged.
@@ -679,16 +736,12 @@ def traced_thread_call(
 def _chat_turn_status(result: Any) -> str:
     """How a chat turn that returned ended, in the words of the run lines.
 
-    A turn can return a stop instead of raising it: a token-budget stop is a
-    cancelled result, a provider failure a result with a terminal failure.
-    Both end the turn as failed, as they end a run.
+    A turn can report a provider failure in its result or return a client cancellation.
     """
     failure_code = getattr(result, "failure_code", "")
     if failure_code:
         return f"status=failed, failure_code={failure_code}"
     if getattr(result, "cancelled", False):
-        if getattr(result, "cancel_reason", "") == "token_budget_exceeded":
-            return "status=failed, failure_code=token_budget_exceeded"
         return "status=cancelled"
     return "status=completed"
 

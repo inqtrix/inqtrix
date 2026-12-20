@@ -125,6 +125,11 @@ test('what must not change says why in words, and the own account cannot be eras
 })
 
 test('the open row offers a new password and the erasure, each in its dialog', async ({ page }) => {
+  const calls: string[] = []
+  await page.route('**/v1/admin/users/**', route => {
+    calls.push(route.request().method())
+    return route.fulfill({ status: 503 })
+  })
   await nameOf(page, 'Paul Henning').click()
   await expect(detail(page).locator('[data-user-actions]').getByRole('button')).toHaveText(['Passwort zurücksetzen', 'Konto löschen'])
   await detail(page).getByRole('button', { name: 'Passwort zurücksetzen' }).click()
@@ -138,7 +143,20 @@ test('the open row offers a new password and the erasure, each in its dialog', a
   await expect(nameOf(page, 'Paul Henning')).toHaveAttribute('aria-expanded', 'true')
 
   await detail(page).getByRole('button', { name: 'Konto löschen' }).click()
-  await expect(page.getByRole('dialog', { name: 'Konto löschen: Paul Henning' })).toBeVisible()
+  const dialog = page.getByRole('dialog', { name: 'Konto löschen: Paul Henning' })
+  await expect(dialog).toBeVisible()
+  const confirm = dialog.getByRole('button', { name: 'Endgültig löschen' })
+  await expect(dialog).toContainText('Nur dieses Beispielkonto')
+  await expect(confirm).toBeDisabled()
+  await expect(dialog.getByRole('textbox')).toBeVisible()
+  await dialog.getByRole('textbox').fill('wrong@example.com')
+  await expect(confirm).toBeDisabled()
+  await dialog.getByRole('textbox').fill('paul.henning@example.com')
+  await confirm.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(nameOf(page, 'Paul Henning')).toHaveCount(0)
+  await expect(nameOf(page, 'Mara Lindqvist')).toBeVisible()
+  expect(calls).toEqual([])
 })
 
 test('on a phone a row shows who and in which state, and the open row the rest', async ({ page }) => {

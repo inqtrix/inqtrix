@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from inqtrix.agents.kernel.deps import kernel_deps, named_tools
+from inqtrix.agents.kernel.deps import KernelDeps, named_tools
 from inqtrix.agents.kernel.projections.common import (
     _fail_call,
     _coverage_artifact,
@@ -17,6 +17,7 @@ from inqtrix.agents.kernel.projections.common import (
     _knowledge_material,
     _material_window_note,
     _offload_bulky_result,
+    _evidence_ids,
     _ref_note,
     _window_coverage,
 )
@@ -28,13 +29,13 @@ from inqtrix.knowledge.retrieval_warnings import (
     search_notice_lines,
 )
 from inqtrix.quote_limits import CITE_QUOTE_CHARS_MAX, CITE_QUOTE_MIN_WORDS, CITE_QUOTES_MAX
-from inqtrix.untrusted_content import (
+from inqtrix.harness.contracts.untrusted_content import (
     neutralize_fence_delimiters as _neutralize,
     untrusted_fence as _untrusted_fence,
 )
 
 
-def _window_was_read(document_id: str, version: str, start: int, end: int) -> bool:
+def _window_was_read(deps: KernelDeps, document_id: str, version: str, start: int, end: int) -> bool:
     """Whether this run transferred ``[start, end)`` of the document version.
 
     The run's coverage ledger is the record of what readers actually
@@ -43,7 +44,7 @@ def _window_was_read(document_id: str, version: str, start: int, end: int) -> bo
     """
     if not 0 <= start < end:
         return False
-    for entry in kernel_deps().source_coverage.entries():
+    for entry in deps.source_coverage.entries():
         if (entry["kind"], entry["source_id"], entry["version"]) == (
             "knowledge_document", document_id, version,
         ):
@@ -122,14 +123,13 @@ def _search_note_block(lines: list[str], *, limited: bool) -> str:
     return f"\n\n{header}\n" + "\n".join(lines)
 
 
-async def knowledge_search_text(output: Any) -> tuple[str, dict[str, Any]]:
+async def knowledge_search_text(deps: KernelDeps, output: Any) -> tuple[str, dict[str, Any]]:
     """What the model reads of one search of project knowledge, and what the run counts of it.
 
     The kernel still does this for the tool generated from ``knowledge.search``: it counts the
     search and the use of the knowledge base, registers the hits as evidence with their labels,
     names an empty reach apart from an empty result, and keeps the hit documents as material.
     """
-    deps = kernel_deps()
     deps.record_source_tool_use("knowledge")
     deps.knowledge_searches += 1
     # One line per family: only a degradation has pool and final
@@ -212,6 +212,7 @@ async def knowledge_search_text(output: Any) -> tuple[str, dict[str, Any]]:
     # every hit document staying visible to a later reader.
     return (
         await _offload_bulky_result(
+            deps,
             "Hits from the knowledge base:\n\n"
             + warning_block.lstrip()
             + ("\n\n" if warning_block else "")
@@ -220,24 +221,27 @@ async def knowledge_search_text(output: Any) -> tuple[str, dict[str, Any]]:
             reference_lines=ref_lines,
             status_lines="\n".join(warning_lines),
         ),
-        _knowledge_material(*((hit.document_id, hit.collection_id) for hit in output.hits)),
+        {
+            **_knowledge_material(*((hit.document_id, hit.collection_id) for hit in output.hits)),
+            **_evidence_ids(registered),
+        },
     )
 
 
-def knowledge_read_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
+def knowledge_read_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
     """The read of a knowledge document, once a role run may re-read it; a block fails the call."""
-    _fail_unless_released("knowledge_document", str(args.get("document_id") or ""))
+    _fail_unless_released(deps, "knowledge_document", str(args.get("document_id") or ""))
     return dict(args)
 
 
-def knowledge_read_text(output: Any) -> tuple[str, Mapping[str, object]]:
+def knowledge_read_text(deps: KernelDeps, output: Any) -> tuple[str, Mapping[str, object]]:
     """What the model reads of a knowledge window, with what it read and the document it depends on; it counts a use."""
-    kernel_deps().record_source_tool_use("knowledge")
+    deps.record_source_tool_use("knowledge")
     window = output.window
     # The title is user-supplied (an upload name): document data inside the fence, never framing outside it.
     fenced = _untrusted_fence(f"# {output.title}\n\n{output.text}", "knowledge-base")
     return (
-        _material_window_note(output, named_tools("{tool:knowledge.document.read}")) + f"\n{fenced}",
+        _material_window_note(output, named_tools("{tool:knowledge.document.read}", deps)) + f"\n{fenced}",
         {
             **_coverage_artifact(_window_coverage(
                 "knowledge_document", output.id, window.version,
@@ -268,20 +272,21 @@ def _cite_split(passages: list[str]) -> tuple[list[str], list[tuple[int, str]]]:
     return lines, quotes
 
 
-def cite_passages_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
+def cite_passages_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
     """The quotes of the passages the kernel hands on, for text this run read; a block or an unread window fails the call.
 
     Citing is part of reading: a role run cites only a document it may re-read, and
     every run only a window it read, under the version and range that window named.
     """
     document_id = str(args.get("document_id") or "")
-    _fail_unless_released("knowledge_document", document_id)
+    _fail_unless_released(deps, "knowledge_document", document_id)
     version, start, end = str(args.get("version") or ""), int(args["window_start"]), int(args["window_end"])
-    if not _window_was_read(document_id, version, start, end):
+    if not _window_was_read(deps, document_id, version, start, end):
         _fail_call(named_tools(
             "Not read in this run: cite only passages of a window you read "
             "with {tool:knowledge.document.read}, under the document id, source "
-            "version and text range that window named."
+            "version and text range that window named.",
+            deps,
         ))
     _lines, quotes = _cite_split(list(args.get("passages") or []))
     return {
@@ -291,12 +296,11 @@ def cite_passages_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[s
     }
 
 
-async def cite_passages_text(output: Any, args: Mapping[str, object]) -> tuple[str, Mapping[str, object]]:
+async def cite_passages_text(deps: KernelDeps, output: Any, args: Mapping[str, object]) -> tuple[str, Mapping[str, object]]:
     """Per passage, in the order given, its evidence label or why it cannot be cited; with the document it quotes.
 
     A citation labels text the run already read: it counts no use of a source.
     """
-    deps = kernel_deps()
     lines, quotes = _cite_split(list(args.get("passages") or []))
     evidence = [citation.evidence for citation in output.citations if citation.status == "cited" and citation.evidence]
     registered = {str(ref.get("reference_id") or ""): ref for ref in await deps.register_references(evidence)}
@@ -308,4 +312,7 @@ async def cite_passages_text(output: Any, args: Mapping[str, object]) -> tuple[s
             lines[index] = f"{index + 1}. {_ref_note(ref)}"
         else:
             lines[index] = f"{index + 1}. Not citable: {_CITE_REFUSALS.get(citation.status, citation.status)}"
-    return "\n".join(lines), _knowledge_material((str(args.get("document_id") or ""), collection_id))
+    return "\n".join(lines), {
+        **_knowledge_material((str(args.get("document_id") or ""), collection_id)),
+        **_evidence_ids(registered),
+    }

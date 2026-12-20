@@ -10,7 +10,6 @@ function run(overrides: Partial<AgentRunRecord> = {}): AgentRunRecord {
     question: 'Marktanalyse',
     status: 'running',
     phase: 'intake',
-    station: 'intake',
     createdAt: '2026-07-02T10:00:00.000Z',
     lastSequence: 0,
     approvals: [],
@@ -69,7 +68,7 @@ describe('routeAgentRunToView', () => {
 
   it('keeps execution on the control-room overview, also while a gate waits', () => {
     for (const status of ['running', 'waiting_for_approval'] as const) {
-      expect(routeAgentRunToView(run({ phase: 'execution', station: 'execution', status }))).toEqual({
+      expect(routeAgentRunToView(run({ phase: 'execution', status }))).toEqual({
         descriptor: { view: 'run', runId: 'run_agent_1' },
         urgency: 'open-only',
       })
@@ -79,7 +78,6 @@ describe('routeAgentRunToView', () => {
   it('the streaming memo wins against everything with synthesis urgency', () => {
     const record = run({
       phase: 'execution',
-      station: 'execution',
       artifactOrder: ['memo1'],
       artifacts: { memo1: memo('writing') },
     })
@@ -93,7 +91,6 @@ describe('routeAgentRunToView', () => {
     const record = run({
       status: 'completed',
       phase: 'done',
-      station: 'execution',
       artifactOrder: ['memo1'],
       artifacts: { memo1: memo('ready') },
     })
@@ -107,7 +104,6 @@ describe('routeAgentRunToView', () => {
     const record = run({
       status: 'completed',
       phase: 'done',
-      station: 'execution',
       artifactOrder: ['deliverable1'],
       artifacts: { deliverable1: deliverable('ready') },
     })
@@ -121,7 +117,6 @@ describe('routeAgentRunToView', () => {
     const record = run({
       status: 'completed',
       phase: 'done',
-      station: 'execution',
       artifactOrder: ['deliverable1', 'memo1'],
       artifacts: { deliverable1: deliverable('ready'), memo1: memo('ready') },
     })

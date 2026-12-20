@@ -11,12 +11,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from inqtrix.agents.kernel.deps import kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.kernel.projections.children import _merge_child_evidence
-from inqtrix.agents.kernel.projections.common import _offload_bulky_result
+from inqtrix.agents.kernel.projections.common import _evidence_ids, _offload_bulky_result
 from inqtrix.harness.contracts.errors import OperationError
 from inqtrix.harness.contracts.ports import ResearchReport
-from inqtrix.untrusted_content import untrusted_fence as _untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence as _untrusted_fence
 
 log = logging.getLogger(__name__)
 
@@ -57,13 +57,12 @@ class KernelReportsPort:
         )
 
 
-def report_read_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
+def report_read_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
     """The read of a report the user attached; any other id is refused as before.
 
     Only what the user attached to this run: otherwise the model could read any run id it can
     see, and the attachment is the consent, not the visibility.
     """
-    deps = kernel_deps()
     wanted = str(args.get("report_id") or "").strip()
     if wanted not in set(deps.attached_report_ids or ()):
         attached = ", ".join(deps.attached_report_ids or ()) or "(none)"
@@ -71,12 +70,11 @@ def report_read_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str
     return {"report_id": wanted}
 
 
-async def report_read_text(output: Any) -> tuple[str, Mapping[str, object]]:
+async def report_read_text(deps: KernelDeps, output: Any) -> tuple[str, Mapping[str, object]]:
     """What the model reads of an attached report: its text with the run's labels and its evidence."""
-    from inqtrix.agents.prompts import attached_report_title
+    from inqtrix.agents.prompts import REPORT_TITLE_SOURCE, attached_report_title
     from inqtrix.evidence import attach_web_search_lineage
 
-    deps = kernel_deps()
     references = [dict(ref) for ref in output.references]
     if isinstance(output.web_search_ledger, dict):
         await deps.register_web_search_ledger(output.web_search_ledger)
@@ -85,7 +83,9 @@ async def report_read_text(output: Any) -> tuple[str, Mapping[str, object]]:
     # ledger and translate the labels in the text. The model is never handed a mapping: a
     # verbatim-copied [E3] would be invisible to the citation check, and a copied [W3] would
     # silently resolve to a DIFFERENT source.
-    body, rename_note, source_lines = await _merge_child_evidence(output.answer, references, gathered=False)
+    body, rename_note, source_lines, ids = await _merge_child_evidence(
+        deps, output.answer, references, gathered=False
+    )
     # A report has no title of its own (no H1 anywhere in the corpus): the run's question is
     # what the UI shows, so it is the name here. It is stored text, sometimes another user's
     # and several lines long: like in the first message it stands in a fence, never on the
@@ -97,9 +97,10 @@ async def report_read_text(output: Any) -> tuple[str, Mapping[str, object]]:
     text = (
         f"Research report {output.report_id}\n"
         "Title (stored text, sometimes written by another user):\n"
-        f"{_untrusted_fence(title, 'artifact-titles')}\n"
+        f"{_untrusted_fence(title, REPORT_TITLE_SOURCE)}\n"
         f"Sources in the report: {len(references)}\n\n"
         f"{_untrusted_fence(body, 'research-report')}{rename_note}"
         + (f"\n\nEvidence:\n{source_lines}" if source_lines else "")
     )
-    return await _offload_bulky_result(text, tool="read_research_report", reference_lines=source_lines), {}
+    text = await _offload_bulky_result(deps, text, tool="read_research_report", reference_lines=source_lines)
+    return text, _evidence_ids(ids)

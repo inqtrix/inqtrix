@@ -107,31 +107,12 @@ def test_apply_overrides_no_op_when_empty():
     assert apply_overrides(base, overrides) is base
 
 
-def test_env_agent_tier_bridges_depth_without_request_overrides():
-    """An operator-level AGENT_TIER must resolve to a CONSISTENT
-    (tier, depth) pair — the durable replay body re-parses the echoed
-    pair and a contradiction would 400 every run at worker claim time."""
+def test_tier_resolution_uses_request_then_environment_then_standard():
+    assert AgentSettings().tier == "standard"
     base = AgentSettings(AGENT_TIER="tief")
-    resolved = apply_overrides(base, None)
-    assert resolved.agent_tier == "tief"
-    assert resolved.depth == "deep"
-
-
-def test_env_agent_tier_bridge_with_unrelated_request_override():
-    base = AgentSettings(AGENT_TIER="tief")
-    resolved = apply_overrides(base, AgentOverridesRequest(max_rounds=3))
-    assert resolved.agent_tier == "tief"
-    assert resolved.depth == "deep"
-    assert resolved.max_rounds == 3
-
-
-def test_request_depth_wins_over_contradicting_env_tier():
-    """Explicit request depth beats the env default tier (request beats
-    env everywhere); the run keeps legacy depth semantics, visibly."""
-    base = AgentSettings(AGENT_TIER="gruendlich")
-    resolved = apply_overrides(base, AgentOverridesRequest(depth="deep"))
-    assert resolved.agent_tier == ""
-    assert resolved.depth == "deep"
+    assert apply_overrides(base, None).tier == "tief"
+    assert apply_overrides(base, AgentOverridesRequest(max_rounds=3)).tier == "tief"
+    assert apply_overrides(base, AgentOverridesRequest(tier="schnell")).tier == "schnell"
 
 
 def test_apply_overrides_merges_into_agent_settings():
@@ -644,12 +625,7 @@ def test_native_runs_direct_mode_returns_mode_summary(
     assert captured["settings"].skip_search is True
 
 
-def test_depth_override_validates_and_merges():
-    """`depth` rides the generic whitelist: 'deep' merges
-    into AgentSettings, anything outside the vocabulary raises."""
-    overrides = AgentOverridesRequest.model_validate({"depth": "deep"})
-    merged = apply_overrides(AgentSettings(), overrides)
-    assert merged.depth == "deep"
-    assert AgentSettings().depth == "normal"
+@pytest.mark.parametrize("old", [{"depth": "deep"}, {"agent_tier": "tief"}, {"tier": "deep"}])
+def test_unrecognized_fields_or_values_are_not_reinterpreted(old):
     with pytest.raises(ValidationError):
-        AgentOverridesRequest.model_validate({"depth": "ultra"})
+        AgentOverridesRequest.model_validate(old)

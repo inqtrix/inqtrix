@@ -2,6 +2,7 @@ import type {
   AgentSourceControl,
   AgentLimitCapabilities,
   AgentPermissionModeEntry,
+  AgentTierCapability,
   AgentToolManifestEntry,
   InqtrixCapabilities,
 } from '@/features/researchRuns/types'
@@ -37,8 +38,8 @@ export type ToolAvailabilityRow = {
 
 export type AgentOverview = {
   /** Whether the kernel runs on this deployment — `active`, or
-   * `unavailable` when the server did not register it. Always rendered:
-   * an absent row would hide that the engine exists. */
+   * `unavailable` when the server did not register it. The composer
+   * explains unavailability instead of offering an unusable choice. */
   kernel: 'active' | 'unavailable'
   /** Why the kernel is unavailable, as the server names it
    * (`feature_status.agent_kernel.reason_code`); null otherwise. */
@@ -51,6 +52,7 @@ export type AgentOverview = {
   /** Null on older servers. The UI hides the group instead of inventing
    * defaults that may disagree with operator policy. */
   limits: AgentLimitCapabilities | null
+  budget?: AgentOverviewSource['budget']
 }
 
 /** The approval row each availability row stands for: a tool behind that
@@ -118,6 +120,7 @@ export type AgentOverviewSource = {
   tools: AgentToolManifestEntry[]
   permission_modes?: Record<string, AgentPermissionModeEntry>
   limits?: AgentLimitCapabilities
+  budget?: NonNullable<InqtrixCapabilities['agent']>['budget']
   source_controls: AgentSourceControl[]
   /** The server accepts `knowledge_filters.scope = "all"` (session
    * knowledge switch); absent on older servers. */
@@ -147,19 +150,6 @@ export function sourceAvailabilityFromOverviewSource(
   }
 }
 
-export type AgentDepth = 'normal' | 'deep'
-
-/** Resolve one depth value for both composer display and run submission.
- * An explicit user choice wins; unknown/legacy capability values fail to the
- * backwards-compatible normal mode. */
-export function effectiveAgentDepth(
-  selected: AgentDepth | null | undefined,
-  capabilityDefault: string | null | undefined,
-): AgentDepth {
-  if (selected) return selected
-  return capabilityDefault === 'deep' ? 'deep' : 'normal'
-}
-
 /** The permission mode a run starts in: the selection while the server still
  * offers it, otherwise the server's default. A selection can outlive the offer
  * when an operator turns a mode off while the desk stays open. */
@@ -174,12 +164,26 @@ export function effectiveAgentAutonomy(
 
 /** Whether a run can start: on a server only with the registered kernel;
  * without it the composer shows the server's reason and sends nothing. The
- * demo always can. */
-export function agentRunsAvailable(
+ * demo always can. `unknown` while the server's capabilities have not
+ * answered: the composer sends nothing yet and says nothing about it. */
+export function agentRunsState(
   features: InqtrixCapabilities['features'] | null | undefined,
   serverEnabled: boolean,
+): 'available' | 'unavailable' | 'unknown' {
+  if (!serverEnabled) return 'available'
+  if (!features) return 'unknown'
+  return features.agent_kernel === true ? 'available' : 'unavailable'
+}
+
+/** Whether a run of the Stufe *tier* owes a review pass, as the published
+ * Stufen say (a `verify` level of `labels` owes none). Not assumed where the
+ * Stufe or the list is unknown. */
+export function reviewOwed(
+  tier: string | undefined,
+  tiers: readonly Pick<AgentTierCapability, 'id' | 'verify'>[] | null | undefined,
 ): boolean {
-  return !serverEnabled || features?.agent_kernel === true
+  const verify = tier ? tiers?.find((entry) => entry.id === tier)?.verify : undefined
+  return verify !== undefined && verify !== 'labels'
 }
 
 export function buildAgentOverview({
@@ -219,5 +223,6 @@ export function buildAgentOverview({
     approvals,
     tools,
     limits: agent?.limits ?? null,
+    budget: agent?.budget,
   }
 }

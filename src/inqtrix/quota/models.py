@@ -10,8 +10,13 @@ from __future__ import annotations
 
 import datetime as _dt
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from inqtrix.harness.contracts.budget import SegmentSettlement
 
 #: Sentinel ``subject_user_id`` for the tenant-wide default limit row (the
 #: admin's "Standard für alle"). ``None`` can never collide with a
@@ -52,6 +57,25 @@ class QuotaSubject:
 
     tenant_id: str
     user_id: uuid.UUID
+
+
+def segment_charges(settlement: SegmentSettlement) -> tuple[tuple[str, QuotaDimension, int], ...]:
+    """The segment's own measurements, in the same lock order in both stores."""
+    charges = (
+        (settlement.billing_id("llm"), QuotaDimension.LLM_TOKENS, settlement.llm_tokens),
+        (settlement.billing_id("embedding"), QuotaDimension.EMBEDDING_TOKENS, settlement.embedding_tokens),
+    )
+    return tuple(item for item in charges if item[2])
+
+
+@dataclass(frozen=True)
+class RunQuota:
+    """One metered root. The queue checks its actual counter in the admission transaction."""
+
+    subject: QuotaSubject
+    now: float
+    check: Callable[[int, dict[uuid.UUID | None, dict[QuotaDimension, int]]], None]
+    charge_local: Callable[[RunQuota, str | None], None] | None = None
 
 
 @dataclass(frozen=True)

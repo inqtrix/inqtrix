@@ -1,4 +1,5 @@
 import { isActiveAgentRun, type AgentRunRecord } from './model'
+import { answerArtifact, isPublishedAnswer } from './runPresentation'
 
 /**
  * Scroll identity and growth signal of the agent transcript.
@@ -21,26 +22,31 @@ export function agentScrollKey(
   return id ? `agent:${id}` : null
 }
 
+// The answer body, references and review can arrive together after the
+// last event. Their arrival settles the view even if the text is unchanged.
+function awaitingPublication(run: AgentRunRecord): boolean {
+  if (run.status !== 'completed') return false
+  const answer = answerArtifact(run)
+  return answer?.status === 'ready' && !isPublishedAnswer(answer)
+}
+
 /**
  * A value that changes exactly when the transcript grew.
  *
- * `lastSequence` is the highest event sequence applied to a run, so it
- * advances on every appended step, streamed token and status change —
- * the three things that make the transcript taller. Every run of the
- * session contributes: an older run can still gain events (a late
- * artifact update), and following must not miss that.
+ * Durable steps move the event cursor. Between them only the live
+ * message grows. Its byte count already tracks coalesced frames.
  */
 export function agentTranscriptVersion(
   runs: readonly AgentRunRecord[],
 ): string {
   return runs
-    .map((run) => `${run.runId}:${run.lastSequence}:${run.status}`)
+    .map((run) => `${run.runId}:${run.lastSequence}:${run.status}:${run.liveAnswer?.message?.bytes ?? 0}:${awaitingPublication(run)}`)
     .join('|')
 }
 
 /**
  * Whether a transcript update is the SETTLE of a run the user just watched:
- * an active run in the previous version, none in the current one. The
+ * an active run or a pending publication followed by an idle view. The
  * follow for that update is instant — the content was already on screen
  * while streaming, and a smooth scroll now would read as the finished
  * answer sliding away.
@@ -50,7 +56,6 @@ export function transcriptSettled(
   current: readonly AgentRunRecord[],
 ): boolean {
   if (!previous) return false
-  const wasActive = previous.some((run) => isActiveAgentRun(run.status))
-  const isActive = current.some((run) => isActiveAgentRun(run.status))
-  return wasActive && !isActive
+  if (current.some((run) => isActiveAgentRun(run.status))) return false
+  return previous.some((run) => isActiveAgentRun(run.status) || awaitingPublication(run))
 }

@@ -34,7 +34,9 @@ import { Input } from '@/components/ui/input'
 import type { FileAssetRecord } from '@/features/project/types'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { countLabel } from '@/i18n/plural'
-import { FILE_QUOTA_BYTES, isInternalFileDrag, FILE_DRAG_TYPE, type SortMode, type ViewMode } from './constants'
+import { isInternalFileDrag, FILE_DRAG_TYPE, type SortMode, type ViewMode } from './constants'
+import { storageMeterText } from './storageMeter'
+import { useQuotaUsageData } from '@/features/quota'
 import { FileListRow, FileState } from './FileListRow'
 import { formatAddedDay, formatBytes, typeMeta } from './helpers'
 import { fileWay, placeColumn, type FileKnowledge, type MoveTarget } from './resourcesModel'
@@ -80,6 +82,9 @@ const COLUMNS_WITHOUT_PLACE = {
 type Ask =
   | { kind: 'rename-file'; id: string; value: string }
   | { kind: 'rename-level'; group: boolean; id: string; value: string }
+  /** A new collection, or a new group of the collection named, asks for
+   * its name first, as a folder does. */
+  | { kind: 'new-level'; sectionId: string | null; value: string }
   | { kind: 'delete-file'; id: string; name: string }
   | { kind: 'delete-selection' }
   | { kind: 'delete-level'; group: boolean; id: string }
@@ -98,6 +103,9 @@ export type FilesPaneProps = {
   collections: readonly LevelEntry[]
   /** The line under the path when deletions cannot be followed right now. */
   deletionNotice: string | null
+  /** The line under the path that names files a choice left behind for
+   * their size, or nothing. */
+  uploadRefusal?: ReactNode
   /** The files of the level, as searched and sorted. */
   files: readonly FileAssetRecord[]
   /** The groups of the open collection. */
@@ -116,8 +124,8 @@ export type FilesPaneProps = {
   onDropFile: (fileId: string, sectionId: string, groupId: string | null) => void
   onLevel: (level: FilesLevel) => void
   onMoveFile: (fileId: string, sectionId: string, groupId: string | null) => void
-  onNewCollection: () => void
-  onNewGroup: (sectionId: string) => void
+  onNewCollection: (title: string) => void
+  onNewGroup: (sectionId: string, title: string) => void
   onOpenFile: (fileId: string) => void
   onRenameCollection: (sectionId: string, title: string) => void
   onRenameFile: (fileId: string, label: string) => void
@@ -156,6 +164,7 @@ export function FilesPane(props: FilesPaneProps) {
     files,
     groups,
     knowledge,
+    uploadRefusal,
     level,
     moveTargets,
     onLevel,
@@ -168,6 +177,7 @@ export function FilesPane(props: FilesPaneProps) {
   } = props
   const { locale, t } = useLocale()
   const r = t.resources
+  const quotaRows = useQuotaUsageData().rows
   const [ask, setAsk] = useState<Ask>(null)
   const [dropKey, setDropKey] = useState<string | null>(null)
   const askFieldRef = useRef<HTMLInputElement>(null)
@@ -283,6 +293,12 @@ export function FilesPane(props: FilesPaneProps) {
   }
 
   const asking = ask ?? (deleteSelection ? { kind: 'delete-selection' as const } : null)
+  /** Makes the new collection or group under the name the person gave. */
+  const createLevel = (asked: Extract<Ask, { kind: 'new-level' }>) => {
+    const name = asked.value.trim()
+    if (asked.sectionId === null) props.onNewCollection(name)
+    else props.onNewGroup(asked.sectionId, name)
+  }
   const closeAsk = () => {
     setAsk(null)
     if (deleteSelection) props.selectionAsk.onDone()
@@ -329,7 +345,7 @@ export function FilesPane(props: FilesPaneProps) {
         <span className="ml-auto flex shrink-0 items-center gap-1">
           <span aria-label={r.storageLabel} className="inqtrix-storage t-meta" data-files-storage role="img">
             <HardDrive aria-hidden className="icon-xs" />
-            {fill(r.storage, { used: formatBytes(props.storageBytes, locale), total: formatBytes(FILE_QUOTA_BYTES, locale) })}
+            {storageMeterText(props.storageBytes, quotaRows, r, locale)}
           </span>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -353,6 +369,7 @@ export function FilesPane(props: FilesPaneProps) {
       {deletionNotice ? (
         <p className="inqtrix-page-column mb-2 t-meta text-warning" data-files-deletion-notice role="status">{deletionNotice}</p>
       ) : null}
+      {uploadRefusal}
 
       <div className="inqtrix-page-column min-h-0 flex-1 overflow-y-auto pb-20" data-files-scroll>
         {cards.length > 0 || (!searching && !group && (level.kind === 'all' || settled(collection))) ? (
@@ -399,12 +416,12 @@ export function FilesPane(props: FilesPaneProps) {
               )
             })}
             {level.kind === 'all' ? (
-              <button className="inqtrix-level-card" data-level-new onClick={props.onNewCollection} type="button">
+              <button className="inqtrix-level-card" data-level-new onClick={() => setAsk({ kind: 'new-level', sectionId: null, value: r.newCollection })} type="button">
                 <IconTile icon={FolderPlus} tone="quiet" />
                 <span className="t-list-regular text-muted-foreground">{r.newCollection}</span>
               </button>
             ) : collection && collection.own && settled(collection) ? (
-              <button className="inqtrix-level-card" data-level-new onClick={() => props.onNewGroup(collection.id)} type="button">
+              <button className="inqtrix-level-card" data-level-new onClick={() => setAsk({ kind: 'new-level', sectionId: collection.id, value: r.newGroup })} type="button">
                 <IconTile icon={FolderPlus} tone="quiet" />
                 <span className="t-list-regular text-muted-foreground">{r.newGroup}</span>
               </button>
@@ -499,12 +516,13 @@ export function FilesPane(props: FilesPaneProps) {
             <Button onClick={closeAsk} type="button" variant="ghost">{t.common.cancel}</Button>
             <Button
               data-ask-confirm
-              disabled={asking?.kind === 'rename-file' || asking?.kind === 'rename-level' ? asking.value.trim() === '' : false}
+              disabled={asking?.kind === 'rename-file' || asking?.kind === 'rename-level' || asking?.kind === 'new-level' ? asking.value.trim() === '' : false}
               onClick={() => {
                 if (!asking) return
                 if (asking.kind === 'rename-file') props.onRenameFile(asking.id, asking.value.trim())
                 else if (asking.kind === 'rename-level' && asking.group) props.onRenameGroup(asking.id, asking.value.trim())
                 else if (asking.kind === 'rename-level') props.onRenameCollection(asking.id, asking.value.trim())
+                else if (asking.kind === 'new-level') createLevel(asking)
                 else if (asking.kind === 'delete-file') props.onDeleteFile(asking.id)
                 else if (asking.kind === 'delete-selection') props.onDeleteSelected()
                 else if (asking.group) props.onDeleteGroup(asking.id)
@@ -518,9 +536,11 @@ export function FilesPane(props: FilesPaneProps) {
                 closeAsk()
               }}
               type="button"
-              variant={asking?.kind === 'rename-file' || asking?.kind === 'rename-level' ? 'default' : 'destructive'}
+              variant={asking?.kind === 'rename-file' || asking?.kind === 'rename-level' || asking?.kind === 'new-level' ? 'default' : 'destructive'}
             >
-              {asking?.kind === 'rename-file' || asking?.kind === 'rename-level'
+              {asking?.kind === 'new-level'
+                ? r.createLevel
+                : asking?.kind === 'rename-file' || asking?.kind === 'rename-level'
                 ? t.common.save
                 : asking?.kind === 'delete-level' && asking.group
                   ? r.dissolveGroup
@@ -536,6 +556,8 @@ export function FilesPane(props: FilesPaneProps) {
             ? r.renameHandle
             : asking?.kind === 'rename-level'
               ? (asking.group ? r.renameGroupTitle : r.renameCollectionTitle)
+              : asking?.kind === 'new-level'
+                ? (asking.sectionId === null ? r.newCollection : r.newGroup)
               : asking?.kind === 'delete-file'
                 ? r.deleteTitle
                 : asking?.kind === 'delete-selection'
@@ -579,6 +601,25 @@ export function FilesPane(props: FilesPaneProps) {
               data-ask-field
               ref={askFieldRef}
               onChange={(event) => setAsk({ ...asking, value: event.target.value })}
+              value={asking.value}
+            />
+          </form>
+        ) : asking?.kind === 'new-level' ? (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault()
+              if (asking.value.trim() === '') return
+              createLevel(asking)
+              closeAsk()
+            }}
+          >
+            <Input
+              aria-label={r.nameField}
+              data-ask-field
+              ref={askFieldRef}
+              onChange={(event) => setAsk({ ...asking, value: event.target.value })}
+              // The proposed name is chosen, so typing replaces it.
+              onFocus={(event) => event.currentTarget.select()}
               value={asking.value}
             />
           </form>

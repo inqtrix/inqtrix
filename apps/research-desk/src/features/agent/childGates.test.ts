@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { pendingGate } from './ComposerGateTray'
-import { applyAgentRunEvent } from './events'
+import { applyRunEnvelope } from './events'
 import { agentRunFromSummary } from './model'
 import type {
   AgentApprovalRecord,
@@ -100,7 +100,7 @@ function clarification(
 function parentWithParkedChild(
   gates: Partial<AgentRunRecord['childGates'][string]> = {},
 ): AgentRunRecord {
-  const base = applyAgentRunEvent(
+  const base = applyRunEnvelope(
     agentRunFromSummary(summary()),
     childProgress(1, 'waiting_for_approval'),
   )
@@ -119,7 +119,7 @@ function parentWithParkedChild(
 
 describe('child gate staleness (events)', () => {
   it('flags the child gates when a child parks on a human decision', () => {
-    const next = applyAgentRunEvent(
+    const next = applyRunEnvelope(
       agentRunFromSummary(summary()),
       childProgress(1, 'waiting_for_approval'),
     )
@@ -127,7 +127,7 @@ describe('child gate staleness (events)', () => {
   })
 
   it('flags only the transition, not repeated progress while parked', () => {
-    const parked = applyAgentRunEvent(
+    const parked = applyRunEnvelope(
       agentRunFromSummary(summary()),
       childProgress(1, 'waiting_for_approval'),
     )
@@ -137,7 +137,7 @@ describe('child gate staleness (events)', () => {
         run_child_1: { approvals: [], clarifications: [], stale: false },
       },
     }
-    const next = applyAgentRunEvent(
+    const next = applyRunEnvelope(
       settled,
       childProgress(2, 'waiting_for_approval'),
     )
@@ -145,7 +145,7 @@ describe('child gate staleness (events)', () => {
   })
 
   it('does not flag a working child', () => {
-    const next = applyAgentRunEvent(
+    const next = applyRunEnvelope(
       agentRunFromSummary(summary()),
       childProgress(1, 'running'),
     )
@@ -212,7 +212,7 @@ describe('pendingGate over children', () => {
   it('offers nothing once the child resumed, despite stale pending rows', () => {
     // The child decided elsewhere resumes via child.progress; the local
     // pending row must not re-open a gate the child has already left.
-    const run = applyAgentRunEvent(
+    const run = applyRunEnvelope(
       parentWithParkedChild({ approvals: [approval()] }),
       childProgress(2, 'running'),
     )

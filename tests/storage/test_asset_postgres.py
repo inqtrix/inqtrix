@@ -840,7 +840,7 @@ async def test_insert_carries_the_callers_upload_intent(store) -> None:
     # at all (the connection died) -- the STORED row still tells the truth.
     stored = await store.get_asset("fa_intent")
     assert stored.upload_status == "awaiting_upload", (
-        "before the fix this row was 'ready' with no bytes"
+        "A reserved file without bytes must remain pending"
     )
     assert stored.server_file_id is None
 
@@ -884,7 +884,7 @@ async def test_intent_is_insert_only_on_postgres(store) -> None:
 async def test_reservation_survives_a_failing_follow_up_write_on_postgres(
     store, monkeypatch
 ) -> None:
-    """The observed failure, replayed against the REAL column default.
+    """The initial insert must override the PostgreSQL column default.
 
     The memory twin pins the service pass-through; only this backend
     exercises the actual Postgres default ('ready') that the INSERT must

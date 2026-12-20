@@ -16,9 +16,13 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+from inqtrix.harness.contracts.budget import BudgetLimits, RootBudget
+
 import pytest
+from sqlalchemy import text
 
 from inqtrix import aio
+from inqtrix.harness.contracts.ports import RunAttemptFenced
 from inqtrix.harness.contracts.context import PolicySnapshot
 from inqtrix.harness.contracts.workflows import ChildRequest
 from inqtrix.runs.postgres_store import PostgresRunStore
@@ -58,11 +62,14 @@ def store():
 
 class _Registry:
     def workflow(self, mode: str) -> Any:
-        return SimpleNamespace(contract_version=1)
+        from inqtrix.research.web_research import research_workflow
+
+        return research_workflow()
 
 
 class _Resolver:
-    def resolve(self, payload: dict[str, Any]) -> Any:
+    def resolve(self, payload: dict[str, Any], *, child: bool = False) -> Any:
+        assert child
         return SimpleNamespace(
             mode=payload["mode"],
             stack_name="",
@@ -89,6 +96,7 @@ def test_two_racing_calls_with_one_origin_key_start_one_child(store, monkeypatch
         stack_name="default",
         work=on_lane(root_work),
         kind="agent",
+        root_budget=RootBudget(tier="tief", limits=BudgetLimits()),
         request_payload={"body": {"mode": "workspace_agent"}},
     )
     # Both calls read the parent's children before either submits: the race the store decides.
@@ -115,7 +123,6 @@ def test_two_racing_calls_with_one_origin_key_start_one_child(store, monkeypatch
         model_overrides={},
         knowledge_scope_explicit=False,
         knowledge_scope=None,
-        depth="",
         answer_language_code="",
     )
     request = ChildRequest(
@@ -136,8 +143,7 @@ def test_two_racing_calls_with_one_origin_key_start_one_child(store, monkeypatch
         return list(await asyncio.gather(port.submit_once(parent, request), port.submit_once(parent, request)))
 
     try:
-        first, second = aio.call_from_thread(race())
-        # Neither call found a child before submitting: the store decided the race.
+        first, second = aio.call_from_thread(race())        # Neither call found a child before submitting: the store decided the race.
         assert found_at_race == [0, 0]
         assert first == second
         assert [row["run_id"] for row in store.children(root["run_id"])] == [first]
@@ -146,4 +152,72 @@ def test_two_racing_calls_with_one_origin_key_start_one_child(store, monkeypatch
         release.set()
         deadline = time.monotonic() + 10
         while store.get(root["run_id"])["status"] != "cancelled" and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+
+def test_a_child_is_created_only_by_the_attempt_that_owns_its_parent(store) -> None:
+    release = threading.Event()
+
+    def root_work(handle) -> None:
+        release.wait(timeout=10)
+        handle.complete({"answer": "done"})
+
+    root = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="root",
+        stack_name="default",
+        work=on_lane(root_work),
+        kind="agent",
+        root_budget=RootBudget(tier="tief", limits=BudgetLimits()),
+        request_payload={"body": {"mode": "workspace_agent"}},
+    )
+    run_id = root["run_id"]
+    deadline = time.monotonic() + 10
+    while store.get(run_id)["status"] != "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    async def owning_attempt() -> int:
+        async with store._session("default") as session:
+            return int(await session.scalar(text("SELECT attempt FROM runs WHERE run_id = :run_id"), {"run_id": run_id}))
+
+    attempt = aio.call_from_thread(owning_attempt())
+    parent = SimpleNamespace(
+        run_id=run_id,
+        session_id=None,
+        stack_name="",
+        pins=SimpleNamespace(workspace_id=None, knowledge_collection_ids=None),
+        policy=PolicySnapshot(autonomy="autonomous", source_access={"web": "available", "knowledge": "available"}),
+    )
+
+    def port(fence_attempt: int) -> ServiceChildRunPort:
+        return ServiceChildRunPort(
+            run_service=RunService(registry=_Registry(), runtime=SimpleNamespace(), run_store=store),
+            resolver=_Resolver(),
+            principal=None,
+            visible_to=None,
+            model_overrides={},
+            knowledge_scope_explicit=False,
+            knowledge_scope=None,
+            answer_language_code="",
+            fence_attempt=fence_attempt,
+        )
+
+    def request(key: str) -> ChildRequest:
+        return ChildRequest(
+            origin_key=key, workflow_id="research", question="Q", workflow_input={"report_profile": "standard"}
+        )
+
+    try:
+        with pytest.raises(RunAttemptFenced):
+            aio.call_from_thread(port(attempt + 1).submit_once(parent, request("call_late")))
+        assert store.children(run_id) == []
+
+        child = aio.call_from_thread(port(attempt).submit_once(parent, request("call_owner")))
+        assert [row["run_id"] for row in store.children(run_id)] == [child]
+    finally:
+        store.cancel(run_id)
+        release.set()
+        deadline = time.monotonic() + 10
+        while store.get(run_id)["status"] != "cancelled" and time.monotonic() < deadline:
             time.sleep(0.05)

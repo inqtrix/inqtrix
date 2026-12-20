@@ -120,5 +120,6 @@ def make_cors_middleware_kwargs(server: ServerSettings) -> dict[str, Any] | None
             "X-Inqtrix-Expected-User-Id",
             "X-Inqtrix-Workspace-Id",
         ],
+        "expose_headers": ["Retry-After"],
         "allow_credentials": True,
     }

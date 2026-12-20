@@ -18,57 +18,21 @@ import type {
   ResearchRunSnapshot,
   ResearchRunStatus,
   ResearchRunSummary,
+  RunPhaseEntry,
 } from '@/features/researchRuns/types'
+import type { LiveAnswer } from '@/features/researchRuns'
 import type {
   AgentKnowledgeSwitch,
   AgentSessionModelSelection,
   AgentSourcePolicy,
 } from './executionPolicy'
 
-// --- Pulse-track stations (the signature progress line) ---------------------
+// --- Phases --------------------------------------------------------------------
 
-/**
- * The stations of the pulse track — measured, not assumed.
- *
- * The kernel reports exactly two phases: `execution` and `done`. `result`
- * is the station a finished run is standing on; no phase leads there, a
- * completed run fills the line up to it.
- */
-export const AGENT_KERNEL_STATIONS = [
-  'intake',
-  'execution',
-  'result',
-] as const
-
-/** The stations a phase can reach; `result` is reached by completing. */
-export type AgentStation = 'intake' | 'execution'
-
-/**
- * How far the pulse track is filled: every station BEFORE this index is
- * done, the station AT it is the active one while the run is alive. A
- * completed run holds its result, so the whole line is done; a run that
- * stopped keeps the station it stopped at.
- */
-export function agentPulseActiveIndex(
-  station: AgentStation,
-  completed: boolean,
-): number {
-  if (completed) return AGENT_KERNEL_STATIONS.length
-  return Math.max(0, AGENT_KERNEL_STATIONS.indexOf(station))
-}
-
-/**
- * Backend phase -> station; `null` keeps the previous station. A phase
- * outside the kernel's line — `done`, or a phase a stored run of the
- * retired mission engine reported — must never bounce the track back.
- */
-export function agentPhaseStation(phase: string): AgentStation | null {
-  return phase === 'intake' || phase === 'execution' ? phase : null
-}
-
-export function isTerminalAgentPhase(phase: string): boolean {
-  return phase === 'done' || phase === 'cancelled'
-}
+/** Where one phase of a run stands, as the run reported it; `openedSeq` is
+ * the sequence of the row that last made it active, which orders the running
+ * phases by when they were opened. */
+export type AgentPhaseEntry = RunPhaseEntry & { openedSeq?: number }
 
 // --- Records -----------------------------------------------------------------
 
@@ -137,10 +101,9 @@ export type AgentArtifactRecord = {
   payload?: Record<string, unknown>
   refs?: Record<string, unknown>[]
   revisions?: { revision: number; createdBy: string; createdAt: number; status: string }[]
-  /** Live answer publication identity/UTF-8 cursor. Wire artifact fetches do
-   * not carry these; they exist only while SSE deltas are authoritative. */
+  /** Live answer publication identity, from `answer.started` until the
+   * publication is ready or interrupted. Wire artifact fetches do not carry it. */
   publicationId?: string
-  publicationOffset?: number
   /** The streamed body remains visible until the authoritative artifact
    * detail (including references) replaces it after publication. */
   publicationNeedsReconcile?: boolean
@@ -148,16 +111,20 @@ export type AgentArtifactRecord = {
    * `answer.started` so the STREAMED text can render them right away.
    * Cleared when the artifact settles and the real refs arrive. */
   publicationRefLabels?: string[]
-  /** A delta arrived out of order: the streamed body is incomplete and
-   * must never be kept as the finished answer (the authoritative detail
-   * replaces it). */
-  publicationGap?: boolean
 }
 
 /** Latest child-run snapshot (throttled `child.progress` events). */
 export type AgentChildProgressRecord = {
   childRunId: string
   taskId: string
+  /** The child's place in the tree: the parent's call that started its
+   * branch (its delegation row's `invocation_id`), and the runs from the
+   * parent's child down to the child the row is about. A child hangs at
+   * its call when its path names it alone. */
+  parentInvocationId?: string
+  path?: string[]
+  /** The admitted question on a single web research child's first start. */
+  researchQuestion?: string
   /** Identity-only child-start events carry no snapshot. The first real
    * research snapshot fills this field; absence means "preparing", never
    * "answer". */
@@ -187,7 +154,20 @@ export type AgentChildProgressRecord = {
    * states and the server's bounded summary sentence, never its lines. A
    * stored kernel run's delegated mission reports one. */
   outcome?: AgentChildOutcome
+  /** A stop was asked for the child: the parent's log carries the request,
+   * and the row's own stop sets it at once. The row says so until the
+   * child's terminal event arrives. */
+  cancelRequested?: boolean
+  /** The child's rounds, searches, sources and statements as the last change
+   * of one of its phases counted them; absent until one crossed. */
+  counts?: AgentChildCounts
+  /** The phase the child last reported running, by its id, as its change of
+   * a phase named it; absent once that phase ended. */
+  phase?: string
 }
+
+/** What a child's change of a phase counts of the whole child run. */
+export type AgentChildCounts = Partial<Record<'rounds' | 'queries' | 'sources' | 'claims', number>>
 
 /** The part of a child's outcome record that crosses to its parent. */
 export type AgentChildOutcome = {
@@ -424,6 +404,38 @@ export type AgentAnswerDraft = {
   /** The labels the draft cites, for its citations before sources exist. */
   referenceLabels: string[]
   createdAt: number
+  /** The revision of the answer artifact the text was read from; absent
+   * where the event carried the text (its first version). */
+  revision?: number
+}
+
+/**
+ * A draft of the second version as its event names it: the revision of the
+ * answer artifact that holds the text. The run hook reads that revision and
+ * hands the text to the run (`withAnswerDraftText`).
+ */
+export type AgentAnswerDraftRevision = Omit<AgentAnswerDraft, 'markdown' | 'revision'> & {
+  revision: number
+}
+
+/** The revision whose text the run's draft still needs, or nothing. */
+export function draftRevisionToRead(
+  run: Pick<AgentRunRecord, 'answerDraft' | 'answerDraftRevision'>,
+): AgentAnswerDraftRevision | undefined {
+  const named = run.answerDraftRevision
+  return named && run.answerDraft?.revision !== named.revision ? named : undefined
+}
+
+/** *run* with the text read from its draft's revision; a text of another
+ * revision than the run names now, or an empty one, leaves it as it is. */
+export function withAnswerDraftText<T extends Pick<AgentRunRecord, 'answerDraft' | 'answerDraftRevision'>>(
+  run: T,
+  revision: number,
+  markdown: string,
+): T {
+  const named = run.answerDraftRevision
+  if (!named || named.revision !== revision || !markdown) return run
+  return { ...run, answerDraft: { ...named, markdown } }
 }
 
 /** The one-line live activity readout (signature activity line). */
@@ -435,6 +447,21 @@ export type AgentReviewFinding = {
   finding: string
   /** Which output it sits in: `chat` or a canvas artifact id. */
   target: string
+}
+
+/** One finding a review's revision left standing, as a reader sees it. */
+export type AgentUnappliedFinding = {
+  /** What is wrong with the passage. */
+  finding: string
+  /** Why the revision did not apply it: a code the desk words itself. */
+  reason: string
+}
+
+/** What a narration line is about: a call by its invocation id, a phase by
+ * its id, an entity (the run's outcome record, an archive part) by its key. */
+export type AgentRelatedKey = {
+  kind: 'invocation' | 'phase' | 'entity'
+  key: string
 }
 
 export type AgentActivityRecord = {
@@ -457,12 +484,18 @@ export type AgentActivityRecord = {
   errorCode?: string
   fallback?: boolean
   evidenceLimit?: boolean
+  /** How many passages a review flagged (`inqtrix.agent.review.findings`):
+   * the live line names them while the revision runs. */
+  findingCount?: number
+  /** How a review's revision that left findings standing ended:
+   * `discarded` or `partially_discarded`. */
+  revisionState?: string
   at: number
 }
 
 /**
  * One transcript line of the main-window step stream, appended by
- * `applyAgentRunEvent` in event order (replay-safe via the record's
+ * `applyRunEnvelope` in event order (replay-safe via the record's
  * `lastSequence` guard) and bounded to {@link MAX_STEP_LOG}. Decision
  * markers (`clarification_answered`, `approval_decided`) carry only ids;
  * the stream joins them with the control ROWS for display (rows are the
@@ -493,6 +526,7 @@ export type AgentStepEntry = {
     | 'narration'
     | 'notice'
     | 'gate_requested'
+    | 'presented'
   phase?: string
   taskId?: string
   /** A retired task row's title, as its event carried it (absent in runs
@@ -502,10 +536,19 @@ export type AgentStepEntry = {
   result?: string
   activityKind?: string
   /** The passages a review flagged, with what is wrong about each. The
-   * prose of a review activity carries its count; this carries the text
-   * a reader can check for themselves. Reader-facing only: the server
-   * strips the offsets and internal ids that drive the edits. */
+   * row's line carries their count; this carries the text a reader can
+   * check for themselves. Reader-facing only: the server strips the
+   * offsets and basis ids that drive the edits. */
   findings?: readonly AgentReviewFinding[]
+  /** How many passages the review flagged in all, also when `findings`
+   * keeps fewer (it is bounded). A row of `inqtrix.agent.review.findings`
+   * has no label of the server; the desk writes its count from this. */
+  findingCount?: number
+  /** The findings a review's revision left standing, each with the code
+   * of why (`inqtrix.agent.review.findings`); the desk words the row. */
+  unapplied?: readonly AgentUnappliedFinding[]
+  /** Whether that revision was `discarded` wholly or `partially_discarded`. */
+  revisionState?: string
   /** The tool or operation of an activity row, as its event named it. */
   activityOperationCode?: string
   activityKey?: string
@@ -530,12 +573,32 @@ export type AgentStepEntry = {
   /** The canvas document a kernel tool row read — `tool.started.artifact_id`.
    * The row names it by the title the reader knows, never by this id. */
   artifactId?: string
+  /** The call a tool row stands for: the progress of that call shows under the row. */
+  invocationId?: string
+  /** Sequence of the stored tool result. The start remains the row's identity. */
+  finishedSeq?: number
+  /** What `current` and `total` of a finished call count, from its stored end (schema version 2). */
+  unit?: string
+  /** What a finished call counted, by fact, from its stored end (schema version 2). */
+  facts?: Readonly<Record<string, number>>
+  /** How a finished call ended as its stored end names it (schema version 2): `ok`, `empty`,
+   * `cancelled`, `declined`, or the code of its failure. */
+  outcome?: string
   /** When an activity row was CREATED; `at` moves to the settle time,
    * so this is what a duration is measured from. */
   startedAt?: number
   error?: string
-  /** Narration prose. */
+  /** Narration prose: the model's own, or the server's in a row stored
+   * before lines were templates. */
   text?: string
+  /** The template of a runtime narration line, which the desk words
+   * (`agent.narrationTemplates`), with its parameters and the language of
+   * the line. */
+  templateKey?: string
+  params?: Readonly<Record<string, string | number>>
+  language?: string
+  /** What a narration line is about, by the key its run gives it. */
+  related?: readonly AgentRelatedKey[]
   /** Stable narration slot id (e.g. `kernel_deep_review`). The backend
    * re-emits the SAME id while it updates the line, with a fresh sequence —
    * the reducer upserts on this id so the line updates in place instead of
@@ -548,13 +611,63 @@ export type AgentStepEntry = {
    * citation_validation, sufficiency_gap) — the
    * label is rendered from i18n, the row carries only the code. */
   noticeCode?: string
+  /** The translation key of a `presented` row: the words its type's
+   * catalog entry gives it; its `detail` names the fields after them. */
+  labelKey?: string
 }
 
-/** Step-log bound; the tail is the recent story. */
+/** Step-log bound; the tail is the recent story. The log counts the steps it
+ * drops (`stepLogHidden`), and the run's stored events still hold them. */
 export const MAX_STEP_LOG = 400
 
+/** One partial result a progress frame names: its kind and its title, never its id. */
+export type AgentProgressRef = {
+  kind: string
+  title: string
+}
+
+/** The newest state of one scope, as a progress frame (`inqtrix.operation.progress`) carried it. */
+export type AgentProgressFrame = {
+  /** The operation of a call; absent for a phase and for the run. */
+  operationId?: string
+  /** The stage its operation declares; the desk words it from that declaration. */
+  stage?: string
+  done?: number
+  total?: number
+  /** What it counts: one of the units of the contract. */
+  unit?: string
+  /** The facts so far, by fact. */
+  facts: Readonly<Record<string, number>>
+  /** The newest partial results. */
+  latest: readonly AgentProgressRef[]
+  /** The provider attempts so far, as the host counted them. */
+  liveness?: { providerCalls: number; retries: number; lastAttemptAt?: number; capacitySince?: number }
+}
+
+/** The progress of one scope on a run's record (`features/agent/progress.ts`). */
+export type AgentProgressEntry = {
+  /** The run the frame comes from: the record's own run or one below it. */
+  runId: string
+  /** That run's parent, as its frame names it; absent for the record's own run. */
+  parentRunId?: string
+  scope: string
+  scopeId: string
+  /** `<segment_id>|<attempt>` of the frame: its `seq` counts within it, and a new one begins anew. */
+  epoch: string
+  seq: number
+  /** Whether the scope runs: a model turn closes with the next stored row of its run, and a newer
+   * frame of the same epoch opens it again. */
+  open: boolean
+  /** The call's stored end arrived: no later frame of it applies. */
+  ended?: boolean
+  /** Absolute usage survives a stage change in the same execution. */
+  budget?: ResearchRunSnapshot['budget']
+  frame: AgentProgressFrame
+}
+
 /** Flagged passages kept per review row — a bound, never a silent cap on
- * what was found: the review's own label carries the full count. */
+ * what was found: the row's line carries the full count (the server's
+ * label of a stored run, else `findingCount`). */
 export const MAX_REVIEW_FINDINGS = 20
 
 /**
@@ -585,6 +698,25 @@ export function isGateAgentRun(status: ResearchRunStatus): boolean {
   return status === 'waiting_for_approval' || status === 'waiting_for_input'
 }
 
+/** A person is holding up the run only if no delegated branch is
+ * still working. A parent parked on another child is represented by
+ * its active descendants, not counted as an extra worker. */
+export function personWaitStatus(run: Pick<AgentRunRecord, 'status' | 'children'>) {
+  if (isGateAgentRun(run.status)) return run.status
+  if (run.status !== 'waiting_for_children') return undefined
+  const children = Object.values(run.children).filter((child) =>
+    isActiveAgentRun(child.runStatus as ResearchRunStatus))
+  const parents = new Set(children.map((child) => child.path?.at(-2)))
+  let wait: ResearchRunStatus | undefined
+  for (const child of children) {
+    const status = child.runStatus as ResearchRunStatus
+    if (status === 'waiting_for_children' && parents.has(child.childRunId)) continue
+    if (!isGateAgentRun(status)) return undefined
+    wait ??= status
+  }
+  return wait
+}
+
 /** The single Agent-UI permission gate. A view share is strictly read-only;
  * edit shares and owned/unscoped/local runs keep the existing status gates. */
 export function canEditAgentRun(
@@ -607,11 +739,7 @@ export type AgentRunRecord = {
    * single-run read away. Drives the transcript bubble's "show more". */
   questionClipped?: boolean
   autonomy?: string
-  /** Thoroughness: 'deep' names a run without a Stufe "Deep"; unset = normal. */
-  depth?: string
-  /** The Stufe the run was accepted with: schnell|gruendlich|tief; unset =
-   * legacy depth semantics. The header of the question and the settings line
-   * name it (`runTierBadge`); it does not change after the run was accepted. */
+  /** The execution tier recorded at admission. Older snapshots may omit it. */
   agentTier?: string
   /** Latest ANSWER-node model resolution from the live event stream.
    * Live-only by design: agent runs are not project-persisted, so after
@@ -623,20 +751,34 @@ export type AgentRunRecord = {
     modelSource: string
   }
   status: ResearchRunStatus
+  /** The run's workflow (its `mode`), whose published phases its phase list shows. */
+  mode?: string
+  /** The provider stack the run runs on, as its summary names it. */
+  stack?: string
   /** Backend phase string (intake|execution|done|cancelled; a stored run
    * of the retired mission engine also reports its own phases). */
   phase: string
-  /** Last station the pulse track reached (never moves backwards). */
-  station: AgentStation
+  /** The phases the run entered, each where it stands: the run's snapshot
+   * as its summary held it, then every change the stream brings. */
+  phases?: AgentPhaseEntry[]
   access?: ResearchRunAccess
+  queuedSince?: number
   queuePosition?: number | null
   createdAt: string
   startedAt?: string
   finishedAt?: string
   elapsedSeconds?: number
   /** Server time (s) of the newest event the run's stream delivered — its
-   * own and its children's: the run line's "last update" reads this. */
+   * own and its children's — by the event's own time: a stored row's
+   * creation, a live text frame's receipt at the server, a progress frame's
+   * last provider attempt. The run line says from it when nothing new came. */
   lastProgressAt?: number
+  /** Server time (s) the run began to wait for the person (an approval or an
+   * answer), while it waits; from the stored row that parked it. */
+  waitingSince?: number
+  /** Server seconds the run waited for the person in its waits that ended,
+   * each from the row that parked it to the first row after it. */
+  waitedSeconds?: number
   /** Client clock minus server clock (s), the smallest seen over live
    * events: the run line ticks in server time, so a skewed client clock
    * neither invents nor hides elapsed time. */
@@ -652,6 +794,9 @@ export type AgentRunRecord = {
   snapshot?: ResearchRunSnapshot
   /** Highest event sequence applied (drives `?after=` replay filtering). */
   lastSequence: number
+  /** Events of a type neither the desk handles nor the server's catalog
+   * names: none applied, each counted, and the cursor moved past it. */
+  unknownEvents?: number
   // Control rows (fetched; `*Stale` flags are the SSE refetch signals).
   approvals: AgentApprovalRecord[]
   approvalsStale: boolean
@@ -667,11 +812,14 @@ export type AgentRunRecord = {
   /** The kernel's live task list (todo.updated) — replaced wholesale per
    * event, rendered as ONE checklist block while the run is active. */
   todos?: { content: string; status: string }[]
-  /** When that list was reported (event timestamp, seconds). */
-  todosAt?: number
   activity?: AgentActivityRecord
   /** Ordered transcript lines for the step stream (bounded). */
   stepLog: AgentStepEntry[]
+  /** How many of the oldest steps the bound of `stepLog` dropped. */
+  stepLogHidden?: number
+  /** The progress of the run and of its children, by `<run>|<scope>|<scope_id>`: the newest frame
+   * of each scope. Transient: a replay carries none. */
+  progress?: Readonly<Record<string, AgentProgressEntry>>
   /** The run's latest outcome record. Run state, not a transcript line:
    * the step log's bound must never drop it. */
   outcome?: AgentRunOutcome
@@ -679,6 +827,12 @@ export type AgentRunRecord = {
    * (`inqtrix.answer.draft`). Run state beside the artifacts, never an
    * artifact row: the artifact list reconcile replaces those rows. */
   answerDraft?: AgentAnswerDraft
+  /** The revision a draft of the second version names, until and after its
+   * text is read into `answerDraft`. */
+  answerDraftRevision?: AgentAnswerDraftRevision
+  /** The text the run's model writes, from its transient frames
+   * (`liveFrames.ts`). A replay carries none. */
+  liveAnswer?: LiveAnswer
   /** Documents this run touched, in first-touch order (deduped by
    * artifact — an update refreshes the existing chip in place). */
   touchedArtifacts: AgentTouchedArtifact[]
@@ -711,7 +865,7 @@ export type AgentSessionRecord = import('@/features/sessionTitle/model').Session
   runIds: string[]
   /** Persistent source availability for runs started in this session. */
   sourcePolicy: AgentSourcePolicy
-  /** The session knowledge switch (`/wissen` / the knowledge glyph): absent
+  /** The session knowledge switch (`/knowledge` / the knowledge glyph): absent
    * until the session first asked for project knowledge. Rides `items_json`
    * beside the source policy. */
   knowledgeSwitch?: AgentKnowledgeSwitch
@@ -954,6 +1108,12 @@ export function agentArtifactFromWire(
       createdAt: revision.created_at,
       status: revision.status,
     }))
+    // A released row is no finished text while its current revision is not
+    // `ready`: a draft the run never published, the text a stop cut off.
+    const current = wire.revisions.find((revision) => revision.revision === wire.revision)
+    if (wire.status === 'ready' && current && current.status !== 'ready') {
+      record.status = 'interrupted'
+    }
   }
   return record
 }
@@ -995,20 +1155,26 @@ export function agentRunFromSummary(
     question: summary.question,
     questionClipped: summary.question_clipped === true ? true : undefined,
     autonomy: autonomyFromOverrides(summary.agent_overrides),
-    depth: depthFromOverrides(summary.agent_overrides),
     agentTier: tierFromOverrides(summary.agent_overrides),
     status: summary.status,
+    mode: summary.mode,
+    ...(summary.stack ? { stack: summary.stack } : {}),
     phase,
-    station: agentPhaseStation(phase) ?? 'intake',
+    ...(summary.snapshot?.phases ? { phases: summary.snapshot.phases } : {}),
     access: summary.access,
+    queuedSince: summary.status === 'queued'
+      ? summary.timing?.queued_since ?? (summary.started_at == null ? summary.created_at : undefined)
+      : undefined,
     queuePosition: summary.queue_position,
     createdAt: isoFromSeconds(summary.created_at) ?? new Date().toISOString(),
     startedAt: isoFromSeconds(summary.started_at),
     finishedAt: isoFromSeconds(summary.finished_at),
-    elapsedSeconds: summary.elapsed_seconds ?? undefined,
+    // A running summary samples the clock at read time. Only a terminal
+    // summary can supply the duration that survives replay and late reads.
+    elapsedSeconds: isActiveAgentRun(summary.status) ? undefined : summary.elapsed_seconds ?? undefined,
     timing: summary.timing,
     error: summary.error?.message,
-    errorCode: summary.error?.type,
+    errorCode: summary.error?.code ?? summary.error?.type,
     snapshot: summary.snapshot,
     lastSequence: 0,
     approvals: [],
@@ -1053,8 +1219,11 @@ export function mergeAgentRunSummary(
     ...current,
     sessionId: next.sessionId || current.sessionId,
     status: behindTheStream ? current.status : next.status,
+    mode: next.mode ?? current.mode,
+    stack: next.stack ?? current.stack,
     phase,
-    station: agentPhaseStation(phase) ?? current.station,
+    phases: behindTheStream ? current.phases : next.phases ?? current.phases,
+    queuedSince: behindTheStream ? current.queuedSince : next.queuedSince,
     queuePosition: behindTheStream ? current.queuePosition : next.queuePosition,
     startedAt: next.startedAt ?? current.startedAt,
     finishedAt: next.finishedAt ?? current.finishedAt,
@@ -1064,8 +1233,24 @@ export function mergeAgentRunSummary(
     errorCode: next.errorCode ?? current.errorCode,
     snapshot: behindTheStream
       ? current.snapshot
-      : next.snapshot ?? current.snapshot,
+      : withExecutionKept(next.snapshot, current.snapshot),
     access: next.access ?? current.access,
+  }
+}
+
+/** The run list carries a snapshot without its execution part; the stream,
+ * the replay and the single-run read bring it. A summary without one keeps
+ * the part the record already holds. */
+function withExecutionKept(
+  next: ResearchRunSnapshot | undefined,
+  current: ResearchRunSnapshot | undefined,
+): ResearchRunSnapshot | undefined {
+  if (!next) return current
+  if (!current) return next
+  return {
+    ...next,
+    ...(!next.execution && current.execution ? { execution: current.execution } : {}),
+    ...(!next.budget && current.budget ? { budget: current.budget } : {}),
   }
 }
 
@@ -1081,16 +1266,10 @@ function autonomyFromOverrides(
   return typeof raw === 'string' && raw ? raw : undefined
 }
 
-function depthFromOverrides(
-  overrides: Record<string, unknown>,
-): string | undefined {
-  return overrides.depth === 'deep' ? 'deep' : undefined
-}
-
 function tierFromOverrides(
   overrides: Record<string, unknown>,
 ): string | undefined {
-  const raw = overrides.agent_tier
+  const raw = overrides.tier
   return typeof raw === 'string' && raw ? raw : undefined
 }
 

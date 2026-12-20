@@ -14,6 +14,7 @@ import dataclasses
 import pytest
 from pydantic import BaseModel
 
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.context import ExecutionContext, ScopePins
 from inqtrix.harness.contracts.evidence import SourceKind
 from inqtrix.harness.contracts.operations import (
@@ -52,6 +53,7 @@ def _fields(**overrides):
         "effect": Effect.READ,
         "idempotent": True,
         "execution_kind": ExecutionKind.INLINE,
+        "budget_purpose": BudgetPurpose.EXTRACTION,
         "approval": ApprovalRule(strict=GateMode.FREE, balanced=GateMode.FREE, autonomous=GateMode.FREE),
         "handler": _handler,
         "presentation": Presentation(label_key="agent.tools.probe"),
@@ -65,8 +67,8 @@ def _declaration(**overrides):
     return OperationSpec(**_fields(**overrides))
 
 
-@pytest.mark.parametrize("missing", ["approval", "source_kind"])
-def test_a_declaration_states_its_approval_and_its_source_kind(missing):
+@pytest.mark.parametrize("missing", ["approval", "source_kind", "budget_purpose"])
+def test_a_declaration_states_its_approval_source_kind_and_budget_purpose(missing):
     fields = _fields()
     fields.pop(missing)
     with pytest.raises(TypeError):

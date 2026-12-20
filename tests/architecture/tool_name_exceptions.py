@@ -19,17 +19,9 @@ PYTHON_TOOL_NAME_LITERALS: dict[str, dict[str, int]] = {
         "search_project_knowledge": 1,
         "web_instant": 1,
         "write_canvas": 1,
-        "write_todos": 1,
     },
-    "agents/kernel/compaction.py": {"ask_user": 1, "load_skill": 1, "read_canvas": 2},
-    "agents/kernel/deps.py": {
-        "read_canvas": 1,
-        "read_context": 1,
-        "search_context": 1,
-        "search_project_knowledge": 1,
-        "web_instant": 1,
-    },
-    "agents/kernel/model_recovery.py": {"read_canvas": 2},
+    "harness/runtime/compaction.py": {"ask_user": 1, "load_skill": 1},
+    "harness/runtime/stream.py": {"write_todos": 1},
     "agents/kernel/projections/children.py": {"run_web_research": 1, "search_project_knowledge": 1},
     "agents/kernel/projections/documents.py": {"analyze_document": 1},
     "agents/kernel/projections/editor.py": {"read_editor_document": 1, "search_editor_document": 1},
@@ -56,17 +48,6 @@ PYTHON_TOOL_NAME_LITERALS: dict[str, dict[str, int]] = {
         "web_instant": 1,
         "write_canvas": 1,
     },
-    "agents/kernel/transcript.py": {
-        "analyze_document": 1,
-        "cite_document_passages": 1,
-        "delegate_batch": 1,
-        "load_skill": 1,
-        "propose_editor_patch": 1,
-        "read_editor_document": 1,
-        "read_project_document": 1,
-        "search_editor_document": 1,
-        "search_project_knowledge": 1,
-    },
     "agents/work_profiles.py": {
         "read_canvas": 1,
         "read_context": 1,
@@ -75,7 +56,6 @@ PYTHON_TOOL_NAME_LITERALS: dict[str, dict[str, int]] = {
         "read_project_document": 1,
         "search_editor_document": 1,
     },
-    "agents/limit_contract.py": {"delegate_batch": 1},
     "agents/source_policy.py": {
         "analyze_document": 1,
         "cite_document_passages": 2,
@@ -85,7 +65,7 @@ PYTHON_TOOL_NAME_LITERALS: dict[str, dict[str, int]] = {
         "search_project_knowledge": 1,
         "web_instant": 1,
     },
-    "agents/tier_policy.py": {"analyze_document": 1, "ask_user": 1, "delegate_batch": 1, "run_web_research": 1},
+    "agents/presets.py": {"analyze_document": 1, "ask_user": 1, "delegate_batch": 1, "run_web_research": 1},
     "content/skills.py": {
         # The closed vocabulary is a hand list until the skill catalog reads it from the manifests.
         "delegate_batch": 1,
@@ -111,7 +91,6 @@ WEB_TOOL_NAME_LITERALS: dict[str, dict[str, int]] = {
         "ask_user": 1,
         "delegate_batch": 6,
         "load_skill": 1,
-        "propose_editor_patch": 2,
         "read_evidence": 1,
         "read_project_document": 1,
         "run_web_research": 3,
@@ -143,7 +122,6 @@ WEB_TOOL_NAME_LITERALS: dict[str, dict[str, int]] = {
     "features/agent/followTarget.ts": {"write_canvas": 1},
     "features/agent/model.ts": {"write_canvas": 1},
     "features/agent/retiredMissionRun.fixture.ts": {"web_instant": 4},
-    "features/agent/runPresentation.ts": {"write_todos": 1},
     "features/agent/types.ts": {"propose_editor_patch": 1},
     "features/researchRuns/types.ts": {"read_research_report": 1},
     "features/skills/demoSkills.ts": {"search_project_knowledge": 1, "write_canvas": 1},
@@ -152,7 +130,7 @@ WEB_TOOL_NAME_LITERALS: dict[str, dict[str, int]] = {
 
 PYTHON_OPERATION_ID_LITERALS: dict[str, dict[str, int]] = {
     "agents/kernel/algorithm.py": {"knowledge.collections.list": 2},
-    "agents/kernel/middleware.py": {"knowledge.search": 2},
+    "harness/runtime/middleware/approval.py": {"knowledge.search": 2},
     "agents/kernel/segment_host.py": {
         "knowledge.collections.list": 1,
         "knowledge.document.cite": 1,
@@ -178,15 +156,9 @@ PYTHON_OPERATION_ID_LITERALS: dict[str, dict[str, int]] = {
         "web.research": 3,
         "web.search.instant": 2,
     },
-    "agents/telemetry.py": {"web.search.instant": 1},
     "server/routers/capabilities.py": {"knowledge.search": 1, "web.search.instant": 1},
 }
 """Per file under ``src/inqtrix``, outside the plugins: string constants that are an operation id, and reads of a constant that holds one."""
 
-TEXT_TOOL_NAMES: dict[str, dict[str, int]] = {
-    # The pointer to a section of the run archive, which compaction and the archive write
-    # themselves: it names the canvas reader by hand.
-    "agents/context_archive.py": {"read_canvas": 2},
-    "agents/kernel/compaction.py": {"read_canvas": 3},
-}
+TEXT_TOOL_NAMES: dict[str, dict[str, int]] = {}
 """Per file under ``src/inqtrix``, outside the plugins: texts the model reads that name a generated tool by hand."""

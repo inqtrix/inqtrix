@@ -1,8 +1,7 @@
 """Anthropic tool calling against responses built from the Messages API documentation.
 
-No live call checked these shapes (operator decision: Anthropic is proven offline
-only); the responses follow the documented ``tool_use``, ``thinking`` and
-``redacted_thinking`` blocks.
+The fixtures supply ``tool_use``, ``thinking`` and ``redacted_thinking`` blocks
+and the corresponding stream events.
 """
 
 from __future__ import annotations
@@ -12,17 +11,27 @@ import json
 import logging
 from typing import Any
 
+import httpx
 import pytest
 
-from inqtrix.exceptions import (
+from inqtrix.harness.contracts.errors import (
     AgentRequiredToolCallMissing,
     AgentStructuredOutputError,
     AgentToolArgumentsError,
 )
 from inqtrix.providers.anthropic import AnthropicLLM
-from inqtrix.providers.base import PROVIDER_STATE_FIELD
+from inqtrix.providers.gateway import turn_from_reply
+from inqtrix.harness.contracts.model import PROVIDER_STATE_FIELD
 from tests._sdk_doubles import async_double
 from tests._process_loop import run_on_configured_loop
+from tests.providers._stream_contract import assemble
+from tests.providers.test_stream_contract_anthropic import (
+    _end,
+    _message_start,
+    _streamed,
+    _thinking,
+    _tool_use as _streamed_call,
+)
 
 TOOLS = [
     {"type": "function", "function": {
@@ -162,6 +171,32 @@ def test_a_thinking_block_goes_back_unchanged_with_its_tool_turn(thinking_block:
     assert json.dumps(assistant["content"]) == json.dumps([thinking_block, _tool_use()])
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("standalone_provider_calls")
+async def test_a_streamed_tool_turn_sends_its_thinking_back_unchanged() -> None:
+    """Claude streamed its thinking in parts with the signature, then the call's input in parts: the follow-up
+    request carries the turn's blocks byte for byte as Claude wrote them."""
+    thought = {"type": "thinking", "thinking": "Erst die Haftung klären.", "signature": THINKING["signature"]}
+    llm = AnthropicLLM(api_key="k", default_model="claude-opus-4-6")
+    llm._client_kwargs["transport"] = httpx.MockTransport(lambda request: _streamed(
+        _message_start(),
+        *_thinking(0, ["Erst die Haftung ", "klären."], thought["signature"]),
+        *_streamed_call(1, "toolu_01", "lookup", '{"q": ', '"Haftung"}'),
+        *_end("tool_use"),
+    ))
+    first = turn_from_reply(await assemble(llm.astream_chat(_conversation(), tools=TOOLS, reasoning_effort="high")))
+    wire = _Wire(llm, [_response({"type": "text", "text": "Fertig."}, stop_reason="end_turn")])
+
+    await llm.achat([
+        *_conversation(),
+        _assistant_from(first),
+        {"role": "tool", "tool_call_id": "toolu_01", "content": "Ergebnis"},
+    ], tools=TOOLS, reasoning_effort="high")
+
+    assistant = wire.requests[0]["messages"][1]
+    assert json.dumps(assistant["content"]) == json.dumps([thought, _tool_use()])
+
+
 def test_a_turn_the_kernel_changed_keeps_its_thinking_first() -> None:
     llm = AnthropicLLM(api_key="k", default_model="claude-opus-4-6")
     wire = _Wire(llm, [_response(THINKING, _tool_use()), _response({"type": "text", "text": "ok"}, stop_reason="end_turn")])
@@ -288,12 +323,14 @@ def test_a_text_answer_where_a_call_was_required_raises_for_the_correction() -> 
     assert raised.value.tool_names == ("lookup", "submit_result")
 
 
-def test_a_declined_request_is_a_visible_error() -> None:
+def test_a_declined_request_is_a_visible_error(standalone_provider_calls) -> None:
     llm = AnthropicLLM(api_key="k", default_model="claude-opus-5-5")
-    _Wire(llm, [_response(stop_reason="refusal", stop_details={"type": "refusal", "category": "cyber"})])
+    reply = _response(stop_reason="refusal", stop_details={"type": "refusal", "category": "cyber"})
+    llm._client_kwargs["transport"] = httpx.MockTransport(lambda _: httpx.Response(200, json=reply))
 
     with pytest.raises(AgentStructuredOutputError, match="cyber"):
         llm.chat(_conversation(), tools=TOOLS)
+    assert standalone_provider_calls.measured == [(120, 30)]
 
 
 def test_a_conversation_that_ends_with_the_assistant_is_refused_before_the_call() -> None:
@@ -322,34 +359,49 @@ def test_the_adapter_offers_tool_calls() -> None:
     assert AnthropicLLM(api_key="k").supports_tool_calls() is True
 
 
-def test_the_kernel_shows_the_missed_obligation_again_and_takes_the_call() -> None:
+def test_the_kernel_shows_the_missed_obligation_again_and_takes_the_call(
+    standalone_provider_calls,
+) -> None:
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
     from langchain_core.messages import HumanMessage
 
-    from inqtrix.agents.kernel.chat_bridge import build_tool_chat_model
-    from inqtrix.agents.kernel.model_recovery import KernelModelRecoveryMiddleware
+    from inqtrix.harness.runtime.model_bridge import build_tool_chat_model
+    from inqtrix.harness.runtime.recovery import KernelModelRecoveryMiddleware
 
     llm = AnthropicLLM(api_key="k", default_model="claude-opus-5-5")
-    wire = _Wire(llm, [
+    requests = []
+    replies = iter([
         _response({"type": "text", "text": "Die Antwort lautet a."}, stop_reason="end_turn"),
         _response(_tool_use(name="submit_result", arguments={"answer": "a"})),
     ])
-    booked: list[tuple[int, int]] = []
-    model = build_tool_chat_model(llm.achat, usage_hook=lambda i, o: booked.append((i, o))).bind_tools(
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=next(replies))
+
+    llm._client_kwargs["transport"] = httpx.MockTransport(respond)
+    model = build_tool_chat_model(llm.achat).bind_tools(
         [TOOLS[1]["function"]], tool_choice="any"
     )
-    request = ModelRequest(model=model, messages=[HumanMessage(content="Gib das Ergebnis zurück.")], state={})
+    from langgraph.runtime import Runtime
+
+    from tests._process_loop import test_segment
+
+    request = ModelRequest(
+        model=model, messages=[HumanMessage(content="Gib das Ergebnis zurück.")], state={},
+        runtime=Runtime(context=test_segment().segment_context()),
+    )
 
     async def answer(current: Any) -> Any:
         return ModelResponse(result=[await model.ainvoke(current.messages)])
 
     response = run_on_configured_loop(KernelModelRecoveryMiddleware().awrap_model_call(request, answer))
 
-    second = wire.requests[1]["messages"]
+    second = requests[1]["messages"]
     assert second[1] == {"role": "assistant", "content": [{"type": "text", "text": "Die Antwort lautet a."}]}
     assert "must end with a call to one of these tools: submit_result" in json.dumps(second[2])
     assert response.result[-1].tool_calls[0]["name"] == "submit_result"
-    assert booked == [(120, 30), (120, 30)]
+    assert standalone_provider_calls.measured == [(120, 30), (120, 30)]
 
 
 def test_an_interleaved_turn_goes_back_in_the_order_the_model_wrote_it() -> None:

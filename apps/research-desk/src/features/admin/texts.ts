@@ -62,6 +62,7 @@ const de = {
     loadFailed: 'Benutzerliste konnte nicht geladen werden.',
     eraseButton: 'Konto löschen',
     eraseTitle: (name: string) => `Konto löschen: ${name}`,
+    eraseDemo: 'Nur dieses Beispielkonto wird aus der Demo-Liste entfernt. Echte Konten bleiben unverändert.',
     eraseIntro: 'Löscht das Konto und die damit verbundenen Daten. Das ist endgültig und lässt sich nicht rückgängig machen.',
     eraseCounting: 'Wird ermittelt, was betroffen ist …',
     eraseCountFailed: 'Der Umfang konnte nicht ermittelt werden. Ohne diese Zahlen wird nicht gelöscht.',
@@ -186,6 +187,66 @@ const de = {
     runQueue: 'Queue',
     workerDispatch: 'Worker',
     inProcessExecution: 'In-process',
+    capacity: {
+      label: 'Letzte Kapazitätsmeldung',
+      actions: 'Aktivitäten',
+      operations: 'Betrieb',
+      event: 'Kapazität',
+      source: 'Prozess',
+      count: 'Fälle',
+      limit: 'Grenze',
+      target: 'Zielkennung',
+      wait: 'Längste Wartezeit',
+      duration: 'Zeitraum',
+      loading: 'Meldungen werden geladen …',
+      unavailable: 'Betriebsmeldungen sind derzeit nicht verfügbar.',
+      empty: 'Keine Kapazitätsmeldungen im verfügbaren Zeitraum.',
+      description: 'Die jüngsten Kapazitätsmeldungen je Prozess. Die Fallzahl umfasst alle Vorkommnisse seit der ersten Warnung.',
+      recovered: 'Dieser Prozess konnte wieder regulär arbeiten.',
+      states: {
+        warning: 'Warnung',
+        summary: 'Anhaltend',
+        recovered: 'Erholt'
+      },
+      reasons: {
+        provider_throttled: {
+          title: 'Anbieter drosselt',
+          hint: 'Anbieterquote und Aufrufrate des Ziels prüfen. Mehr parallele Anfragen können die Drosselung verstärken.'
+        },
+        provider_quota: {
+          title: 'Anbieterquote erschöpft',
+          hint: 'Guthaben und gebuchte Kontingente beim Anbieter prüfen.'
+        },
+        provider_pause: {
+          title: 'Anbieterpause',
+          hint: 'Die Anfragen warten auf das Ende der gemeinsamen Pause. Anbieterquote und Aufrufrate prüfen.'
+        },
+        provider_rate: {
+          title: 'Minutenlimit erreicht',
+          hint: 'Die eingestellte Zahl der Anfragen pro Minute ist ausgeschöpft. Vor einer Erhöhung die gebuchte Anbieterquote prüfen.'
+        },
+        provider_wait: {
+          title: 'Warten auf Anbieterkapazität',
+          hint: 'Die Anfragen warten auf einen freien Platz. Konfigurierte Parallelität und Anbieterquote abgleichen.'
+        },
+        queue_wait: {
+          title: 'Verzögerter Start',
+          hint: 'Verfügbarkeit und Auslastung der Worker prüfen. Bei freien Ressourcen können zusätzliche Worker oder mehr parallele Aufträge helfen.'
+        },
+        queue_full: {
+          title: 'Warteschlange voll',
+          hint: 'Verfügbarkeit und Durchsatz der Worker prüfen. Eine größere Warteschlange schafft nur zusätzliche Warteplätze.'
+        },
+        chat_full: {
+          title: 'Chat-Limit erreicht',
+          hint: 'Auslastung der API-Repliken und verfügbare Ressourcen prüfen. Die Grenze gilt je Prozess.'
+        },
+        pool_budget: {
+          title: 'Knappes Verbindungsbudget',
+          hint: 'Indexierung und Löschung können alle Datenbankverbindungen dieses Prozesses belegen. Geplante Parallelität und Reserve aller Repliken prüfen.'
+        }
+      }
+    },
     runAdmissionLimit: 'Run-Zulassungsgrenze',
     runQueueSize: (size: number) => `Warteschlange bis ${size}`,
     chatConcurrencyLimit: 'Chat-Limit je API-Prozess',
@@ -619,6 +680,7 @@ const en = {
     loadFailed: 'Could not load the user list.',
     eraseButton: 'Delete account',
     eraseTitle: (name: string) => `Delete account: ${name}`,
+    eraseDemo: 'Only this sample account will be removed from the demo list. Real accounts are unaffected.',
     eraseIntro: 'Deletes the account and the data belonging to it. This is final and cannot be undone.',
     eraseCounting: 'Working out what this reaches …',
     eraseCountFailed: 'The scope could not be determined. Nothing is deleted without these numbers.',
@@ -741,6 +803,66 @@ const en = {
     runQueue: 'Queue',
     workerDispatch: 'Worker',
     inProcessExecution: 'In-process',
+    capacity: {
+      label: 'Latest capacity notice',
+      actions: 'Activity',
+      operations: 'Operations',
+      event: 'Capacity',
+      source: 'Process',
+      count: 'Occurrences',
+      limit: 'Limit',
+      target: 'Target reference',
+      wait: 'Longest wait',
+      duration: 'Time span',
+      loading: 'Loading notices …',
+      unavailable: 'Operational notices are currently unavailable.',
+      empty: 'No capacity notices in the available period.',
+      description: 'Recent capacity notices by process. Counts include all occurrences since the first warning.',
+      recovered: 'Normal operation resumed for this process.',
+      states: {
+        warning: 'Warning',
+        summary: 'Ongoing',
+        recovered: 'Recovered'
+      },
+      reasons: {
+        provider_throttled: {
+          title: 'Provider throttling',
+          hint: 'Check deployment quota and request rate. More concurrent requests could increase throttling.'
+        },
+        provider_quota: {
+          title: 'Provider quota exhausted',
+          hint: 'Check available credit and the provider plan.'
+        },
+        provider_pause: {
+          title: 'Provider cooldown',
+          hint: 'Requests are waiting for the shared cooldown to end. Check provider quota and request rate.'
+        },
+        provider_rate: {
+          title: 'Minute limit reached',
+          hint: 'The configured requests per minute are exhausted. Check the provider quota before raising the limit.'
+        },
+        provider_wait: {
+          title: 'Waiting for provider capacity',
+          hint: 'Requests are waiting for an available slot. Compare configured concurrency with the provider quota.'
+        },
+        queue_wait: {
+          title: 'Delayed start',
+          hint: 'Check worker availability and load. Additional workers or higher concurrency may help if resources are available.'
+        },
+        queue_full: {
+          title: 'Queue full',
+          hint: 'Check worker availability and throughput. A larger queue only adds waiting space.'
+        },
+        chat_full: {
+          title: 'Chat limit reached',
+          hint: 'Check API replica load and available resources. This limit applies per process.'
+        },
+        pool_budget: {
+          title: 'Low connection headroom',
+          hint: 'Indexing and deletion can exhaust this process’s connection pool. Check job concurrency and headroom across replicas.'
+        }
+      }
+    },
     runAdmissionLimit: 'Run admission limit',
     runQueueSize: (size: number) => `queue up to ${size}`,
     chatConcurrencyLimit: 'Chat limit per API process',

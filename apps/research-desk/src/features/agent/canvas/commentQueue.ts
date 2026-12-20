@@ -86,9 +86,19 @@ export type AgentCanvasDocumentPin = {
 export function canvasContextFromSelection(
   queue: AgentCanvasCommentDraft[],
   pin: AgentCanvasDocumentPin | null,
+  confirmedRevision?: number,
 ): AgentCanvasSubmitContext | undefined {
   const fromQueue = canvasContextFromQueue(queue)
-  if (fromQueue) return fromQueue
+  // The attachment names the version at submission. Each quoted passage
+  // still names the revision on which the person wrote that comment.
+  if (fromQueue) return {
+    ...fromQueue,
+    revision: Math.max(
+      fromQueue.revision,
+      confirmedRevision ?? 0,
+      pin?.artifactId === fromQueue.artifactId ? pin.revision : 0,
+    ),
+  }
   if (!pin) return undefined
   return { artifactId: pin.artifactId, comments: [], revision: pin.revision }
 }

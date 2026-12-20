@@ -224,6 +224,7 @@ import {
   type ServerFileUpload,
   uploadBindingForRecord,
 } from '@/features/files/ingest'
+import { splitByUploadLimit, UploadRefusal, type RefusedUpload } from '@/features/fileLibrary'
 import { createDefaultFileParser } from '@/features/files/parsing'
 import { temporaryFileSectionId } from '@/features/files/sections'
 import { COLLABORATION_NOTICES } from './collaborationNotices'
@@ -356,6 +357,9 @@ type EditorWorkspaceProps = {
   ensureUploadTarget?: (sectionId: string, groupId: string | null) => Promise<boolean>
   /** Shared bound upload service used by chat, editor, and the file library. */
   serverFileUpload?: ServerFileUpload
+  /** The size the server takes at most for one file; a larger attachment
+   * never starts on its way. Absent: no limit is known. */
+  uploadLimitBytes?: number
   /** Session-local File handles shared across upload entry points so changing
    * desks does not remove the explicit retry affordance. */
   uploadRegistry?: FileUploadRegistry
@@ -531,6 +535,7 @@ export default function EditorWorkspace({
   selectedModelTier,
   serverFileUpload,
   serverParserAvailable = false,
+  uploadLimitBytes,
   uploadRegistry,
   state,
   textImprovement,
@@ -712,6 +717,7 @@ export default function EditorWorkspace({
   const openCollaborationSuggestionIds = useInspectorOpenSuggestionIds(activeEditor)
   const [inspectorTab, setInspectorTab] = useState<EditorInspectorTab>('assistant')
   const [isMobileCommentsOpen, setIsMobileCommentsOpen] = useState(false)
+  const [refusedAttachment, setRefusedAttachment] = useState<RefusedUpload | null>(null)
   // The activity feeds the changes tab (its history and the authors of open
   // changes); it is read only while that tab of an open inspector shows it.
   const inspectorActivityVisible = inspectorTab === 'changes'
@@ -781,9 +787,15 @@ export default function EditorWorkspace({
     collaboration.canEdit,
     requestedWriteMode,
   )
-  const editorWriteMode = collaborationActive && state.editorUi.viewMode === 'source'
-    ? 'view'
-    : permissionWriteMode
+  // Write modes come from a collaboration permission. A document outside
+  // collaboration is the person's own and is written directly; the inactive
+  // handle (no access, no edit right) would read as "view" and grey out
+  // undo and redo in the toolbar.
+  const editorWriteMode = !collaborationActive
+    ? 'edit'
+    : state.editorUi.viewMode === 'source'
+      ? 'view'
+      : permissionWriteMode
   // The review policy gates every local transaction behind the surface. While
   // the bound surface only reconnects, the surface's own editability is the
   // input gate; the policy keeps the permission's mode then.
@@ -1573,7 +1585,10 @@ export default function EditorWorkspace({
     }
   }, [dispatch, isDesktop])
 
-  const handleAttachEditorFiles = useCallback(async (files: File[]) => {
+  const handleAttachEditorFiles = useCallback(async (chosen: File[]) => {
+    if (chosen.length === 0) return
+    const { fitting: files, refused } = splitByUploadLimit(chosen, uploadLimitBytes)
+    setRefusedAttachment(refused)
     if (files.length === 0) return
     const existingLabels = projectFileAssets(state).map((asset) => asset.label)
     const sectionId = temporaryFileSectionId(Object.values(state.fileLibrarySections))
@@ -1642,6 +1657,7 @@ export default function EditorWorkspace({
     serverFileUpload,
     serverParserAvailable,
     state,
+    uploadLimitBytes,
     uploadRegistry,
   ])
 
@@ -1799,8 +1815,8 @@ export default function EditorWorkspace({
   const reduceMotion = useReducedMotion()
   const createDocument = useCallback(() => {
     requestNewDocumentFocus()
-    dispatch({ type: 'createEditorDocument' })
-  }, [dispatch])
+    dispatch({ title: copy.untitledDocument, type: 'createEditorDocument' })
+  }, [copy.untitledDocument, dispatch])
   useFrameNewAction({ pending: false, run: createDocument })
   // Without a document the inspector has nothing to show: it stays shut, and
   // the remembered choice comes back with the next document.
@@ -2202,6 +2218,13 @@ export default function EditorWorkspace({
               isVisible={state.editorUi.isAssistantVisible}
               isWideCanvas={isDesktop ? !state.editorUi.isCommentPanelVisible : true}
               onAttachFiles={(files) => void handleAttachEditorFiles(files)}
+              uploadRefusal={(
+                <UploadRefusal
+                  className="mb-2 px-1"
+                  onDismiss={() => setRefusedAttachment(null)}
+                  refused={refusedAttachment}
+                />
+              )}
               onAttachRule={(ruleId) => addExtraRef({ kind: 'chat-rule', ruleId })}
               onRefsChange={setPillRefs}
               onReorderPending={handleReorderEditorPending}
@@ -2531,7 +2554,7 @@ export function EditorFileTree({
       : null
     if (folderId) changeCollapsedFolders((current) => new Set([...current].filter((id) => id !== folderId)))
     requestNewDocumentFocus()
-    dispatch({ folderId, type: 'createEditorDocument' })
+    dispatch({ folderId, title: copy.untitledDocument, type: 'createEditorDocument' })
     onChoose?.()
   }
 
@@ -3272,7 +3295,7 @@ export function EditorFileTree({
               onSelect={() => {
                 changeCollapsedFolders((current) => new Set([...current].filter((id) => id !== menuFolder.id)))
                 requestNewDocumentFocus()
-                dispatch({ folderId: menuFolder.id, type: 'createEditorDocument' })
+                dispatch({ folderId: menuFolder.id, title: copy.untitledDocument, type: 'createEditorDocument' })
                 onChoose?.()
               }}
             >
@@ -3296,27 +3319,53 @@ export function EditorFileTree({
           </>
         ) : null}
       </PointerMenu>
-      <Dialog
-        closeLabel={t.common.close}
-        footer={(
-          <>
-            <Button onClick={() => setPendingDelete(null)} type="button" variant="outline">{copy.cancel}</Button>
-            <Button data-editor-confirm-delete onClick={confirmPendingDelete} type="button" variant="destructive">{copy.deleteConfirm}</Button>
-          </>
-        )}
-        onClose={() => setPendingDelete(null)}
-        open={pendingDelete !== null}
-        title={pendingDelete?.kind === 'folder' ? copy.deleteFolderQuestion : copy.deleteDocumentQuestion}
-      >
-        <p className="t-body text-foreground">
-          {pendingDelete?.kind === 'folder'
-            ? fill(copy.deleteFolderConsequence, { title: pendingDelete.folder.title })
-            : pendingDelete
-              ? fill(copy.deleteDocumentConsequence, { title: pendingDelete.document.title })
-              : null}
-        </p>
-      </Dialog>
+      <EditorDeleteDialog
+        locale={locale}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={confirmPendingDelete}
+        target={pendingDelete?.kind === 'folder'
+          ? { kind: 'folder', title: pendingDelete.folder.title }
+          : pendingDelete ? { kind: 'document', title: pendingDelete.document.title } : null}
+      />
     </aside>
+  )
+}
+
+/**
+ * Asks once before a document or a folder is deleted: a document is gone for
+ * good, and a folder sets its documents loose.
+ */
+function EditorDeleteDialog({
+  locale,
+  onCancel,
+  onConfirm,
+  target,
+}: {
+  locale: 'de' | 'en'
+  onCancel: () => void
+  onConfirm: () => void
+  target: { kind: 'document' | 'folder'; title: string } | null
+}) {
+  const copy = editorCopy[locale]
+  return (
+    <Dialog
+      closeLabel={translations[locale].common.close}
+      footer={(
+        <>
+          <Button onClick={onCancel} type="button" variant="outline">{copy.cancel}</Button>
+          <Button data-editor-confirm-delete onClick={onConfirm} type="button" variant="destructive">{copy.deleteConfirm}</Button>
+        </>
+      )}
+      onClose={onCancel}
+      open={target !== null}
+      title={target?.kind === 'folder' ? copy.deleteFolderQuestion : copy.deleteDocumentQuestion}
+    >
+      <p className="t-body text-foreground">
+        {target
+          ? fill(target.kind === 'folder' ? copy.deleteFolderConsequence : copy.deleteDocumentConsequence, { title: target.title })
+          : null}
+      </p>
+    </Dialog>
   )
 }
 
@@ -3629,23 +3678,32 @@ export function EditorDocumentRecoveryNotice({
   documents: Readonly<Record<string, EditorDocumentRecord>>
   locale: 'de' | 'en'
 }) {
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
   const recoveryCopy = useMemo(() => (
     document.recovery ? null : replacedGenerationRecoveryCopy(documents, document.id)
   ), [document.id, document.recovery, documents])
   if (document.recovery) {
     return (
-      <EditorRecoveryBar
-        locale={locale}
-        reason={document.recovery.reason}
-        onDiscard={() => dispatch({
-          documentId: document.id,
-          type: 'deleteEditorDocument',
-        })}
-        onSaveAsNew={() => dispatch({
-          documentId: document.id,
-          type: 'promoteEditorRecoveryDocument',
-        })}
-      />
+      <>
+        <EditorRecoveryBar
+          locale={locale}
+          reason={document.recovery.reason}
+          onDiscard={() => setConfirmingDelete(true)}
+          onSaveAsNew={() => dispatch({
+            documentId: document.id,
+            type: 'promoteEditorRecoveryDocument',
+          })}
+        />
+        <EditorDeleteDialog
+          locale={locale}
+          onCancel={() => setConfirmingDelete(false)}
+          onConfirm={() => {
+            setConfirmingDelete(false)
+            dispatch({ documentId: document.id, type: 'deleteEditorDocument' })
+          }}
+          target={confirmingDelete ? { kind: 'document', title: document.title } : null}
+        />
+      </>
     )
   }
   if (!recoveryCopy) return null
@@ -3698,6 +3756,7 @@ export function EditorConflictCopyNotice({
   onCompareChange: (comparing: boolean) => void
 }) {
   const copy = editorCopy[locale]
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
   const asCopy = conflictCopies.find((entry) => entry.copyDocumentId === document.id)
   if (asCopy) {
     const original = conflictCopyOriginal(conflictCopies, documents, document.id)
@@ -3723,13 +3782,22 @@ export function EditorConflictCopyNotice({
           {comparing ? copy.conflictCopyCompareClose : copy.conflictCopyCompare}
         </Button>
         <Button
-          onClick={() => dispatch({ documentId: document.id, type: 'deleteEditorDocument' })}
+          onClick={() => setConfirmingDelete(true)}
           size="sm"
           type="button"
           variant="ghost"
         >
           {copy.conflictCopyDelete}
         </Button>
+        <EditorDeleteDialog
+          locale={locale}
+          onCancel={() => setConfirmingDelete(false)}
+          onConfirm={() => {
+            setConfirmingDelete(false)
+            dispatch({ documentId: document.id, type: 'deleteEditorDocument' })
+          }}
+          target={confirmingDelete ? { kind: 'document', title: document.title } : null}
+        />
       </div>
     )
   }
@@ -3871,6 +3939,7 @@ export function EditorTopBar({
   const overflowTriggerRef = useRef<HTMLButtonElement | null>(null)
   const shareDialogRequestedRef = useRef(false)
   const [isExporting, setIsExporting] = useState(false)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [exportError, setExportError] = useState<string | null>(null)
   const templateInputRef = useRef<HTMLInputElement | null>(null)
   const [templateNotice, setTemplateNotice] = useState<{
@@ -4050,10 +4119,7 @@ export function EditorTopBar({
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
                     className="text-destructive focus:text-destructive"
-                    onSelect={() => dispatch({
-                      documentId: document.id,
-                      type: 'deleteEditorDocument',
-                    })}
+                    onSelect={() => setConfirmingDelete(true)}
                   >
                     <Trash2 />
                     {copy.deleteDocument}
@@ -4062,6 +4128,15 @@ export function EditorTopBar({
               ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
+          <EditorDeleteDialog
+            locale={locale}
+            onCancel={() => setConfirmingDelete(false)}
+            onConfirm={() => {
+              setConfirmingDelete(false)
+              dispatch({ documentId: document.id, type: 'deleteEditorDocument' })
+            }}
+            target={confirmingDelete ? { kind: 'document', title: document.title } : null}
+          />
           <EditorCommentsToggle
             copy={copy}
             dispatch={dispatch}
@@ -4341,6 +4416,7 @@ export function EditorAssistantComposer({
   editorContextBase,
   editorContextCapacity,
   textImprovement,
+  uploadRefusal,
 }: {
   aiReadOnlyReason: string | null
   attachedCommentIds: string[]
@@ -4390,6 +4466,8 @@ export function EditorAssistantComposer({
   editorContextBase: { documents: number; reports: number; rules: number; conversation: number }
   editorContextCapacity: { contextWindowTokens: number | null; reservedOutputTokens: number }
   textImprovement: Omit<TextImprovementApiOptions, 'locale'>
+  /** The line that names attachments left behind for their size. */
+  uploadRefusal?: ReactNode
 }) {
   const { locale, t } = useLocale()
   const reduceMotion = useReducedMotion()
@@ -4675,6 +4753,7 @@ export function EditorAssistantComposer({
             </motion.p>
           ) : null}
         </AnimatePresence>
+        {uploadRefusal}
         <input
           className="hidden"
           multiple
@@ -4706,6 +4785,7 @@ export function EditorAssistantComposer({
             chips={attachmentChips}
             labels={{
               attachmentFailed: t.chat.attachmentContextFailed,
+              attachmentSourceMissing: t.chat.attachmentContextSourceMissing,
               attachmentPending: t.chat.attachmentContextPending,
               attachmentRetry: t.chat.attachmentContextRetry,
               removeContext: copy.removeFromQueue,
@@ -5414,7 +5494,7 @@ function EditorEmptyState({
           <Button
             onClick={() => {
               requestNewDocumentFocus()
-              dispatch({ type: 'createEditorDocument' })
+              dispatch({ title: copy.untitledDocument, type: 'createEditorDocument' })
             }}
             type="button"
           >

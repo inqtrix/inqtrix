@@ -13,9 +13,11 @@ routes are wired.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -42,6 +44,8 @@ def client(tmp_path_factory) -> TestClient:
     patch.syspath_prepend(str(_MOCK.parent))
     patch.setenv("INQTRIX_MOCK_CORPUS", str(corpus))
     patch.setenv("INQTRIX_MOCK_LATENCY_SCALE", "0")
+    # Fast enough that a streamed answer adds no noticeable time to a test.
+    patch.setenv("INQTRIX_MOCK_STREAM_RATE", "10000")
     patch.delenv("INQTRIX_MOCK_SELECT", raising=False)
 
     spec = importlib.util.spec_from_file_location("mock_providers_under_test", _MOCK)
@@ -256,7 +260,7 @@ def test_capture_and_replay_remove_shared_framing_before_identifying_operation(c
 
 
 def test_a_system_message_that_is_only_the_security_notice_identifies_nothing(calibration):
-    from inqtrix.untrusted_content import UNTRUSTED_CONTENT_RULE as notice
+    from inqtrix.harness.contracts.untrusted_content import UNTRUSTED_CONTENT_RULE as notice
     from prompt_routing import system_prompt
 
     classify = [{"role": "system", "content": notice}, {"role": "user", "content": "Classify the question."}]
@@ -709,3 +713,153 @@ def test_replay_walks_the_recorded_tool_calls_over_the_responses_api(client, cal
     third = turn([*held, second.message.model_dump(exclude_none=True), {"role": "tool", "tool_call_id": second.message.tool_calls[0].id, "content": "Canvas."}])
     assert third.finish_reason == "stop"
     assert third.message.content == "Fertig."
+
+
+def _sdk_responses(client: TestClient):
+    """An SDK client whose Responses calls the stand-in answers; it validates every event it reads."""
+    from openai import OpenAI
+
+    from tests.providers._sdk_transport import sdk_client
+
+    def forward(request):
+        return client.post(request.url.path, content=request.content, headers={"content-type": "application/json"})
+
+    return OpenAI(
+        api_key="k",
+        base_url="http://mock/azure/openai/v1",
+        max_retries=0,
+        http_client=sdk_client(forward),
+        _strict_response_validation=True,
+    )
+
+
+def test_the_deltas_of_a_streamed_answer_join_to_the_corpus_answer(client, calibration, tmp_path, monkeypatch):
+    """The live channel is measured on streamed answers, so a stream must carry the recorded answer, in pieces.
+
+    The SDK reads the stream the way the product does and checks every event; what its
+    own accumulation arrives at must be what the stand-in answers without a stream.
+    """
+    from inqtrix.providers._openai_responses import chat_completion_from_response
+
+    module = sys.modules["mock_providers_under_test"]
+    text = "Der Rhein ist rund 1230 km lang.\n\nEr fließt durch „sechs“ Staaten."
+    catalogue, _ = _kernel_catalogue(calibration, module, tmp_path, [
+        _kernel_turn("one", start="2026-10-31T10:00:01Z", content=text, calls=[_call("run_web_research", question="Wie lang ist der Rhein?")]),
+    ])
+    monkeypatch.setattr(module, "CATALOGUE", catalogue)
+    messages = [{"role": "system", "content": "You are the agent."}, {"role": "user", "content": "Assignment:\nRecorded task"}]
+    wire = _responses_wire({"model": "gpt-6-luna", "messages": messages, "tools": _tools("run_web_research")})
+    whole = client.post("/azure/openai/v1/responses", json=wire).json()
+
+    with _sdk_responses(client).responses.stream(**wire) as stream:
+        events = list(stream)
+        final = stream.get_final_response()
+
+    pieces = [event.delta for event in events if event.type == "response.output_text.delta"]
+    assert len(pieces) > 1
+    assert "".join(pieces) == text
+    arguments = next(item["arguments"] for item in whole["output"] if item["type"] == "function_call")
+    assert json.loads(arguments) == {"question": "Wie lang ist der Rhein?"}
+    assert "".join(event.delta for event in events if event.type == "response.function_call_arguments.delta") == arguments
+    streamed = chat_completion_from_response(final, url="http://mock/azure/openai/v1/responses")
+    assert streamed.choices == _product_completion(whole).choices
+    assert streamed.usage == _product_completion(whole).usage
+
+
+def _streamed_text_events(module, text: str) -> list[dict]:
+    answer = {
+        "id": "chatcmpl-t", "created": 0, "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    return module._response_events(module._response_from_chat(answer, {}))
+
+
+def test_a_stream_keeps_its_rate_within_the_sampled_latency(client, monkeypatch):
+    """A streamed call lasts as long as the same call in one piece while its text fits that time.
+
+    Otherwise a load that streams would run longer for no reason of the application,
+    and its numbers would not compare with those of a load that does not.
+    """
+    module = sys.modules["mock_providers_under_test"]
+    monkeypatch.setattr(module, "STATS", module.Stats())
+    monkeypatch.setattr(module, "_sample_latency", lambda operation, ordinal: 0.5)
+    monkeypatch.setattr(module, "_STREAM_RATE", 40.0)
+    # Ten deltas: a quarter of a second at this rate.
+    events = _streamed_text_events(module, "Wort " * 2 * module._STREAM_DELTA_CHARS)
+
+    async def receive() -> list[tuple[float, bytes]]:
+        started = time.monotonic()
+        return [(time.monotonic() - started, chunk) async for chunk in module._stream("any", events)]
+
+    received = asyncio.run(receive())
+    deltas = [at for at, chunk in received if b"response.output_text.delta" in chunk]
+    assert len(deltas) == 10
+    # The first delta waits until the other nine still arrive at the rate within the latency.
+    assert all(at >= 0.25 + index / 40 for index, at in enumerate(deltas))
+    assert 0.5 <= received[-1][0] < 0.7
+
+
+def test_a_client_that_leaves_a_stream_ends_it_and_is_counted(client, monkeypatch):
+    module = sys.modules["mock_providers_under_test"]
+    stats = module.Stats()
+    monkeypatch.setattr(module, "STATS", stats)
+    monkeypatch.setattr(module, "_sample_latency", lambda operation, ordinal: 30.0)
+
+    class Hangup:
+        async def is_disconnected(self) -> bool:
+            assert stats.snapshot()["in_flight"] == 1
+            return True
+
+    async def receive() -> list[bytes]:
+        return [chunk async for chunk in module._stream("any", _streamed_text_events(module, "Antwort."), Hangup())]
+
+    started = time.monotonic()
+    received = asyncio.run(receive())
+    assert time.monotonic() - started < 5
+    assert [chunk.split(b"\n")[0] for chunk in received] == [b"event: response.created", b"event: response.in_progress"]
+    assert stats.snapshot()["in_flight"] == 0
+    assert stats.snapshot()["disconnected"] == 1
+
+
+def test_profile_limits_admit_only_served_requests_and_expire(client):
+    module = sys.modules["mock_providers_under_test"]
+    window = module.ProviderWindow(module.LoadProfile(places=1, rpm=2, tpm=10))
+    assert window.admit(0, 7) is None
+    assert window.admit(1, 1) == "concurrency"
+    window.leave()
+    assert window.admit(2, 4) == "tpm"
+    assert window.admit(3, 3) is None
+    window.leave()
+    assert window.admit(59, 1) == "rpm"
+    assert window.admit(60, 7) is None
+    assert window.peak == 1
+
+
+def test_a_throttled_stream_has_no_opening_event_and_a_fresh_window_replays_from_one(client, monkeypatch):
+    module = sys.modules["mock_providers_under_test"]
+    monkeypatch.setattr(module, "STATS", module.Stats())
+    monkeypatch.setattr(module, "WINDOW", None)
+    with TestClient(module.app, client=("127.0.0.1", 1)) as local:
+        path = "/openai/v1/responses"
+        body = {"input": "test", "stream": True}
+        assert local.post("/admin/window", json={"wave_seconds": 5}).status_code == 200
+        rejected = local.post(path, json=body)
+        assert rejected.status_code == 429
+        assert rejected.headers["content-type"] == "application/json"
+        assert "response.created" not in rejected.text
+        assert local.get("/admin/stats").json()["throttled"] == {"wave": 1}
+        for _ in range(2):
+            assert local.post("/admin/window", json={"rpm": 1}).status_code == 200
+            assert "response.created" in local.post(path, json=body).text
+            assert local.post("/v1/chat/completions", json={}).status_code == 429
+            stats = local.get("/admin/stats").json()
+            assert stats["total_calls"] == 1
+            assert stats["throttled"] == {"rpm": 1}
+            assert stats["in_flight"] == 0
+            assert list(module.STATS._ordinals.values()) == [1]
+        module.WINDOW.admit(time.monotonic() + 61, 1)
+        assert local.post("/admin/window", json={}).status_code == 409
+        module.WINDOW.leave()
+        assert local.post("/admin/window", json={}).status_code == 200
+        assert local.post(path, json=body).status_code == 200

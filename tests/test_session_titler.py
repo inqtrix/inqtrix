@@ -42,11 +42,12 @@ class TitleLLM:
 
     def _call(self, prompt, kwargs):
         self.calls.append((prompt, kwargs, current_purpose()))
-        if kwargs.get("state") is not None:
-            kwargs["state"]["total_prompt_tokens"] += 13
-            kwargs["state"]["total_completion_tokens"] += 7
+        assert "state" not in kwargs
         self.after_call()
         if self.fail:
+            from tests.contract._app import record_model_attempt
+
+            record_model_attempt(13, 7, purpose="session_title")
             raise ValueError("Native parsing failed after provider usage was recorded")
 
     def complete_structured(self, prompt, **kwargs):
@@ -150,7 +151,8 @@ def test_invalid_title_is_discarded_but_usage_is_booked(monkeypatch):
     assert len(llm.calls) == 1
 
 
-def test_native_parsing_failure_still_books_provider_accounting_state(monkeypatch):
+@pytest.mark.usefixtures("standalone_provider_calls")
+def test_native_parsing_failure_still_books_reported_usage(monkeypatch):
     monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: 100))
     llm, quota = TitleLLM(fail=True), QuotaRecorder()
     with pytest.raises(ValueError, match="Native parsing"):
@@ -163,6 +165,29 @@ def test_native_parsing_failure_still_books_provider_accounting_state(monkeypatc
             quota_subject="account",
         )
     assert quota.bookings == [("account", "llm_tokens", 20)]
+
+
+@pytest.mark.usefixtures("standalone_provider_calls")
+def test_each_title_attempt_excludes_only_its_valid_cache_reads():
+    import time
+
+    from inqtrix.providers.attempts import AttemptInfo, AttemptUsage, provider_attempt
+
+    class Model(TitleLLM):
+        async def acomplete_structured(self, prompt, **kwargs):
+            for number, read in enumerate((11, 6), 1):
+                info = AttemptInfo("session_title", "test", "fast-model", "complete_structured", number, 10, 4)
+                async with provider_attempt(info, label="title", deadline=kwargs["deadline"]) as attempt:
+                    attempt.usage = AttemptUsage(10, 4, cache_read_tokens=read)
+            return StructuredLLMResponse(parsed={"title": "Battery storage"}, prompt_tokens=10, completion_tokens=4)
+
+    quota = QuotaRecorder()
+    result = generate_title(
+        Model(), question="How does storage work?", language="en", deadline=time.monotonic() + 8,
+        quota_service=quota, quota_subject="account",
+    )
+    assert result["usage"] == {"prompt_tokens": 14, "completion_tokens": 8}
+    assert quota.bookings == [("account", "llm_tokens", 22)]
 
 
 def test_late_completion_is_charged_without_publishing_title(monkeypatch):
@@ -211,7 +236,7 @@ def test_title_schema_rejects_unusable_labels(title):
 @pytest.mark.parametrize(
     ("answer", "title"),
     [
-        # A fast model's answer in a live run: eight words.
+        # An eight-word answer exceeds the six-word title limit.
         (
             "Geschichte der Kartografie von der Antike bis heute",
             "Geschichte der Kartografie von der Antike",

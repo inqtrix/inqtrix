@@ -7,7 +7,7 @@ import logging
 import pytest
 from fastapi.testclient import TestClient
 
-from inqtrix.exceptions import AgentStructuredOutputError
+from inqtrix.harness.contracts.errors import AgentStructuredOutputError
 from inqtrix.providers.base import ProviderContext, StructuredLLMResponse
 from inqtrix.search_result import GroundedSearchResult
 from inqtrix.server.app import create_app
@@ -606,9 +606,7 @@ def test_route_retries_when_the_model_returns_the_text_unchanged() -> None:
 
 
 def test_route_returns_the_first_correct_answer_without_a_retry() -> None:
-    """The live failure: the correct first answer was rejected as "not
-    shortened", and the retry asked for something shorter, which produced a
-    fragment that landed in the document."""
+    """Turning a clause into a sentence does not require shortening it."""
     sentence = '{"rewritten_text":"Das alte Passwort gilt danach nicht mehr","changes":["eigener Satz"]}'
     fragment = '{"rewritten_text":"altes Passwort ungültig","changes":["gekürzt"]}'
     client, llm = _make_client(llm=_CapturingLLM(response=[sentence, fragment]))

@@ -11,6 +11,7 @@ the line instead of inventing one (No Silent Fallbacks).
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from types import SimpleNamespace
 
@@ -21,7 +22,7 @@ from inqtrix.harness import tool_presentations
 from inqtrix.plugins.knowledge.operations import CollectionSummary, CollectionsListOutput
 from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from tests._catalog import answering, declared_catalog
-from tests.test_capabilities import ANON, HOST
+from tests.test_capabilities import ANON
 from tests._process_loop import run_on_configured_loop
 
 
@@ -32,7 +33,7 @@ class _StubRegistry:
         self._names = names or []
         self._error = error
         self.calls: list[tuple[str, dict]] = []
-        self.catalog = answering({"knowledge.collections.list": self._list}, host=HOST)
+        self.catalog = answering({"knowledge.collections.list": self._list})
 
     async def _list(self, payload, _context) -> CollectionsListOutput:
         self.calls.append(("knowledge.collections.list", payload.model_dump()))
@@ -121,14 +122,11 @@ def _hydrate(deps):
 
 
 def _count(deps):
-    from inqtrix.agents.kernel.deps import set_kernel_deps
-    from inqtrix.agents.kernel.segment_host import KernelAnalysisSources
+    from inqtrix.agents.kernel.segment_host import KernelAnalysisSources, KernelSegmentHost
 
-    set_kernel_deps(deps)
-    try:
-        return run_on_configured_loop(KernelAnalysisSources(3).collection_documents(deps.execution))
-    finally:
-        set_kernel_deps(None)
+    # The kernel's segment context carries the kernel's host.
+    deps.execution = dataclasses.replace(deps.execution, host=KernelSegmentHost(deps))
+    return run_on_configured_loop(KernelAnalysisSources(3).collection_documents(deps.execution))
 
 
 @pytest.mark.parametrize("read", [_names, _hydrate, _count], ids=["gate-card", "catalog-block", "analysis-population"])

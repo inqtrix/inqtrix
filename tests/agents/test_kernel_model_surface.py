@@ -18,10 +18,10 @@ from langchain_core.utils.function_calling import convert_to_openai_tool  # noqa
 
 from tests._catalog import declared_catalog, kernel_system_prompt, kernel_tools  # noqa: E402
 
-PROMPT_CHARS = 15741
+PROMPT_CHARS = 15738
 """Characters of the system prompt of the variant with every tool."""
 
-TOOL_SCHEMA_CHARS = 24780
+TOOL_SCHEMA_CHARS = 24383
 """Characters of the schemas of its 18 tools, each as the provider receives it (sorted JSON)."""
 
 

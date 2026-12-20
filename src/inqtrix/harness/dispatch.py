@@ -19,6 +19,10 @@ before its handler, after the checks of the run. The handler runs only once the 
 that the marker landed: when writing it raises, or when the stream did not take it, as for a
 run another worker attempt holds or one that already ended, the call ends without an effect.
 A write the store refuses because the run was stopped meanwhile ends the call as a stopped one.
+
+A handler reports its progress through the reporter its call's progress binding gives it, for
+as long as the handler runs: the segment's publisher where the call has an event path, else the
+span reporter, which only marks the call's span.
 """
 
 from __future__ import annotations
@@ -33,10 +37,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from inqtrix.harness.contracts.budget import bind_budget_purpose
 from inqtrix.harness.contracts.context import ExecutionContext
 from inqtrix.harness.contracts.errors import ErrorCode, OperationError
-from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT
-from inqtrix.harness.contracts.ports import ArtifactPublicationFenced
+from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT, EventOutcome
+from inqtrix.harness.contracts.ports import RunAttemptFenced
 from inqtrix.harness.approval import AUTONOMY_MODES, requires_gate
 from inqtrix.harness.contracts.operations import (
     Effect,
@@ -56,6 +61,7 @@ from inqtrix.harness.contracts.telemetry import (
 )
 from inqtrix.harness.contracts.workflows import CHILDREN_INTERRUPT, DeferredChildren
 from inqtrix.harness.children import BoundChildren
+from inqtrix.harness.progress import ProgressBinding, span_progress
 from inqtrix.harness.registry import PluginRegistry, UnknownOperation
 
 try:  # Tracing is an optional extra; without it a call writes no span attributes.
@@ -100,49 +106,20 @@ class KeyedLocks:
             yield
 
 
-class _CallProgress:
-    """The progress of one call, bound to its invocation.
-
-    Until progress frames exist, it keeps the newest state of its call and nothing else.
-    """
-
-    __slots__ = ("invocation_id", "stage", "done", "total", "warnings")
-
-    def __init__(self, invocation_id: str) -> None:
-        self.invocation_id = invocation_id
-        self.stage: str | None = None
-        self.done: int | None = None
-        self.total: int | None = None
-        self.warnings: list[str] = []
-
-    def update(
-        self,
-        *,
-        stage: str | None = None,
-        done: int | None = None,
-        total: int | None = None,
-    ) -> None:
-        """Keep the newest stage and counts."""
-        if stage is not None:
-            self.stage = stage
-        if done is not None:
-            self.done = done
-        if total is not None:
-            self.total = total
-
-    def warn(self, code: str) -> None:
-        """Keep one more warning code."""
-        self.warnings.append(code)
-
-
 async def dispatch(
     registry: PluginRegistry,
     operation_id: str,
     raw_args: Mapping[str, object] | BaseModel,
     invocation: Invocation,
     ctx: ExecutionContext,
+    *,
+    progress: ProgressBinding = span_progress,
 ) -> OperationResult:
     """Run one call of *operation_id* for the segment *ctx*.
+
+    *progress* binds the call's reporter for as long as its handler runs: the segment's
+    publisher (``ProgressPublisher.invocation``) where the call has an event path; the span
+    reporter otherwise, which sends nothing.
 
     Any other exception of the handler than the two below passes through unchanged.
 
@@ -183,12 +160,7 @@ async def dispatch(
         _check_origin(spec, invocation, ctx, model_in)
         if invocation.attempt > 1 and not spec.idempotent:
             raise OperationError(ErrorCode.OUTCOME_UNKNOWN, OUTCOME_UNKNOWN_TEXT)
-        call = HandlerContext(
-            ctx=ctx,
-            invocation=invocation,
-            progress=_CallProgress(invocation.invocation_id),
-            children=BoundChildren(ctx, ctx.children) if ctx.children is not None else None,
-        )
+        children = BoundChildren(ctx, ctx.children) if ctx.children is not None else None
         # Everything above is synchronous: the lock is the first await, so writes take
         # the lock in the order their calls started.
         async with ctx.locks.hold(_write_keys(spec)):
@@ -196,26 +168,31 @@ async def dispatch(
             if not spec.idempotent:
                 # Written before the effect begins. Without a marker that landed no handler runs: a
                 # write that raises ends the call, and so does one the stream did not take, because
-                # the run has ended or belongs to another attempt. Only True says the marker stands.
-                if await ctx.events.emit(TOOL_ATTEMPT_EVENT, _attempt_marker(spec, invocation)) is not True:
+                # the run has ended or belongs to another attempt. Only LANDED says the marker stands.
+                marker = ctx.events.emit(TOOL_ATTEMPT_EVENT, _attempt_marker(spec, invocation))
+                await ctx.events.flush()
+                if marker.outcome is not EventOutcome.LANDED:
                     log.warning("Operation %s not started: its attempt marker did not land.", spec.operation_id)
                     raise OperationError(ErrorCode.CANCELLED, MARKER_DROPPED_TEXT)
-            try:
-                result = await spec.handler(model_in, call)
-            except ArtifactPublicationFenced as exc:
-                # The stop reached the store before this process saw it: the write was refused, and the
-                # call ends as the stopped call it is. A superseded attempt keeps its own error.
-                if exc.status != "cancel_requested":
-                    raise
-                raise OperationError(ErrorCode.CANCELLED, STOPPED_DURING_CALL_TEXT) from exc
-            except DeferredChildren:
-                # The call's children still run: it ends for now, and runs again once they are terminal.
-                result = OperationResult(
-                    status=InvocationStatus.DEFERRED,
-                    output=None,
-                    model_text="",
-                    interrupt_payload={"kind": CHILDREN_INTERRUPT},
-                )
+            # The reporter holds while the handler runs; the end of the handler ends the call's scope.
+            with progress(invocation) as reporter, bind_budget_purpose(spec.budget_purpose):
+                call = HandlerContext(ctx=ctx, invocation=invocation, progress=reporter, children=children)
+                try:
+                    result = await spec.handler(model_in, call)
+                except RunAttemptFenced as exc:
+                    # The stop reached the store before this process saw it: the write was refused, and the
+                    # call ends as the stopped call it is. A superseded attempt keeps its own error.
+                    if exc.status != "cancel_requested":
+                        raise
+                    raise OperationError(ErrorCode.CANCELLED, STOPPED_DURING_CALL_TEXT) from exc
+                except DeferredChildren:
+                    # The call's children still run: it ends for now, and runs again once they are terminal.
+                    result = OperationResult(
+                        status=InvocationStatus.DEFERRED,
+                        output=None,
+                        model_text="",
+                        interrupt_payload={"kind": CHILDREN_INTERRUPT},
+                    )
         # The second and last check; a stop asked for meanwhile does not undo a call that ran.
         await ctx.authority_check()
         return _checked_result(spec, result)

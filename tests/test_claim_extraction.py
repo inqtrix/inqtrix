@@ -3,7 +3,8 @@
 import logging
 from types import SimpleNamespace
 
-from inqtrix.exceptions import AgentStructuredOutputError, BedrockAPIError
+from inqtrix.exceptions import BedrockAPIError
+from inqtrix.harness.contracts.errors import AgentStructuredOutputError
 from inqtrix.strategies import ClaimExtractionStrategy, LLMClaimExtractor, ProviderCitationRef
 from inqtrix.strategies._claim_consolidation import DefaultClaimConsolidator
 from inqtrix.strategies._source_tiering import DefaultSourceTiering

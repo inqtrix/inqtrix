@@ -5,10 +5,11 @@ The kernel speaks the OpenAI chat shape (system, user, assistant with
 ``system``, ``tool_use`` blocks in the assistant turn, and every tool result of a
 turn as a ``tool_result`` block in ONE user message. Claude's thinking blocks go
 back unchanged and in their order, with the turn that produced them; they travel
-in the assistant message's provider state (:data:`PROVIDER_STATE_FIELD`).
+in the assistant message's provider state (:data:`PROVIDER_STATE_FIELD`). A
+streamed turn (:class:`MessageStream`) is put together into the same response.
 
-Source: Claude API documentation, "Tool use" and "Thinking". A live call has not
-checked these shapes.
+Source: Claude API documentation, "Tool use", "Thinking" and "Streaming
+messages".
 """
 
 from __future__ import annotations
@@ -16,14 +17,18 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from inqtrix.exceptions import AgentStructuredOutputError
+from inqtrix.harness.contracts.errors import AgentStructuredOutputError
 from inqtrix.providers._claude import refuse_cut_tool_calls, refuse_unreadable_tool_inputs, tool_input
-from inqtrix.providers.base import PROVIDER_STATE_FIELD, ChatTurn, ToolCallRequest, is_foreign_state
+from inqtrix.providers.base import ChatTurn, ToolCallRequest, is_foreign_state
+from inqtrix.harness.contracts.model import PROVIDER_STATE_FIELD, ModelDelta, ProviderStateBlock
 
 PROVIDER = "anthropic"
 """How this adapter names itself in a provider state."""
 
 _THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+_DELTA_FIELDS = {"text_delta": "text", "thinking_delta": "thinking", "signature_delta": "signature"}
+"""The field of its block that each streamed part of text, thinking or signature adds to."""
 
 _FINISH_REASONS = {
     "tool_use": "tool_calls",
@@ -32,6 +37,11 @@ _FINISH_REASONS = {
     "max_tokens": "length",
     "model_context_window_exceeded": "length",
 }
+
+
+def _call_id(block: dict[str, Any], index: int) -> str:
+    """A tool call's id; a call the answer left without one is named by its place in the turn."""
+    return str(block.get("id") or f"toolu_unnamed_{index}")
 
 
 def _text(content: Any) -> str:
@@ -224,7 +234,7 @@ def chat_turn(
         elif kind == "tool_use":
             inputs.append(block.get("input"))
             calls.append(ToolCallRequest(
-                id=str(block.get("id") or f"toolu_unnamed_{index}"),
+                id=_call_id(block, index),
                 name=str(block.get("name") or ""),
                 arguments=tool_input(block.get("input")) or {},
             ))
@@ -247,3 +257,102 @@ def chat_turn(
         cache_read_tokens=cache.get("cache_read_tokens"),
         cache_creation_tokens=cache.get("cache_creation_tokens"),
     )), inputs)
+
+
+def _streamed_input(raw: str) -> Any:
+    """A streamed tool call's input: the JSON it wrote, ``{}`` for none, the text itself where it does not parse.
+
+    The output limit can cut a call's JSON off; :func:`chat_turn` then refuses the call as on the block path.
+    """
+    if not raw.strip():
+        return {}
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw  # refused as text, never run as a call without arguments
+
+
+class MessageStream:
+    """One Messages API response put together from the events of its stream, and the deltas they make.
+
+    Text goes on as it arrives, and each tool call from its start: its name, then its input as the model
+    writes it. Thinking, its signature and redacted thinking never go on as text. The response keeps every
+    block as the block path receives it, and a turn that thinks carries all its blocks as the provider's
+    state (:func:`chat_turn`). They go on as finished blocks from the end of the first thinking block on,
+    the blocks before it with it; nothing of a thinking block goes on before it is complete, so a stream
+    that breaks while the model thinks, before any text or call, has delivered nothing.
+
+    Attributes:
+        stopped: Whether ``message_stop`` arrived, the event that closes a response.
+    """
+
+    def __init__(self, model: str) -> None:
+        self._model = model
+        self._message: dict[str, Any] = {}
+        self._usage: dict[str, Any] = {}
+        self._open: dict[int, dict[str, Any]] = {}
+        self._inputs: dict[int, list[str]] = {}
+        self._blocks: list[dict[str, Any]] = []
+        self._delivered = 0
+        self._thinks = False
+        self.stopped = False
+
+    def take(self, event: dict[str, Any]) -> list[ModelDelta]:
+        """The deltas *event* makes; an event the turn does not use (``ping``) makes none."""
+        kind = event.get("type")
+        index = event.get("index")
+        if kind == "message_start":
+            self._message = dict(event.get("message") or {})
+            self._usage = dict(self._message.get("usage") or {})
+        elif kind == "message_delta":
+            # The stop reason, and the usage counted up to here.
+            self._message.update(event.get("delta") or {})
+            self._usage.update(event.get("usage") or {})
+        elif kind == "message_stop":
+            self.stopped = True
+        elif kind == "content_block_start":
+            return self._start(index, dict(event.get("content_block") or {}))
+        elif kind == "content_block_delta":
+            return self._add(index, event.get("delta") or {})
+        elif kind == "content_block_stop":
+            return self._finish(index)
+        return []
+
+    def response(self) -> dict[str, Any]:
+        """The response as the block path receives it: the message, its finished blocks and its whole usage."""
+        return {**self._message, "content": self._blocks, "usage": self._usage}
+
+    def _start(self, index: Any, block: dict[str, Any]) -> list[ModelDelta]:
+        self._open[index] = block
+        if block.get("type") != "tool_use":
+            return []
+        self._inputs[index] = []
+        return [ModelDelta(kind="tool_call", call_id=_call_id(block, index), name=str(block.get("name") or ""))]
+
+    def _add(self, index: Any, delta: dict[str, Any]) -> list[ModelDelta]:
+        block = self._open[index]
+        kind = delta.get("type")
+        if kind == "input_json_delta":
+            part = str(delta.get("partial_json") or "")
+            self._inputs[index].append(part)
+            return [ModelDelta(kind="tool_call", call_id=_call_id(block, index), arguments_fragment=part)] if part else []
+        field = _DELTA_FIELDS.get(str(kind))
+        if field is None:
+            return []
+        part = str(delta.get(field) or "")
+        block[field] = str(block.get(field) or "") + part
+        return [ModelDelta(kind="text", text=part)] if field == "text" and part else []
+
+    def _finish(self, index: Any) -> list[ModelDelta]:
+        block = self._open.pop(index)
+        if index in self._inputs:
+            block["input"] = _streamed_input("".join(self._inputs.pop(index)))
+        self._blocks.append(block)
+        self._thinks = self._thinks or block.get("type") in _THINKING_TYPES
+        if not self._thinks:
+            return []
+        finished, self._delivered = self._blocks[self._delivered:], len(self._blocks)
+        return [
+            ModelDelta(kind="block_end", block=ProviderStateBlock(provider=PROVIDER, model=self._model, content=done))
+            for done in finished
+        ]

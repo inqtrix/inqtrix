@@ -70,7 +70,7 @@ tester account's last choices at its start and chooses the noted Stufe again
 through the Agent Desk at its end, waiting for the save that carries it. An
 account that had no saved Stufe keeps the published default afterwards,
 because the interface cannot store "no choice". The opening turn chooses the
-published default explicitly, so the conversation does not depend on what an
+review tier `gruendlich` explicitly, so the conversation does not depend on what an
 earlier run or the account owner picked last. The engine never chooses a
 report profile and never writes one.
 
@@ -188,15 +188,24 @@ The `agent-recovery` profile requires a healthy, idle canonical local Podman
 stack and the normal protected tester credentials. Supply its original stack
 environment-file paths through `INQTRIX_E2E_STACK_SECRETS_FILE` and
 `INQTRIX_E2E_STACK_CONFIG_FILE`. These files are passed unchanged to Compose;
-the verifier does not read their contents. The profile temporarily mounts a
+the verifier does not read their contents. A stack started with more than the
+stack file and these two files (an overlay, Compose profiles, a Compose
+provider) names its own Compose call instead: `INQTRIX_E2E_STACK_COMPOSE` is
+the path of an executable that runs Compose for that stack and takes only the
+Compose arguments; the verifier then passes the fixture's overlay and the
+`up` command through it, and the two environment-file variables are not
+needed. The profile temporarily mounts a
 Run-ID-scoped SDK fault fixture into the existing API and worker, and the
 shared cleanup ledger restores their normal commands. Other requests continue
 through the original SDK method. No alternative application stack is created.
-The temporary seam requires an OpenAI-compatible `chat.completions` SDK;
-the configured Azure stack uses this contract.
+The temporary seam controls both APIs of the OpenAI SDK client that the Azure
+adapter builds: `responses`, which every model with an OpenAI card uses, and
+`chat.completions`, which a model without a card uses.
 The conversation-originals scenario stores four visible turns, placing the
-initial requirements beyond the history preview. Its final model is unmodified
-and must choose the real search/read tools and recover the original values.
+initial requirements beyond the history preview. The preview links to the
+original question. The model must read that question in full, with no open
+continuation, and recover all three values. A search alone cannot establish
+that the model read the original.
 The bulk-handover scenario uses one explicitly enabled, synthetic search result
 longer than 60,000 characters; the real answer model must see its late fact.
 The fixture intercepts only that exact Run-ID-scoped synthetic search; all other
@@ -232,8 +241,10 @@ beyond the first page. These scenarios establish storage and read integration,
 not autonomous retrieval strategy quality. Inspect their actual tool content and
 visible answers together before accepting them.
 
-The cancellation case observes the native retry event, presses the visible
-Stop control, and records monotonic time to terminal state and visible feedback.
+The cancellation case waits for the visible provider capacity status after
+a throttled request and presses Stop before a second attempt starts. It
+checks the SDK call count and records the time to terminal state and visible
+feedback using a monotonic clock.
 Firefox and WebKit then read the same persisted recovery answer, typed failure,
 and cancelled run through their own authenticated browser sessions. These are
 cross-browser rendering checks, not additional provider fault executions.
@@ -308,7 +319,7 @@ content is part of the content review. The library asset is a registered
 resource of its own: its deletion removes the original file and the derived
 knowledge document, and review retention keeps it with the conversation.
 A tenth turn runs in the tier `tief` (the manual handover names the tier; in
-the in-app browser it is chosen under "Tempo & Tiefe" in the run setup). Deep
+the in-app browser it is chosen under "Arbeitsweise" in the run setup). Deep
 ends with the review role — a bounded child run of the kernel under the work
 profile `review`. The engine requires exactly one such child (`work_profile`,
 origin key `role-review`), a stored typed verdict (`work_result`) with a
@@ -383,6 +394,10 @@ are cleaned normally. The cleanup ledger records `retained`, and the report
 publishes its retained-resource count and status separately from `clean`.
 The report schema is version 6. Without this opt-in, normal cleanup applies;
 retention is not supported by the controlled recovery profile.
+
+Set `INQTRIX_E2E_HEADED=1` to watch the primary Chromium window during
+`agent-recovery` on a desktop with a display. The default is headless.
+The Firefox and WebKit checks of persisted results remain headless.
 
 For in-app visual inspection before cleanup in either agent profile, set
 `INQTRIX_E2E_VISUAL_REVIEW_SECONDS` to at most 600. Creating `visual-review.done`

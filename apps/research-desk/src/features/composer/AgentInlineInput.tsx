@@ -164,7 +164,7 @@ export function composerTextFromDoc(
         if (node.type === COMMAND_PILL_NAME) {
           if (!pillLabels) return ''
           const kind = node.attrs?.pillKind as CommandPillKind
-          if (unspelled.includes(kind)) return SETTING_GAP
+          if (kind === 'followup' || unspelled.includes(kind)) return SETTING_GAP
           const label = String(node.attrs?.pillLabel ?? '')
           const typed = node.attrs?.pillTyped === true
           if (DOCUMENT_PILL_KINDS.includes(kind)) {
@@ -296,7 +296,8 @@ export const AgentInlineInput = forwardRef<AgentInlineInputHandle, Props>(
 
     useEffect(() => {
       if (!editor || editor.isDestroyed) return
-      editor.setEditable(!disabled)
+      // Mounting the editor or changing its availability is not a draft edit.
+      editor.setEditable(!disabled, false)
     }, [disabled, editor])
 
     // A switch changed somewhere else (run-setup menu, a restored session):
@@ -405,7 +406,7 @@ export const AgentInlineInput = forwardRef<AgentInlineInputHandle, Props>(
     return (
       <div
         className={cn(
-          'agent-inline-input-shell relative w-full text-sm leading-6',
+          'agent-inline-input-shell relative text-sm leading-6',
           disabled && 'opacity-60',
           className,
         )}
@@ -415,7 +416,7 @@ export const AgentInlineInput = forwardRef<AgentInlineInputHandle, Props>(
             the document is empty, not an extension — one pattern, no new
             dependency. */}
         {editor?.isEmpty && (
-          <div className="pointer-events-none absolute left-2 top-2 text-muted-foreground/70">
+          <div className="pointer-events-none absolute left-2">
             {placeholder}
           </div>
         )}

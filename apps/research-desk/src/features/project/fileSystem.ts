@@ -644,7 +644,6 @@ function buildProjectStateFromFiles({
       // these keys; ignoring them is what keeps the account row the single
       // source, and the cast above tolerates the surplus frontmatter without
       // a schema bump.
-      selectedAgentEffort: null,
       selectedAgentModel: null,
       selectedAgentModelTier: null,
       selectedChatEffort: null,

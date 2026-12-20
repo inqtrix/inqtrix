@@ -23,6 +23,7 @@ export class CleanupLedger {
   private readonly records: InternalRecord[] = []
   private readonly redactor: Redactor
   private sequence = 0
+  private pendingWrite = Promise.resolve()
 
   constructor(reportDirectory: string, redactor: Redactor) {
     this.filePath = resolve(reportDirectory, 'cleanup-ledger.json')
@@ -97,11 +98,17 @@ export class CleanupLedger {
     await this.flush()
   }
 
-  private async flush(): Promise<void> {
+  private flush(): Promise<void> {
     const temporaryPath = `${this.filePath}.tmp`
     const payload = `${JSON.stringify(this.redactor.redact(this.snapshot()), null, 2)}\n`
-    await writeFile(temporaryPath, payload, { encoding: 'utf8', mode: 0o600 })
-    await rename(temporaryPath, this.filePath)
-    await chmod(this.filePath, 0o600)
+    const write = async () => {
+      await writeFile(temporaryPath, payload, { encoding: 'utf8', mode: 0o600 })
+      await rename(temporaryPath, this.filePath)
+      await chmod(this.filePath, 0o600)
+    }
+    // Concurrent fixtures share one temporary file. Each caller sees its own
+    // write failure, and subsequent cleanup can still persist its state.
+    this.pendingWrite = this.pendingWrite.then(write, write)
+    return this.pendingWrite
   }
 }

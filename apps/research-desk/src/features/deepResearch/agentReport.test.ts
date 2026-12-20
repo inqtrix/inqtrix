@@ -72,7 +72,6 @@ function run(overrides: Partial<AgentRunRecord> = {}): AgentRunRecord {
     phase: 'done',
     question: 'Welche Pflichten bringt der EU AI Act?',
     runId: 'run-1',
-    station: 'execution',
     status: 'completed',
     stepLog: [],
     touchedArtifacts: [],
@@ -123,6 +122,33 @@ describe('the report of a research of the Agent Desk', () => {
       ['K1', 'knowledge', '', null, 'Artikel 113 regelt den Beginn.', 1],
       ['W1', 'web', 'example.com', 'https://www.example.com/markt', 'Konsolidierung im Markt', 2],
     ])
+  })
+
+  it('recognises a document even when its reader has an HTTP address', () => {
+    const item = artifact({
+      contentMarkdown: 'Passage [K1].',
+      refs: [
+        { document_id: 'doc', url: 'https://reader.example/v1/sources/doc', label: 'K1', title: 'Book' },
+        { label: 'W1', url: 'https://example.org/', title: 'Previously used' },
+      ],
+    })
+    const rows = agentSourceRows(agentReportView({ artifact: item, run: run() }))
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ kind: 'knowledge', url: null, domain: '', times: 1 })
+  })
+
+  it('orders a repeated linked page by its first occurrence and skips an examined entry', () => {
+    const item = artifact({
+      contentMarkdown: 'First [E9](https://a.example/x), then [E2](https://b.example/y), last [E1](https://a.example/x).',
+      refs: [{ label: 'E1', url: 'https://a.example/x' }, { label: 'E2', url: 'https://b.example/y' }],
+    })
+    expect(agentSourceRows(agentReportView({ artifact: item, run: run() })).map(s => [s.label, s.times]))
+      .toEqual([['E1', 2], ['E2', 1]])
+    const basis = artifact({
+      contentMarkdown: 'Uncited.',
+      refs: [{ label: 'E1', url: 'https://a.example/x', cited: false }],
+    })
+    expect(agentSourceRows(agentReportView({ artifact: basis, run: run() }))).toEqual([])
   })
 
   it('is never passed off as reviewed: no review that ran to its end says "Ohne Prüfung", an unknown one says nothing', () => {

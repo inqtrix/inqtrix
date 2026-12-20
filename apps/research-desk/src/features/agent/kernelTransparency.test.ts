@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { activityDisplayText } from './activityPresentation'
 import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
 import { operationName, registerOperationDescriptors } from './presentation/operationDescriptors'
-import { applyAgentRunEvent } from './events'
+import { applyRunEnvelope } from './events'
 import { agentRunFromSummary } from './model'
 import { noticeDisplayText, noticeTone } from './timeline/AgentTimeline'
 import { translations } from '@/i18n/translations'
@@ -52,7 +52,7 @@ afterEach(() => registerOperationDescriptors([]))
 
 describe('kernel transparency events', () => {
   it('replaces the task list wholesale from todo.updated', () => {
-    const first = applyAgentRunEvent(
+    const first = applyRunEnvelope(
       agentRunFromSummary(summary()),
       event(1, 'inqtrix.agent.todo.updated', {
         todos: [
@@ -66,7 +66,7 @@ describe('kernel transparency events', () => {
       { content: 'Quellen sammeln', status: 'in_progress' },
       { content: 'Antwort schreiben', status: 'pending' },
     ])
-    const second = applyAgentRunEvent(
+    const second = applyRunEnvelope(
       first,
       event(2, 'inqtrix.agent.todo.updated', {
         todos: [{ content: 'Quellen sammeln', status: 'completed' }],
@@ -80,7 +80,7 @@ describe('kernel transparency events', () => {
   })
 
   it('turns the silent tool-limit stop into a visible notice', () => {
-    const next = applyAgentRunEvent(
+    const next = applyRunEnvelope(
       agentRunFromSummary(summary()),
       event(1, 'inqtrix.agent.tool_limit.reached', {
         attempted: 31,
@@ -100,7 +100,7 @@ describe('kernel transparency events', () => {
   })
 
   it('reports only the NEGATIVE sufficiency verdict', () => {
-    const covered = applyAgentRunEvent(
+    const covered = applyRunEnvelope(
       agentRunFromSummary(summary()),
       event(1, 'inqtrix.agent.sufficiency.judged', {
         coverage: 'covered',
@@ -109,7 +109,7 @@ describe('kernel transparency events', () => {
       }),
     )
     expect(covered.stepLog).toHaveLength(0)
-    const gap = applyAgentRunEvent(
+    const gap = applyRunEnvelope(
       agentRunFromSummary(summary()),
       event(1, 'inqtrix.agent.sufficiency.judged', {
         coverage: 'partial',
@@ -127,14 +127,14 @@ describe('kernel transparency events', () => {
   })
 
   it('folds every negative sufficiency verdict of a run into one row', () => {
-    let run = applyAgentRunEvent(
+    let run = applyRunEnvelope(
       agentRunFromSummary(summary()),
       event(1, 'inqtrix.agent.sufficiency.judged', {
         coverage: 'partial', missing: ['A'], nudge: true, open_continuations: 2, tool_uses: 3,
       }),
     )
     // A server from before the count sends none: nothing is open then.
-    run = applyAgentRunEvent(
+    run = applyRunEnvelope(
       run,
       event(2, 'inqtrix.agent.sufficiency.judged', {
         coverage: 'partial', missing: ['B'], nudge: true, tool_uses: 5,
@@ -158,7 +158,7 @@ describe('kernel transparency events', () => {
   })
 
   it('marks degraded citation validation with its labels', () => {
-    const next = applyAgentRunEvent(
+    const next = applyRunEnvelope(
       agentRunFromSummary(summary()),
       event(1, 'inqtrix.agent.citation.validation', {
         resolution: 'marked_unsubstantiated',
@@ -178,7 +178,7 @@ describe('kernel transparency events', () => {
   })
 
   it('names an unreadable citation bracket among the marked citations', () => {
-    const next = applyAgentRunEvent(
+    const next = applyRunEnvelope(
       agentRunFromSummary(summary()),
       event(1, 'inqtrix.agent.citation.validation', {
         malformed_brackets: ['[K3–K5]'],
@@ -209,7 +209,7 @@ describe('kernel transparency events', () => {
         decidedAt: null,
       }],
     }
-    const next = applyAgentRunEvent(
+    const next = applyRunEnvelope(
       withPending,
       event(1, 'inqtrix.agent.approval.decided', {
         approval_id: 'apr_x',
@@ -219,7 +219,7 @@ describe('kernel transparency events', () => {
     expect(next.approvals[0].status).toBe('approved')
     expect(next.approvalsStale).toBe(true)
     // An unexpected status value must not corrupt the row.
-    const odd = applyAgentRunEvent(
+    const odd = applyRunEnvelope(
       withPending,
       event(1, 'inqtrix.agent.approval.decided', {
         approval_id: 'apr_x',
@@ -230,9 +230,8 @@ describe('kernel transparency events', () => {
   })
 
   it('labels kernel wire tool ids and keeps unknown ids verbatim', () => {
-    expect(operationName('web_instant', translations.de)).toBe(
-      'Instant-Websuche',
-    )
+    expect(operationName('web_instant', translations.de)).toBe('Websuche')
+    expect(operationName('web_instant', translations.en)).toBe('Web search')
     expect(operationName('delegate_batch', translations.de)).toBe(
       'Delegation mehrerer Unteraufträge',
     )
@@ -250,7 +249,7 @@ describe('kernel transparency events', () => {
   })
 
   it('remembers what a gate asked, exactly once per subject', () => {
-    const requested = applyAgentRunEvent(
+    const requested = applyRunEnvelope(
       agentRunFromSummary(summary()),
       event(1, 'inqtrix.agent.approval.requested', {
         approval_id: 'apr_1',
@@ -262,7 +261,7 @@ describe('kernel transparency events', () => {
     )
     expect(markers).toMatchObject([{ approvalId: 'apr_1', detail: 'tool' }])
     // Requests can re-emit across resume segments — the marker must not.
-    const reEmitted = applyAgentRunEvent(
+    const reEmitted = applyRunEnvelope(
       requested,
       event(2, 'inqtrix.agent.approval.requested', {
         approval_id: 'apr_1',
@@ -272,7 +271,7 @@ describe('kernel transparency events', () => {
     expect(
       reEmitted.stepLog.filter((entry) => entry.kind === 'gate_requested'),
     ).toHaveLength(1)
-    const clarified = applyAgentRunEvent(
+    const clarified = applyRunEnvelope(
       reEmitted,
       event(3, 'inqtrix.agent.clarification.requested', {
         clarification_id: 'clr_1',

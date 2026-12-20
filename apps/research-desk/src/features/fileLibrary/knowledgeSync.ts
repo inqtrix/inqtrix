@@ -4,6 +4,7 @@ import {
   deleteKnowledgeCollection,
   getAssetDeletionOperation,
   getIndexingJob,
+  INDEXING_STREAM_LAST_TYPES,
   listKnowledgeDocuments,
   resumeIndexingJob,
   resumeIndexingJobWithoutContext,
@@ -19,6 +20,7 @@ import type {
 } from './indexingTypes'
 import type { ServerDeletionOperation } from '@/api/inqtrixClient'
 import type { FileAssetRecord, VectorIndexRecord } from '@/features/project/types'
+import { followUntilLast, type BrowserEventStream } from '@/features/researchRuns'
 import type { KnowledgeDocumentInfo } from '@/features/researchRuns/types'
 import { carriedErrorText, readerTexts } from '@/api/requestErrorText'
 
@@ -246,11 +248,19 @@ async function waitForDocumentRevision(
         try {
           // SSE is the primary wait primitive. A normal stream remains open
           // until a terminal event; no summary polling runs beside it.
-          await streamIndexingJobEvents(started.events_url, {
-            ...cancelOptions,
-            signal: streamController.signal,
-            onEvent: emitEvent,
-          })
+          if (options.events) {
+            await followUntilLast(options.events, `job:${started.job_id}`, lastEventSequence, {
+              lastTypes: INDEXING_STREAM_LAST_TYPES,
+              onFrame: (frame) => emitEvent(frame.data as IndexingJobEvent),
+              signal: streamController.signal,
+            })
+          } else {
+            await streamIndexingJobEvents(started.events_url, {
+              ...cancelOptions,
+              signal: streamController.signal,
+              onEvent: emitEvent,
+            })
+          }
         } catch (error) {
           // Transport loss cannot decide the durable job outcome. Reconnect
           // below with bounded backoff; warn once instead of flooding logs.
@@ -312,6 +322,9 @@ async function waitForDocumentRevision(
 /** Connection facts needed to talk to the knowledge backend. */
 export type KnowledgeSyncOptions = {
   apiKey?: string
+  /** The browser's one event stream; `null` gives every job a stream of its
+   * own. */
+  events?: BrowserEventStream | null
   /** Aborts the run: in-flight requests reject and no further document is
    * started. The partial result is returned with `cancelled` set, so the
    * caller can keep what was actually embedded. */

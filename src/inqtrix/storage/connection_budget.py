@@ -104,6 +104,9 @@ async def report_connection_budget(
             process_label,
         )
     if vector_write_slots >= pool_size + pool_max_overflow:
+        from inqtrix.observability.capacity import capacity_monitor
+
+        capacity_monitor().record("pool_budget", limit=pool_size + pool_max_overflow, already_logged=True)
         log.warning(
             "INQTRIX_REINDEX_MAX_CONCURRENT + INQTRIX_DELETION_MAX_CONCURRENT = %d "
             "jobs can each hold a connection while they write to the vector index, "

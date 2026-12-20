@@ -16,6 +16,17 @@
 
 Answer length is not configured. `AnswerSectionSpec.length_guidance` is a soft qualitative hint phrased for the model and enforces no fixed token or word count (`report_profiles.py:52-53`); DEEP's longest section is explicitly steered by evidence depth rather than a word limit.
 
+### Planning within a run budget
+
+A research round can submit fewer queries than its profile allows.
+The planner checks the remaining searches and model calls together.
+It allows one call for planning, one for evaluation, one extraction
+call per query and one call per answer section. Transport retries are
+charged as they occur. If no query fits or exploration time has ended,
+the workflow proceeds to the answer with the available evidence.
+Progress and the result export report `stop_reason` as `budget` or
+`deadline` in these cases. Without a run budget the profile width applies.
+
 ### Knobs per profile
 
 The profile sets the following knobs on a round-by-round basis. The table

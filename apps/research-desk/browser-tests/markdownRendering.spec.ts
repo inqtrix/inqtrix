@@ -51,6 +51,46 @@ test.beforeEach(async ({ page }) => {
   })
 })
 
+test('wide equations scroll locally from the keyboard, ordinary math stays in flow', async ({ page }) => {
+  await page.setViewportSize({ height: 844, width: 390 })
+  for (const variant of ['chat', 'report']) {
+    await page.goto(`${FIXTURE}?variant=${variant}&extra=equation`)
+    const math = page.locator('.katex-display')
+    await expect(math).toHaveCount(2)
+    await page.evaluate(() => document.fonts.ready)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+    const region = page.getByRole('region', { name: 'Formel' })
+    await expect(region).toHaveCount(1)
+    await expect(region.locator('math')).toHaveCount(1)
+    await expect(page.locator('p .katex')).toHaveCount(1)
+    await region.focus()
+    const remaining = () => region.evaluate((el) => el.scrollWidth - el.clientWidth - el.scrollLeft)
+    expect(await remaining()).toBeGreaterThan(80)
+    await page.keyboard.press('End')
+    await expect.poll(remaining).toBeLessThan(1)
+    await page.keyboard.press('Home')
+    await expect.poll(() => region.evaluate((el) => el.scrollLeft)).toBeLessThan(1)
+    await page.setViewportSize({ height: 844, width: 1060 })
+    await expect(region).toHaveCount(0)
+    await page.setViewportSize({ height: 844, width: 390 })
+  }
+})
+
+test('keeps table headers compact and diagram labels readable in a phone column', async ({ page }) => {
+  await page.setViewportSize({ height: 844, width: 390 })
+  await openSample(page, { theme: 'light', variant: 'chat' })
+  const table = page.locator('table').first()
+  await expect.soft(table.locator('th').first()).toHaveCSS('padding-top', '5px', { timeout: 500 })
+  await expect(table.locator('td').first()).toHaveCSS('padding-top', '7.2px')
+  for (const type of ['flowchart', 'sequenceDiagram']) {
+    const labels = page.locator(`figure[data-diagram-type="${type}"] svg text`)
+    const sizes = await labels.evaluateAll((elements) => elements.map((el) =>
+      Number.parseFloat(getComputedStyle(el).fontSize) * (el as SVGTextElement).getScreenCTM()!.a))
+    expect(sizes.length, type).toBeGreaterThan(0)
+    expect.soft(Math.min(...sizes), type).toBeGreaterThanOrEqual(11)
+  }
+})
+
 test('rendering sample set draws every construct bounded, transparent and themed', async ({ page }, testInfo) => {
   test.setTimeout(240_000)
 
@@ -164,8 +204,8 @@ test('rendering sample set draws every construct bounded, transparent and themed
       innerMinWidth: (node.firstElementChild as HTMLElement).style.minWidth,
       scrollWidth: node.scrollWidth,
     }))
-    // A wide diagram without a width knob stops at 70 % and scrolls inside
-    // its figure (the flowchart is 1143 px wide) …
+    // A wide diagram without a width knob keeps its labels readable
+    // and scrolls inside its figure …
     const flowchart = await readScroller('figure[data-diagram-type="flowchart"] [data-testid="mermaid-scroller"]')
     expect(Number.parseInt(flowchart.innerMinWidth, 10)).toBeGreaterThan(flowchart.clientWidth)
     expect(flowchart.scrollWidth).toBeGreaterThan(flowchart.clientWidth)

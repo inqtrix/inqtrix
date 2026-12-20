@@ -59,15 +59,9 @@ from inqtrix.evidence_claim_processing import (
     claim_provider_refs as _shared_claim_provider_refs,
 )
 from inqtrix.search_result import GroundedSearchResult
-from inqtrix.exceptions import (
-    AgentCancelled,
-    AgentModelCapacityError,
-    AgentRateLimited,
-    AgentTimeout,
-    AnthropicAPIError,
-    AzureOpenAIAPIError,
-    BedrockAPIError,
-)
+from inqtrix.exceptions import AgentRateLimited, AgentTimeout, AnthropicAPIError, AzureOpenAIAPIError, BedrockAPIError
+from inqtrix.harness.contracts.budget import BudgetContextMissing, BudgetGuard, BudgetMeter, current_budget_guard
+from inqtrix.harness.contracts.errors import AgentCancelled, AgentModelCapacityError
 from inqtrix.i18n import MESSAGES, t, t_count
 from inqtrix.observability.context import bind_purpose
 from inqtrix.json_helpers import (
@@ -89,7 +83,6 @@ from inqtrix.providers.base import (
     get_search_provider_capabilities,
     is_model_capacity_error,
     sdk_error_status_code,
-    verbosity_kwargs,
 )
 from inqtrix.report_profiles import AnswerSectionSpec, ReportProfile, evidence_limits_section_index
 from inqtrix.result import research_references
@@ -104,6 +97,8 @@ from inqtrix.model_cards import (
     llm_context_window_tokens,
     llm_default_output_tokens,
 )
+from inqtrix.providers.attempts import call_on_loop
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.model_routing import describe_resolution, describe_unresolved_resolution, prose_verbosity
 from inqtrix.scoring import SUPPORTED_STATUSES, append_score_snapshot, claim_assessments
 from inqtrix.settings import AgentSettings
@@ -113,16 +108,15 @@ from inqtrix.state import (
     check_cancel_event,
     emit_progress,
     emit_run_event,
-    track_tokens,
 )
 from inqtrix.strategies._source_tiering import quality_from_tiers
 from inqtrix.strategies import ClaimExtractionStrategy, ProviderCitationRef, StrategyContext
+from inqtrix.harness.contracts.shortening import shorten_visibly
 from inqtrix.text import (
     LOG_CUT_MARKER,
     NEGATION_TOKENS,
     STOPWORDS,
     is_none_value,
-    shorten_visibly,
     tokenize,
 )
 from inqtrix.urls import (
@@ -424,6 +418,23 @@ def _target_query_count_for_round(round_index: int, settings: AgentSettings) -> 
     if int(round_index or 0) <= 0:
         return first_round
     return max(_LATER_ROUND_QUERY_MIN, first_round - 2)
+
+
+async def _round_budget(guard: BudgetGuard, width: int, settings: AgentSettings) -> tuple[int, str]:
+    """Take one planning reading on the account loop. Admission still owns each attempt."""
+    remaining = guard.remaining_seconds(exploring=True)
+    if remaining is not None and remaining <= 0:
+        return 0, "deadline"
+    searches = guard.headroom(BudgetMeter.SEARCHES)
+    if searches is not None:
+        width = min(width, searches)
+    calls = guard.headroom(BudgetMeter.MODEL_CALLS)
+    if calls is not None:
+        # Planning and evaluation each take a call. Search uses its own meter.
+        tuning = settings.report_tuning
+        available = calls - 2 - len(tuning.answer_sections)
+        width = min(width, max(0, available) // tuning.extraction_calls_per_query)
+    return width, "" if width else "budget"
 
 
 def _claim_extraction_text(
@@ -1494,28 +1505,27 @@ class _AnswerCompositionResult:
 
 def _llm_complete_with_metadata(
     llm: Any,
+    purpose: str,
     prompt: str,
-    **kwargs: Any,
+    *,
+    state: dict,
+    model: str,
+    reasoning_effort: str,
+    timeout: float,
+    system: str | None = None,
+    text_only: bool = False,
 ) -> LLMResponse:
-    """Return an ``LLMResponse`` even for custom providers without metadata support."""
-    state = kwargs.pop("state", None)
-    complete_with_metadata = getattr(llm, "complete_with_metadata", None)
-    if callable(complete_with_metadata):
-        response = complete_with_metadata(prompt, state=None, **kwargs)
-        if isinstance(response, LLMResponse):
-            normalized = response
-        else:
-            content = getattr(response, "content", None)
-            normalized = LLMResponse(content=str(content if content is not None else response))
-    else:
-        normalized = LLMResponse(
-            content=llm.complete(prompt, **kwargs),
-            model=str(kwargs.get("model") or ""),
-        )
-
-    if state is not None:
-        track_tokens(state, normalized)
-    return normalized
+    """Apply the resolved research route and project the reply onto this graph's totals."""
+    gateway = ModelGateway(
+        llm, timeout_seconds=timeout, requested_model=model, requested_effort=reasoning_effort,
+    )
+    response = call_on_loop(gateway.complete_text(
+        purpose, prompt, deadline=state.get("deadline"), system=system,
+        verbosity=prose_verbosity(purpose, model), text_only=text_only,
+    ))
+    state["total_prompt_tokens"] += int(response.prompt_tokens or 0)
+    state["total_completion_tokens"] += int(response.completion_tokens or 0)
+    return response
 
 
 def _provider_failure_status(exc: BaseException) -> int | None:
@@ -1581,7 +1591,7 @@ def _provider_retry_progress_context(
             s,
             t(
                 s,
-                "provider_retry_attempt",
+                "provider_capacity_wait" if notice.get("status_code") == 429 else "provider_retry_attempt",
                 provider=provider_label,
                 attempt=attempt,
                 max_attempts=max_attempts,
@@ -1922,12 +1932,6 @@ def _compose_answer_sections(
     # is not repeated on the retry.
     answer_model = model or ""
     answer_effort = reasoning_effort or ""
-    # The sections are prose for a reader. They ask for the verbosity the card
-    # of the model that writes them names, whichever model that is (the
-    # routed one or the fallback), and only a provider that sends it gets it.
-    answer_verbosity = verbosity_kwargs(
-        providers.llm, prose_verbosity("answer", answer_model), model=answer_model
-    )
     # ``section_focus_record_cap`` only controls the size of the soft
     # ``section_focus_labels`` hint in the user prompt. The LLM still sees
     # the FULL evidence overview in the system prompt -- the hint is a
@@ -2047,15 +2051,13 @@ def _compose_answer_sections(
         ):
             response = _llm_complete_with_metadata(
                 providers.llm,
+                "answer",
                 section_prompt,
                 system=section_system,
-                deadline=s["deadline"],
                 state=s,
                 model=answer_model,
                 reasoning_effort=answer_effort,
-                max_output_tokens=None,
                 timeout=settings.reasoning_timeout,
-                **answer_verbosity,
             )
         finish_reason = str(getattr(response, "finish_reason", "") or "")
         section_body = _normalize_generated_section(response.content, section_heading)
@@ -2951,7 +2953,8 @@ def classify(
             operation_label=t(s, "retry_operation_classify"),
             testing_mode=settings.testing_mode,
         ):
-            d = providers.llm.complete(
+            d = _llm_complete_with_metadata(
+                providers.llm, "classify",
                 f"{date_line(s['today'])}\n\n"
                 f"Analyse this question in TWO parts:\n\n"
                 f"=== PART 1: CLASSIFICATION ===\n"
@@ -3013,12 +3016,12 @@ def classify(
                 f"TYPE: GENERAL or ACADEMIC or NEWS\n"
                 f"ANSWER_CONTRACT: GENERAL or COMPARISON or CLAIM_CHECK or DATA_EXTRACTION or NEWS_BRIEFING\n"
                 f"SUB_QUESTIONS: JSON array of 1-4 sub-questions as strings",
-                deadline=s["deadline"],
                 model=classify_model,
                 reasoning_effort=classify_effort,
                 timeout=settings.reasoning_timeout,
                 state=s,
-            )
+                text_only=True,
+            ).content
         s["done"] = bool(re.search(r"DECISION:\s*DIRECT", d, re.IGNORECASE))
 
         # The answer language comes from the classifier, else from the text
@@ -3269,6 +3272,22 @@ def plan(
     _plan_fallback: dict[str, Any] = {}
     _plan_algorithm_failure: dict[str, Any] = {}
     target_query_count = _target_query_count_for_round(s["round"], settings)
+    try:
+        guard = current_budget_guard()
+    except BudgetContextMissing:
+        pass  # Standalone graph calls use the profile width.
+    else:
+        target_query_count, reason = call_on_loop(_round_budget(guard, target_query_count, settings))
+        if reason:
+            s["_stop_reason"] = reason
+            s["done"] = True
+            emit_progress(s, t(s, "plan_deadline_reached" if reason == "deadline" else "plan_budget_reached"))
+            append_iteration_log(s, {
+                "node": "plan", "timestamp": time.time(), "round": s["round"],
+                "duration_s": round(time.monotonic() - _t0, 3), "stop_reason": reason, "added_queries": 0,
+            }, testing_mode=settings.testing_mode)
+            return s
+    s["planned_query_count"] = target_query_count
     sub_question_count = len(s.get("sub_questions") or [])
     uncovered_aspect_count = len(s.get("uncovered_aspects") or [])
     query_generation_mode = "round0_breadth" if s["round"] == 0 else "gap_fill"
@@ -3509,7 +3528,8 @@ def plan(
             operation_label=t(s, "retry_operation_plan"),
             testing_mode=settings.testing_mode,
         ):
-            q = providers.llm.complete(
+            q = _llm_complete_with_metadata(
+                providers.llm, "plan",
                 f"{date_line(s['today'])}\n\n"
                 f"{round_zero_query_instruction} for a web search.\n"
                 f"Every query should be 5-15 words long and contain concrete context.\n"
@@ -3536,12 +3556,12 @@ def plan(
                 f"Generate queries that deliver NEW information instead of repeating what is known, "
                 f"and phrase them as questions.\n"
                 f"Reply ONLY with a JSON array of strings. Example: [\"query1\", \"query2\"]",
-                deadline=s["deadline"],
                 model=plan_model,
                 reasoning_effort=plan_effort,
                 timeout=settings.reasoning_timeout,
                 state=s,
-            )
+                text_only=True,
+            ).content
     except AgentRateLimited:
         raise
     except (
@@ -3788,7 +3808,9 @@ def search(
     """
     check_cancel_event(s)
     _t0 = time.monotonic()
-    _batch = _target_query_count_for_round(s["round"], settings)
+    _batch = s.get("planned_query_count")
+    if _batch is None:
+        _batch = _target_query_count_for_round(s["round"], settings)
     offset = s["search_offset"]
     new_q = s["queries"][offset:offset + _batch]
     s["search_offset"] = offset + len(new_q)
@@ -5717,14 +5739,15 @@ def evaluate(
             operation_label=t(s, "retry_operation_evaluate"),
             testing_mode=settings.testing_mode,
         ):
-            a = providers.llm.complete(
+            a = _llm_complete_with_metadata(
+                providers.llm, "evaluate",
                 eval_prompt,
-                deadline=s["deadline"],
                 model=evaluate_model,
                 reasoning_effort=evaluate_effort,
                 timeout=settings.reasoning_timeout,
                 state=s,
-            )
+                text_only=True,
+            ).content
         _eval_raw = a
 
         # --- Parse base values from LLM response ---

@@ -261,7 +261,9 @@ describe('the last report profile and Stufe in the account row', () => {
     ['gruendlich', 'gruendlich'],
     ['tief', 'tief'],
     ['deep', ''],
-    ['standard', ''],
+    ['standard', 'standard'],
+    ['direkt', 'direkt'],
+    ['ultra', 'ultra'],
     ['', ''],
     [null, ''],
   ])('reads %s as the Stufe %s', (value, expected) => {

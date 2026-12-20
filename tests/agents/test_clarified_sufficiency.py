@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from tests._process_loop import run_on_configured_loop
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.agents.evidence import run_sufficiency_judgement
 
 
@@ -31,14 +33,12 @@ class _RecordingLLM:
 def _capture(**kwargs: Any) -> str:
     llm = _RecordingLLM()
     try:
-        run_sufficiency_judgement(
-            llm,
+        gateway = ModelGateway(llm, models=None, platform=None, timeout_seconds=1)
+        run_on_configured_loop(run_sufficiency_judgement(
+            gateway, gateway.tier_route("agent_sufficiency"),
             evidence_digest="- [K1] AI Act, Abschnitt 285",
-            model=None,
-            reasoning_effort=None,
-            timeout=1.0,
             **kwargs,
-        )
+        ))
     except Exception:  # noqa: BLE001 — the stub stops at the prompt
         pass
     return llm.prompts[0] if llm.prompts else ""
@@ -96,7 +96,8 @@ def test_the_kernel_hands_its_recorded_answers_to_the_judge():
         "Antwort des Nutzers: Eigenes Rechenzentrum gegen Public Cloud."
     )
     try:
-        judge_kernel_sufficiency(deps)
+        deps.model_gateway = ModelGateway(llm, models=None, platform=None, timeout_seconds=1)
+        run_on_configured_loop(judge_kernel_sufficiency(deps))
     except Exception:  # noqa: BLE001 — the stub stops at the prompt
         pass
     assert llm.prompts, "the judge never ran"
@@ -131,7 +132,8 @@ def test_the_kernel_judge_reads_a_long_register_line_cut_visibly():
         "excerpt": "Frist " * 32 + "1 500 000 EUR bleiben offen. " * 8,
     }
     try:
-        judge_kernel_sufficiency(deps)
+        deps.model_gateway = ModelGateway(llm, models=None, platform=None, timeout_seconds=1)
+        run_on_configured_loop(judge_kernel_sufficiency(deps))
     except Exception:  # noqa: BLE001 — the stub stops at the prompt
         pass
     assert llm.prompts, "the judge never ran"

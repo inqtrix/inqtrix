@@ -2,8 +2,8 @@
 
 Defines the abstract base classes :class:`LLMProvider` and
 :class:`SearchProvider`, frozen response dataclasses, deadline helpers,
-the :class:`_NonFatalNoticeMixin` for thread-safe fallback notices, the
-:class:`ConfiguredLLMProvider` adapter, and the :class:`ProviderContext`
+the :class:`_NonFatalNoticeMixin` for thread-safe fallback notices, and the
+:class:`ProviderContext`
 container.
 
 All concrete provider implementations (Anthropic, Azure, Bedrock, etc.)
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import contextvars
+import functools
 import logging
 import math
 import random
@@ -21,30 +22,33 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import Any, Callable, Iterator
 
 import httpx
 
 from inqtrix import aio
 from inqtrix.constants import REASONING_TIMEOUT
-from inqtrix.exceptions import (
+from inqtrix.exceptions import AgentProviderAttemptsExceeded, AgentProviderTimeout, AgentTimeout
+from inqtrix.harness.contracts.errors import (
     AgentCancelled,
     AgentModelCapacityError,
-    AgentProviderAttemptsExceeded,
-    AgentProviderTimeout,
     AgentStructuredOutputError,
     AgentToolArgumentsError,
-    AgentTimeout,
     ModelCapacityReason,
 )
 from inqtrix.search_form import ANSWER_FORM_PARAMETER
 from inqtrix.search_result import GroundedSearchResult
-
-if TYPE_CHECKING:
-    from inqtrix.settings import ModelSettings
+from inqtrix.harness.contracts.model import (
+    PROVIDER_STATE_FIELD,
+    ModelDelta,
+    ProviderStateBlock,
+    UsageBlock,
+    tool_arguments,
+)
 
 log = logging.getLogger(__name__)
 
@@ -52,22 +56,11 @@ log = logging.getLogger(__name__)
 # Retry budget of every provider call
 # =========================================================
 # Inqtrix disables hidden SDK retries and owns one visible retry authority.
-# The contract is three TOTAL attempts inside one logical-operation deadline,
-# not three retries per layer.  Replay tests patch the rate-limit ceiling below
-# to zero; the transient ceiling is the same number.
+# Temporary throttles have their own time allowance, shared across repairs.
 MAX_PROVIDER_ATTEMPTS = 3
-_SDK_MAX_RETRIES = MAX_PROVIDER_ATTEMPTS - 1
 # 529 is Anthropic's overload answer under sustained load.
 _RETRYABLE_SDK_STATUS_CODES = frozenset({408, 409, 500, 502, 503, 504, 529})
 _RETRYABLE_SDK_ERROR_TYPES = frozenset({"APIConnectionError", "APITimeoutError"})
-
-# Rate-limit (HTTP 429) handling retains a separately patchable ceiling for
-# replay tests, but it shares the operation's single attempt counter with
-# transport and 5xx failures. Retry-After is honoured and every sleep is
-# clamped to the same operation/run deadline; mixed failures can therefore
-# never stack independent retry budgets.
-_SDK_RATE_LIMIT_MAX_RETRIES = MAX_PROVIDER_ATTEMPTS - 1
-
 
 
 @dataclass
@@ -82,6 +75,8 @@ class ProviderAttemptBudget:
     deadline: float | None = None
     used: int = 0
     max_attempts: int = MAX_PROVIDER_ATTEMPTS
+    wait_remaining: float | None = None
+    admissions: int = 0
 
     @property
     def remaining(self) -> int:
@@ -741,7 +736,8 @@ def _retry_delay_seconds(
                 parsed = 0.0
         if math.isfinite(parsed) and parsed > 0:
             return parsed + random.uniform(*_RETRY_AFTER_JITTER_RANGE)
-    base = min(_BACKOFF_BASE_SECONDS * (2 ** attempt), _BACKOFF_MAX_SECONDS)
+    cap = math.ceil(math.log2(_BACKOFF_MAX_SECONDS / _BACKOFF_BASE_SECONDS))
+    base = min(_BACKOFF_BASE_SECONDS * (2 ** min(cap, attempt)), _BACKOFF_MAX_SECONDS)
     return base * random.uniform(*_JITTER_RANGE)
 
 
@@ -768,20 +764,25 @@ def _sdk_error_code(exc: BaseException) -> str:
 
 
 def sdk_retry_after(exc: BaseException) -> str | None:
-    """Extract the ``Retry-After`` header from a provider exception.
+    """Read the server's backoff hint as seconds or an HTTP date.
 
-    The SDKs' status errors and httpx's ``HTTPStatusError`` carry the HTTP
-    ``response``; its headers hold the server's back-off hint. Returned
-    verbatim so :func:`_retry_delay_seconds` can honour it (and fall
-    back to exponential backoff on absent/non-numeric values). Public
-    because the knowledge embedding batcher reads the same hint from a
-    wrapped provider failure.
+    Prefer a valid millisecond hint when both representations are present.
+    Keep the standard header intact for the shared delay calculation.
     """
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None)
     if headers is None:
         return None
     try:
+        raw = headers.get("retry-after-ms")
+        if raw is not None:
+            try:
+                seconds = float(raw) / 1000
+            except (TypeError, ValueError, OverflowError):
+                pass
+            else:
+                if math.isfinite(seconds) and seconds > 0:
+                    return str(seconds)
         return headers.get("retry-after")
     except Exception:  # noqa: BLE001 — a hostile headers object is not fatal
         return None
@@ -792,6 +793,8 @@ def _is_sdk_rate_limit(exc: BaseException) -> bool:
     return (
         sdk_error_status_code(exc) == 429
         or type(exc).__name__ == "RateLimitError"
+        or (isinstance(response := getattr(exc, "response", None), dict)
+            and (response.get("Error") or {}).get("Code") == "ThrottlingException")
     )
 
 
@@ -808,11 +811,28 @@ def _is_retryable_sdk_error(exc: BaseException) -> bool:
     return type(exc).__name__ in _RETRYABLE_SDK_ERROR_TYPES or isinstance(exc, httpx.TransportError)
 
 
+def _is_transient(
+    exc: BaseException, transient_for: Callable[[BaseException], bool] | None = None
+) -> bool:
+    """Whether a failed request may succeed when sent again: a rate limit, a transient status or
+    transport error, or what the adapter names with *transient_for*.
+
+    The one classification of :func:`_plan_retry`, which adds the attempt ceilings, the budget and
+    the deadline to it.
+    """
+    return (
+        _is_sdk_rate_limit(exc)
+        or _is_retryable_sdk_error(exc)
+        or (transient_for is not None and transient_for(exc))
+    )
+
+
 def _plan_retry(
     exc: Exception,
     *,
     attempt: int,
-    budget: ProviderAttemptBudget | None,
+    budget: ProviderAttemptBudget,
+    throttle_delay: float | None,
     provider_label: str,
     model: str,
     operation: str,
@@ -822,6 +842,7 @@ def _plan_retry(
     request_id_for: Callable[[BaseException], str] | None,
     transient_for: Callable[[BaseException], bool] | None = None,
     deadline: float | None = None,
+    attempt_limit: int | None = None,
 ) -> tuple[float, dict[str, Any]] | None:
     """Whether a failed provider attempt is retried, and how.
 
@@ -830,33 +851,20 @@ def _plan_retry(
     no attempt is left, the failure is not transient, or the wait (a
     ``Retry-After`` included) would end at or past *deadline*.
     The decision of :func:`inqtrix.providers.attempts.call_with_retries`.
-    Transient and rate-limit failures share one total attempt counter. Their
-    separately patchable retry ceilings remain useful for replay tests, but a
-    mixed sequence can never exceed the larger ceiling (three attempts in
-    production).
+    Throttle delays have already been published to the deployment gate.
+    Only the remaining errors consume the per-operation attempt limit.
     """
-    if budget is not None and not budget.remaining:
-        return None
-    status_code = sdk_error_status_code(exc)
-    if _is_sdk_rate_limit(exc):
-        max_attempts = _SDK_RATE_LIMIT_MAX_RETRIES + 1
-        if attempt >= max_attempts:
-            return None
-        delay = _retry_delay_seconds(
-            attempt - 1, sdk_retry_after(exc)
-        )
+    limited = throttle_delay is not None
+    status_code = 429 if limited else sdk_error_status_code(exc)
+    if limited:
+        delay = throttle_delay
     else:
-        max_attempts = _SDK_MAX_RETRIES + 1
-        transient = _is_retryable_sdk_error(exc) or (
-            transient_for is not None and transient_for(exc)
-        )
-        if not transient or attempt >= max_attempts:
+        if not budget.remaining or (attempt_limit is not None and attempt >= attempt_limit):
             return None
-        # A server error may name its wait too, like a rate limit.
+        if not _is_transient(exc, transient_for):
+            return None
         delay = _retry_delay_seconds(attempt - 1, sdk_retry_after(exc))
     if deadline is not None and delay >= deadline - time.monotonic():
-        # A wait that ends at or past the deadline buys no further attempt:
-        # the failure that asked for the wait is the honest answer.
         return None
     error_code = (
         error_code_for(exc)
@@ -868,11 +876,12 @@ def _plan_retry(
         if request_id_for is not None
         else ""
     )
-    reported_attempt = budget.used if budget is not None else attempt
-    reported_max_attempts = (
-        min(budget.max_attempts, budget.used + max_attempts - attempt)
-        if budget is not None else max_attempts
-    )
+    # A throttle leaves the same ordinary attempt available. The limit
+    # follows the operation, independent of how many requests were refused.
+    reported_attempt = budget.used + int(limited)
+    reported_max_attempts = budget.max_attempts
+    if attempt_limit is not None:
+        reported_max_attempts = min(budget.max_attempts, reported_attempt + attempt_limit - attempt)
     notice: dict[str, Any] = {
         "provider": provider_label,
         "model": model,
@@ -902,6 +911,8 @@ def _plan_retry(
             else {}
         ),
     }
+    if limited:
+        return delay, notice
     if status_code is not None:
         log.warning(
             "%s transient error (%s, code=%s, status=%s, request-id=%s, attempt=%d/%d). Retrying in %.2fs.",
@@ -916,7 +927,7 @@ def _plan_retry(
         )
     else:
         log.warning(
-            "%s transport error "
+            "%s transient error "
             "(model=%s, code=%s, error_type=%s, attempt=%d/%d). "
             "Retrying in %.2fs.",
             provider_label,
@@ -933,37 +944,6 @@ def _plan_retry(
 # =========================================================
 # Response dataclasses
 # =========================================================
-
-
-INCOMPLETE_FINISH_REASONS: frozenset[str] = frozenset(
-    {
-        "content_filter",
-        "length",
-        "max_tokens",
-        "max_tokens_reached",
-        "model_length",
-        "token_limit",
-    }
-)
-"""Provider stop signals that mean the backend stopped BEFORE the completion
-was finished: the output budget ran out, or the backend's content filter cut
-the response.  A caller that needs a whole completion (a structured batch, a
-grounded answer) treats these as an incomplete delivery, never as model output
-to parse — the visible text, often empty, is not what the model was asked
-for.  One definition for every consumer (contextualisation, claim extraction,
-the knowledge answer)."""
-
-
-def counted_input_tokens(response: Any) -> int:
-    """Input tokens a limit or a quota counts: what the model read anew.
-
-    The backend reports cache reads inside the input. They cost a fraction of it,
-    and a long run sends the same text with every call, so counting them measures
-    repetition instead of work. Cache writes stay counted: they are billed in full.
-    """
-    prompt_tokens = int(getattr(response, "prompt_tokens", 0) or 0)
-    cache_read_tokens = int(getattr(response, "cache_read_tokens", 0) or 0)
-    return max(0, prompt_tokens - cache_read_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1110,11 +1090,6 @@ class ChatTurn:
     never reaches an event, a log line, a span text, a transcript or an archive."""
 
 
-PROVIDER_STATE_FIELD = "provider_state"
-"""Key of :attr:`ChatTurn.provider_state` in an assistant message dict handed to
-:meth:`LLMProvider.chat`. An adapter that cannot use it drops it before sending."""
-
-
 _FOREIGN_STATE_DROPS: dict[tuple[str, str], int] = {}
 _FOREIGN_STATE_LOCK = threading.Lock()
 
@@ -1240,20 +1215,13 @@ def chat_turn_from_openai_response(
             "type": "function",
             "function": {"name": name, "arguments": raw_arguments},
         })
-        if raw_arguments.strip():
-            try:
-                arguments = json.loads(raw_arguments)
-            except json.JSONDecodeError as exc:
-                original_error = original_error or exc
-                validation_errors.append("Arguments are not valid JSON.")
-                continue
-            if not isinstance(arguments, dict):
-                validation_errors.append(
-                    f"Arguments are {type(arguments).__name__}; expected a JSON object."
-                )
-                continue
-        else:
-            arguments = {}
+        try:
+            arguments = tool_arguments(raw_arguments)
+        except ValueError as exc:
+            if isinstance(exc.__cause__, json.JSONDecodeError):
+                original_error = original_error or exc.__cause__
+            validation_errors.append(str(exc))
+            continue
         tool_calls.append(
             ToolCallRequest(id=call_id, name=name, arguments=arguments)
         )
@@ -1436,6 +1404,19 @@ def optional_usage_count(usage: Any, *path: str) -> int | None:
     return None
 
 
+def checked_cache_counts(
+    prompt_tokens: int, read: int | None, written: int | None,
+) -> tuple[int | None, int | None]:
+    """Only consistent subsets can reduce an inclusive prompt count."""
+    details = {"read": read, "written": written}
+    read = optional_usage_count(details, "read")
+    written = optional_usage_count(details, "written")
+    if (read or 0) + (written or 0) > prompt_tokens:
+        log.warning("Provider cache counts exceed input tokens; breakdown omitted.")
+        return None, None
+    return read, written
+
+
 def openai_usage_details(usage: Any) -> dict[str, int | None]:
     """Optional subsets of OpenAI-compatible inclusive input/output totals."""
     return {
@@ -1528,36 +1509,14 @@ def _extract_usage_from_payload(payload: dict[str, Any]) -> tuple[int, int]:
 
 
 def extract_usage_tokens(
-    payload: dict[str, Any] | None,
-    *,
-    input_keys: tuple[str, ...] = ("prompt_tokens", "input_tokens", "inputTokens"),
-    output_keys: tuple[str, ...] = ("completion_tokens", "output_tokens", "outputTokens"),
-    usage_key: str = "usage",
-) -> tuple[int, int]:
-    """Extract (input_tokens, output_tokens) from a payload ``usage`` block.
-
-    Supports OpenAI-style (``prompt_tokens``/``completion_tokens``),
-    Anthropic-style (``input_tokens``/``output_tokens``), and Bedrock-style
-    (``inputTokens``/``outputTokens``) key variants. Returns the first key
-    in each tuple that yields a positive integer.
-    """
-    if not isinstance(payload, dict):
-        return (0, 0)
-    usage = payload.get(usage_key)
-    if not isinstance(usage, dict):
-        return (0, 0)
-
-    def _first_int(keys: tuple[str, ...]) -> int:
-        for key in keys:
-            val = usage.get(key)
-            if val:
-                try:
-                    return int(val)
-                except (TypeError, ValueError):
-                    continue
-        return 0
-
-    return (_first_int(input_keys), _first_int(output_keys))
+    usage: Any, *, input_key: str, output_key: str,
+    cache_read_tokens: int | None, cache_creation_tokens: int | None,
+) -> tuple[int | None, int | None]:
+    """Inclusive native input and output. A missing measurement stays unknown for accounting."""
+    prompt = optional_usage_count(usage, input_key)
+    if prompt is not None:
+        prompt += (cache_read_tokens or 0) + (cache_creation_tokens or 0)
+    return prompt, optional_usage_count(usage, output_key)
 
 
 def _extract_finish_reason_from_payload(payload: dict[str, Any]) -> str:
@@ -1840,14 +1799,21 @@ async def sync_twin(provider: object, method: str, /, *args: Any, **kwargs: Any)
             cls.__name__,
             method,
         )
-    given = {
+    return await aio.on_process_loop(
+        _on_provider_lane(getattr(provider, method), *args, **_given(kwargs))
+    )
+
+
+def _given(options: dict[str, Any]) -> dict[str, Any]:
+    """The keyword arguments a call was given: none left at ``None``, no empty effort.
+
+    A provider whose methods predate a parameter keeps working when the call does not set it.
+    """
+    return {
         name: value
-        for name, value in kwargs.items()
+        for name, value in options.items()
         if value is not None and not (name == "reasoning_effort" and not value)
     }
-    return await aio.on_process_loop(
-        _on_provider_lane(getattr(provider, method), *args, **given)
-    )
 
 
 def async_call(provider: object, method: str) -> Callable[..., Any]:
@@ -1860,10 +1826,104 @@ def async_call(provider: object, method: str) -> Callable[..., Any]:
     if callable(twin):
         return twin
 
+    if method == "complete_with_metadata" and not callable(getattr(provider, method, None)):
+        # Providers outside the base class may implement only the text contract.
+        async def text(*args: Any, **kwargs: Any) -> LLMResponse:
+            content = await async_call(provider, "complete")(*args, **kwargs)
+            return LLMResponse(content=content, model=kwargs.get("model") or "")
+
+        return text
+
     async def served(*args: Any, **kwargs: Any) -> Any:
         return await sync_twin(provider, method, *args, **kwargs)
 
     return served
+
+
+_BLOCK_STREAM_CLASSES: set[type] = set()
+_BLOCK_STREAM_LOCK = threading.Lock()
+
+
+def turn_deltas(turn: ChatTurn) -> list[ModelDelta]:
+    """The parts of *turn* as a stream delivers them: they add up to the turn again.
+
+    Its text as one part, each tool call with all its arguments, the blocks of its provider state,
+    its usage, then its finish.
+    """
+    deltas = [ModelDelta(kind="text", text=turn.text)] if turn.text else []
+    deltas += [
+        ModelDelta(
+            kind="tool_call",
+            call_id=call.id,
+            name=call.name,
+            arguments_fragment=json.dumps(call.arguments, ensure_ascii=False),
+        )
+        for call in turn.tool_calls
+    ]
+    state = turn.provider_state or {}
+    deltas += [
+        ModelDelta(
+            kind="block_end",
+            block=ProviderStateBlock(
+                provider=str(state.get("provider") or ""), model=str(state.get("model") or ""), content=item
+            ),
+        )
+        for item in state.get("content") or ()
+    ]
+    deltas.append(
+        ModelDelta(
+            kind="usage",
+            usage=UsageBlock(
+                input_tokens=turn.prompt_tokens,
+                output_tokens=turn.completion_tokens,
+                cache_read_tokens=turn.cache_read_tokens,
+                cache_creation_tokens=turn.cache_creation_tokens,
+                reasoning_tokens=turn.reasoning_tokens,
+            ),
+        )
+    )
+    deltas.append(ModelDelta(kind="finish", finish_reason=turn.finish_reason, model=turn.model))
+    return deltas
+
+
+async def whole_turn_stream(
+    provider: object, messages: list[dict[str, Any]], **kwargs: Any
+) -> AsyncIterator[ModelDelta]:
+    """A chat turn of a provider without a stream of its own: the whole turn as one block at its end.
+
+    The turn comes from the provider's async chat (:func:`async_call`), given only the options that
+    are set; its parts follow once it is complete (:func:`turn_deltas`), none made up before. Each
+    such class is named once in a WARNING, because a reader waits for the whole turn before it sees
+    a word.
+    """
+    cls = type(provider)
+    with _BLOCK_STREAM_LOCK:
+        first = cls not in _BLOCK_STREAM_CLASSES
+        _BLOCK_STREAM_CLASSES.add(cls)
+    if first:
+        log.warning(
+            "CONFIG: %s has no astream_chat; its streamed chat turns arrive as one block when "
+            "the turn is complete. Implement astream_chat to deliver them while the model writes.",
+            cls.__name__,
+        )
+    turn = await async_call(provider, "chat")(messages, **_given(kwargs))
+    for delta in turn_deltas(turn):
+        # A text-only provider need not have supplied usage. Do not turn the
+        # default counts of a whole reply into a provider measurement.
+        if delta.kind == "usage" and not (turn.prompt_tokens or turn.completion_tokens):
+            continue
+        yield delta
+
+
+def stream_call(provider: object) -> Callable[..., AsyncIterator[ModelDelta]]:
+    """The streamed chat turn of *provider*: its ``astream_chat``, or its whole turn as one block.
+
+    Wrappers forward to whatever they wrap, and that need not derive from the provider base classes.
+    """
+    stream = getattr(provider, "astream_chat", None)
+    if callable(stream):
+        return stream
+    return functools.partial(whole_turn_stream, provider)
 
 
 # =========================================================
@@ -1921,7 +1981,6 @@ class LLMProvider(ABC):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
         verbosity: str | None = None,
@@ -1947,9 +2006,6 @@ class LLMProvider(ABC):
             timeout: Per-call timeout budget in seconds. Providers may
                 shorten this further when ``deadline`` leaves less time.
                 The default is ``600.0`` seconds.
-            state: Optional mutable agent state used for token tracking
-                in non-parallel code paths. Omit this in helper threads or
-                whenever shared state would be unsafe to mutate.
             deadline: Optional absolute monotonic deadline for the whole
                 agent run. When present, providers should clamp the call
                 timeout to the remaining budget and raise ``AgentTimeout``
@@ -1989,7 +2045,6 @@ class LLMProvider(ABC):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
         verbosity: str | None = None,
@@ -2013,9 +2068,6 @@ class LLMProvider(ABC):
                 answer. Providers may ignore it when unsupported.
             timeout: Per-call timeout budget in seconds before deadline
                 clamping. The default is ``600.0`` seconds.
-            state: Optional mutable agent state for token aggregation in
-                non-parallel code paths. Omit it when no shared token
-                accounting is needed.
             deadline: Optional absolute monotonic deadline for the whole
                 run. Providers should treat it as the hard ceiling for all
                 retries and request backoff.
@@ -2042,7 +2094,6 @@ class LLMProvider(ABC):
                 model=model,
                 max_output_tokens=max_output_tokens,
                 timeout=timeout,
-                state=state,
                 deadline=deadline,
                 reasoning_effort=reasoning_effort,
                 **_set_verbosity(verbosity),
@@ -2079,7 +2130,6 @@ class LLMProvider(ABC):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
     ) -> StructuredLLMResponse:
@@ -2100,7 +2150,6 @@ class LLMProvider(ABC):
             model: Optional per-call model override.
             max_output_tokens: Optional output-token budget.
             timeout: Per-call timeout budget in seconds.
-            state: Optional mutable token-accounting state.
             deadline: Optional absolute monotonic deadline.
             reasoning_effort: Optional per-call reasoning-effort override.
                 ``None`` or ``""`` inherits the provider default; ``"none"``
@@ -2150,6 +2199,20 @@ class LLMProvider(ABC):
         Returns:
             ``True`` only when the provider puts a given ``verbosity`` into
             the request of the requested model.
+        """
+        return False
+
+    def supports_streaming(self, *, model: str | None = None) -> bool:
+        """Return whether :meth:`astream_chat` delivers a turn of *model* while the model writes.
+
+        The default is ``False``: a provider without its own :meth:`astream_chat`
+        streams a turn as one block once it is complete.
+
+        Args:
+            model: Optional per-call model or deployment identifier.
+
+        Returns:
+            ``True`` only when the provider streams the turns of the requested model.
         """
         return False
 
@@ -2245,7 +2308,6 @@ class LLMProvider(ABC):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
         verbosity: str | None = None,
@@ -2257,7 +2319,7 @@ class LLMProvider(ABC):
         """
         return await sync_twin(
             self, "complete", prompt, system=system, model=model,
-            max_output_tokens=max_output_tokens, timeout=timeout, state=state,
+            max_output_tokens=max_output_tokens, timeout=timeout,
             deadline=deadline, reasoning_effort=reasoning_effort,
             **_set_verbosity(verbosity),
         )
@@ -2270,7 +2332,6 @@ class LLMProvider(ABC):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
         verbosity: str | None = None,
@@ -2282,7 +2343,7 @@ class LLMProvider(ABC):
         """
         return await sync_twin(
             self, "complete_with_metadata", prompt, system=system, model=model,
-            max_output_tokens=max_output_tokens, timeout=timeout, state=state,
+            max_output_tokens=max_output_tokens, timeout=timeout,
             deadline=deadline, reasoning_effort=reasoning_effort,
             **_set_verbosity(verbosity),
         )
@@ -2298,7 +2359,6 @@ class LLMProvider(ABC):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
     ) -> StructuredLLMResponse:
@@ -2311,7 +2371,7 @@ class LLMProvider(ABC):
             self, "complete_structured", prompt, schema=schema,
             schema_name=schema_name, schema_description=schema_description,
             system=system, model=model, max_output_tokens=max_output_tokens,
-            timeout=timeout, state=state, deadline=deadline,
+            timeout=timeout, deadline=deadline,
             reasoning_effort=reasoning_effort,
         )
 
@@ -2335,6 +2395,38 @@ class LLMProvider(ABC):
         """
         return await sync_twin(
             self, "chat", messages, tools=tools, model=model,
+            max_output_tokens=max_output_tokens, timeout=timeout,
+            deadline=deadline, reasoning_effort=reasoning_effort,
+            tool_choice=tool_choice, **_set_verbosity(verbosity),
+        )
+
+    def astream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        max_output_tokens: int | None = None,
+        timeout: float = REASONING_TIMEOUT,
+        deadline: float | None = None,
+        reasoning_effort: str | None = None,
+        tool_choice: str | None = None,
+        verbosity: str | None = None,
+    ) -> AsyncIterator[ModelDelta]:
+        """The turn of :meth:`achat` in parts while the model writes: same arguments and errors.
+
+        The parts add up to the turn :meth:`achat` returns
+        (:class:`~inqtrix.harness.contracts.model.ReplyAssembler`); thinking comes only as a
+        finished block of the provider's state. A stream that breaks after a part reached the
+        caller ends with :class:`~inqtrix.harness.contracts.errors.StreamInterrupted`. The caller
+        closes the stream when it stops reading, which closes the request.
+
+        The default delivers the whole turn of :meth:`achat` as one block once it is complete
+        (:func:`whole_turn_stream`), and names the class once in a WARNING; an adapter that
+        streams overrides it and :meth:`supports_streaming`.
+        """
+        return whole_turn_stream(
+            self, messages, tools=tools, model=model,
             max_output_tokens=max_output_tokens, timeout=timeout,
             deadline=deadline, reasoning_effort=reasoning_effort,
             tool_choice=tool_choice, **_set_verbosity(verbosity),
@@ -2498,489 +2590,6 @@ class SearchProvider(ABC):
         return f"{type(self).__name__}(unknown)"
 
 
-class ConfiguredLLMProvider(LLMProvider):
-    """Attach explicit model metadata to a custom LLM provider.
-
-    Use this adapter when a custom provider implements the runtime call
-    methods but does not expose a ``models`` property with the effective
-    reasoning, classify, claim-extraction, and evaluate model names. Wrapping
-    the provider here preserves the lightweight custom-provider contract
-    while still giving the graph stable role-to-model metadata.
-
-    Attributes:
-        _provider (LLMProvider): Wrapped provider that performs the real
-            backend calls.
-        _models (ModelSettings): Effective role-to-model mapping exposed to
-            the runtime.
-    """
-
-    def __init__(self, provider: LLMProvider, models: ModelSettings) -> None:
-        """Initialize the adapter with a provider and explicit models.
-
-        Args:
-            provider: Wrapped provider that already implements the
-                ``LLMProvider`` call methods.
-            models: Effective model settings to expose through the
-                adapter's ``models`` property.
-        """
-        self._provider = provider
-        self._models = models
-
-    @property
-    def models(self) -> ModelSettings:
-        """Return the explicit role-to-model mapping injected at construction.
-
-        Returns:
-            The :class:`~inqtrix.settings.ModelSettings` instance the
-            adapter was built with. The graph reads ``reasoning_model``,
-            ``effective_classify_model`` etc. from this object to
-            select per-call model ids.
-        """
-        return self._models
-
-    @property
-    def complete_uses_metadata(self) -> bool:
-        """Forward the wrapped provider's text/metadata equivalence declaration."""
-        return getattr(self._provider, "complete_uses_metadata", False) is True
-
-    @property
-    def selectable_models(self) -> list[str]:
-        """Delegate to the wrapped provider's selectable model ids, if any."""
-        value = getattr(self._provider, "selectable_models", None)
-        if isinstance(value, (list, tuple)):
-            return [str(model_id) for model_id in value]
-        return []
-
-    @property
-    def context_window_tokens(self) -> int | None:
-        """Return the wrapped provider's configured context window."""
-        value = getattr(self._provider, "context_window_tokens", None)
-        if callable(value):
-            value = value()
-        if isinstance(value, int) and value > 0:
-            return value
-        raw = getattr(self._provider, "_context_window_tokens", None)
-        return raw if isinstance(raw, int) and raw > 0 else None
-
-    @property
-    def llm_capabilities(self):
-        """Forward the wrapped provider's structured LLM capabilities.
-
-        Without this the claim-fan-out limiter probes the WRAPPER (which
-        has no capability of its own) and silently loses a custom
-        provider's declared ``max_llm_concurrency``, falling back to
-        :data:`DEFAULT_LLM_FANOUT`. Returns ``None`` when the inner
-        provider declares none, so :func:`get_llm_provider_capabilities`
-        then tries the scalar attribute below.
-        """
-        return getattr(self._provider, "llm_capabilities", None)
-
-    @property
-    def max_llm_concurrency(self) -> int:
-        """Forward the wrapped provider's LLM-concurrency cap (0 = defer)."""
-        try:
-            return int(getattr(self._provider, "max_llm_concurrency", 0) or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    def complete(
-        self,
-        prompt: str,
-        *,
-        system: str | None = None,
-        model: str | None = None,
-        max_output_tokens: int | None = None,
-        timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
-        deadline: float | None = None,
-        reasoning_effort: str | None = None,
-        verbosity: str | None = None,
-    ) -> str:
-        """Forward to the wrapped provider, defaulting ``model`` from settings.
-
-        Args:
-            prompt: User-facing input text.
-            system: Optional system instruction. Forwarded unchanged.
-            model: Optional per-call model override. When ``None``,
-                falls back to ``self.models.reasoning_model``; the
-                effective value is forwarded only if it is non-empty
-                (so a wrapped provider with its own default model
-                can still receive ``None``).
-            max_output_tokens: Optional output-token budget. Forwarded
-                unchanged.
-            timeout: Per-call timeout in seconds. Forwarded unchanged.
-            state: Optional mutable agent state for token tracking.
-                Forwarded unchanged.
-            deadline: Optional absolute monotonic deadline. Forwarded
-                unchanged.
-            reasoning_effort: Optional per-call reasoning-effort override.
-                Forwarded to the wrapped provider only when it is a non-empty
-                string, so the common ``""``/``None`` case never reaches a
-                custom provider whose ``complete`` predates this parameter.
-            verbosity: Optional level for the visible answer; forwarded
-                only when set, for the same reason.
-
-        Returns:
-            The visible assistant text from the wrapped provider.
-
-        Raises:
-            AgentTimeout: Surfaced from the wrapped provider.
-            AgentRateLimited: Surfaced from the wrapped provider.
-        """
-        return self._provider.complete(
-            prompt,
-            **self._forwarded(
-                model, reasoning_effort, verbosity=verbosity, system=system,
-                max_output_tokens=max_output_tokens, timeout=timeout,
-                state=state, deadline=deadline,
-            ),
-        )
-
-    def complete_with_metadata(
-        self,
-        prompt: str,
-        *,
-        system: str | None = None,
-        model: str | None = None,
-        max_output_tokens: int | None = None,
-        timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
-        deadline: float | None = None,
-        reasoning_effort: str | None = None,
-        verbosity: str | None = None,
-    ) -> LLMResponse:
-        """Forward to the wrapped provider, defaulting ``model`` from settings.
-
-        Behaves identically to :meth:`complete` except it returns the
-        full :class:`LLMResponse` (text + token counts + effective
-        model label).
-
-        Args:
-            prompt: See :meth:`complete`.
-            system: See :meth:`complete`.
-            model: See :meth:`complete`.
-            max_output_tokens: See :meth:`complete`.
-            timeout: See :meth:`complete`.
-            state: See :meth:`complete`.
-            deadline: See :meth:`complete`.
-            reasoning_effort: See :meth:`complete`.
-            verbosity: See :meth:`complete`.
-
-        Returns:
-            :class:`LLMResponse` from the wrapped provider.
-
-        Raises:
-            AgentTimeout: Surfaced from the wrapped provider.
-            AgentRateLimited: Surfaced from the wrapped provider.
-        """
-        return self._provider.complete_with_metadata(
-            prompt,
-            **self._forwarded(
-                model, reasoning_effort, verbosity=verbosity, system=system,
-                max_output_tokens=max_output_tokens, timeout=timeout,
-                state=state, deadline=deadline,
-            ),
-        )
-
-    def supports_structured_output(self, *, model: str | None = None) -> bool:
-        """Forward structured-output capability checks to the wrapped provider.
-
-        Args:
-            model: Optional per-call model override. When omitted, the
-                adapter checks the wrapped provider against the explicit
-                reasoning model from ``self.models``.
-
-        Returns:
-            ``True`` when the wrapped provider exposes
-            ``supports_structured_output`` and reports support for the
-            effective model; otherwise ``False``.
-        """
-        return reported_capability(
-            self._provider,
-            "supports_structured_output",
-            model=model or self._models.reasoning_model,
-        )
-
-    def supports_tool_calls(self, *, model: str | None = None) -> bool:
-        """Forward tool-calling capability checks to the wrapped provider.
-
-        Same capability-swallowing hazard as
-        :meth:`supports_structured_output`: without this forward a
-        wrapped tool-capable provider inherits the base ``False`` and
-        the kernel gate reads a capable stack as tool-incapable.
-        """
-        return reported_capability(
-            self._provider,
-            "supports_tool_calls",
-            model=model or self._models.reasoning_model,
-        )
-
-    def supports_verbosity(self, *, model: str | None = None) -> bool:
-        """Forward whether the wrapped provider sends a ``verbosity`` for *model*."""
-        return reported_capability(
-            self._provider,
-            "supports_verbosity",
-            model=model or self._models.reasoning_model,
-        )
-
-    def reasoning_levels(self, *, model: str | None = None) -> list[str] | None:
-        """Forward the reasoning levels of *model* to the wrapped provider."""
-        return reported_reasoning_levels(
-            self._provider, model=model or self._models.reasoning_model
-        )
-
-    def chat(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        tools: list[dict[str, Any]] | None = None,
-        model: str | None = None,
-        max_output_tokens: int | None = None,
-        timeout: float = REASONING_TIMEOUT,
-        deadline: float | None = None,
-        reasoning_effort: str | None = None,
-        tool_choice: str | None = None,
-        verbosity: str | None = None,
-    ) -> "ChatTurn":
-        """Forward a native tool-calling chat turn to the wrapped provider.
-
-        Args:
-            messages: OpenAI-shaped conversation, forwarded VERBATIM.
-            tools: Optional OpenAI function schemas, forwarded unchanged.
-            model: Optional per-call model override. When ``None``, the
-                adapter forwards ``self.models.reasoning_model`` when it
-                is non-empty (same defaulting rule as :meth:`complete`).
-            max_output_tokens: Optional output-token budget.
-            timeout: Per-call timeout in seconds.
-            deadline: Optional absolute monotonic deadline.
-            reasoning_effort: Optional per-call reasoning-effort
-                override; forwarded only when non-empty.
-            tool_choice: Optional obligation for the turn's tool use;
-                forwarded only when set, so a wrapped provider that never
-                learned the parameter still serves plain turns.
-            verbosity: Optional level for the visible answer of the turn;
-                forwarded only when set.
-
-        Returns:
-            The wrapped provider's :class:`ChatTurn`.
-
-        Raises:
-            NotImplementedError: The wrapped provider has no ``chat``
-                (check :meth:`supports_tool_calls` first).
-        """
-        inner_chat = getattr(self._provider, "chat", None)
-        if not callable(inner_chat):
-            raise NotImplementedError(
-                "Wrapped provider does not implement native tool calling."
-            )
-        return inner_chat(
-            messages,
-            **self._forwarded_chat(
-                tools=tools, model=model, max_output_tokens=max_output_tokens,
-                timeout=timeout, deadline=deadline,
-                reasoning_effort=reasoning_effort, tool_choice=tool_choice,
-                verbosity=verbosity,
-            ),
-        )
-
-    def complete_structured(
-        self,
-        prompt: str,
-        *,
-        schema: dict[str, Any],
-        schema_name: str,
-        schema_description: str = "",
-        system: str | None = None,
-        model: str | None = None,
-        max_output_tokens: int | None = None,
-        timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
-        deadline: float | None = None,
-        reasoning_effort: str | None = None,
-    ) -> StructuredLLMResponse:
-        """Forward a structured-output request to the wrapped provider.
-
-        Args:
-            prompt: User-facing input text.
-            schema: JSON Schema object for the expected response.
-            schema_name: Stable provider-facing schema name.
-            schema_description: Optional provider-facing schema purpose.
-            system: Optional system instruction.
-            model: Optional per-call model override. When ``None``, the
-                adapter forwards ``self.models.reasoning_model`` when it
-                is non-empty.
-            max_output_tokens: Optional output-token budget.
-            timeout: Per-call timeout in seconds.
-            state: Optional mutable token-accounting state.
-            deadline: Optional absolute monotonic deadline.
-            reasoning_effort: Optional per-call reasoning-effort override.
-                Forwarded only when it is a non-empty string, so a wrapped
-                provider whose ``complete_structured`` predates this parameter
-                keeps working for the common ``""``/``None`` case.
-
-        Returns:
-            StructuredLLMResponse from the wrapped provider.
-        """
-        structured = getattr(self._provider, "complete_structured", None)
-        if not callable(structured):
-            raise NotImplementedError(
-                "Wrapped provider does not implement structured output."
-            )
-        return structured(
-            prompt,
-            **self._forwarded(
-                model, reasoning_effort, schema=schema,
-                schema_name=schema_name, schema_description=schema_description,
-                system=system, max_output_tokens=max_output_tokens,
-                timeout=timeout, state=state, deadline=deadline,
-            ),
-        )
-
-    def _forwarded(
-        self, model: str | None, reasoning_effort: str | None, *,
-        verbosity: str | None = None, **always: Any
-    ) -> dict[str, object]:
-        """Keyword arguments of a forwarded call, sync or async.
-
-        *always* goes along as given; the model only when one is in effect,
-        defaulting to ``self.models.reasoning_model``; the effort and the
-        verbosity only when set, so a wrapped provider that predates either
-        parameter keeps working.
-        """
-        call_kwargs: dict[str, object] = dict(always)
-        effective_model = model or self._models.reasoning_model
-        if effective_model:
-            call_kwargs["model"] = effective_model
-        if reasoning_effort:
-            call_kwargs["reasoning_effort"] = reasoning_effort
-        call_kwargs.update(_set_verbosity(verbosity))
-        return call_kwargs
-
-    def _forwarded_chat(
-        self, *, model: str | None, reasoning_effort: str | None,
-        tool_choice: str | None, verbosity: str | None = None, **always: Any,
-    ) -> dict[str, object]:
-        """:meth:`_forwarded` for a chat turn: the tool choice only when set."""
-        call_kwargs = self._forwarded(model, reasoning_effort, verbosity=verbosity, **always)
-        if tool_choice is not None:
-            call_kwargs["tool_choice"] = tool_choice
-        return call_kwargs
-
-    async def acomplete(
-        self,
-        prompt: str,
-        *,
-        system: str | None = None,
-        model: str | None = None,
-        max_output_tokens: int | None = None,
-        timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
-        deadline: float | None = None,
-        reasoning_effort: str | None = None,
-        verbosity: str | None = None,
-    ) -> str:
-        """Async twin of :meth:`complete`, with the same defaulting."""
-        return await async_call(self._provider, "complete")(
-            prompt,
-            **self._forwarded(
-                model, reasoning_effort, verbosity=verbosity, system=system,
-                max_output_tokens=max_output_tokens, timeout=timeout,
-                state=state, deadline=deadline,
-            ),
-        )
-
-    async def acomplete_with_metadata(
-        self,
-        prompt: str,
-        *,
-        system: str | None = None,
-        model: str | None = None,
-        max_output_tokens: int | None = None,
-        timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
-        deadline: float | None = None,
-        reasoning_effort: str | None = None,
-        verbosity: str | None = None,
-    ) -> LLMResponse:
-        """Async twin of :meth:`complete_with_metadata`, with the same defaulting."""
-        return await async_call(self._provider, "complete_with_metadata")(
-            prompt,
-            **self._forwarded(
-                model, reasoning_effort, verbosity=verbosity, system=system,
-                max_output_tokens=max_output_tokens, timeout=timeout,
-                state=state, deadline=deadline,
-            ),
-        )
-
-    async def acomplete_structured(
-        self,
-        prompt: str,
-        *,
-        schema: dict[str, Any],
-        schema_name: str,
-        schema_description: str = "",
-        system: str | None = None,
-        model: str | None = None,
-        max_output_tokens: int | None = None,
-        timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
-        deadline: float | None = None,
-        reasoning_effort: str | None = None,
-    ) -> StructuredLLMResponse:
-        """Async twin of :meth:`complete_structured`, with the same defaulting."""
-        if not callable(getattr(self._provider, "complete_structured", None)):
-            raise NotImplementedError(
-                "Wrapped provider does not implement structured output."
-            )
-        return await async_call(self._provider, "complete_structured")(
-            prompt,
-            **self._forwarded(
-                model, reasoning_effort, schema=schema,
-                schema_name=schema_name, schema_description=schema_description,
-                system=system, max_output_tokens=max_output_tokens,
-                timeout=timeout, state=state, deadline=deadline,
-            ),
-        )
-
-    async def achat(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        tools: list[dict[str, Any]] | None = None,
-        model: str | None = None,
-        max_output_tokens: int | None = None,
-        timeout: float = REASONING_TIMEOUT,
-        deadline: float | None = None,
-        reasoning_effort: str | None = None,
-        tool_choice: str | None = None,
-        verbosity: str | None = None,
-    ) -> "ChatTurn":
-        """Async twin of :meth:`chat`, with the same defaulting."""
-        if not callable(getattr(self._provider, "chat", None)):
-            raise NotImplementedError(
-                "Wrapped provider does not implement native tool calling."
-            )
-        return await async_call(self._provider, "chat")(
-            messages,
-            **self._forwarded_chat(
-                tools=tools, model=model, max_output_tokens=max_output_tokens,
-                timeout=timeout, deadline=deadline,
-                reasoning_effort=reasoning_effort, tool_choice=tool_choice,
-                verbosity=verbosity,
-            ),
-        )
-
-    def is_available(self) -> bool:
-        """Forward the availability check to the wrapped provider.
-
-        Returns:
-            ``True`` when the wrapped provider reports itself ready
-            to attempt requests; ``False`` otherwise. The adapter
-            adds no availability logic of its own.
-        """
-        return self._provider.is_available()
-
-
 class UntrustedContentRuleProvider(LLMProvider):
     """Every model call carries the rule that fenced content is data.
 
@@ -2989,7 +2598,7 @@ class UntrustedContentRuleProvider(LLMProvider):
     source text with no word about what a fence means, so an instruction
     planted in a document stands on the same footing as its own. This
     decorator makes the rule a property of calling a model at all:
-    it appends :data:`~inqtrix.untrusted_content.UNTRUSTED_CONTENT_RULE`
+    it appends :data:`~inqtrix.harness.contracts.untrusted_content.UNTRUSTED_CONTENT_RULE`
     to the system instruction of every ``complete*`` call and to the
     system message of every ``chat`` turn, exactly once.
 
@@ -3045,6 +2654,11 @@ class UntrustedContentRuleProvider(LLMProvider):
             self._provider, "supports_verbosity", model=model
         )
 
+    def supports_streaming(self, *, model: str | None = None) -> bool:
+        return reported_capability(
+            self._provider, "supports_streaming", model=model
+        )
+
     def reasoning_levels(self, *, model: str | None = None) -> list[str] | None:
         return reported_reasoning_levels(self._provider, model=model or "")
 
@@ -3053,7 +2667,7 @@ class UntrustedContentRuleProvider(LLMProvider):
 
     # -- the calls, each carrying the rule ------------------------------
     def complete(self, prompt: str, *, system: str | None = None, **kwargs: Any) -> str:
-        from inqtrix.untrusted_content import with_untrusted_content_rule
+        from inqtrix.harness.contracts.untrusted_content import with_untrusted_content_rule
 
         return self._provider.complete(
             prompt, system=with_untrusted_content_rule(system), **kwargs
@@ -3062,7 +2676,7 @@ class UntrustedContentRuleProvider(LLMProvider):
     def complete_with_metadata(
         self, prompt: str, *, system: str | None = None, **kwargs: Any
     ) -> "LLMResponse":
-        from inqtrix.untrusted_content import with_untrusted_content_rule
+        from inqtrix.harness.contracts.untrusted_content import with_untrusted_content_rule
 
         return self._provider.complete_with_metadata(
             prompt, system=with_untrusted_content_rule(system), **kwargs
@@ -3071,14 +2685,14 @@ class UntrustedContentRuleProvider(LLMProvider):
     def complete_structured(
         self, prompt: str, *, system: str | None = None, **kwargs: Any
     ) -> "StructuredLLMResponse":
-        from inqtrix.untrusted_content import with_untrusted_content_rule
+        from inqtrix.harness.contracts.untrusted_content import with_untrusted_content_rule
 
         return self._provider.complete_structured(
             prompt, system=with_untrusted_content_rule(system), **kwargs
         )
 
     def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> "ChatTurn":
-        from inqtrix.untrusted_content import messages_with_untrusted_content_rule
+        from inqtrix.harness.contracts.untrusted_content import messages_with_untrusted_content_rule
 
         return self._provider.chat(
             messages_with_untrusted_content_rule(messages), **kwargs
@@ -3087,7 +2701,7 @@ class UntrustedContentRuleProvider(LLMProvider):
     async def acomplete(
         self, prompt: str, *, system: str | None = None, **kwargs: Any
     ) -> str:
-        from inqtrix.untrusted_content import with_untrusted_content_rule
+        from inqtrix.harness.contracts.untrusted_content import with_untrusted_content_rule
 
         return await async_call(self._provider, "complete")(
             prompt, system=with_untrusted_content_rule(system), **kwargs
@@ -3096,7 +2710,7 @@ class UntrustedContentRuleProvider(LLMProvider):
     async def acomplete_with_metadata(
         self, prompt: str, *, system: str | None = None, **kwargs: Any
     ) -> "LLMResponse":
-        from inqtrix.untrusted_content import with_untrusted_content_rule
+        from inqtrix.harness.contracts.untrusted_content import with_untrusted_content_rule
 
         return await async_call(self._provider, "complete_with_metadata")(
             prompt, system=with_untrusted_content_rule(system), **kwargs
@@ -3105,16 +2719,23 @@ class UntrustedContentRuleProvider(LLMProvider):
     async def acomplete_structured(
         self, prompt: str, *, system: str | None = None, **kwargs: Any
     ) -> "StructuredLLMResponse":
-        from inqtrix.untrusted_content import with_untrusted_content_rule
+        from inqtrix.harness.contracts.untrusted_content import with_untrusted_content_rule
 
         return await async_call(self._provider, "complete_structured")(
             prompt, system=with_untrusted_content_rule(system), **kwargs
         )
 
     async def achat(self, messages: list[dict[str, Any]], **kwargs: Any) -> "ChatTurn":
-        from inqtrix.untrusted_content import messages_with_untrusted_content_rule
+        from inqtrix.harness.contracts.untrusted_content import messages_with_untrusted_content_rule
 
         return await async_call(self._provider, "chat")(
+            messages_with_untrusted_content_rule(messages), **kwargs
+        )
+
+    def astream_chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> AsyncIterator[ModelDelta]:
+        from inqtrix.harness.contracts.untrusted_content import messages_with_untrusted_content_rule
+
+        return stream_call(self._provider)(
             messages_with_untrusted_content_rule(messages), **kwargs
         )
 

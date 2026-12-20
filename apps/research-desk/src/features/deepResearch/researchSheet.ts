@@ -1,3 +1,4 @@
+import { reportSources } from '@/features/agent'
 import type { ResearchRunRecord } from '@/features/project/types'
 import type { ResearchRunSnapshot } from '@/features/researchRuns/types'
 import { CLAIM_STATES, SOURCE_TIERS, type ClaimState, type SourceTierKey } from './researchLibrary'
@@ -9,6 +10,7 @@ export const SHEET_VIEWS: readonly SheetView[] = ['overview', 'claims', 'sources
 /** A source of a report as the sheet lists it. */
 export type SourceRow = {
   /** The label the report cites it by ("E13"). */
+  number?: number
   label: string
   title: string
   /** Where it comes from: the site without "www."; empty for the knowledge. */
@@ -51,6 +53,9 @@ export function timesCited(markdown: string | undefined, label: string): number 
 export function sourceRows(run: ResearchRunRecord | null): { cited: SourceRow[]; examined: SourceRow[] } {
   const references = run?.result?.references ?? []
   const markdown = run?.result?.markdown
+  const reading = reportSources(markdown ?? '', references, 'en')
+  const positions = new Map(reading.groups.flatMap(group =>
+    group.references.map(ref => [ref.label, group.number] as const)))
   const rows = references.map((reference): SourceRow => {
     const domain = domainOf(reference.url)
     const tier = SOURCE_TIERS.find((key) => key === reference.tier) ?? null
@@ -61,14 +66,16 @@ export function sourceRows(run: ResearchRunRecord | null): { cited: SourceRow[];
       label: reference.label,
       snippet: reference.provider_snippet?.trim() || reference.excerpt?.trim() || null,
       tier,
-      times: timesCited(markdown, reference.label),
+      times: reading.counts.get(reference.label) ?? 0,
+      number: positions.get(reference.label),
       title: reference.title?.trim() || domain,
       url: reference.url,
     }
   })
   const byLabel = (a: SourceRow, b: SourceRow) => labelNumber(a.label) - labelNumber(b.label) || a.label.localeCompare(b.label)
   return {
-    cited: rows.filter((row) => row.cited).sort(byLabel),
+    cited: rows.filter(row => row.cited && positions.has(row.label))
+      .sort((a, b) => (a.number ?? 0) - (b.number ?? 0)),
     examined: rows.filter((row) => !row.cited).sort(byLabel),
   }
 }

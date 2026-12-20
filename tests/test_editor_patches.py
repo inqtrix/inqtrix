@@ -203,6 +203,31 @@ def test_apply_edits_skips_insert_without_text() -> None:
     assert applied == []
 
 
+def test_apply_edits_trims_blank_lines_at_the_edges_of_a_block_insert() -> None:
+    """A model that sends a new paragraph with its own blank lines must not
+    leave an empty paragraph: the insert brings its separation itself."""
+    second = (
+        "Das neue Ticketsystem startet am ersten März in Leipzig, dann in "
+        "Dresden und nach Auswertung beider Einführungen in Chemnitz."
+    )
+    added = "Schulungen finden jeweils zwei Wochen vor dem Start am Standort statt."
+    content, applied = apply_edits(
+        f"# Einführung\n\n{second}\n\nFragen beantwortet das Projektteam.",
+        [
+            _edit("ed_1", find=second, position="after", text=f"\n\n{added}"),
+            _edit(
+                "ed_2", find="Fragen beantwortet", position="before", text="Vorab:\n\n"
+            ),
+            _edit("ed_3", position="append", text="\n\n## Kontakt\n"),
+        ],
+    )
+    assert content == (
+        f"# Einführung\n\n{second}\n\n{added}\n\n"
+        "Vorab:\n\nFragen beantwortet das Projektteam.\n\n## Kontakt"
+    )
+    assert applied == ["ed_1", "ed_2", "ed_3"]
+
+
 # ------------------------------------------------------------------ #
 # service lifecycle + visibility (memory store pair)
 # ------------------------------------------------------------------ #
@@ -578,19 +603,19 @@ def test_patch_capability_registers_only_with_patch_service() -> None:
     """The agent proposes; applying a patch is the user's, so no operation
     applies one."""
     service, _persistence = _memory_service()
-    registry = catalog(host=HOST, editor_patches=service)
+    registry = catalog(editor_patches=service)
     assert [name for name in operation_ids(registry) if name.startswith("editor.patch.")] == ["editor.patch.propose"]
     manifest = {entry["id"]: entry for entry in registry.manifest()}
     assert manifest["editor.patch.propose"]["effect"] == "write"
     assert manifest["editor.patch.propose"]["read_only"] is False
     # Without the patch service the capability stays absent (degrades visibly).
-    assert "editor.patch.propose" not in operation_ids(catalog(host=HOST))
+    assert "editor.patch.propose" not in operation_ids(catalog())
 
 
 def test_patch_capability_proposes_as_the_agent_of_its_run() -> None:
     service, persistence = _memory_service()
     asyncio.run(_seed_document(persistence))
-    registry = catalog(host=HOST, editor_patches=service)
+    registry = catalog(editor_patches=service)
     context = HOST.open(
         principal=Principal(
             user_id=OWNER, kind="oidc_session", tenant_id="default", role="member"

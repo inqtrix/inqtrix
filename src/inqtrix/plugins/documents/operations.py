@@ -11,57 +11,48 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
+from inqtrix.harness.contracts.workflows import CHILD_RUNS_UNAVAILABLE, ChildRequest, ChildStatus
+from inqtrix.harness.contracts.budget import BudgetMeter
 from inqtrix.harness.contracts.errors import ErrorCode, OperationError
 from inqtrix.harness.contracts.operations import (
     HandlerContext,
+    InterruptKind,
     InvocationStatus,
     ModelToolSpec,
     OperationResult,
     TrustedArtifact,
 )
 from inqtrix.plugins.documents.ports import AnalysisSourcesPort
-from inqtrix.plugins.documents.sweep import FINDINGS_PER_WINDOW, DocumentAnalysisReport, analyse_documents
+from inqtrix.plugins.documents.sweep import DocumentAnalysisReport
 
-FIELDS_MAX = FINDINGS_PER_WINDOW
-"""Fields one call may name. A window contributes at most this many
-passages for all fields together, and a window that names that many counts
-as possibly holding more, which keeps every cell of its document from
-saying "not found"; more fields per call would make that the rule."""
+FIELDS_MAX = 5
+"""Maximum number of distinct fields in a document analysis request."""
 
 FIELD_CHARS_MAX = 200
 OBJECTIVE_CHARS_MAX = 1_000
 """Bounds of the texts every window call repeats."""
 
-ANALYZE_DOCUMENT_DESCRIPTION = """Have the server read whole project documents and answer named fields.
+ANALYZE_DOCUMENT_DESCRIPTION = """Read whole project documents for named facts or absence. Use one call per turn.
+Group documents with the same questions. Use separate turns for different objectives.
 
-        The server reads every window of each document and checks every
-        passage it reports against the document. You get, per document and
-        field, one state with its evidence labels or reasons: verified
-        passages (what they say stands in their text), not found (only
-        after a complete reading), not found in the verified passages, or
-        not read. The evidence labels it returns are verified
-        passages: cite them as they are, without cite_document_passages.
-        Use it to pull named facts out of whole documents or to establish
-        that a document does not say something; read a window with
-        read_project_document to follow one passage in its context or to
-        render a document's course section by section.
+The server checks each reported passage against its document. Each field gets
+one state with its evidence labels or reasons: verified passages (what they say stands in their
+text), not found (only after a complete reading), not found in the verified passages, or not read.
+The evidence labels it returns are verified passages: cite them as they are, without
+cite_document_passages. For details, read a window with read_project_document to follow
+one passage in its context or to render a document's course section by section.
 
-        Args:
-            document_ids: Ids of the documents to analyse, from search hits,
-                at most {document_limit} per call.
-            objective: What the analysis is for, in one or two sentences.
-            fields: The facts to pull out, one short line each, at most
-                five per call; each is a column of the table. Keep them
-                apart: the server does not check which field a passage
-                serves.
+Args:
+    document_ids: Ids of the documents to analyse, from search hits, at most {document_limit} per call.
+    objective: The goal in one or two sentences.
+    fields: The facts to pull out, one short line each, at most five per call; keep fields
+        distinct. Field assignment is a model judgment.
 
-        Returns:
-            Per document and field its state with evidence labels or
-            reasons, and the verified text of the cited sections."""
-"""What the model reads of the tool, word for word as before the tool was generated, with the documents one call
-may name."""
+Returns:
+    States, labels or reasons, and verified section texts."""
+"""The model reads the same document limit the operation applies."""
 
 AnalyzeDocumentArgs = create_model(
     "analyze_document",
@@ -88,6 +79,15 @@ class DocumentAnalysisInput(BaseModel):
     fields: list[str]
 
 
+class AnalysisJob(BaseModel):
+    """The validated scope a parent gives a single document-reading child."""
+
+    model_config = ConfigDict(extra="forbid")
+    document_ids: list[str] = Field(min_length=1)
+    fields: list[str] = Field(min_length=1, max_length=FIELDS_MAX)
+    windows: int = Field(ge=0, strict=True)
+
+
 class DocumentAnalysisOutput(BaseModel):
     """One analysis: the server's report and what it read.
 
@@ -97,6 +97,7 @@ class DocumentAnalysisOutput(BaseModel):
         report: The server's report of the reading.
         evidence: The evidence of every cited section, once per section.
         opened: Every document whose text a read returned, with its collection.
+        stop_reason: The budget boundary of a partial reading.
         halted: Whether a provider failure stopped the window calls.
     """
 
@@ -106,6 +107,7 @@ class DocumentAnalysisOutput(BaseModel):
     evidence: list[dict[str, Any]]
     opened: dict[str, str]
     halted: bool
+    stop_reason: BudgetMeter | None = None
 
 
 @dataclass(frozen=True)
@@ -193,12 +195,13 @@ def analyze_document_tool(sources: AnalysisSourcesPort) -> ModelToolSpec:
         name="analyze_document",
         description=ANALYZE_DOCUMENT_DESCRIPTION.format(document_limit=sources.document_limit),
         prompt_guidance=ANALYZE_DOCUMENT_GUIDANCE,
+        interrupts=InterruptKind.CHILDREN,
         args_model=AnalyzeDocumentArgs,
         # Analysing is reading: a skill that lets the run read project documents lets it analyse them.
         skill_check_as="read_project_document",
         blocked_hint="read the document window by window with read_project_document",
         # Its evidence is text of the documents it opened.
-        trusted_artifacts=frozenset({TrustedArtifact.MATERIAL_DEPENDENCIES}),
+        trusted_artifacts=frozenset({TrustedArtifact.MATERIAL_DEPENDENCIES, TrustedArtifact.EVIDENCE_IDS}),
     )
 
 
@@ -211,32 +214,32 @@ def build_analyze_handler(sources: AnalysisSourcesPort) -> Any:
         )
         if isinstance(request, str):
             raise OperationError(ErrorCode.INVALID_INPUT, f"{request} Nothing was read.")
-        ctx = call.ctx
-        if ctx.model is None:
+        if call.children is None:
+            raise OperationError(ErrorCode.RESOURCE_UNAVAILABLE, CHILD_RUNS_UNAVAILABLE)
+        key = call.invocation.invocation_id
+        job = AnalysisJob(
+            document_ids=list(request.document_ids), fields=list(request.fields), windows=sources.frame(call.ctx).max_windows,
+        )
+        child_id = await call.children.submit(ChildRequest(
+            origin_key=key, workflow_id="document_analysis", question=request.objective,
+            workflow_input=job.model_dump(mode="json"),
+        ))
+        (child,) = await call.children.wait([child_id])
+        if child.status is ChildStatus.CANCELLED:
+            raise OperationError(
+                ErrorCode.CANCELLED,
+                "Document analysis cancelled. No reading was returned. Explain the gap and do not repeat "
+                "this analysis unless the user asks for it.",
+            )
+        if child.status is not ChildStatus.COMPLETED:
             raise OperationError(
                 ErrorCode.RESOURCE_UNAVAILABLE,
-                "The document analysis has no model on this server. Answer without this tool and name the gap.",
+                f"Document analysis {child.status.value}. No reading was returned. Account for the gap.",
             )
-        outcome = await analyse_documents(
-            ctx,
-            sources,
-            call_id=call.invocation.invocation_id,
-            objective=request.objective,
-            criteria=list(request.fields),
-            documents=[(document_id, "") for document_id in request.document_ids],
-            collection_documents=await sources.collection_documents(ctx),
-        )
-        return OperationResult(
-            status=InvocationStatus.COMPLETED,
-            output=DocumentAnalysisOutput(
-                call_id=call.invocation.invocation_id,
-                objective=request.objective,
-                report=outcome.report,
-                evidence=outcome.evidence,
-                opened=outcome.opened,
-                halted=outcome.halted is not None,
-            ),
-            model_text="",
-        )
+        output = DocumentAnalysisOutput.model_validate({
+            **child.workflow_output, "call_id": key, "objective": request.objective, "stop_reason": child.stop_reason or None,
+        })
+        await sources.check_access(call.ctx, output.opened)
+        return OperationResult(status=InvocationStatus.COMPLETED, output=output, model_text="")
 
     return _analyze

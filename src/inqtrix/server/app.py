@@ -147,8 +147,11 @@ async def process_loop_lifespan(settings: Settings) -> AsyncIterator[None]:
             + settings.queue.blocking_pool_size
         ),
     )
+    from inqtrix.server.container import provider_capacity
+
     try:
-        yield
+        async with provider_capacity(settings):
+            yield
     finally:
         aio.close_loop(loop)
 
@@ -182,9 +185,17 @@ async def start_job_stores(container: Any) -> None:
             await start()
 
 
-PERIODIC_SWEEPS = ("upload_reconciler", "indexing_auto_resumer", "run_retention_sweep")
+PERIODIC_SWEEPS = (
+    "upload_reconciler",
+    "indexing_auto_resumer",
+    "run_retention_sweep",
+    "run_recovery_sweep",
+    "indexing_retention_sweep",
+    "indexing_recovery_sweep",
+)
 """What a serving process runs on a clock: upload recovery, the resume of
-dependency pauses, and the retention that holds while nobody reads a store."""
+dependency pauses, and the sweeps of the job stores, whose retention and
+recovery of lost executions no read runs."""
 
 
 def start_periodic_sweeps(container: Any) -> None:
@@ -253,23 +264,30 @@ def warn_placeholder_secrets(settings: Settings) -> None:
 async def close_provider_clients(container: Any) -> None:
     """Close the HTTP clients the provider adapters built on this loop, once per adapter.
 
-    The adapters of every stack are reached through their wrappers; an adapter
-    without loop-bound clients has nothing to close.
+    The adapters of every stack are reached through their wrappers, embedding
+    and reranking clients through the knowledge service; an adapter without loop-bound clients
+    has nothing to close.
     """
     contexts = [getattr(container, "providers", None)]
     contexts += [
         getattr(bundle, "providers", None)
         for bundle in (getattr(container, "stacks", None) or {}).values()
     ]
+    providers = [
+        provider
+        for context in contexts
+        for provider in (getattr(context, "llm", None), getattr(context, "search", None))
+    ]
+    knowledge = getattr(getattr(container, "knowledge_service", None), "knowledge", None)
+    providers.extend(getattr(knowledge, name, None) for name in ("embeddings", "reranker"))
     closed: set[int] = set()
-    for context in contexts:
-        for provider in (getattr(context, "llm", None), getattr(context, "search", None)):
-            adapter = unwrap_provider(provider)
-            close = getattr(adapter, "aclose", None)
-            if close is None or id(adapter) in closed:
-                continue
-            closed.add(id(adapter))
-            await _close_at_shutdown(f"{type(adapter).__name__} client", close())
+    for provider in providers:
+        adapter = unwrap_provider(provider)
+        close = getattr(adapter, "aclose", None)
+        if close is None or id(adapter) in closed:
+            continue
+        closed.add(id(adapter))
+        await _close_at_shutdown(f"{type(adapter).__name__} client", close())
 
 
 @asynccontextmanager
@@ -339,25 +357,6 @@ async def _application_lifespan(
             extra_label="agent checkpointer",
             vector_write_slots=_vector_write_slots(settings),
         )
-    from inqtrix.harness import MAX_BATCH_ASSIGNMENTS
-
-    if (
-        settings.server.run_max_concurrent_per_user is not None
-        and settings.server.run_max_concurrent_per_user < MAX_BATCH_ASSIGNMENTS
-    ):
-        # Visible constraint (No Silent Fallbacks): the children of one
-        # kernel batch count against their user's cap, the parent does
-        # not. A cap below the batch width admits only part of such a
-        # batch; loud at startup, not discovered as mysteriously
-        # incomplete agent runs.
-        log.warning(
-            "RUN_MAX_CONCURRENT_PER_USER=%d is smaller than the %d child runs one "
-            "kernel batch (delegate_batch) may start; such a batch exceeds the "
-            "per-user budget and will be limited. Set the cap to at least %d.",
-            settings.server.run_max_concurrent_per_user,
-            MAX_BATCH_ASSIGNMENTS,
-            MAX_BATCH_ASSIGNMENTS,
-        )
     if database_ready and settings.sharing.restrict_to_workspace_members:
         from inqtrix.services.workspace_administration import (
             ensure_workspace_share_reconciliation,
@@ -377,6 +376,11 @@ async def _application_lifespan(
         else:
             log.info("Workspace-Share-Reconciliation completed without changes.")
     start_periodic_sweeps(container)
+    # A channel across processes reads the wakes of the others on this loop;
+    # the channel of one process has nothing to start.
+    start_live_channel = getattr(getattr(container, "live_channel", None), "start", None)
+    if start_live_channel is not None:
+        start_live_channel()
     from inqtrix.usage.recorder import active_usage_recorder
 
     started_usage_recorder = active_usage_recorder()
@@ -402,6 +406,10 @@ async def _application_lifespan(
         from inqtrix.services.run_service import drain_segment_rest
 
         await _close_at_shutdown("segment rest", drain_segment_rest())
+        # The last commits of the segments have published their wakes by now.
+        close_live_channel = getattr(getattr(container, "live_channel", None), "aclose", None)
+        if close_live_channel is not None:
+            await _close_at_shutdown("live channel", close_live_channel())
         # Usage-ledger recorder: flush the remaining rows.
         from inqtrix.usage.recorder import set_active_usage_recorder
 

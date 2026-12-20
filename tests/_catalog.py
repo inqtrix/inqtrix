@@ -20,6 +20,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from inqtrix.harness import PluginRegistry, dispatch, invocation_for
+from inqtrix.harness.contracts.events import EmittedEvent, EventOutcome
 from inqtrix.harness.contracts.operations import (
     HandlerContext,
     InvocationStatus,
@@ -47,7 +48,6 @@ class StandIn:
 
 def catalog(
     *,
-    host: Any,
     context_sources: Any = None,
     knowledge: Any = None,
     search: Any = None,
@@ -70,7 +70,6 @@ def catalog(
     bootstrap(
         registry,
         PluginPorts(
-            segment_host=host,
             context_sources=context_sources,
             knowledge=knowledge,
             search=search,
@@ -92,14 +91,13 @@ def analysis_sources(document_limit: int | None = None) -> Any:
     return KernelAnalysisSources(default if document_limit is None else document_limit)
 
 
-def _declared(host: Any) -> tuple[PluginManifest, ...]:
+def _declared() -> tuple[PluginManifest, ...]:
     """Every first-party plugin as it declares itself, over stand-in services.
 
     Built from the factories directly, never through ``bootstrap``: a factory of
     :func:`answering_plugin` in the start would otherwise build itself again.
     """
     ports = PluginPorts(
-        segment_host=host,
         context_sources=StandIn("conversation sources"),
         knowledge=StandIn("knowledge"),
         search=StandIn("search"),
@@ -122,12 +120,11 @@ def _answering_spec(spec: OperationSpec, handler: Handler, models: tuple[type[Ba
 
 def _answering_manifests(
     handlers: Mapping[str, Handler],
-    host: Any,
     models: Mapping[str, tuple[type[BaseModel], type[BaseModel]]],
 ) -> list[PluginManifest]:
     manifests: list[PluginManifest] = []
     declared: set[str] = set()
-    for manifest in _declared(host):
+    for manifest in _declared():
         operations = tuple(
             _answering_spec(spec, handlers[spec.operation_id], models.get(spec.operation_id))
             for spec in manifest.operations
@@ -145,7 +142,6 @@ def _answering_manifests(
 def answering(
     handlers: Mapping[str, Handler],
     *,
-    host: Any,
     models: Mapping[str, tuple[type[BaseModel], type[BaseModel]]] | None = None,
 ) -> PluginRegistry:
     """A frozen catalog of the plugins' declarations whose operations answer through *handlers*.
@@ -154,7 +150,7 @@ def answering(
     answers with models of its own its input and output model.
     """
     registry = PluginRegistry()
-    for manifest in _answering_manifests(handlers, host, models or {}):
+    for manifest in _answering_manifests(handlers, models or {}):
         registry.register_plugin(manifest)
     registry.freeze()
     return registry
@@ -179,17 +175,17 @@ def answering_plugin(
 ) -> PluginFactory:
     """A factory for ``inqtrix.plugins.PLUGIN_BUILDERS``: plugin *plugin_id*, answering through *handlers*.
 
-    It declares its operations as the first-party plugin of that id does, over the
-    container's segment host. The first-party plugin itself must stay out of the start,
+    It declares its operations as the first-party plugin of that id does. The first-party
+    plugin itself must stay out of the start,
     for example because its service is missing.
     """
 
     def build(ports: PluginPorts) -> PluginManifest:
-        manifests = _answering_manifests(handlers, ports.segment_host, models or {})
+        manifests = _answering_manifests(handlers, models or {})
         if [manifest.plugin_id for manifest in manifests] != [plugin_id]:
             raise KeyError(f"The handlers are not all operations of the plugin {plugin_id!r}.")
         answered = {spec.operation_id: spec for spec in manifests[0].operations}
-        declared = next(manifest for manifest in _declared(ports.segment_host) if manifest.plugin_id == plugin_id)
+        declared = next(manifest for manifest in _declared() if manifest.plugin_id == plugin_id)
         # The model sees every tool of the plugin, as on a server: an operation the test does not
         # answer is refused at its call, in the words of one that no plugin set up.
         return dataclasses.replace(manifests[0], operations=tuple(
@@ -197,17 +193,17 @@ def answering_plugin(
             for spec in declared.operations
         ))
 
-    return PluginFactory(plugin_id=plugin_id, requires=("segment_host",), build=build)
+    return PluginFactory(plugin_id=plugin_id, requires=(), build=build)
 
 
-def answering_whole(plugin_id: str, handlers: Mapping[str, Handler], *, host: Any) -> PluginRegistry:
+def answering_whole(plugin_id: str, handlers: Mapping[str, Handler]) -> PluginRegistry:
     """A frozen catalog of plugin *plugin_id* whole, as a server declares it, answering through *handlers*.
 
     Every other operation of the plugin is refused at its call (:func:`answering_plugin`): a plugin
     another one reads through, as the documents plugin reads through the knowledge plugin, stays whole.
     """
     registry = PluginRegistry()
-    registry.register_plugin(answering_plugin(plugin_id, handlers).build(PluginPorts(segment_host=host)))
+    registry.register_plugin(answering_plugin(plugin_id, handlers).build(PluginPorts()))
     registry.freeze()
     return registry
 
@@ -280,9 +276,9 @@ def kernel_model_tools(registry: PluginRegistry | None) -> dict[str, Any]:
         registry = PluginRegistry()
         registry.freeze()
     from inqtrix.agents.kernel.tool_host import KERNEL_OPERATIONS, KernelToolHost
-    from inqtrix.harness.runtime import build_model_tools
+    from inqtrix.harness.runtime.tool_binding import build_model_tools
 
-    generated = build_model_tools(registry, set(KERNEL_OPERATIONS), KernelToolHost(), declared=declared_catalog(registry))
+    generated = build_model_tools(registry, set(KERNEL_OPERATIONS), KernelToolHost, declared=declared_catalog(registry))
     return {tool.name: tool for tool in generated}
 
 
@@ -296,23 +292,42 @@ def declared_catalog(registry: PluginRegistry | None = None) -> PluginRegistry:
         registry.freeze()
     from inqtrix.plugins import PluginPorts, declarations
 
-    return declarations(PluginPorts(segment_host=_HOST_STAND_IN, analysis_sources=analysis_sources()), registry)
+    return declarations(PluginPorts(analysis_sources=analysis_sources()), registry)
+
+
+def kernel_turn_middleware(registry: PluginRegistry | None = None) -> tuple[Any, ...]:
+    """The plugins' steps before every model turn, as the composition root builds them."""
+    from inqtrix.agents.kernel.tool_host import KernelToolHost
+    from inqtrix.agents.prompts import HARNESS_NOTE_PREFIX
+    from inqtrix.harness.runtime.middleware.turn_hooks import build_turn_middleware
+
+    return tuple(build_turn_middleware(declared_catalog(registry), KernelToolHost, note_prefix=HARNESS_NOTE_PREFIX))
 
 
 def kernel_tooling(registry: PluginRegistry | None = None) -> dict[str, Any]:
     """What the composition root hands a kernel about its tools.
 
-    The generated tools, the plugins' steps before every model turn, and the catalog that declares both.
+    The generated tools, the catalog that declares them, and the runtime's builder of the kernel's
+    graphs over the product's model turn, the plugins' steps before every model turn and the
+    planner's texts.
     """
-    from inqtrix.agents.kernel.tool_host import KernelToolHost
-    from inqtrix.agents.prompts import HARNESS_NOTE_PREFIX
-    from inqtrix.harness.runtime import build_turn_middleware
+    from inqtrix.harness.runtime.graph_build import KernelGraphs
+    from inqtrix.agents.kernel.algorithm import kernel_chat, kernel_stream
+    from inqtrix.agents.prompts import KERNEL_TODO_TEXTS
+    from inqtrix.harness.runtime.segment import segment_of_call
 
     declared = declared_catalog(registry)
     return {
         "model_tools": kernel_model_tools(registry),
-        "turn_middleware": build_turn_middleware(declared, KernelToolHost(), note_prefix=HARNESS_NOTE_PREFIX),
         "tool_catalog": declared,
+        "graphs": KernelGraphs(
+            chat=kernel_chat,
+            stream=kernel_stream,
+            segment_of=segment_of_call,
+            catalog=declared,
+            turn_middleware=kernel_turn_middleware(registry),
+            todo_texts=KERNEL_TODO_TEXTS,
+        ),
     }
 
 
@@ -323,9 +338,16 @@ def declared_tool_names() -> dict[str, str]:
     return tool_names_by_operation(declared_catalog())
 
 
+def declared_trusted_tools() -> dict[Any, frozenset[str]]:
+    """The model tools every declared plugin trusts, by artifact, as the kernel's deps carry them."""
+    from inqtrix.harness import tools_by_trusted_artifact
+
+    return tools_by_trusted_artifact(declared_catalog())
+
+
 def gate_table(mode: str) -> dict[str, Any] | None:
     """The kernel's gates of the autonomy mode *mode* over every declared plugin."""
-    from inqtrix.agents.kernel.middleware import interrupt_config_for
+    from inqtrix.harness.runtime.middleware.approval import interrupt_config_for
 
     return interrupt_config_for(mode, declared_catalog())
 
@@ -352,20 +374,26 @@ def kernel_tools(registry: PluginRegistry | None) -> list[Any]:
     return build_kernel_tools(kernel_model_tools(registry))
 
 
-_HOST_STAND_IN = StandIn("segment host")
-"""The segment host of the declarations: they need no host, and no call reaches it."""
 
 
-def bound_kernel_tools() -> list[Any]:
-    """:func:`kernel_tools` over the catalog of the kernel deps bound to this context.
+def bound_kernel_tools(deps: Any) -> list[Any]:
+    """:func:`kernel_tools` over the catalog of kernel *deps*, each call in the context of their segment.
 
     Each comes as an :class:`~tests._process_loop.AwaitedRunnable`: a test calls ``invoke``, and the
     tool runs awaited on a configured loop, as in the graph.
     """
-    from inqtrix.agents.kernel.deps import kernel_deps
     from tests._process_loop import AwaitedRunnable
 
-    return [AwaitedRunnable(tool) for tool in kernel_tools(kernel_deps().plugin_registry)]
+    return [
+        AwaitedRunnable(tool, tool_context=deps.segment_context)
+        for tool in kernel_tools(deps.plugin_registry)
+    ]
+
+
+def _landed() -> EmittedEvent:
+    ticket = EmittedEvent()
+    ticket.outcome = EventOutcome.LANDED
+    return ticket
 
 
 class SinkEvents:
@@ -374,24 +402,31 @@ class SinkEvents:
     def __init__(self, deps: Any) -> None:
         self._deps = deps
 
-    async def emit(self, event_type: str, data: Any) -> bool:
+    def emit(self, event_type: str, data: Any) -> EmittedEvent:
         self._deps.emit(event_type, dict(data))
-        return True
+        return _landed()
+
+    async def flush(self) -> list[EventOutcome]:
+        return []
 
 
 def kernel_segment(deps: Any) -> Any:
-    """Bind kernel *deps* that a test builds by hand to a segment, as the kernel binds its own.
+    """Ready kernel *deps* that a test builds by hand as the kernel readies a segment's.
+
+    Its context carries the kernel's host over the deps; the subjects a test host holds for the
+    context become the deps' where they name none.
 
     What the test left unset gets the first-party catalog of the stores it has, and a
     context whose documents live in its control store, read under the rule of the kernel
     segment (both subjects may see the anchoring run), and whose events reach its sink.
     """
+    from inqtrix.agents.kernel.segment_host import KernelSegmentHost
     from inqtrix.agents.run_access import arun_visible_to_both
     from inqtrix.runs.harness_ports import ControlArtifactPort
-    from tests._segments import SegmentsHost
+    from tests._segments import SegmentsHost, lend_subjects
 
     if deps.plugin_registry is None:
-        deps.plugin_registry = catalog(host=_HOST_STAND_IN)
+        deps.plugin_registry = catalog()
     if deps.execution is None:
 
         async def run_readable(run_id: str) -> bool:
@@ -414,4 +449,25 @@ def kernel_segment(deps: Any) -> Any:
             ),
             events=SinkEvents(deps),
         )
+    # The kernel's segment context carries the kernel's host over the deps, as the kernel builds it;
+    # a test host's subjects become the deps'.
+    lend_subjects(deps)
+    deps.execution = dataclasses.replace(deps.execution, host=KernelSegmentHost(deps))
     return deps
+
+
+def set_tool_allowance(monkeypatch, amount: int, *, tier: str = "standard", ceiling: int | None = None):
+    """Exercise a boundary with a small preset while keeping admission and execution in sync."""
+    from inqtrix.agents.presets import TIER_PRESETS
+    from inqtrix.harness.contracts.budget import BudgetLimits, BudgetMeter
+    from inqtrix.harness.contracts.tiers import TierId
+
+    key = TierId(tier)
+    preset = TIER_PRESETS[key]
+    limits = preset.limits
+    patched = BudgetLimits.model_validate({
+        **dict(limits),
+        "limits": {**limits.limits, BudgetMeter.TOOL_CALLS: amount},
+        "ceilings": {**limits.ceilings, BudgetMeter.TOOL_CALLS: ceiling or limits.ceilings[BudgetMeter.TOOL_CALLS]},
+    })
+    monkeypatch.setitem(TIER_PRESETS, key, preset.model_copy(update={"limits": patched}))

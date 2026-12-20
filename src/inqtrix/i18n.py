@@ -19,7 +19,7 @@ Translations are looked up via :func:`t`. The fallback chain is:
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 # Umlauts and ß are an unambiguous DE signal.
 _DE_CHARS = re.compile(r"[äöüÄÖÜß]")
@@ -295,6 +295,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "de": "{added} neue Suchanfragen generiert{strategy_hint}",
         "en": "{added} new search queries generated{strategy_hint}",
     },
+    "plan_budget_reached": {
+        "de": "Das verbleibende Budget reicht nur noch für die Antwort.",
+        "en": "The remaining budget is reserved for the answer.",
+    },
+    "plan_deadline_reached": {
+        "de": "Die Recherchezeit ist abgelaufen. Ich nutze die bisherigen Ergebnisse.",
+        "en": "Research time is up. I’ll summarize the findings.",
+    },
     "plan_no_more_queries": {
         "de": "Keine neuen Suchanfragen möglich — beende Recherche",
         "en": "No new search queries possible — ending research",
@@ -316,6 +324,10 @@ MESSAGES: dict[str, dict[str, str]] = {
     "provider_retry_observed": {
         "de": "Verbindung zu {provider} instabil: {count} Wiederholungen bei {operation} ({model})",
         "en": "{provider} connection unstable — {count} retries during {operation} ({model})",
+    },
+    "provider_capacity_wait": {
+        "de": "Anbieter ausgelastet ({operation}). Nächster Versuch frühestens in {delay} s.",
+        "en": "{operation} is waiting for provider capacity. Retrying in at least {delay}s.",
     },
     "provider_retry_attempt": {
         "de": (
@@ -510,6 +522,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "de": "Keine zitatgebundenen Markdown-Links im Antworttext gefunden.",
         "en": "No citation-bound Markdown links found in the answer text.",
     },
+    "source_page_short": {"de": "S.", "en": "p."},
+    "source_section": {"de": "Abschnitt", "en": "section"},
+    "source_unavailable": {"de": "Quelle nicht verfügbar", "en": "Source unavailable"},
+    "source_document": {"de": "Dokument", "en": "Document"},
+    "source_project_file": {"de": "Projektdatei", "en": "Project document"},
+    "source_link_conflict": {"de": "abweichendes Linkziel", "en": "conflicting link target"},
+    "sources_heading": {"de": "Quellen", "en": "Sources"},
+    "sources_consulted_heading": {"de": "Herangezogene Quellen", "en": "Sources consulted"},
     "answer_examined_heading": {"de": "## Weitere geprüfte Quellen", "en": "## Further examined sources"},
     "answer_examined_intro": {
         "de": "Im Text nicht zitiert; vom Recherchelauf gesichtet und unter den Belegen des Laufs geführt.",
@@ -748,6 +768,14 @@ MESSAGES: dict[str, dict[str, str]] = {
     },
 
     # ---- streaming.py SSE error chunks (user-facing) ----
+    "sse_price_unknown": {
+        "de": "Der nächste Aufruf wurde nicht gesendet. Sein Preis lässt sich für die Kostenprüfung nicht bestimmen.",
+        "en": "The next request was not sent. Its price could not be determined for the cost check.",
+    },
+    "sse_budget_exhausted": {
+        "de": "Das verfügbare Budget für diese Anfrage ist ausgeschöpft.",
+        "en": "The available budget for this request has been exhausted.",
+    },
     "sse_request_timeout": {
         "de": "\n---\n\n⚠️ **Fehler bei der Recherche:** Zeitgrenze der Anfrage erreicht",
         "en": "\n---\n\n⚠️ **Research error:** request timeout reached",
@@ -767,18 +795,6 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "[internal identifier removed]",
     },
 
-    # ---- agent transcript channel (narration + activity) ----
-    "agent_limit_tokens_narration": {
-        "de": (
-            "Das feste serverseitige Tokenlimit ist erreicht. Der Lauf wurde "
-            "ohne automatische Teilantwort beendet; eine Erweiterung ist für "
-            "diesen Lauf nicht möglich."
-        ),
-        "en": (
-            "The fixed server-side token limit is reached. The run ended "
-            "without an automatic partial answer; it cannot be extended."
-        ),
-    },
     "question_too_long": {
         "de": (
             "Die Frage ist zu lang (max. {limit} Zeichen). Bitte kürzer "
@@ -812,22 +828,6 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": (
             "The report could not be written ({error}); no backup model is set up."
         ),
-    },
-    "kernel_recovery_context_window": {
-        "de": "Der Modellkontext ist zu groß. Ich nehme das größte Werkzeugergebnis aus der Ansicht; es bleibt vollständig gesichert und nachlesbar.",
-        "en": "The model context is too large. I am taking the largest tool result out of the view; it stays fully preserved and readable.",
-    },
-    "kernel_recovery_tool_arguments": {
-        "de": "Das Modell hat ungültige Werkzeugargumente geliefert. Aus dieser Antwort wurde kein Werkzeug ausgeführt; ich lasse den Aufruf korrigieren.",
-        "en": "The model returned invalid tool arguments. No tool from that response was executed; I am requesting a corrected call.",
-    },
-    "kernel_recovery_required_tool": {
-        "de": "Das Modell hat in Text geantwortet, wo ein Werkzeugaufruf nötig war. Ich lasse den Aufruf nachholen.",
-        "en": "The model answered in text where a tool call was required. I am asking it for the call.",
-    },
-    "kernel_recovery_context_budget": {
-        "de": "Die Ergebnisse sind zu groß für den verfügbaren Modellkontext. Ich nehme die größten aus der Ansicht; die Originale bleiben nachlesbar.",
-        "en": "The results do not fit the available model context. I am taking the largest out of the view; the originals remain readable.",
     },
     "kernel_context_source_read_preview": {
         "de": "Original aus dem Gespräch",
@@ -872,35 +872,6 @@ MESSAGES: dict[str, dict[str, str]] = {
     "kernel_cite_passages_preview_other": {
         "de": "{window}, {count} Stellen",
         "en": "{window}, {count} passages",
-    },
-    "kernel_context_compacted": {
-        "de": (
-            "Kontext komprimiert: ältere Schritte zusammengefasst und im "
-            "Lauf-Archiv gesichert."
-        ),
-        "en": (
-            "Context compacted: older steps summarized and kept in the run "
-            "archive."
-        ),
-    },
-    "agent_memory_label_unavailable": {
-        "de": "Memory nicht verfügbar", "en": "Memory unavailable",
-    },
-    "agent_memory_detail_unavailable": {
-        "de": "Langzeit-Memory ist für diesen Lauf nicht nutzbar.",
-        "en": "Long-term memory is unavailable for this run.",
-    },
-    "agent_memory_detail_candidates_failed": {
-        "de": "Memory-Kandidaten konnten nicht erzeugt werden.",
-        "en": "Memory candidates could not be generated.",
-    },
-    "agent_critic_revision_discarded_label": {
-        "de": "Prüfung: Überarbeitung verworfen",
-        "en": "Review: revision discarded",
-    },
-    "agent_critic_revision_partially_discarded_label": {
-        "de": "Prüfung: Überarbeitung teilweise verworfen",
-        "en": "Review: revision partly discarded",
     },
     # ---- server/editor_suggestions.py — suggestion validation warnings ----
     "editor_warning_unchanged": {
@@ -1076,91 +1047,6 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
     },
 
-    # ---- agents/telemetry.py — retry activity, shown on a disruption ----
-    "telemetry_retry_text": {
-        "de": "Beim Anbieter ist Versuch {failed}/{max} fehlgeschlagen ({code}); Versuch {next}/{max} startet nach {delay} s.",
-        "en": "Provider attempt {failed}/{max} failed ({code}); attempt {next}/{max} starts after {delay} s.",
-    },
-    "telemetry_skill_point_check": {
-        "de": "Skill-Eingaben werden geprüft",
-        "en": "Skill inputs are being checked",
-    },
-    "telemetry_sufficiency": {
-        "de": "Beleglage wird bewertet",
-        "en": "The evidence base is being assessed",
-    },
-    "telemetry_citation_repair": {
-        "de": "Quellenverweise werden geprüft",
-        "en": "Source references are being checked",
-    },
-    "telemetry_memory_reflection": {
-        "de": "Sitzungskontext wird aktualisiert",
-        "en": "The session context is being updated",
-    },
-    "telemetry_file_analysis": {
-        "de": "Dateiinhalte werden ausgewertet",
-        "en": "File contents are being evaluated",
-    },
-    "telemetry_kernel": {
-        "de": "Agent-Antwort wird fortgesetzt",
-        "en": "The agent answer is being continued",
-    },
-    "telemetry_context_compaction": {
-        "de": "Ältere Schritte werden zusammengefasst",
-        "en": "Earlier steps are being summarized",
-    },
-    "telemetry_deep_review": {
-        # One review for every Stufe that reviews: the wording names the
-        # step, not the depth the user chose.
-        "de": "Ergebnis wird geprüft",
-        "en": "The result is being reviewed",
-    },
-    "telemetry_model": {
-        "de": "Modellschritt wird fortgesetzt",
-        "en": "The model step is being continued",
-    },
-
-    "kernel_batchguard_ask_first": {
-        "de": "Rückfrage zuerst — der Unterauftrag startet nach der Antwort.",
-        "en": "Clarification first — the subtask starts after your answer.",
-    },
-    "kernel_batchguard_bundled": {
-        "de": (
-            "Mehrere Unteraufträge in einem Zug abgefangen — der Agent bündelt "
-            "sie nun über delegate_batch."
-        ),
-        "en": (
-            "Several subtasks in one turn were caught — the agent now bundles "
-            "them through delegate_batch."
-        ),
-    },
-    # Transport-neutral on purpose: the review runs as one call or as a
-    # bounded role, and a failure text that names the role would report a
-    # child run that never existed.
-    "kernel_review_unavailable": {
-        "de": "Prüfung nicht gestartet — bestehende Outputs bleiben unverändert.",
-        "en": "Review not started — the existing outputs stay unchanged.",
-    },
-    "kernel_review_failed": {
-        "de": "Prüfung abgebrochen — bestehende Outputs bleiben unverändert.",
-        "en": "Review broke off — the existing outputs stay unchanged.",
-    },
-    "kernel_review_result_missing": {
-        "de": "Prüfung lieferte kein typisiertes Ergebnis — bestehende Outputs bleiben unverändert.",
-        "en": "The review delivered no typed result — the existing outputs stay unchanged.",
-    },
-    "kernel_review_schema_invalid": {
-        "de": "Prüfergebnis ungültig — bestehende Outputs bleiben unverändert.",
-        "en": "The review result was invalid — the existing outputs stay unchanged.",
-    },
-    "kernel_review_budget_exhausted": {
-        "de": "Prüfbudget erschöpft, Prüfung unvollständig — bestehende Outputs bleiben unverändert.",
-        "en": "Review budget exhausted, review incomplete — the existing outputs stay unchanged.",
-    },
-    "kernel_review_context": {
-        "de": "Prüfmaterial passt in kein Modellfenster — bestehende Outputs bleiben unverändert.",
-        "en": "The review material fits no model window — the existing outputs stay unchanged.",
-    },
     "review_diagnostic_document_analysis": {
         "de": "Lesedaten der Teilaufgabe ‚{title}‘",
         "en": "Reading record of the subtask ‘{title}’",
@@ -1180,6 +1066,10 @@ MESSAGES: dict[str, dict[str, str]] = {
     "review_diagnostic_run_reading": {
         "de": "Lesestand dieses Laufs für ‚{title}‘",
         "en": "Reading record of this run for ‘{title}’",
+    },
+    "review_diagnostic_run_editor_proposal": {
+        "de": "Vorschlag dieses Laufs für ‚{title}‘",
+        "en": "Proposal of this run for ‘{title}’",
     },
     "review_diagnostic_run_tool_use": {
         "de": "Werkzeugaufrufe dieses Laufs",
@@ -1203,17 +1093,6 @@ MESSAGES: dict[str, dict[str, str]] = {
     "review_name_canvas_untitled": {
         "de": "Canvas ohne Titel", "en": "canvas without a title",
     },
-    # The finding's target line. An untitled canvas is named ONCE: the
-    # prefix carries the noun, the untitled variant does not repeat it.
-    "review_findings_chat": {
-        "de": "In der Antwort: ", "en": "In the answer: ",
-    },
-    "review_findings_canvas": {
-        "de": "Canvas „{title}“: ", "en": "Canvas “{title}”: ",
-    },
-    "review_findings_canvas_untitled": {
-        "de": "Canvas ohne Titel: ", "en": "Canvas without a title: ",
-    },
     "review_name_this_run": {
         "de": "dieser Lauf", "en": "this run",
     },
@@ -1228,54 +1107,6 @@ MESSAGES: dict[str, dict[str, str]] = {
     },
     "review_name_unassignable": {
         "de": "nicht zuordenbare Grundlage", "en": "unassignable basis",
-    },
-    "review_unavailable_generic": {
-        "de": "Die Prüfung lieferte kein Urteil; der Grund steht im "
-              "Serverprotokoll.",
-        "en": "The review delivered no verdict; the reason is in the "
-              "server log.",
-    },
-    "review_unavailable_unavailable": {
-        "de": "Die Prüfung konnte nicht starten; die bestehenden Ausgaben "
-              "bleiben unverändert.",
-        "en": "The review could not start; the existing outputs stay "
-              "unchanged.",
-    },
-    "review_unavailable_failed": {
-        "de": "Die Prüfung brach ab, bevor sie ein Urteil abgeben konnte; "
-              "der Grund steht im Serverprotokoll.",
-        "en": "The review broke off before it could deliver a verdict; the "
-              "reason is in the server log.",
-    },
-    "review_unavailable_result_missing": {
-        "de": "Die Prüfung lief zu Ende, gab aber kein typisiertes Urteil "
-              "ab; der Grund steht im Serverprotokoll.",
-        "en": "The review ran to the end but delivered no typed verdict; "
-              "the reason is in the server log.",
-    },
-    "review_unavailable_context": {
-        "de": "Das Prüfmaterial passt in kein Modellfenster; der "
-              "Grund steht im Serverprotokoll.",
-        "en": "The review material fits no model window; the reason is in "
-              "the server log.",
-    },
-    "review_unavailable_unchanged_store_error": {
-        "de": "Das Prüfergebnis ließ sich nicht speichern; der Grund "
-              "steht im Serverprotokoll.",
-        "en": "The review result could not be stored; the reason is in "
-              "the server log.",
-    },
-    "review_unavailable_budget_exhausted": {
-        "de": "Die Prüfung erreichte ihr Budget, bevor sie ein Urteil "
-              "abgeben konnte; der Grund steht im Serverprotokoll.",
-        "en": "The review reached its budget before it could deliver a "
-              "verdict; the reason is in the server log.",
-    },
-    "review_unavailable_schema_invalid": {
-        "de": "Die Prüfung lieferte kein auswertbares Ergebnis; der Grund "
-              "steht im Serverprotokoll.",
-        "en": "The review returned no readable result; the reason is in the "
-              "server log.",
     },
     "review_basis_unconfirmed": {
         "de": "Befund ohne bestätigte Grundlage, nicht angewendet: {finding}",
@@ -1683,61 +1514,26 @@ MESSAGES: dict[str, dict[str, str]] = {
     "outcome_ended_before_review": {
         "de": "Vor der Prüfung beendet", "en": "Ended before the review",
     },
-    "review_waived_label": {
-        "de": "Verifikation: in der Stufe „{tier}“ nicht vorgesehen",
-        "en": "Verification: not part of the '{tier}' tier",
-    },
-    "review_waived_label_legacy": {
-        "de": "Verifikation: nur im Tiefmodus vorgesehen",
-        "en": "Verification: only part of the deep mode",
-    },
-    "review_unavailable_label": {
-        "de": "Verifikation geschuldet, ohne verwertbares Urteil beendet",
-        "en": "Verification was owed and ended without a usable verdict",
-    },
     "review_coverage_cited_one": {
         "de": "{count} zitierten Beleg", "en": "{count} cited reference",
     },
     "review_coverage_cited_other": {
         "de": "{count} zitierten Belegen", "en": "{count} cited references",
     },
-    "review_findings_label_one": {
-        "de": "Verifikation: {count} Befund", "en": "Verification: {count} finding",
-    },
-    "review_findings_label_other": {
-        "de": "Verifikation: {count} Befunde", "en": "Verification: {count} findings",
-    },
-    # Previews of a role's tool row: counts only, in the run's language.
-    # The review counts what it REPORTED, confirmed or not.
-    "agent_review_role_result_one": {
-        "de": "{count} Befund gemeldet", "en": "{count} finding reported",
-    },
-    "agent_review_role_result_other": {
-        "de": "{count} Befunde gemeldet", "en": "{count} findings reported",
-    },
-    "kernel_review_prefix": {
-        "de": "Verifikations-Durchlauf: {text}",
-        "en": "Verification pass: {text}",
-    },
-    "kernel_review_running": {
-        "de": "Prüfung läuft.", "en": "Review in progress.",
-    },
-    "kernel_review_stopped": {
-        "de": "Prüfung abgebrochen.", "en": "Review stopped.",
-    },
-    "kernel_review_findings_revising_one": {
-        "de": "{count} Befund — Überarbeitung läuft.",
-        "en": "{count} finding — revision in progress.",
-    },
-    "kernel_review_findings_revising_other": {
-        "de": "{count} Befunde — Überarbeitung läuft.",
-        "en": "{count} findings — revision in progress.",
-    },
     "kernel_partial_limit_name_tool_calls": {
         "de": "Werkzeuglimit", "en": "tool limit",
     },
-    "kernel_partial_limit_name_steps": {
-        "de": "Schrittlimit", "en": "step limit",
+    "kernel_partial_limit_name_model_calls": {
+        "de": "Limit für Modellaufrufe", "en": "model call limit",
+    },
+    "kernel_partial_limit_name_wall_seconds": {
+        "de": "Zeitlimit", "en": "active time limit",
+    },
+    "kernel_partial_limit_name_tokens": {
+        "de": "Tokenbudget", "en": "token budget",
+    },
+    "kernel_partial_limit_name_cost_micros": {
+        "de": "Kostenrahmen", "en": "cost allowance",
     },
     "kernel_partial_heading": {
         "de": "## Teilstand – ausdrücklich übernommen",
@@ -1779,6 +1575,16 @@ MESSAGES: dict[str, dict[str, str]] = {
     "kernel_partial_gap_heading": {
         "de": "### Offene Lücke", "en": "### Open gap",
     },
+    "kernel_partial_narrow_task": {
+        "de": (
+            "Bewertung, Widerspruchsprüfung und abschließende Antwort fehlen. "
+            "Grenze den Auftrag ein, um eine vollständige Antwort zu erhalten."
+        ),
+        "en": (
+            "Assessment, contradiction check and the final answer are missing. "
+            "Narrow the assignment for a complete answer."
+        ),
+    },
     "kernel_partial_gap_text": {
         "de": (
             "Bewertung, Widerspruchsprüfung und abschließende Antwort fehlen. Für "
@@ -1803,8 +1609,34 @@ MESSAGES: dict[str, dict[str, str]] = {
     "agent_limit_noun_tool_calls": {
         "de": "Werkzeugaufrufe", "en": "tool calls",
     },
-    "agent_limit_noun_steps": {
-        "de": "Arbeitsschritten", "en": "work steps",
+    "agent_limit_noun_model_calls": {
+        "de": "Modellaufrufen", "en": "model calls",
+    },
+    "agent_limit_token_amount_one": {"de": "{count} Token", "en": "{count} token"},
+    "agent_limit_token_amount_other": {"de": "{count} Token", "en": "{count} tokens"},
+    "agent_limit_spending_fixed": {
+        "de": (
+            "Der nächste Aufruf würde die Obergrenze von {ceiling} überschreiten. Freigegeben sind {current}. "
+            "Möchtest du den bisherigen Stand übernehmen?"
+        ),
+        "en": (
+            "The next request exceeds both the current allowance of {current} and the maximum of {ceiling}. "
+            "Would you like to keep the partial result?"
+        ),
+    },
+    "agent_limit_spending_question": {
+        "de": (
+            "Der nächste Aufruf könnte das Budget von {current} überschreiten. "
+            "Darf ich mit insgesamt bis zu {proposed} weiterarbeiten?"
+        ),
+        "en": (
+            "The next request is expected to exceed the approved {current}. "
+            "May I continue with a total allowance of up to {proposed}?"
+        ),
+    },
+    "agent_limit_time_question": {
+        "de": "Weitermachen? Der Auftrag läuft seit {current}. Wartezeiten auf dich sind abgezogen.",
+        "en": "Continue? The task has run for {current}, excluding time spent waiting for you.",
     },
     "agent_limit_option_extend_label": {
         "de": "Auf {proposed} erweitern", "en": "Extend to {proposed}",
@@ -1865,7 +1697,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "batch was executed."
         ),
     },
-    "agent_limit_reached_steps": {
+    "agent_limit_reached_count": {
         "de": "Der Agent hat seine Grenze von {current} {noun} erreicht.",
         "en": "The agent has reached its limit of {current} {noun}.",
     },
@@ -2036,6 +1868,14 @@ MESSAGES: dict[str, dict[str, str]] = {
 }
 
 
+def message_language(language: str | None) -> Literal["de", "en"]:
+    """The language a text of the server takes for *language*: German for ``de``, English for any other.
+
+    The one rule for :func:`t` and for a transcript line the desk words from its template.
+    """
+    return "de" if (language or "").lower() == "de" else "en"
+
+
 def t(state: dict[str, Any], key: str, **kwargs: Any) -> str:
     """Translate ``key`` to the language stored in ``state["language"]``.
 
@@ -2048,8 +1888,7 @@ def t(state: dict[str, Any], key: str, **kwargs: Any) -> str:
     If ``kwargs`` are missing for placeholders in the template, the raw
     template is returned untransformed (no exception).
     """
-    raw_lang = (state.get("language") or "").lower() if state else ""
-    lang = "de" if raw_lang == "de" else "en"
+    lang = message_language(state.get("language") if state else None)
     entry = MESSAGES.get(key)
     if entry is None:
         return key

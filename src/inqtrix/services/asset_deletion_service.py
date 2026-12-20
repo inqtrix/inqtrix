@@ -127,11 +127,6 @@ class AssetDeletionService:
     def operation_store(self) -> "DeletionOperationStore":
         return self._operation_store
 
-    def bind_quota_service(self, quota: "QuotaService | None") -> None:
-        """Attach the worker-owned quota recorder."""
-
-        self._quota = quota
-
     def bind_session_deletion(
         self,
         *,

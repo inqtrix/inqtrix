@@ -22,12 +22,13 @@ GROWTH_BAND = 0.10
 """How much a large file may grow, visibly, before it has to be cut by responsibility first."""
 
 LARGE_STORAGE_MODULES: dict[str, int] = {
-    "runs/postgres_store.py": 6178,
+    "runs/postgres_store.py": 6080,
     "storage/editor_collaboration_postgres.py": 4539,
     "knowledge/stores/postgres_store.py": 4321,
     "runs/indexing_postgres.py": 3575,
     "knowledge/stores/qdrant_store.py": 3412,
-    "runs/deletion_postgres.py": 2816,
+    "runs/memory_store.py": 2504,
+    "runs/deletion_postgres.py": 2810,
 }
 """The storage files above the alarm size, each with the line count at which its content was last judged."""
 

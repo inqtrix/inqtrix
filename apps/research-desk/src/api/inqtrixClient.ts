@@ -30,6 +30,9 @@ import type {
 } from '@/features/sharing/types'
 import { requestErrorText } from './requestErrorText'
 import type {
+  AgentInputReceipt,
+  InputSpace,
+  SendAgentInput,
   AgentApprovalDecisionRequest,
   AgentApprovalWire,
   AgentPatchWire,
@@ -2390,6 +2393,49 @@ export async function fetchResearchRun(
   )
 }
 
+function inputPath(session: string) {
+  return `/v1/agent-sessions/${encodeURIComponent(session)}/inputs`
+}
+
+export async function readAgentInputs(session: string, target: string | undefined, options: ClientOptions) {
+  const data: AgentInputReceipt[] = []
+  const query = new URLSearchParams()
+  if (target) query.set('target_run_id', target)
+  for (;;) {
+    const page = await requestJson<{ data: AgentInputReceipt[]; remaining: InputSpace | null; has_more: boolean }>(
+      `${inputPath(session)}?${query}`, options,
+    )
+    data.push(...page.data)
+    if (!page.has_more) return { data, remaining: page.remaining }
+    const last = page.data.at(-1)?.sequence
+    if (!last || last <= Number(query.get('after'))) throw new Error('Invalid input cursor.')
+    query.set('after', String(last))
+  }
+}
+
+export function sendAgentInput(session: string, message: SendAgentInput, options: ClientOptions) {
+  const setup = message.options
+  return requestJson<AgentInputReceipt>(inputPath(session), {
+    ...options,
+    method: 'POST',
+    body: {
+      ...message,
+      options: setup && {
+        stack: setup.stack, autonomy: setup.autonomy, response_form: setup.responseForm,
+        agent_overrides: serializeOverrides(setup.agentOverrides),
+        knowledge_filters: serializeKnowledgeFilters(setup.knowledgeFilters),
+        source_policy: setup.sourcePolicy, ui_language: setup.uiLanguage, time_zone: setup.timeZone,
+      },
+    },
+  })
+}
+
+export function cancelAgentInput(session: string, inputId: string, options: ClientOptions) {
+  return requestJson<AgentInputReceipt>(`${inputPath(session)}/${encodeURIComponent(inputId)}/cancel`, {
+    ...options, method: 'POST',
+  })
+}
+
 export async function createResearchRun(
   request: CreateResearchRunRequest,
   options: ClientOptions = {},
@@ -2407,7 +2453,6 @@ export async function createResearchRun(
       knowledge_filters: serializeKnowledgeFilters(request.knowledgeFilters),
       autonomy: request.autonomy,
       session_id: request.sessionId,
-      incognito: request.incognito ? true : undefined,
       ui_language: request.uiLanguage,
       time_zone: request.timeZone,
       document_id: request.documentId,
@@ -2676,7 +2721,8 @@ export async function renameAgentRunArtifact(
 export async function exportAgentRunArtifact(
   runId: string,
   artifactId: string,
-  body: { target?: 'editor_document'; title?: string; folder_id?: string },
+  body: { target?: 'editor_document'; title?: string; folder_id?: string; expected_revision?: number; language?: string }
+    | { target: 'markdown'; expected_revision: number; language: string },
   options: ClientOptions = {},
 ) {
   return requestJson<Record<string, unknown>>(
@@ -3229,6 +3275,31 @@ type StreamUserEventsOptions = ClientOptions & {
   onEvent: (event: UserEvent) => void
 }
 
+/** One frame of the user's invalidations as the shell reads it, from its own
+ * stream or from the browser's one event stream. */
+export function userEventFrom(
+  data: Record<string, unknown>,
+  metadata: ServerSentEventMetadata,
+): UserEvent {
+  const type = metadata.event
+  if (type === 'ready') {
+    return { data: data as { cursor: string; user_id: string }, id: metadata.id, type }
+  }
+  if (type === 'invalidate') {
+    return {
+      data: data as {
+        resource_id?: string
+        resource_type?: string
+        scope: string
+      },
+      id: metadata.id,
+      type,
+    }
+  }
+  if (type === 'reset') return { data: {}, id: metadata.id, type }
+  return { data, id: metadata.id, type: 'unknown' }
+}
+
 /**
  * User-scoped invalidation stream. Payloads deliberately remain hints: callers
  * wake their authoritative list endpoints instead of applying entity patches
@@ -3237,35 +3308,43 @@ type StreamUserEventsOptions = ClientOptions & {
 export async function streamUserEvents(options: StreamUserEventsOptions) {
   return streamServerSentEvents<Record<string, unknown>>('/v1/user/events', {
     ...options,
-    onEvent: (data, metadata) => {
-      const type = metadata.event
-      if (type === 'ready') {
-        options.onEvent({
-          data: data as { cursor: string; user_id: string },
-          id: metadata.id,
-          type,
-        })
-      } else if (type === 'invalidate') {
-        options.onEvent({
-          data: data as {
-            resource_id?: string
-            resource_type?: string
-            scope: string
-          },
-          id: metadata.id,
-          type,
-        })
-      } else if (type === 'reset') {
-        options.onEvent({
-          data: {},
-          id: metadata.id,
-          type,
-        })
-      } else {
-        options.onEvent({ data, id: metadata.id, type: 'unknown' })
-      }
-    },
+    onEvent: (data, metadata) => options.onEvent(userEventFrom(data, metadata)),
   })
+}
+
+/** The request of the browser's one event stream (`GET /v1/events/stream`):
+ * every subscription (`run:<id>`, `job:<id>`, `user`) with the cursor it
+ * resumes after; the user's invalidations without a cursor start at the
+ * newest. */
+export function bundledEventStreamPath(
+  subscriptions: ReadonlyMap<string, number | null>,
+): string {
+  const runs: string[] = []
+  const jobs: string[] = []
+  let userAfter: string | null = null
+  for (const [stream, after] of subscriptions) {
+    if (stream === 'user') userAfter = after === null ? '' : String(after)
+    else if (stream.startsWith('run:')) runs.push(`${encodeURIComponent(stream.slice(4))}:${after ?? 0}`)
+    else if (stream.startsWith('job:')) jobs.push(`${encodeURIComponent(stream.slice(4))}:${after ?? 0}`)
+  }
+  const query = [
+    ...(runs.length > 0 ? [`runs=${runs.join(',')}`] : []),
+    ...(jobs.length > 0 ? [`jobs=${jobs.join(',')}`] : []),
+    ...(userAfter === null ? [] : [`user_after=${userAfter}`]),
+  ]
+  return `/v1/events/stream?${query.join('&')}`
+}
+
+/** The browser's one event stream: every frame names its subscription in
+ * `stream` and is otherwise the frame of that subscription's own stream. */
+export async function streamBundledEvents(
+  subscriptions: ReadonlyMap<string, number | null>,
+  options: StreamEventsOptions<Record<string, unknown>>,
+) {
+  return streamServerSentEvents<Record<string, unknown>>(
+    bundledEventStreamPath(subscriptions),
+    options,
+  )
 }
 
 export async function streamResearchRunEvents(
@@ -3277,7 +3356,9 @@ export async function streamResearchRunEvents(
 
 /** One keyset page of buffered run events (the polling fallback):
  * the SAME replay buffer as the SSE route, returned immediately as
- * JSON. `terminal` tells the poller the run is settled. */
+ * JSON. `terminal` tells the poller the run is settled; `has_more` says
+ * the next page (after `next_after`) follows at once, and is never set
+ * together with `terminal`. */
 export async function fetchRunEventsPage(
   eventsUrl: string,
   afterSequence: number | null,
@@ -3286,7 +3367,12 @@ export async function fetchRunEventsPage(
   const separator = eventsUrl.includes('?') ? '&' : '?'
   const after
     = afterSequence === null ? '' : `&after=${encodeURIComponent(afterSequence)}`
-  return requestJson<{ data: ResearchRunEvent[]; terminal: boolean }>(
+  return requestJson<{
+    data: ResearchRunEvent[]
+    terminal: boolean
+    has_more?: boolean
+    next_after?: number
+  }>(
     `${eventsUrl}${separator}format=json${after}`,
     options,
   )
@@ -3381,11 +3467,46 @@ export async function listIndexingJobs(options: ClientOptions = {}) {
   return payload.data
 }
 
+const STREAM_GAP_TYPE = 'inqtrix.stream.gap'
+
+/** The events after which a job's event stream ends: the job ended or paused. */
+export const INDEXING_STREAM_LAST_TYPES: ReadonlySet<string> = new Set([
+  'inqtrix.index.cancelled',
+  'inqtrix.index.completed',
+  'inqtrix.index.failed',
+  'inqtrix.index.paused_dependency',
+  'inqtrix.index.paused_validation',
+  'inqtrix.index.ready_raw_by_user_choice',
+  'inqtrix.index.superseded',
+])
+
+/**
+ * A reindex job's event stream. A viewer that falls too far behind its job
+ * gets a gap frame and the server ends its stream: it resumes at once and
+ * quietly from the last sequence it received, the way the run channel does.
+ * The gap frame is transport state and never reaches ``onEvent``.
+ */
 export async function streamIndexingJobEvents(
   eventsUrl: string,
   options: StreamEventsOptions<IndexingJobEvent>,
 ) {
-  return streamServerSentEvents<IndexingJobEvent>(eventsUrl, options)
+  let lastEventId = options.lastEventId
+  for (;;) {
+    let fellBehind = false
+    await streamServerSentEvents<IndexingJobEvent>(eventsUrl, {
+      ...options,
+      lastEventId,
+      onEvent: (event, metadata) => {
+        if (event.type === STREAM_GAP_TYPE) {
+          fellBehind = true
+          return
+        }
+        lastEventId = String(event.sequence)
+        options.onEvent(event, metadata)
+      },
+    })
+    if (!fellBehind || options.signal?.aborted) return
+  }
 }
 
 type RequestJsonOptions = ClientOptions & {
@@ -3705,7 +3826,21 @@ export async function changePassword(
 // Session-only + admin-gated server-side; denial is an indistinguishable
 // 404. A PAT can never administer users.
 
+export type AdminCapacityEvent = {
+  at: number
+  source: string
+  reason: 'provider_throttled' | 'provider_quota' | 'provider_pause' | 'provider_rate' | 'provider_wait' | 'queue_wait' | 'queue_full' | 'chat_full' | 'pool_budget'
+  state: 'warning' | 'summary' | 'recovered'
+  target: string | null
+  provider?: string | null
+  count: number
+  limit: number | null
+  seconds: number
+  wait_seconds: number
+}
+
 export type AdminSystemRuntime = {
+  capacity_events?: AdminCapacityEvent[] | null
   api: {
     openapi: boolean
     /** Effective concurrent-chat ceiling of THIS api process.
@@ -4243,6 +4378,7 @@ async function requestError(response: Response) {
     if (error?.message) {
       return readableRequestError({
         detail: error as unknown as Record<string, unknown>,
+        retryAfter: Number(response.headers.get('Retry-After')),
         serverMessage: error.message,
         status: response.status,
         type: error.type || undefined,
@@ -4260,13 +4396,16 @@ async function requestError(response: Response) {
 /** An error in the reader's words that keeps what callers branch on: the
  * type as `name`, the status, the payload, and the server's own sentence. */
 function readableRequestError(facts: {
+  retryAfter?: number
   detail?: Record<string, unknown>
   serverMessage: string
   status?: number
   type?: string
 }): InqtrixRequestError {
   const error = new Error(
-    requestErrorText({ status: facts.status, type: facts.type }),
+    requestErrorText({
+      status: facts.status, type: facts.type, reason: facts.detail?.reason, retryAfter: facts.retryAfter,
+    }),
   ) as InqtrixRequestError
   error.name = facts.type || 'InqtrixRequestError'
   error.serverMessage = facts.serverMessage
@@ -4374,8 +4513,8 @@ function serializeOverrides(overrides?: AgentOverrides) {
     model_tier: overrides.modelTier,
     model: overrides.model,
     effort: overrides.effort,
-    depth: overrides.depth,
-    agent_tier: overrides.agentTier,
+    budget_checkpoint: overrides.budgetCheckpoint,
+    tier: overrides.tier,
   }
 }
 

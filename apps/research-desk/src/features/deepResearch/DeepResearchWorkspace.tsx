@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type Dispatch } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch } from 'react'
 
 import { Binoculars, FileText, LayoutGrid, List, Plus, Search, Users } from '@/components/icons'
 import { Button } from '@/components/ui/button'
@@ -82,12 +82,17 @@ export function DeepResearchWorkspace({
    * the Agent Desk. */
   agent: {
     apiKey: string | undefined
+    saveRegistry?: import('@/features/agent').CanvasSaveRegistry
     demo: boolean
+    active: boolean
+    canStart: boolean | undefined
+    readDraftVersion: () => number
     /** The demo's twin of the server: it answers gates and stops runs. */
     demoActions: AgentDemoActions | null
     dispatch: Dispatch<ResearchDeskAction>
     /** The text in the input of a new session of the Agent Desk. */
     draftQuestion: string
+    hasDraft?: boolean
     onCancelRun: (runId: string) => void
     onDeleteSession: (sessionId: string) => void
     onEditorDocumentsChanged: () => void
@@ -118,8 +123,12 @@ export function DeepResearchWorkspace({
   const { locale, t } = useLocale()
   const [deleting, setDeleting] = useState<ResearchEntry | null>(null)
   const [exportFailed, setExportFailed] = useState(false)
+  const [pendingQuestion, setPendingQuestion] = useState<string | null>(null)
   const actions: ResearchActions = {
-    onAsk: (entry) => onAsk(entry.id),
+    onAsk: (entry) => {
+      if (agent.hasDraft) setPendingQuestion(entry.id)
+      else onAsk(entry.id)
+    },
     onDelete: setDeleting,
     onExport: (run, kind) => {
       setExportFailed(false)
@@ -212,31 +221,46 @@ export function DeepResearchWorkspace({
   }), [control, demoActions])
   const gateRun = lastRun && isActiveAgentRun(lastRun.status) && pendingGate(lastRun) ? lastRun : null
   const [restart, setRestart] = useState<RestartNotice | null>(null)
-  const [restartFor, setRestartFor] = useState(openId)
-  if (restartFor !== openId) {
-    setRestartFor(openId)
+  const restartScope = agent.active && agent.canStart ? openId : null
+  const [restartFor, setRestartFor] = useState(restartScope)
+  if (restartFor !== restartScope) {
+    setRestartFor(restartScope)
     setRestart(null)
   }
+  const latestAgent = useRef(agent)
+  const pendingRead = useRef<AbortController | null>(null)
+  useLayoutEffect(() => { latestAgent.current = agent }, [agent])
+  // A deferred workspace can remain mounted even after the user has left the report.
+  useLayoutEffect(() => () => pendingRead.current?.abort(), [restartScope])
   const startResearch = () => {
     setStartMode('research')
     agent.dispatch({ sessionId: null, type: 'selectAgentSession' })
     agent.dispatch({ type: 'setActiveView', view: 'agent' })
   }
-  // "Erneut starten" puts the research's whole question into a new one, in the
-  // Agent Desk; a draft there is replaced only on the person's word.
-  const startAgain = (question: string) => {
+  const startAgain = (question: string, version: number, confirmed = false) => {
+    const current = latestAgent.current
+    if (!current.active || !current.canStart) return
+    const latest = current.readDraftVersion()
+    if (version !== latest || (!confirmed && (current.hasDraft || restartChoice(current.draftQuestion, question) === 'ask'))) {
+      setRestart({ kind: 'replace', question, version: latest })
+      return
+    }
     setRestart(null)
-    agent.onRestart(question)
+    current.onRestart(question)
     startResearch()
   }
   const restartFrom = (from: AgentRunRecord) => {
+    pendingRead.current?.abort()
+    const controller = new AbortController()
+    pendingRead.current = controller
+    const { signal } = controller
+    const version = agent.readDraftVersion()
     setRestart(null)
-    void questionToAskAgain(from, (runId) => fetchResearchRun(runId, { apiKey: agent.apiKey, workspaceId: agent.workspaceId })).then(
-      (question) => {
-        if (restartChoice(agent.draftQuestion, question) === 'ask') setRestart({ kind: 'replace', question })
-        else startAgain(question)
-      },
-      () => setRestart({ kind: 'read_failed' }),
+    void questionToAskAgain(from, (runId) => fetchResearchRun(runId, {
+      apiKey: agent.apiKey, workspaceId: agent.workspaceId, signal,
+    })).then(
+      question => { if (!signal.aborted) startAgain(question, version) },
+      () => { if (!signal.aborted) setRestart({ kind: 'read_failed' }) },
     )
   }
   const firstRun = openRuns[0] ?? null
@@ -275,11 +299,11 @@ export function DeepResearchWorkspace({
               ended: lastRun && offersRestart(lastRun) ? {
                 notice: restart,
                 onConfirm: () => {
-                  if (restart?.kind === 'replace') startAgain(restart.question)
+                  if (restart?.kind === 'replace') startAgain(restart.question, restart.version, true)
                 },
                 onDismiss: () => setRestart(null),
                 // A research starts again from the question it began with.
-                onRestart: () => restartFrom(firstRun ?? lastRun),
+                onRestart: agent.canStart ? () => restartFrom(firstRun ?? lastRun) : agent.canStart,
                 run: lastRun,
               } : null,
               gate: gateRun ? <ResearchGate actions={gateActions} run={gateRun} /> : null,
@@ -290,6 +314,12 @@ export function DeepResearchWorkspace({
               reportLoading: Boolean(report) && reportBody === undefined,
               runs: openRuns,
             } : null}
+            saveRegistry={agent.saveRegistry}
+            artifactId={reportArtifactId}
+            exportSource={!agent.demo && reportArtifact && reportRun ? {
+              runId: reportRun.runId, artifact: reportArtifact,
+              options: { apiKey: agent.apiKey, workspaceId: agent.workspaceId },
+            } : undefined}
             entry={open}
             loading={!runsReady}
             onBack={() => openResearch(null)}
@@ -303,7 +333,7 @@ export function DeepResearchWorkspace({
             sheetView={sheet.view}
           />
         ) : (
-          <ResearchList actions={actions} entries={entries} onNewResearch={startResearch} researchRuns={researchRuns} />
+          <ResearchList actions={actions} entries={entries} onNewResearch={agent.canStart ? startResearch : agent.canStart} researchRuns={researchRuns} />
         )}
       </SheetBeside>
       {openId ? (
@@ -320,6 +350,23 @@ export function DeepResearchWorkspace({
           view={sheet.view}
         />
       ) : null}
+      <Dialog
+        closeLabel={t.common.close}
+        footer={(
+          <>
+            <Button onClick={() => setPendingQuestion(null)} type="button" variant="ghost">{t.common.cancel}</Button>
+            <Button onClick={() => {
+              if (pendingQuestion) onAsk(pendingQuestion)
+              setPendingQuestion(null)
+            }} type="button" variant="destructive">{t.agent.composer.discardDraft}</Button>
+          </>
+        )}
+        onClose={() => setPendingQuestion(null)}
+        open={pendingQuestion !== null}
+        title={t.agent.composer.discardDraft}
+      >
+        <p className="t-body text-foreground">{t.agent.composer.askReplace}</p>
+      </Dialog>
       <Dialog
         closeLabel={t.common.close}
         footer={(
@@ -361,7 +408,7 @@ export function DeepResearchWorkspace({
 
 /** What "Erneut starten" left to say beside its button: the whole question
  * could not be read, or the input of the Agent Desk holds a draft. */
-export type RestartNotice = { kind: 'read_failed' } | { kind: 'replace'; question: string }
+export type RestartNotice = { kind: 'read_failed' } | { kind: 'replace'; question: string; version: number }
 
 /** Brings a statement the review marked into view in the report, by its note,
  * and gives it the focus. */
@@ -401,7 +448,7 @@ function ResearchList({
   actions: ResearchActions
   entries: ResearchEntry[]
   /** Opens the Agent Desk with "Deep Research" chosen for a new session. */
-  onNewResearch: () => void
+  onNewResearch?: false | (() => void)
   researchRuns: Readonly<Record<string, ResearchRunRecord>>
 }) {
   const { t } = useLocale()
@@ -447,13 +494,14 @@ function ResearchList({
               <LayoutGrid />
             </Button>
           </span>
-          <Button data-research-new onClick={onNewResearch} type="button">
+          <Button data-research-new disabled={!onNewResearch} onClick={onNewResearch || undefined} type="button">
             <Plus />
             <span className="narrow-place:sr-only">{d.newResearch}</span>
           </Button>
         </PageHeadActions>
       </PageHead>
 
+      {onNewResearch === false && <p className="inqtrix-page-column t-meta text-muted-foreground">{d.requiresThorough}</p>}
       {entries.length > 0 ? (
         <div className="inqtrix-page-column flex flex-wrap items-center gap-x-4 gap-y-2 pb-3" data-research-filters>
           <Segmented label={d.filter} onChange={setFilter} options={filters} value={filter} />
@@ -505,7 +553,7 @@ function ResearchList({
         ) : entries.length === 0 ? (
           <EmptyState
             action={(
-              <Button onClick={onNewResearch} type="button">
+              <Button disabled={!onNewResearch} onClick={onNewResearch || undefined} type="button">
                 <Plus />
                 {d.newResearch}
               </Button>

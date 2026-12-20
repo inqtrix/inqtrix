@@ -22,6 +22,7 @@ export const COMMAND_PILL_NAME = 'commandPill'
  * the editing target stays for the next task.
  */
 export type CommandPillKind =
+  | 'followup'
   | 'knowledge'
   | 'responseForm'
   | 'skill'
@@ -36,7 +37,7 @@ export const DOCUMENT_PILL_KINDS: readonly CommandPillKind[] = ['report', 'canva
 
 /**
  * Inline atomic node for a `/`-command or an `@`-picked rule or document
- * inside the agent composer. The typed token (`/wissen`, `/canvas`,
+ * inside the agent composer. The typed token (`/knowledge`, `/canvas`,
  * `/<skill>`, `@rules:…`, `@research:…`) is replaced IN PLACE by this node,
  * so the pill sits in the text where the user put it — deleting it with
  * Backspace clears the switch or detaches the rule or document, exactly like
@@ -83,7 +84,9 @@ export const CommandPill = Node.create({
   },
 
   parseHTML() {
-    return [{ tag: 'span[data-command-pill]' }]
+    // Clipboard content never makes a delivery choice for the recipient.
+    return [{ tag: 'span[data-command-pill]', getAttrs: (element) =>
+      element.getAttribute('pillKind') === 'followup' ? false : null }]
   },
 
   renderHTML({ HTMLAttributes }) {

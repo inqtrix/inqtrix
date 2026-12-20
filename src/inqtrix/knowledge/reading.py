@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from inqtrix.i18n import t
-from inqtrix.untrusted_content import neutralize_fence_delimiters
+from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,7 @@ class Reason:
 
 
 REASONS: dict[str, Reason] = {
+    "budget_exhausted": Reason("coverage"),
     "window_limit": Reason("coverage"),
     "provider_error": Reason("coverage"),
     "not_called_after_failure": Reason("coverage"),

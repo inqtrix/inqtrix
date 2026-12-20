@@ -8,7 +8,9 @@ from collections.abc import Awaitable, Callable
 from pydantic import BaseModel, PrivateAttr
 
 from inqtrix.harness import KeyedLocks, PluginRegistry
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.context import ExecutionContext, ScopePins
+from inqtrix.harness.contracts.events import EmittedEvent, EventOutcome
 from inqtrix.harness.contracts.operations import (
     ApprovalRule,
     Effect,
@@ -55,6 +57,7 @@ def answering(produce: Callable[[ProbeIn], object] | None = None, *, calls: list
 def spec(operation_id: str, handler, *, effect: Effect = Effect.READ, idempotent: bool = True) -> OperationSpec:
     return OperationSpec(
         operation_id=operation_id,
+        budget_purpose=BudgetPurpose.EXTRACTION,
         version=1,
         summary="A probe.",
         input_model=ProbeIn,
@@ -90,14 +93,30 @@ async def _authorized() -> None:
 
 
 class ProbeEvents:
-    """The event port of a probe segment; it keeps every event in order."""
+    """The event port of a probe segment; it keeps every event in order and the order of its flushes.
 
-    def __init__(self) -> None:
+    *outcome* is what each flush says became of the events queued before it.
+    """
+
+    def __init__(self, outcome: EventOutcome = EventOutcome.LANDED) -> None:
         self.emitted: list[tuple[str, dict]] = []
+        self.flushed = 0
+        """How many of the emitted events a flush has written so far."""
+        self.outcome = outcome
+        self._tickets: list[EmittedEvent] = []
 
-    async def emit(self, event_type: str, data) -> bool:
+    def emit(self, event_type: str, data) -> EmittedEvent:
         self.emitted.append((event_type, dict(data)))
-        return True
+        ticket = EmittedEvent()
+        self._tickets.append(ticket)
+        return ticket
+
+    async def flush(self) -> list[EventOutcome]:
+        pending = self._tickets[self.flushed :]
+        self.flushed = len(self._tickets)
+        for ticket in pending:
+            ticket.outcome = self.outcome
+        return [self.outcome] * len(pending)
 
 
 def segment(

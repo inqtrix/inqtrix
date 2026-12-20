@@ -53,6 +53,29 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+it('starts the clipboard write during the click and resolves the document afterwards', async () => {
+  let finish!: (body: string) => void
+  const body = new Promise<string>(resolve => { finish = resolve })
+  const write = vi.fn(async ([item]: Array<{ data: Record<string, Promise<Blob>> }>) => {
+    const blob = await item.data['text/plain']
+    expect(await blob.text()).toBe('Document')
+  })
+  vi.stubGlobal('ClipboardItem', class {
+    data: Record<string, Promise<Blob>>
+    constructor(data: Record<string, Promise<Blob>>) { this.data = data }
+  })
+  try {
+    stubClipboard({ write })
+    const pending = copyTextToClipboard(body)
+    expect(write).toHaveBeenCalledOnce()
+    finish('Document')
+    expect(await pending).toBe(true)
+    await expect(copyTextToClipboard(Promise.reject(new Error('Revision conflict')))).rejects.toThrow('Revision conflict')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 describe('copyTextToClipboard', () => {
   it('uses the async clipboard API when it exists', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)

@@ -12,8 +12,7 @@ export const LEASE_SERVICE_LIMIT = 30
 export const LEASE_WINDOW_MS = 60_000
 /** The scenarios keep a visible distance to the service's limit. */
 export const LEASE_TARGET_PER_MINUTE = 20
-// Measured on 28 cases of the fault scenarios: a case takes at most about
-// four leases of an account.
+// Reserve room for session renewals and reconnects within a case.
 export const LEASE_CASE_HEADROOM = 4
 /** Before a case starts, each account has at most this many leases in the
  * last minute, which leaves LEASE_CASE_HEADROOM for the case itself. */

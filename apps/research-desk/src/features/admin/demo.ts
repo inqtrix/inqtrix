@@ -1,5 +1,6 @@
 import type {
   AdminAuditEvent,
+  AdminErasurePreview,
   AdminRunBindings,
   AdminSystemRuntime,
   AccessToken,
@@ -19,6 +20,14 @@ import { DEMO_OWNER } from '@/features/sharing/demoShares'
 // digital twin (anonymised demo data; never Date.now()).
 const DEMO_TS = 1_767_225_600
 const DAY = 86_400
+/** Removing a sample account affects only its row in the local directory. */
+export function demoErasurePreview(userId: string): AdminErasurePreview {
+  return {
+    user_id: userId, deleted_rows: 1, cleared_rows: 0, delegated_rows: 0,
+    reassigned_rows: 0, foreign_rows: 0, blockers: [], lines: [],
+  }
+}
+
 /** The accounts of the demo beside its owner. */
 export const DEMO_USER_IDS = {
   ines: '00000000-0000-4000-8000-000000000011',
@@ -340,6 +349,12 @@ export function seedAdminRunBindings(): AdminRunBindings {
 /** Seeded runtime manifest for the demo System panel. */
 export function seedAdminSystemRuntime(): AdminSystemRuntime {
   return {
+    capacity_events: [
+      { at: DEMO_TS - 55, source: 'api-d372c1af', reason: 'queue_full', state: 'warning', target: null, count: 1, limit: 100, seconds: 0, wait_seconds: 0 },
+      { at: DEMO_TS - 125, source: 'worker-8f02bd41', reason: 'queue_wait', state: 'summary', target: null, count: 23, limit: 40, seconds: 64, wait_seconds: 18 },
+      { at: DEMO_TS - 2700, source: 'worker-8f02bd41', reason: 'provider_throttled', provider: 'AzureOpenAI', state: 'recovered', target: '241afd1e7a89', count: 8, limit: null, seconds: 90, wait_seconds: 0 },
+      { at: DEMO_TS - 2790, source: 'worker-8f02bd41', reason: 'provider_throttled', provider: 'AzureOpenAI', state: 'warning', target: '241afd1e7a89', count: 1, limit: null, seconds: 0, wait_seconds: 0 },
+    ],
     api: {
       openapi: true,
       chat_max_concurrent: 100,

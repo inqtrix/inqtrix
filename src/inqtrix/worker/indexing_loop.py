@@ -37,7 +37,7 @@ from inqtrix.quota.models import QuotaSubject
 from inqtrix.runs.indexing_records import FencedIndexingJobHandle, IndexingOperationKind
 from inqtrix.services.indexing_service import execute_indexing_operation
 from inqtrix.urls import sanitize_error
-from inqtrix.worker.loop import _RECONCILE_MIN_AGE_SECONDS, BaseWorkerLoop
+from inqtrix.worker.loop import BaseWorkerLoop
 
 if TYPE_CHECKING:
     from inqtrix.runs.indexing_postgres import (
@@ -70,6 +70,8 @@ class IndexingWorkerLoop(BaseWorkerLoop["QueuedIndexingJob", "ClaimedIndexingJob
             embedding-token accounting (keyed by the persisted user UUID).
     """
 
+    _renews_leases = True
+
     def __init__(
         self,
         *,
@@ -100,10 +102,8 @@ class IndexingWorkerLoop(BaseWorkerLoop["QueuedIndexingJob", "ClaimedIndexingJob
     def _entity_id(self, job: "QueuedIndexingJob") -> str:
         return job.job_id
 
-    async def _stale_dispatch(self) -> list[tuple[str, str]]:
-        return await self._store.astale_queued_jobs(
-            older_than_seconds=_RECONCILE_MIN_AGE_SECONDS,
-        )
+    async def _stale_dispatch(self, *, older_than_seconds: float) -> list[tuple[str, str]]:
+        return await self._store.astale_queued_jobs(older_than_seconds=older_than_seconds)
 
     async def _cancel_requested(self, watched: dict[str, str]) -> set[str]:
         return await self._store.acancel_requested_jobs(watched)

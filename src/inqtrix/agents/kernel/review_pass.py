@@ -42,9 +42,13 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 
+from pydantic import BaseModel
+
+from inqtrix.harness.contracts.model import ModelRoute, StructuredOutcome
+from inqtrix.providers.attempts import call_on_loop
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.quote_limits import CITE_QUOTE_MIN_WORDS, quote_word_count
 from inqtrix.prompt_language import AnswerLanguage
-from inqtrix.text import shorten_visibly
 from inqtrix.citation_labels import DELEGATED_FAMILIES, cited_labels, unescape_citations_at
 from inqtrix.agents.critic_phase import DIAGNOSTIC_BASIS_PREFIX, SOURCE_BASIS_PREFIX
 from inqtrix.agents.kernel.claim_states import STATES, Material, Standing, statement_states
@@ -106,15 +110,20 @@ from inqtrix.harness.contracts.results import (
     WorkHandover,
 )
 from inqtrix.evidence import cited_material_basis
-from inqtrix.exceptions import AgentCancelled
-from inqtrix.i18n import MESSAGES, t, t_count
+from inqtrix.harness.contracts.errors import AgentCancelled, ErrorCode, OperationError
+from inqtrix.i18n import t, t_count
 from inqtrix.knowledge.grounding import quote_is_verbatim
 from inqtrix.model_cards import estimate_required_context_tokens
 from inqtrix.harness import submit_child_once
 from inqtrix.harness.contracts.context import ExecutionContext
-from inqtrix.harness.contracts.errors import OperationError
-from inqtrix.harness.contracts.events import TOOL_FINISHED_EVENT, TOOL_STARTED_EVENT
+from inqtrix.harness.contracts.events import (
+    REVIEW_FINDINGS_EVENT,
+    TOOL_FINISHED_EVENT,
+    TOOL_STARTED_EVENT,
+)
 from inqtrix.harness.contracts.ports import ChildRunPort
+from inqtrix.harness.contracts.progress import ToolFinishedPayload
+from inqtrix.harness.contracts.review import ReviewFinding, ReviewFindingsPayload, UnappliedFinding
 from inqtrix.harness.contracts.workflows import CHILD_RUNS_UNAVAILABLE, ChildRequest
 
 log = logging.getLogger(__name__)
@@ -157,14 +166,19 @@ class AwaitingReview(Exception):
 
 @dataclass(frozen=True)
 class ModelCall:
-    """Routing node, model, effort and context limit of one structured call, from the run's route."""
+    """Check fit and execute a review on the same resolved route."""
 
-    node: str
-    model: str | None
-    reasoning_effort: str | None
-    fallback_window: int
-    """The context limit assumed where neither the model's card nor its provider names a window: the
-    route's compaction trigger."""
+    gateway: ModelGateway
+    route: ModelRoute
+
+    def fits(self, prompt: str, schema: str) -> bool:
+        return review_context_fits(
+            self.gateway.spi, model=self.route.model or None, prompt=prompt,
+            schema=schema, fallback_window=self.route.context_trigger or 0,
+        )
+
+    def complete(self, prompt: str, schema: type[BaseModel], *, system: str | None = None) -> StructuredOutcome:
+        return call_on_loop(self.gateway.complete_structured(self.route, prompt, schema=schema, system=system))
 
 
 @dataclass(frozen=True)
@@ -180,8 +194,6 @@ class ReviewHost:
     """Where the role's run and its stored result are read."""
     emit: Callable[[str, dict[str, Any]], None]
     visible_to: Any
-    llm: Any
-    timeout: float
     revision_call: ModelCall
     review_call: ModelCall
     """The single-call review: its node, model and effort."""
@@ -449,7 +461,7 @@ def review_call_input(subject: ReviewSubject) -> tuple[str, str, frozenset[str]]
     block that announces nothing would read as a gap in every statement.
     """
     from inqtrix.agents.prompts import build_review_call_system_prompt
-    from inqtrix.untrusted_content import untrusted_fence
+    from inqtrix.harness.contracts.untrusted_content import untrusted_fence
 
     if not has_stored_evidence(subject):
         return (
@@ -497,13 +509,7 @@ def choose_transport(host: ReviewHost, subject: ReviewSubject) -> str:
         return TRANSPORT_PROMPT
     if host.role_available:
         return TRANSPORT_ROLE
-    if review_context_fits(
-        host.llm,
-        model=host.review_call.model,
-        prompt=prompt,
-        schema=system + json.dumps(DeepReviewVerdict.model_json_schema()),
-        fallback_window=host.review_call.fallback_window,
-    ):
+    if host.review_call.fits(prompt, system + json.dumps(DeepReviewVerdict.model_json_schema())):
         log.warning(
             "Review material exceeds the single-call budget (estimated_tokens=%d) "
             "and this run cannot start the review role; reviewing in one call.",
@@ -559,22 +565,12 @@ def _review_in_one_call(
     host: ReviewHost, subject: ReviewSubject, *, on_start: Callable[[], None]
 ) -> Review:
     """The review as one structured call that carries its material."""
-    from inqtrix.providers.gateway import structured_call
 
     call = host.review_call
     on_start()
     system, prompt, pushed = review_call_input(subject)
     try:
-        outcome = structured_call(
-            host.llm,
-            prompt=prompt,
-            system=system,
-            model_cls=DeepReviewVerdict,
-            node=call.node,
-            model=call.model,
-            reasoning_effort=call.reasoning_effort,
-            timeout=host.timeout,
-        )
+        outcome = call.complete(prompt, DeepReviewVerdict, system=system)
     except AgentCancelled:
         raise
     except Exception as exc:  # noqa: BLE001 — finished outputs exist
@@ -618,11 +614,19 @@ def _review_by_role(
         "invocation_id": REVIEW_ROLE_ORIGIN,
     }
 
-    def ended(reason: str, detail: str = "") -> Review:
-        host.emit(
-            TOOL_FINISHED_EVENT,
-            {**row, "status": "error", "result_preview": _clip(detail)},
+    def finished(outcome: str) -> None:
+        # The role is no operation and its verdict no operation's result: its end counts no facts.
+        progress = host.execution.progress
+        end = ToolFinishedPayload(
+            invocation_id=REVIEW_ROLE_ORIGIN,
+            tool=profile.operation,
+            outcome=outcome,
+            final_progress=progress.final_progress("invocation", REVIEW_ROLE_ORIGIN) if progress is not None else None,
         )
+        host.emit(TOOL_FINISHED_EVENT, end.model_dump(mode="json", exclude_defaults=True))
+
+    def ended(reason: str, detail: str = "", outcome: str = ErrorCode.RESOURCE_UNAVAILABLE) -> Review:
+        finished(outcome)
         return Review(transport=TRANSPORT_ROLE, reason=reason, detail=detail)
 
     if not known:
@@ -658,7 +662,7 @@ def _review_by_role(
     except OperationError as exc:
         # Nothing was started (a full run queue, or the run's rules refused the
         # role): the outputs stay.
-        return ended("unavailable", exc.message)
+        return ended("unavailable", exc.message, exc.code)
     except Exception as exc:  # noqa: BLE001 — finished outputs exist
         # The review is an upgrade of outputs the run already has, never a
         # dependency: a role that cannot be started or read leaves them
@@ -672,20 +676,11 @@ def _review_by_role(
     if settled is None:
         raise AwaitingReview()
     if settled.reason:
-        return ended(settled.reason, settled.detail)
+        # A role its reader stopped ended stopped; any other ended without a result its profile allows.
+        stopped = child["status"] == "cancelled"
+        return ended(settled.reason, settled.detail, "cancelled" if stopped else ErrorCode.INVALID_RESULT)
     verdict = settled.value
-    host.emit(
-        TOOL_FINISHED_EVENT,
-        {
-            **row,
-            "status": "success",
-            "result_preview": t_count(
-                {"language": subject.answer_language.code},
-                "agent_review_role_result",
-                len(verdict.findings),
-            ),
-        },
-    )
+    finished("ok")
     return Review(
         verdict=verdict,
         read_sources=settled.read_before_result,
@@ -1416,37 +1411,31 @@ def revision_state(results: Sequence[FindingResult]) -> str:
     return "partially_discarded" if applied else "discarded"
 
 
-def unapplied_activity(
+def unapplied_findings(
     results: Sequence[FindingResult],
     names: Mapping[str, str],
     language: str,
-) -> dict[str, Any] | None:
-    """The findings a revision left standing, as one activity.
+) -> list[UnappliedFinding]:
+    """The findings a revision left standing, each with the code of why, in verdict order.
 
-    ``None`` unless :func:`revision_state` reads ``discarded`` or
-    ``partially_discarded``; the label says which, the detail lists every
-    named finding with its reason in reader words, in verdict order.
+    Empty unless :func:`revision_state` reads ``discarded`` or
+    ``partially_discarded``; which of the two it reads travels beside them
+    (:func:`emit_review_findings`). The finding reads in reader words
+    (:func:`readable`), the reason is its naming code: the surface words it.
     """
-    word = revision_state(results)
-    if word not in ("discarded", "partially_discarded"):
-        return None
+    if revision_state(results) not in ("discarded", "partially_discarded"):
+        return []
     counted = counted_results(results)
     named = [result for result in verdict_order(counted) if result.state == "named"]
     log.warning("Review revision: %d of %d findings not applied.", len(named), len(counted))
-    words = {"language": language}
-    return {
-        "kind": "critic_revision_discarded",
-        "label": t(
-            words,
-            "agent_critic_revision_discarded_label"
-            if word == "discarded"
-            else "agent_critic_revision_partially_discarded_label",
-        ),
-        "detail": "; ".join(
-            line.text
-            for line in finding_lines(named, names, language)
-        ),
-    }
+    return [
+        UnappliedFinding(
+            target=result.output_id,
+            finding=readable(result.finding.strip(), names, language),
+            reason=result.reason,
+        )
+        for result in named
+    ]
 
 
 def located_results(assessment: Assessment, reason: str) -> list[FindingResult]:
@@ -1596,87 +1585,6 @@ def claim_facts(
     return {"claims": claims, "marks": marks}
 
 
-def waived_activity(
-    level: str, *, tier: str, language: str
-) -> dict[str, Any]:
-    """This run verifies nothing, and says so — the contract, not a fallback.
-
-    Without it "not verified" and "verification never ran" share the same
-    shape on the wire: an absence. A reader cannot tell the two apart, and
-    neither can the surface, so the run states its own review level.
-    """
-    return {
-        "kind": "deep_review_waived",
-        "scope": "run",
-        "phase": "execution",
-        "verify": level,
-        "label": t(
-            {"language": language},
-            "review_waived_label" if tier else "review_waived_label_legacy",
-            tier=tier,
-        ),
-        "detail": "",
-    }
-
-
-def unavailable_activity(review: Review, language: str) -> dict[str, Any]:
-    """The run owed a review and did not get one — visibly, with its reason.
-
-    The counterpart of :func:`waived_activity`: same absence on the
-    surface, opposite meaning. The caller warns; this makes the run itself
-    carry the difference. What the reader may be told comes from
-    :func:`reader_detail`.
-    """
-    return {
-        "kind": "deep_review_unavailable",
-        "scope": "run",
-        "phase": "execution",
-        "transport": review.transport,
-        "reason": review.reason,
-        "label": t({"language": language}, "review_unavailable_label"),
-        "detail": reader_detail(review, language),
-    }
-
-
-def reader_detail(review: Review, language: str) -> str:
-    """What a reader may be told about a review without a verdict.
-
-    No reason carries a reader detail of its own. Whatever a review leaves
-    behind instead of a verdict is runtime text in the runtime's language —
-    model debris, half a schema, an exception class, the limit a budget
-    hit. Each reason therefore has ONE sentence. The log gets the reason,
-    the transport and the length of that text, never the text: it can be
-    model output. The unavailable activity takes its reader detail from
-    here alone (:func:`unavailable_activity`).
-
-    A reason without a sentence is a defect, not a case to fall through:
-    the fall-through was how the runtime's English reached a German reader
-    in the first place, and it would do so again for every reason added
-    later. An unknown reason gets the sentence that is true of all of them
-    and says so in the log.
-    """
-    words = {"language": language}
-    key = f"review_unavailable_{review.reason}"
-    if key not in MESSAGES:
-        log.warning(
-            "A review failed with the reason %r, for which no reader "
-            "sentence exists; the reader gets the generic one "
-            "(transport=%s, detail_chars=%d).",
-            review.reason,
-            review.transport,
-            len(review.detail or ""),
-        )
-        return t(words, "review_unavailable_generic")
-    if review.detail:
-        log.warning(
-            "Review unavailable (reason=%s, transport=%s, detail_chars=%d).",
-            review.reason,
-            review.transport,
-            len(review.detail),
-        )
-    return t(words, key)
-
-
 def marked_results(results: Sequence[FindingResult]) -> list[FindingResult]:
     """The findings that asked for no revision
     (:func:`~inqtrix.agents.kernel.review_edits.asks_no_revision`): a marked
@@ -1686,96 +1594,87 @@ def marked_results(results: Sequence[FindingResult]) -> list[FindingResult]:
     return [result for result in results if asks_no_revision(result.reason)]
 
 
-def findings_activity(
-    assessment: Assessment, language: str, *, titles: Mapping[str, str]
-) -> dict[str, Any]:
-    """The located findings and the findings that asked for no revision, as
-    one activity.
+def review_findings(assessment: Assessment, language: str) -> list[ReviewFinding]:
+    """The located findings and the findings that asked for no revision, in verdict order.
 
     They are the review's substance; a narration carries only their count.
-    Emitted BEFORE the revision call, they stay visible when the revision
-    fails or changes nothing. A finding that never anchored is not listed:
-    its quote is model text, not the output's own. A finding that asked for
-    no revision (:func:`marked_results`: a marked passage, or a finding
-    outside what the run changed) stands among them in verdict order,
-    flagged ``marked``: its passage stays as written. Why it asked for none
-    is its reason in the results record; an entry carries no reason.
+    A finding that never anchored is not listed: its quote is model text,
+    not the output's own. A finding that asked for no revision
+    (:func:`marked_results`: a marked passage, or a finding outside what the
+    run changed) stands among them flagged ``marked``: its passage stays as
+    written. Why it asked for none is its reason in the results record; an
+    entry carries no reason. The finding reads in reader words
+    (:func:`readable`); the quote is the passage as the output holds it. The
+    offsets and basis ids that carry the edit set, and the verdict's own
+    number of each finding, which orders them here, stay inside the pass.
     """
     names = assessment.names
     built = [
         *(
-            {
-                "finding_id": str(item.get("finding_id") or ""), "output_id": str(item["output_id"]),
-                "finding": str(item["finding"]), "quote": str(item["quote"]), "marked": False,
-            }
+            (
+                str(item.get("finding_id") or ""),
+                ReviewFinding(
+                    target=str(item["output_id"]),
+                    finding=readable(str(item["finding"]).strip(), names, language),
+                    quote=str(item["quote"]),
+                ),
+            )
             for item in assessment.located
         ),
         *(
-            {
-                "finding_id": result.finding_id, "output_id": result.output_id,
-                "finding": result.finding, "quote": result.quote, "marked": True,
-            }
+            (
+                result.finding_id,
+                ReviewFinding(
+                    target=result.output_id,
+                    finding=readable(result.finding.strip(), names, language),
+                    quote=result.quote,
+                    marked=True,
+                ),
+            )
             for result in marked_results(assessment.results)
         ),
     ]
 
-    def order(position: int, entry: Mapping[str, Any]) -> int:
+    def order(position: int, finding_id: str) -> int:
         # Verdict order where the ids tell it (finding_1 first).
-        number = re.fullmatch(r"finding_(\d+)", entry["finding_id"])
+        number = re.fullmatch(r"finding_(\d+)", finding_id)
         return int(number.group(1)) if number else position
 
-    entries = [entry for _, entry in sorted(
-        enumerate(built), key=lambda pair: order(pair[0], pair[1])
-    )]
+    ranked = sorted(enumerate(built), key=lambda pair: order(pair[0], pair[1][0]))
+    return [entry for _, (_, entry) in ranked]
 
-    def canvas(artifact_id: str) -> str:
-        # Never the artifact id: a canvas without a title is a canvas
-        # without a title, not a hexadecimal handle. The noun stands once —
-        # "Canvas Canvas ohne Titel" is the stutter of a composed prefix.
-        title = str(titles.get(artifact_id) or "").strip()
-        return t(
-            {"language": language},
-            "review_findings_canvas" if title else "review_findings_canvas_untitled",
-            title=title,
-        )
 
-    return {
-        "kind": "deep_review_findings",
-        "scope": "run",
-        "phase": "execution",
-        "label": t_count({"language": language}, "review_findings_label", len(entries)),
-        # A target is named only where there is a choice: beside a canvas
-        # the chat answer reads "In der Antwort"; a run whose only output is
-        # the answer needs no target at all ("Chat:" named a mode).
-        "detail": "; ".join(
-            (
-                canvas(str(item["output_id"]))
-                if item["output_id"] != "chat"
-                else t({"language": language}, "review_findings_chat")
-                if titles
-                else ""
-            )
-            + readable(str(item["finding"]).strip(), names, language)
-            for item in entries
+def emit_review_findings(
+    emit: Callable[[str, dict[str, Any]], Any],
+    *,
+    findings: Sequence[ReviewFinding] = (),
+    unapplied: Sequence[UnappliedFinding] = (),
+    revision: str | None = None,
+    guard: Callable[[str], str],
+) -> None:
+    """THE one emitter of :data:`REVIEW_FINDINGS_EVENT`: the review's findings, through the run's reader guard.
+
+    One emitter because the findings are one reader surface
+    (:mod:`inqtrix.agents.reader_surfaces`). A finding's ``finding`` and its
+    ``quote`` are the verdict's text, so each passes *guard*: the run's own
+    projection of which internal identifiers a text could have copied and
+    which of them the user wrote. ``guard`` is required, not defaulted, as
+    for :func:`~inqtrix.agents.narration.emit_narration`. The reason of a
+    finding left standing is a code no model wrote. The payload is built as
+    :class:`~inqtrix.harness.contracts.review.ReviewFindingsPayload`, so a
+    field outside it fails here, before anything is sent.
+    """
+    payload = ReviewFindingsPayload(
+        findings=tuple(
+            entry.model_copy(update={"finding": guard(entry.finding), "quote": guard(entry.quote)})
+            for entry in findings
         ),
-        # Reader-facing projection: the flagged passage and what is wrong
-        # with it. The offsets and internal finding/basis ids that carry
-        # the edit set stay inside the pass — a reader never sees them,
-        # and the payload must not tempt a surface into showing them. The
-        # quote is the output's own text and stays verbatim; without that
-        # the surface could no longer find the passage it marks.
-        "findings": [
-            {
-                "quote": str(item["quote"]),
-                "finding": readable(
-                    str(item["finding"]).strip(), names, language
-                ),
-                "target": str(item["output_id"]),
-                **({"marked": True} if item["marked"] else {}),
-            }
-            for item in entries
-        ],
-    }
+        unapplied=tuple(
+            entry.model_copy(update={"finding": guard(entry.finding)}) for entry in unapplied
+        ),
+        revision=revision,
+    )
+    emit(REVIEW_FINDINGS_EVENT, payload.model_dump(mode="json"))
 
 
 def _settle_criteria(
@@ -1839,7 +1738,6 @@ def revise_outputs(
     as it reads a dollar sign before escaping. The returned usage is that of
     every call.
     """
-    from inqtrix.providers.gateway import structured_call
     from inqtrix.agents.prompts import build_deep_revision_prompt
 
     call = host.revision_call
@@ -1857,23 +1755,11 @@ def revise_outputs(
         answer_language=subject.answer_language,
         knowledge=assessment.knowledge,
     )
-    if not review_context_fits(
-        host.llm, model=call.model, prompt=prompt,
-        schema=json.dumps(DeepRevisionBundle.model_json_schema()),
-        fallback_window=call.fallback_window,
-    ):
+    if not call.fits(prompt, json.dumps(DeepRevisionBundle.model_json_schema())):
         log.warning("Review revision context does not fit in full; outputs are retained.")
         return Revision(status="context", results=located_results(assessment, "revision_context"))
     try:
-        outcome = structured_call(
-            host.llm,
-            prompt=prompt,
-            model_cls=DeepRevisionBundle,
-            node=call.node,
-            model=call.model,
-            reasoning_effort=call.reasoning_effort,
-            timeout=host.timeout,
-        )
+        outcome = call.complete(prompt, DeepRevisionBundle)
     except AgentCancelled:
         # A cancel is the user's decision about the run, not a failed call.
         raise
@@ -2053,7 +1939,6 @@ def _recheck(
     Returns one result per located finding in *results*' order and the
     tokens the calls spent.
     """
-    from inqtrix.providers.gateway import structured_call
     from inqtrix.agents.prompts import (
         build_revision_check_prompt,
         build_revision_check_system_prompt,
@@ -2155,11 +2040,7 @@ def _recheck(
         placements=placements,
         evidence_context=_block_json(block),
     )
-    if not review_context_fits(
-        host.llm, model=call.model, prompt=prompt,
-        schema=system + json.dumps(RevisionCheckVerdict.model_json_schema()),
-        fallback_window=call.fallback_window,
-    ):
+    if not call.fits(prompt, system + json.dumps(RevisionCheckVerdict.model_json_schema())):
         log.warning(
             "Revision re-check context does not fit; the applied edits stand unverified."
         )
@@ -2168,16 +2049,7 @@ def _recheck(
     def check() -> Any:
         # The one request, built once: the confirmation sends it again
         # byte for byte.
-        return structured_call(
-            host.llm,
-            prompt=prompt,
-            system=system,
-            model_cls=RevisionCheckVerdict,
-            node=call.node,
-            model=call.model,
-            reasoning_effort=call.reasoning_effort,
-            timeout=host.timeout,
-        )
+        return call.complete(prompt, RevisionCheckVerdict, system=system)
 
     def settle(
         verdict: RevisionCheckVerdict, wanted: Collection[str]
@@ -2695,7 +2567,3 @@ def _usage(usage: Any) -> dict[str, int]:
         "prompt_tokens": int((usage or {}).get("prompt_tokens", 0) or 0),
         "completion_tokens": int((usage or {}).get("completion_tokens", 0) or 0),
     }
-
-
-def _clip(text: str, limit: int = 240) -> str:
-    return shorten_visibly(text, limit, marker="…")

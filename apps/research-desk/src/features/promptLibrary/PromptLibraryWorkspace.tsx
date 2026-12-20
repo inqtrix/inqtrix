@@ -572,10 +572,11 @@ function TemplateCard({
             <Users aria-hidden className="icon-xs" />
             {p.shared}
           </span>
-        ) : item.skill ? <SkillLastEditorBadge skill={item.skill} /> : null}
+        ) : null}
       />
       <CardText>{item.text}</CardText>
-      <CardFoot>
+      {!item.shared && item.skill && <SkillLastEditorBadge skill={item.skill} />}
+      <CardFoot className="mt-auto">
         <span className="inqtrix-kind-tag t-caption" data-template-kind-tag>{kind.label(t)}</span>
         {item.agentDesk ? (
           <Tooltip>

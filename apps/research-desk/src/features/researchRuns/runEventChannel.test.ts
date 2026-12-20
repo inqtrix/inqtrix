@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { createEventContractGate, EVENT_CONTRACT_VERSION } from './eventContract'
 import {
   noteParkedTransition,
   subscribeRunEventsWithFallback,
@@ -16,6 +17,15 @@ function event(sequence: number, type = 'inqtrix.agent.activity'): ResearchRunEv
     created_at: sequence,
     data: {},
   } as ResearchRunEvent
+}
+
+/** A frame as the server delivers it: with the sequence delivered before it. */
+function chained(
+  sequence: number,
+  prevSequence: number,
+  type = 'inqtrix.agent.activity',
+): ResearchRunEvent {
+  return { ...event(sequence, type), prev_sequence: prevSequence }
 }
 
 const instantSleep: NonNullable<RunEventChannelDeps['sleep']> = () =>
@@ -485,7 +495,6 @@ describe('parked runs poll instead of holding a stream', () => {
     })
     await subscribeRunEventsWithFallback({
       onEvent: () => undefined,
-      parkedPollIntervalMs: 0,
       pollOnce,
       preferPolling: () => parked,
       signal: new AbortController().signal,
@@ -605,6 +614,56 @@ describe('a parked run is not a limited connection', () => {
   })
 })
 
+describe('a parked run waits for a wake-up, not for a polling cadence', () => {
+  it('polls nothing for a minute without an invalidation and exactly once after one', async () => {
+    vi.useFakeTimers()
+    try {
+      const controller = new AbortController()
+      let polls = 0
+      let wake = () => undefined as void
+      const run = subscribeRunEventsWithFallback({
+        onEvent: () => undefined,
+        parkedWake: (signal) => new Promise<void>((resolve) => {
+          wake = resolve
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        }),
+        pollOnce: async () => {
+          polls += 1
+          return { events: [], terminal: false }
+        },
+        preferPolling: () => true,
+        signal: controller.signal,
+        sleep: (ms, signal) => new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, ms)
+          signal.addEventListener('abort', () => {
+            clearTimeout(timer)
+            resolve()
+          }, { once: true })
+        }),
+        streamSse: async () => {
+          throw new Error('a parked run holds no stream')
+        },
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      // Its first page after the start, then nothing while nothing happens.
+      expect(polls).toBe(1)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(polls).toBe(1)
+      // A runs invalidation: one look after the last sequence.
+      wake()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(polls).toBe(2)
+      // The safety look after two quiet minutes.
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(polls).toBe(3)
+      controller.abort()
+      await run
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('a brief outage is ridden out, a lasting one is reported', () => {
   const networkCut = () => new TypeError('Load failed')
 
@@ -697,6 +756,338 @@ describe('a brief outage is ridden out, a lasting one is reported', () => {
       sleep: instantSleep,
     })).rejects.toThrow('HTTP 400')
     expect(polls).toBe(1)
+  })
+})
+
+describe('the frame chain', () => {
+  it('drops a duplicate before it checks the chain', async () => {
+    const seen: number[] = []
+    const streamSse = vi.fn(async (
+      _after: number | null,
+      deliver: (delivered: ResearchRunEvent) => void,
+    ) => {
+      deliver(chained(1, 0))
+      deliver(chained(2, 1))
+      // A stale copy whose predecessor lies beyond the last sequence: a
+      // duplicate first, so it never reads as a gap.
+      deliver(chained(2, 7))
+      deliver(chained(3, 2, 'inqtrix.run.completed'))
+      return { sawTerminal: true }
+    })
+    await subscribeRunEventsWithFallback({
+      streamSse,
+      pollOnce: async () => {
+        throw new Error('must not poll')
+      },
+      onEvent: (delivered) => seen.push(delivered.sequence),
+      signal: new AbortController().signal,
+      sleep: instantSleep,
+    })
+    expect(seen).toEqual([1, 2, 3])
+    expect(streamSse).toHaveBeenCalledTimes(1)
+  })
+
+  it('reloads a broken chain once, from the last sequence', async () => {
+    const afters: (number | null)[] = []
+    const seen: number[] = []
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    await subscribeRunEventsWithFallback({
+      streamSse: async (after, deliver) => {
+        afters.push(after)
+        if (afters.length === 1) {
+          deliver(chained(1, 0))
+          deliver(chained(3, 2))
+          deliver(chained(4, 3, 'inqtrix.run.completed'))
+          return { sawTerminal: true }
+        }
+        deliver(chained(2, 1))
+        deliver(chained(3, 2))
+        deliver(chained(4, 3, 'inqtrix.run.completed'))
+        return { sawTerminal: true }
+      },
+      pollOnce: async () => {
+        throw new Error('must not poll')
+      },
+      onEvent: (delivered) => seen.push(delivered.sequence),
+      signal: new AbortController().signal,
+      sleep: instantSleep,
+    })
+    const warnings = warn.mock.calls.length
+    warn.mockRestore()
+    expect(afters).toEqual([null, 1])
+    expect(seen).toEqual([1, 2, 3, 4])
+    expect(warnings).toBe(0)
+  })
+
+  it('resets from the summary when the reload breaks again, instead of reloading in a loop', async () => {
+    const afters: (number | null)[] = []
+    const seen: number[] = []
+    let resets = 0
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    await subscribeRunEventsWithFallback({
+      streamSse: async (after, deliver) => {
+        afters.push(after)
+        // Bounds a client that would reload forever: the fifth attempt ends the run cleanly.
+        if (afters.length >= 5) {
+          deliver(chained((after ?? 0) + 1, after ?? 0, 'inqtrix.run.completed'))
+          return { sawTerminal: true }
+        }
+        // A server that keeps losing frame 2.
+        if (after === null) deliver(chained(1, 0))
+        deliver(chained(3, 2))
+        deliver(chained(4, 3, 'inqtrix.run.completed'))
+        return { sawTerminal: true }
+      },
+      pollOnce: async () => {
+        throw new Error('must not poll')
+      },
+      onChainReset: () => {
+        resets += 1
+      },
+      onEvent: (delivered) => seen.push(delivered.sequence),
+      signal: new AbortController().signal,
+      sleep: instantSleep,
+    })
+    const warnings = warn.mock.calls.length
+    warn.mockRestore()
+    expect(afters).toEqual([null, 1])
+    expect(resets).toBe(1)
+    expect(warnings).toBe(1)
+    expect(seen).toEqual([1, 3, 4])
+  })
+
+  // A viewer that falls too far behind its run gets a gap frame and its
+  // stream ends: it resumes from its last sequence at once, quietly, and
+  // never shows the polling fallback for it.
+  it('resumes quietly from the last sequence when the server ends the stream with a gap frame', async () => {
+    const afters: (number | null)[] = []
+    const seen: number[] = []
+    const transports: string[] = []
+    await subscribeRunEventsWithFallback({
+      streamSse: async (after, deliver) => {
+        afters.push(after)
+        if (afters.length === 1) {
+          deliver(chained(1, 0))
+          deliver(chained(2, 1))
+          deliver({ type: 'inqtrix.stream.gap', run_id: 'run-1', scope: 'durable', after: 2 } as unknown as ResearchRunEvent)
+          return { sawTerminal: false }
+        }
+        deliver(chained(3, 2))
+        deliver(chained(4, 3, 'inqtrix.run.completed'))
+        return { sawTerminal: true }
+      },
+      pollOnce: async () => {
+        throw new Error('must not poll')
+      },
+      onEvent: (delivered) => seen.push(delivered.sequence),
+      onTransportChange: (transport) => transports.push(transport),
+      signal: new AbortController().signal,
+      sleep: instantSleep,
+    })
+    expect(afters).toEqual([null, 2])
+    expect(seen).toEqual([1, 2, 3, 4])
+    expect(transports).not.toContain('polling')
+  })
+
+  // A gap of live text ends nothing: the stream goes on, and the gap reaches
+  // the run, which drops the live text of that one attempt.
+  it('hands a live gap on to the run and keeps its stream', async () => {
+    const afters: (number | null)[] = []
+    const seen: string[] = []
+    const liveGap = {
+      type: 'inqtrix.stream.gap', run_id: 'run-1', scope: 'live',
+      message: { message_id: 'msg_1', attempt: 1 }, requested_ordinal: 2, earliest_ordinal: 2,
+    } as unknown as ResearchRunEvent
+    await subscribeRunEventsWithFallback({
+      streamSse: async (after, deliver) => {
+        afters.push(after)
+        // A second stream would mean the gap ended the first: it ends the run
+        // at once, so that such a stream can never loop.
+        if (afters.length > 1) {
+          deliver(chained(2, after ?? 0, 'inqtrix.run.completed'))
+          return { sawTerminal: true }
+        }
+        deliver(chained(1, 0))
+        deliver({ type: 'inqtrix.stream.live', run_id: 'run-1' } as unknown as ResearchRunEvent)
+        deliver(liveGap)
+        deliver(chained(2, 1, 'inqtrix.run.completed'))
+        return { sawTerminal: true }
+      },
+      pollOnce: async () => {
+        throw new Error('must not poll')
+      },
+      onEvent: (delivered) => seen.push(delivered.type),
+      onHistory: (events) => seen.push(...events.map((delivered) => delivered.type)),
+      signal: new AbortController().signal,
+      sleep: instantSleep,
+    })
+    expect(afters).toEqual([null])
+    expect(seen).toEqual(['inqtrix.agent.activity', 'inqtrix.stream.gap', 'inqtrix.run.completed'])
+  })
+
+  it('reloads a broken polling page once, at once, from the last sequence', async () => {
+    const polledAfter: (number | null)[] = []
+    const waits: number[] = []
+    const seen: number[] = []
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    await subscribeRunEventsWithFallback({
+      streamSse: async () => {
+        throw new Error('kein Stream')
+      },
+      pollOnce: async (after) => {
+        polledAfter.push(after)
+        if (polledAfter.length === 1) {
+          return { events: [chained(1, 0), chained(3, 2)], terminal: false }
+        }
+        return {
+          events: [chained(2, 1), chained(3, 2), chained(4, 3, 'inqtrix.run.completed')],
+          terminal: true,
+        }
+      },
+      onEvent: (delivered) => seen.push(delivered.sequence),
+      signal: new AbortController().signal,
+      sleep: async (ms) => {
+        waits.push(ms)
+      },
+    })
+    warn.mockRestore()
+    expect(polledAfter).toEqual([null, 1])
+    expect(waits).toEqual([])
+    expect(seen).toEqual([1, 2, 3, 4])
+  })
+
+  it('follows has_more at once and keeps every such page as history', async () => {
+    const history: number[][] = []
+    const live: number[] = []
+    const waits: number[] = []
+    let polls = 0
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    await subscribeRunEventsWithFallback({
+      streamSse: async () => {
+        throw new Error('kein Stream')
+      },
+      pollOnce: async () => {
+        polls += 1
+        if (polls === 1) {
+          return { events: [chained(1, 0), chained(2, 1)], terminal: false, hasMore: true }
+        }
+        if (polls === 2) return { events: [chained(3, 2)], terminal: false, hasMore: false }
+        return { events: [chained(4, 3, 'inqtrix.run.completed')], terminal: true }
+      },
+      onEvent: (delivered) => live.push(delivered.sequence),
+      onHistory: (events) => history.push(events.map((delivered) => delivered.sequence)),
+      signal: new AbortController().signal,
+      sleep: async (ms) => {
+        waits.push(ms)
+      },
+    })
+    warn.mockRestore()
+    expect(history).toEqual([[1, 2], [3]])
+    expect(live).toEqual([4])
+    expect(waits).toEqual([3000])
+  })
+})
+
+describe('the event contract of the stream', () => {
+  /** The marker as the server sends it: no sequence, and the version it speaks. */
+  function liveMarker(version?: number): ResearchRunEvent {
+    return {
+      type: 'inqtrix.stream.live',
+      run_id: 'run_1',
+      ...(version === undefined ? {} : { event_contract_version: version }),
+    } as unknown as ResearchRunEvent
+  }
+
+  /** A page with an open draft: it compares and stops frames, but never reloads here. */
+  function contractGate() {
+    return createEventContractGate({
+      hasUnsentDraft: () => true,
+      reload: () => undefined,
+      storage: () => ({ getItem: () => null, setItem: () => undefined }),
+    })
+  }
+
+  it('applies no frame of a stream whose marker names another version, its replay included', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const contract = contractGate()
+    const history: number[][] = []
+    const live: number[] = []
+    await subscribeRunEventsWithFallback({
+      streamSse: async (_after, deliver) => {
+        deliver(chained(1, 0))
+        deliver(chained(2, 1))
+        deliver(liveMarker(EVENT_CONTRACT_VERSION + 1))
+        deliver(chained(3, 2))
+        deliver(chained(4, 3, 'inqtrix.run.completed'))
+        return { sawTerminal: true }
+      },
+      pollOnce: async () => {
+        throw new Error('must not poll')
+      },
+      contract,
+      onEvent: (delivered) => live.push(delivered.sequence),
+      onHistory: (events) => history.push(events.map((delivered) => delivered.sequence)),
+      signal: new AbortController().signal,
+      sleep: instantSleep,
+    })
+    warn.mockRestore()
+    expect(contract.appliesFrames()).toBe(false)
+    expect(history).toEqual([])
+    expect(live).toEqual([])
+  })
+
+  it('applies no frame, streamed or polled, once the capabilities named another version', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const contract = contractGate()
+    contract.compare(EVENT_CONTRACT_VERSION + 1)
+    const seen: number[] = []
+    const polledAfter: (number | null)[] = []
+    await subscribeRunEventsWithFallback({
+      streamSse: async (_after, deliver) => {
+        deliver(chained(1, 0))
+        throw new Error('Stream riss ab')
+      },
+      pollOnce: async (after) => {
+        polledAfter.push(after)
+        return { events: [chained(2, 1), chained(3, 2, 'inqtrix.run.completed')], terminal: true }
+      },
+      contract,
+      onEvent: (delivered) => seen.push(delivered.sequence),
+      onHistory: (events) => seen.push(...events.map((delivered) => delivered.sequence)),
+      signal: new AbortController().signal,
+      sleep: instantSleep,
+    })
+    warn.mockRestore()
+    expect(seen).toEqual([])
+    // The cursor still moves, so the run is not read again from its start.
+    expect(polledAfter).toEqual([1])
+  })
+
+  it('applies every frame when the marker names this version or none', async () => {
+    for (const marker of [liveMarker(EVENT_CONTRACT_VERSION), liveMarker()]) {
+      const contract = contractGate()
+      const history: number[][] = []
+      const live: number[] = []
+      await subscribeRunEventsWithFallback({
+        streamSse: async (_after, deliver) => {
+          deliver(chained(1, 0))
+          deliver(marker)
+          deliver(chained(2, 1, 'inqtrix.run.completed'))
+          return { sawTerminal: true }
+        },
+        pollOnce: async () => {
+          throw new Error('must not poll')
+        },
+        contract,
+        onEvent: (delivered) => live.push(delivered.sequence),
+        onHistory: (events) => history.push(events.map((delivered) => delivered.sequence)),
+        signal: new AbortController().signal,
+        sleep: instantSleep,
+      })
+      expect(history).toEqual([[1]])
+      expect(live).toEqual([2])
+      expect(contract.appliesFrames()).toBe(true)
+    }
   })
 })
 

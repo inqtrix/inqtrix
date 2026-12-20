@@ -227,6 +227,9 @@ test('long collaboration labels stay inside the mobile editor at both edges', as
 })
 
 test('A to B rerender never exposes A through B surface or controller registration', async ({ page }) => {
+  // A's lingering controller can open its socket after the switch. The
+  // fixture supplies the late session but no collaboration server.
+  await page.routeWebSocket('**/collaboration', () => { /* Keep the socket pending. */ })
   const pendingSessions = new Map<string, Route>()
   await page.route('**/v1/editor/documents/*/collaboration/session', async (route) => {
     const match = new URL(route.request().url()).pathname.match(/documents\/([^/]+)\/collaboration/)
@@ -439,6 +442,9 @@ test('the unsaved state of a replaced generation is announced on its document an
 
   // Once the copy is decided, the original no longer points to it.
   await page.getByRole('button', { name: 'Verwerfen' }).click()
+  const confirmation = page.getByRole('dialog', { name: 'Dokument löschen?' })
+  await confirmation.getByRole('button', { name: 'Löschen', exact: true }).click()
+  await expect(confirmation).toHaveCount(0)
   await page.getByTestId('open-original').click()
   await expect(active).toHaveAttribute('data-document-id', 'recovery-original')
   await expect(notice).toHaveCount(0)

@@ -59,6 +59,7 @@ def active_recorder(monkeypatch):
     monkeypatch.setattr(recorder_module, "_active", None)
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_wrapper_feeds_ledger_row(active_recorder):
     """The provider tracing wrapper books one ledger row per LLM call with the
     ambient subject, feature, and canonical model."""
@@ -89,6 +90,7 @@ def test_wrapper_feeds_ledger_row(active_recorder):
     assert row.outcome == "success"
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_no_subject_books_nothing(active_recorder):
     from inqtrix.providers.tracing import instrument_llm
     from tests.test_provider_tracing import SUMMARY, FakeLLM
@@ -101,6 +103,7 @@ def test_no_subject_books_nothing(active_recorder):
     assert store.rows_snapshot() == []
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_error_call_books_zero_token_row(active_recorder):
     from inqtrix.providers.tracing import instrument_llm
     from tests.test_provider_tracing import SUMMARY, FakeLLM
@@ -185,6 +188,37 @@ def test_cost_derivation_follows_the_operation():
     assert usage_cost_usd("invoke_agent", "claude-haiku-4-5", 100, 100) is None
 
 
+@pytest.mark.asyncio
+async def test_attempt_prices_use_the_same_catalogues_and_keep_unknown_prices():
+    from inqtrix.harness import AccountGuard, InMemoryBudgetLedger
+    from inqtrix.harness.contracts.budget import BudgetLimits, BudgetMeter as M, BudgetPurpose as P
+    from inqtrix.search_result import SEARCH_TOOL_MICROS
+    from inqtrix.usage.models import attempt_price_micros
+
+    ledger = InMemoryBudgetLedger()
+    await ledger.open_root("r", "quick", BudgetLimits())
+    guard = await AccountGuard.start(ledger, "r", "s", 1, price_fn=attempt_price_micros)
+
+    async def price(purpose, model, inputs, outputs, **details):
+        item = await guard.reserve_call(
+            purpose=purpose, provider="p", model=model, est_input_tokens=inputs, max_output_tokens=outputs,
+            search_fee_micros=SEARCH_TOOL_MICROS["bing_grounding"] if purpose is P.SEARCH else None,
+        )
+        return guard.settle_call(item, input_tokens=inputs, output_tokens=outputs, sent=True, **details)
+
+    search = await price(P.SEARCH, "agent-id", 10, 4, response_model="claude-haiku-4-5", search_tool_calls=2)
+    assert search.cost_known and search.model == "claude-haiku-4-5"
+    assert search.charged[M.COST_MICROS] == 30 + 2 * SEARCH_TOOL_MICROS["bing_grounding"]
+    cached = await price(P.ANSWER, "claude-haiku-4-5", 10, 4, cache_read_tokens=5)
+    assert cached.charged[M.COST_MICROS] == 30 and cached.charged[M.INPUT_TOKENS] == 5
+    assert (await price(P.ANSWER, "gpt-6-luna", 5, 1)).charged[M.COST_MICROS] == 1
+    assert (await price(P.EMBEDDING, "text-embedding-3-small", 1, 0)).charged[M.COST_MICROS] == 1
+    assert (await price(P.EMBEDDING, "text-embedding-3-small", 100, 0)).charged[M.COST_MICROS] == 2
+    for purpose, model in ((P.RERANK, "gpt-6-luna"), (P.EMBEDDING, "BAAI/bge-m3"), (P.ANSWER, "unknown")):
+        unpriced = await price(purpose, model, 1, 0)
+        assert not unpriced.cost_known and M.COST_MICROS not in unpriced.charged
+
+
 def test_cost_summary_carries_what_it_could_not_price():
     """The unpriced remainder is a field of the same return value.
 
@@ -265,6 +299,7 @@ async def test_memory_store_aggregation_and_prune():
     assert store.rows_snapshot() == []
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_ledger_matches_quota_booking_per_run(monkeypatch):
     """The ledger's per-run token sum equals
     the quota booking — both read the SAME provider-reported numbers,
@@ -326,7 +361,7 @@ def test_ledger_matches_quota_booking_per_run(monkeypatch):
         def wait(self, _status) -> None:
             return
 
-        async def emit_answer(self, _answer) -> None:
+        async def emit_answer(self, _answer, **_kwargs) -> None:
             return
 
         async def total_elapsed_seconds(self) -> float:
@@ -462,28 +497,24 @@ def test_flush_warning_never_carries_raw_identifiers(caplog):
     asyncio.run(rec.aclose())
 
 
-def test_complete_path_books_state_accumulator_tokens(active_recorder):
-    """``complete()`` returns bare text; its tokens only reach
-    the caller through state= — the ledger must book the same delta quota
-    books, not a zero-token row."""
+@pytest.mark.usefixtures("standalone_provider_calls")
+def test_complete_path_books_one_reported_text_response(active_recorder):
+    """A provider can expose measured text through the metadata contract."""
+    from inqtrix.providers.base import LLMResponse
     from inqtrix.providers.tracing import instrument_llm
-    from tests.test_provider_tracing import SUMMARY, FakeLLM
+    from tests.test_provider_tracing import SUMMARY, MetadataLLM
 
     store, rec = active_recorder
 
-    class _StatefulLLM(FakeLLM):
-        def complete(self, prompt, **kwargs):
-            state = kwargs.get("state")
-            if state is not None:
-                state["total_prompt_tokens"] += 13
-                state["total_completion_tokens"] += 4
-            return "text-answer"
+    class Measured(MetadataLLM):
+        def complete_with_metadata(self, prompt, **kwargs):
+            assert "state" not in kwargs
+            return LLMResponse(content="text-answer", prompt_tokens=13, completion_tokens=4)
 
-    llm = instrument_llm(_StatefulLLM(), provider_name="fake", policy=SUMMARY)
-    usage_state = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
+    llm = instrument_llm(Measured(), provider_name="fake", policy=SUMMARY)
     bind_usage_subject("tenant-a", USER)
     try:
-        llm.complete("hi", state=usage_state)
+        assert llm.complete("hi") == "text-answer"
     finally:
         clear_usage_subject()
     asyncio.run(rec.aclose())
@@ -504,6 +535,11 @@ def test_indexing_ledger_bind_is_independent_of_quota(monkeypatch):
     seen = {}
 
     def _capture(handle, **kwargs):
+        from inqtrix.harness.contracts.budget import current_budget_guard, current_capacity_subject
+
+        assert current_budget_guard() is not None
+        assert current_capacity_subject().user_id == actor
+        assert current_capacity_subject().tenant_id == "tenant-a"
         subject = current_usage_subject()
         seen["tenant"] = subject.tenant_id if subject else None
         seen["user"] = subject.user_id if subject else None
@@ -561,6 +597,7 @@ def test_embedding_call_books_the_estimated_input_tokens(active_recorder):
     assert all(row.output_tokens == 0 for row in rows)
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_ledger_keeps_the_full_model_id_when_the_metric_label_is_capped(
     active_recorder, monkeypatch
 ):
@@ -809,3 +846,172 @@ def test_closing_never_cancels_a_flush_in_progress(monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), timeout=5))
     assert len(store.rows) == 1
 
+
+
+@pytest.mark.asyncio
+async def test_search_charges_survive_grouping_and_missing_measurements():
+    from inqtrix.server.routers.usage import _body, _parse_group_by
+    from inqtrix.usage.grouping import costing_group_by
+
+    store = MemoryUsageStore()
+    common = dict(operation="web_search", search_tool="bing_grounding", usage_status="known",
+                  input_tokens=1_000_000, output_tokens=0)
+    await store.insert_rows([
+        _row(**common, search_tool_calls=count, run_id=str(count)) for count in (1, 2, 0, None)
+    ])
+    for key in ("feature", "run_id", "model", "user_id", "operation"):
+        axes = (key,)
+        rows = await store.aggregate(tenant_id="t1", group_by=costing_group_by(axes))
+        report = _body(rows, axes)
+        assert report["total"]["cost_usd"] == pytest.approx(4.042)
+        assert not report["total"]["is_complete"]
+        assert sum(r["request_count"] for r in report["data"]) == 4
+        assert sum(r["cost_usd"] for r in report["data"]) == pytest.approx(4.042)
+        assert not all(r["cost_complete"] for r in report["data"])
+        if key == "run_id":
+            by_run = {r[key]: r for r in report["data"]}
+            assert by_run["1"]["cost_usd"] == pytest.approx(1.014)
+            assert by_run["2"]["cost_usd"] == pytest.approx(1.028)
+            assert by_run["0"]["cost_complete"] and not by_run["None"]["cost_complete"]
+    for field in ("search_tool", "search_tool_calls", "usage_status"):
+        with pytest.raises(ValueError):
+            _parse_group_by(field)
+
+
+def test_partial_charges_and_released_attempts_are_not_invented_prices():
+    from inqtrix.server.routers.usage import _body
+
+    common = dict(operation="web_search", request_count=1, model="uncatalogued", input_tokens=0, output_tokens=0)
+    rows = [
+        dict(common, feature="fee", usage_status="known", search_tool="bing_grounding", search_tool_calls=2),
+        dict(common, feature="unpriced", usage_status="known", search_tool="other", search_tool_calls=2),
+        dict(common, feature="refused", usage_status="released"),
+        dict(common, feature="partial", operation="chat", model="claude-haiku-4-5",
+             input_tokens=1_000_000, usage_status="unknown"),
+        dict(common, feature="old", model="claude-haiku-4-5", input_tokens=1_000_000),
+    ]
+    report = _body(rows, ("feature",))
+    by_feature = {r["feature"]: r for r in report["data"]}
+    assert report["total"]["cost_usd"] == pytest.approx(1.028)
+    assert report["total"]["priced_input_tokens"] == 1_000_000
+    assert report["total"]["unpriced_input_tokens"] == 1_000_000
+    assert by_feature["fee"]["cost_usd"] == pytest.approx(0.028)
+    assert by_feature["refused"]["cost_complete"]
+    assert by_feature["unpriced"]["cost_usd"] == by_feature["old"]["cost_usd"] == 0
+    assert not any(by_feature[key]["cost_complete"] for key in ("fee", "unpriced", "partial", "old"))
+
+
+@pytest.mark.usefixtures("standalone_provider_calls")
+def test_attempt_history_counts_retries_and_foundry_tools_separately(active_recorder, monkeypatch):
+    import httpx
+
+    from inqtrix.providers import base
+    from inqtrix.providers.tracing import instrument_search
+    from inqtrix.server.routers.usage import _body
+    from tests.providers.test_async_transport import Gateway, _error, _foundry, _search_answer
+    from tests.test_provider_tracing import SUMMARY
+
+    monkeypatch.setattr(base, "_retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
+    store, rec = active_recorder
+    answers = []
+    for count in (1, 2):
+        payload = _search_answer().json()
+        payload.update(model="claude-haiku-4-5", status="incomplete", incomplete_details={"reason": "content_filter"},
+                       output=[{"type": "web_search_call", "id": str(i), "status": "completed"} for i in range(count)])
+        answers.append(httpx.Response(200, json=payload))
+    gateway = Gateway(_error(429), answers[0], answers[1])
+    search = instrument_search(_foundry(gateway), policy=SUMMARY)
+    bind_usage_subject("tenant-a", USER)
+    try:
+        for query in ("one", "two"):
+            assert search.search(query).notices[0].code == "content_filter"
+    finally:
+        clear_usage_subject()
+    asyncio.run(rec.aclose())
+    rows = store.rows_snapshot()
+    assert len(rows) == len(gateway.requests) == 3
+    assert [(row.usage_status, row.search_tool_calls) for row in rows] == [
+        ("released", None), ("known", 1), ("known", 2),
+    ]
+    assert [row.outcome for row in rows] == ["error", "success", "success"]
+    assert all(row.operation == "web_search" and row.search_tool == "bing_grounding" for row in rows)
+    raw = asyncio.run(store.aggregate(tenant_id="tenant-a"))
+    total = _body(raw, ("operation",))["total"]
+    assert total["is_complete"] and total["cost_usd"] == pytest.approx(0.042026)
+
+
+@pytest.mark.usefixtures("standalone_provider_calls")
+def test_failed_model_attempts_keep_their_own_measurements(active_recorder, monkeypatch):
+    import httpx
+
+    from inqtrix.providers import base
+    from inqtrix.providers.tracing import instrument_llm
+    from tests.providers.test_async_transport import Gateway, _completion, _error, _openai
+    from tests.test_provider_tracing import SUMMARY
+
+    monkeypatch.setattr(base, "_retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
+    store, rec = active_recorder
+    billed = httpx.Response(429, json={
+        "error": {"message": "busy"}, "usage": {"prompt_tokens": 2, "completion_tokens": 0},
+    })
+    gateway = Gateway(billed, _error(503), _completion())
+    llm = instrument_llm(_openai(gateway), provider_name="azure", policy=SUMMARY)
+    bind_usage_subject("tenant-a", USER)
+    try:
+        assert llm.complete("question") == "ok"
+    finally:
+        clear_usage_subject()
+    asyncio.run(rec.aclose())
+    rows = store.rows_snapshot()
+    assert len(rows) == len(gateway.requests) == 3
+    assert [(r.outcome, r.usage_status, r.input_tokens, r.output_tokens) for r in rows] == [
+        ("error", "known", 2, 0), ("error", "unknown", 0, 0), ("success", "known", 3, 2),
+    ]
+
+
+@pytest.mark.usefixtures("standalone_provider_calls")
+def test_separate_reranking_is_a_single_unpriced_request(active_recorder):
+    import httpx
+
+    from tests.test_rerankers import make_cohere
+
+    store, rec = active_recorder
+    reranker = make_cohere(httpx.MockTransport(lambda _: httpx.Response(
+        200, json={"results": [{"index": 0, "relevance_score": 0.9}]},
+    )))
+    bind_usage_subject("tenant-a", USER)
+    try:
+        assert reranker.rerank("q", ["a"], top_n=1)[0].index == 0
+    finally:
+        clear_usage_subject()
+    asyncio.run(rec.aclose())
+    row, = store.rows_snapshot()
+    assert (row.operation, row.usage_status, row.request_count) == ("rerank", "unknown", 1)
+    assert not summarize_usage_cost(asyncio.run(store.aggregate(tenant_id="tenant-a"))).is_complete
+
+
+def test_an_embedding_estimate_is_not_a_measured_provider_charge():
+    row = dict(operation="embeddings", model="text-embedding-3-small", input_tokens=1_000_000, output_tokens=0)
+    estimate = summarize_usage_cost([dict(row, usage_status="unknown")])
+    assert not estimate.is_complete and estimate.cost_usd == 0
+    assert estimate.unpriced_input_tokens == 1_000_000
+    measured = summarize_usage_cost([dict(row, usage_status="known")])
+    assert measured.is_complete and measured.cost_usd == pytest.approx(0.02)
+
+
+def test_display_buckets_reuse_the_price_of_each_measurement(monkeypatch):
+    from inqtrix.server.routers.usage import _body
+    from inqtrix.usage import models
+
+    priced = []
+    original = models.usage_cost_usd
+
+    def track(*args):
+        priced.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(models, "usage_cost_usd", track)
+    row = dict(model="claude-haiku-4-5", operation="chat", request_count=1, input_tokens=1_000_000, output_tokens=0)
+    report = _body([row], ("operation",))
+    assert len(priced) == 1
+    assert report["total"]["cost_usd"] == report["data"][0]["cost_usd"] == 1.0

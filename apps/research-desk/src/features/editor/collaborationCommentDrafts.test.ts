@@ -82,12 +82,12 @@ describe('unsent comment drafts of guests', () => {
     localStorage.setItem(`${PREFIX}:guest:doc-1:g2`, '{"new":"unkeyed"}')
     localStorage.setItem(`${PREFIX}:guest:${GUEST_B}:doc-1:g2`, '{"new":"B"}')
     localStorage.setItem(`${PREFIX}:workspace-1:doc-1:g2`, '{"new":"member"}')
-    localStorage.setItem('inqtrix.agent.plan-draft:run-1:v1', '{}')
+    localStorage.setItem('inqtrix.deepResearch.sheetView', 'list')
 
     clearOtherGuestsCommentDrafts(GUEST_B)
 
     expect(storedKeys()).toEqual([
-      'inqtrix.agent.plan-draft:run-1:v1',
+      'inqtrix.deepResearch.sheetView',
       `${PREFIX}:guest:${GUEST_B}:doc-1:g2`,
       `${PREFIX}:workspace-1:doc-1:g2`,
     ])

@@ -19,13 +19,15 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import case, exists, func, insert, literal, or_, select, update
+from sqlalchemy import case, exists, func, insert, literal, or_, select, union, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from inqtrix.agents.artifact_lines import count_line_changes
 from inqtrix.harness.contracts.ports import (
+    INPUT_MESSAGE_PREFIX, AgentInput, InputAction,
     TERMINAL_APPROVAL_SETTLE_NOTE,
     APPROVAL_STATUS_BY_DECISION,
+    COMPLETE_ANSWER_REVISION_STATUSES,
     ApprovalAlreadyDecided,
     ApprovalNotFound,
     ApprovalRecord,
@@ -47,9 +49,9 @@ from inqtrix.harness.contracts.ports import (
 )
 from inqtrix.harness.contracts.ports import (
     ArtifactNotFound,
-    ArtifactPublicationFenced,
     ArtifactRecord,
     ArtifactRevisionConflict,
+    ensure_run_attempt,
 )
 from inqtrix.auth.permissions import SharePermission
 from inqtrix.harness.contracts.errors import AuthorizationRevoked
@@ -64,6 +66,11 @@ from inqtrix.storage.agent_control_orm import (
     run_plan_tasks,
     run_plans,
 )
+from inqtrix.storage.identity_orm import active_account, users
+from inqtrix.storage.agent_sessions_orm import agent_inputs, agent_sessions, stored_input
+from inqtrix.storage.user_events_postgres import append_user_invalidation
+from inqtrix.runs.event_sink import append_events, LockedRunPath
+from inqtrix.project.agent_sessions_ports import input_events, input_transition
 from inqtrix.storage.resource_access import lock_resource_access
 from inqtrix.storage.runs_orm import runs
 from inqtrix.agents.context_archive import (
@@ -79,8 +86,12 @@ from inqtrix.agents.context_archive import (
     validate_parts,
     window_from_parts,
 )
-from inqtrix.harness.contracts.sources import window_bounds
-from inqtrix.harness.contracts.sources import ARCHIVE_READ_WINDOW_CHARS, ArchiveCatalogueEntry, ArchiveWindow
+from inqtrix.harness.contracts.sources import (
+    ARCHIVE_READ_WINDOW_CHARS,
+    ArchiveCatalogueEntry,
+    ArchiveWindow,
+    window_bounds,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -109,7 +120,7 @@ _PUBLIC_ARTIFACT = run_artifacts.c.payload[TRANSCRIPT_PAYLOAD_KEY].is_(None)
 
 
 class PostgresAgentControlStore(BaseSessionStore):
-    """Postgres :class:`~inqtrix.agents.control_ports.AgentControlStore`."""
+    """Postgres :class:`~inqtrix.harness.contracts.control.AgentControlStore`."""
 
     def __init__(
         self,
@@ -166,6 +177,81 @@ class PostgresAgentControlStore(BaseSessionStore):
         if current_actor != actor_user_id:
             raise AuthorizationRevoked("run execution actor changed")
 
+    async def read_inputs(self, ctx, *, pending: bool) -> list[AgentInput]:
+        """One indexed read. An empty inbox needs neither a writer lock nor an invalidation."""
+        states = ("pending",) if pending else ("claimed", "consumed")
+        async with self._session() as session:
+            rows = await session.execute(
+                select(agent_inputs).where(
+                    *_delivery_filters(ctx), agent_inputs.c.state.in_(states),
+                ).order_by(agent_inputs.c.sequence)
+            )
+            return [stored_input(row) for row in rows]
+
+    async def transition_inputs(self, ctx, action: InputAction, input_ids: tuple[str, ...]) -> tuple[set[str], int | None]:
+        """Authorize and fence the batch, then publish its receipts in the same commit."""
+        owner = uuid.UUID(ctx.owner_user_id) if ctx.owner_user_id else None
+        async with self._session() as session:
+            if owner is not None and not await session.scalar(
+                select(users.c.id).where(
+                    users.c.tenant_id == ctx.tenant_id, users.c.id == owner, active_account(),
+                ).with_for_update(read=True)
+            ):
+                raise AuthorizationRevoked("Session owner is no longer active.")
+            await self._lock_runtime_authority(session, ctx.run_id)
+            root = (await session.execute(
+                select(runs.c.status, runs.c.attempt, runs.c.cancel_requested).where(
+                    runs.c.run_id == ctx.run_id, runs.c.tenant_id == ctx.tenant_id,
+                    runs.c.kind == "agent", runs.c.parent_run_id.is_(None), runs.c.mode == "agent_kernel",
+                    runs.c.session_id == ctx.session_id, runs.c.current_segment_id == ctx.segment_id,
+                    runs.c.created_by_user_id.is_not_distinct_from(owner),
+                    runs.c.execution_actor_user_id.is_not_distinct_from(
+                        uuid.UUID(ctx.actor_user_id) if ctx.actor_user_id else None
+                    ),
+                    runs.c.workspace_id.is_not_distinct_from(ctx.pins.workspace_id),
+                )
+            )).first()
+            if root is None:
+                raise AuthorizationRevoked("Input does not belong to this session root.")
+            ensure_run_attempt(
+                status=root.status, attempt=root.attempt, expected_attempt=ctx.attempt,
+                cancel_requested=root.cancel_requested, stop_allowed=True,
+            )
+            if action == "claim" and root.cancel_requested:
+                return set(), None
+            if not await session.scalar(
+                select(agent_sessions.c.id).where(
+                    agent_sessions.c.tenant_id == ctx.tenant_id, agent_sessions.c.id == ctx.session_id,
+                    agent_sessions.c.created_by_user_id.is_not_distinct_from(owner),
+                    agent_sessions.c.workspace_id.is_not_distinct_from(ctx.pins.workspace_id),
+                    agent_sessions.c.lifecycle_status == "active",
+                ).with_for_update()
+            ):
+                raise AuthorizationRevoked("The agent session is no longer active.")
+            now = time.time()
+            fields = input_transition(action, ctx.attempt, now)
+            if action == "consume":
+                fields["checkpoint_message_id"] = literal(INPUT_MESSAGE_PREFIX) + agent_inputs.c.input_id
+            changed = set((await session.execute(
+                update(agent_inputs).where(
+                    *_delivery_filters(ctx), agent_inputs.c.input_id.in_(input_ids),
+                    agent_inputs.c.state == ("pending" if action == "claim" else "claimed"),
+                ).values(**fields).returning(agent_inputs.c.input_id)
+            )).scalars())
+            sequence = None
+            if changed and action == "consume":
+                written = await append_events(
+                    session, LockedRunPath.of_written_run(ctx.run_id),
+                    input_events(ctx, input_ids, changed), status=root.status,
+                )
+                sequence = written[ctx.run_id]
+            if changed and action != "adopt" and owner is not None:
+                await append_user_invalidation(
+                    session, tenant_id=ctx.tenant_id, target_user_id=owner, scope="agent_inputs",
+                    resource_type="agent_session", resource_id=ctx.session_id,
+                )
+            return changed, sequence
+
     # -- plans (stored rows of mission runs, read only) ------------------ #
 
     async def get_plan(
@@ -193,6 +279,17 @@ class PostgresAgentControlStore(BaseSessionStore):
                 .all()
             )
             return plan, [_task_from_row(r) for r in task_rows]
+
+    async def runs_with_open_control_rows(self) -> list[str]:
+        """The runs that hold a ``pending`` approval or a ``writing`` artifact, in id order."""
+        async with self._session() as session:
+            rows = await session.execute(
+                union(
+                    select(run_approvals.c.run_id).where(run_approvals.c.status == "pending"),
+                    select(run_artifacts.c.run_id).where(run_artifacts.c.status == "writing"),
+                )
+            )
+            return sorted(row[0] for row in rows)
 
     async def settle_terminal_control_rows(
         self, run_id: str
@@ -232,6 +329,20 @@ class PostgresAgentControlStore(BaseSessionStore):
             if has_candidates is None:
                 return 0, 0
             await self._lock_runtime_authority(session, run_id)
+            # A draft the run never published is the text it left, never its answer.
+            await session.execute(
+                update(run_artifact_revisions)
+                .where(
+                    run_artifact_revisions.c.status == "draft",
+                    run_artifact_revisions.c.artifact_id.in_(
+                        select(run_artifacts.c.artifact_id).where(
+                            run_artifacts.c.run_id == run_id,
+                            run_artifacts.c.status == "writing",
+                        )
+                    ),
+                )
+                .values(status="interrupted")
+            )
             released = (
                 await session.execute(
                     update(run_artifacts)
@@ -353,15 +464,22 @@ class PostgresAgentControlStore(BaseSessionStore):
     # -- clarifications ----------------------------------------------------- #
 
     async def create_clarification(
-        self, clarification: ClarificationRecord
+        self,
+        clarification: ClarificationRecord,
+        *,
+        expected_run_attempt: int | None = None,
     ) -> ClarificationRecord:
         async with self._session() as session:
             await self._lock_runtime_authority(
                 session, clarification.run_id
             )
+            await _ensure_run_attempt(
+                session, clarification.run_id, expected_run_attempt
+            )
             created_at = clarification.created_at or time.time()
-            await session.execute(
-                insert(run_clarifications).values(
+            inserted = await session.execute(
+                pg_insert(run_clarifications)
+                .values(
                     clarification_id=clarification.clarification_id,
                     run_id=clarification.run_id,
                     question=clarification.question,
@@ -379,8 +497,16 @@ class PostgresAgentControlStore(BaseSessionStore):
                     created_at=created_at,
                     answered_at=clarification.answered_at,
                 )
+                .on_conflict_do_nothing()
+                .returning(run_clarifications.c.clarification_id)
             )
-            return replace(clarification, created_at=created_at)
+            if inserted.scalar_one_or_none() is not None:
+                return replace(clarification, created_at=created_at)
+            # The round exists already: the stored one is the answer. An id that belongs to
+            # another run is not found for this one.
+            return await _get_clarification_tx(
+                session, clarification.run_id, clarification.clarification_id
+            )
 
     async def list_clarifications(self, run_id: str) -> list[ClarificationRecord]:
         async with self._session() as session:
@@ -567,7 +693,12 @@ class PostgresAgentControlStore(BaseSessionStore):
             # Bounded bind lists, no body materialization for source discovery.
             for start in range(0, len(run_ids), 500):
                 rows = (await session.execute(select(*_ARTIFACT_META_COLUMNS).where(
-                    run_artifacts.c.run_id.in_(run_ids[start:start + 500])
+                    run_artifacts.c.run_id.in_(run_ids[start:start + 500]),
+                    ~exists(select(literal(1)).where(
+                        run_artifact_revisions.c.artifact_id == run_artifacts.c.artifact_id,
+                        run_artifact_revisions.c.revision == run_artifacts.c.revision,
+                        run_artifact_revisions.c.status != "ready",
+                    )),
                 ))).mappings().all()
                 result.extend(_artifact_from_row(row, meta_only=True) for row in rows)
         return result
@@ -601,39 +732,11 @@ class PostgresAgentControlStore(BaseSessionStore):
         artifact_id: str | None = None,
         expected_revision: int | None = None,
         expected_run_attempt: int | None = None,
+        revision_status: str | None = None,
     ) -> ArtifactRecord:
         async with self._session() as session:
             await self._lock_runtime_authority(session, run_id)
-            if expected_run_attempt is not None:
-                run_fence = (
-                    await session.execute(
-                        select(
-                            runs.c.status,
-                            runs.c.attempt,
-                            runs.c.cancel_requested,
-                        )
-                        .where(runs.c.run_id == run_id)
-                        .with_for_update()
-                    )
-                ).first()
-                current_status = str(run_fence[0]) if run_fence else "missing"
-                current_attempt = int(run_fence[1]) if run_fence else None
-                cancel_requested = bool(run_fence[2]) if run_fence else False
-                if (
-                    run_fence is None
-                    or current_status != "running"
-                    or cancel_requested
-                    or current_attempt != expected_run_attempt
-                ):
-                    raise ArtifactPublicationFenced(
-                        expected_attempt=expected_run_attempt,
-                        current_attempt=current_attempt,
-                        status=(
-                            "cancel_requested"
-                            if cancel_requested
-                            else current_status
-                        ),
-                    )
+            await _ensure_run_attempt(session, run_id, expected_run_attempt)
             existing = await _find_upsert_target(
                 session,
                 artifact_id=artifact_id,
@@ -755,7 +858,7 @@ class PostgresAgentControlStore(BaseSessionStore):
                     created_by=updated_by,
                     content_markdown=content_markdown,
                     created_at=now,
-                    status=status,
+                    status=revision_status or status,
                 )
             )
             row = (
@@ -782,6 +885,105 @@ class PostgresAgentControlStore(BaseSessionStore):
                     record, lines_added=counted[0], lines_removed=counted[1]
                 )
             return record
+
+    async def keep_interrupted_answer(
+        self,
+        *,
+        run_id: str,
+        artifact_id: str,
+        title: str,
+        content_markdown: str,
+        expected_run_attempt: int | None = None,
+    ) -> ArtifactRecord | None:
+        async with self._session() as session:
+            await self._lock_runtime_authority(session, run_id)
+            await _ensure_run_attempt(session, run_id, expected_run_attempt, stop_allowed=True)
+            # The row lock orders this write against the publication's: a
+            # finalization that commits first leaves its ``ready`` revision
+            # for the check below, and one that comes later misses its
+            # expected revision. The write releases the row: no write of the
+            # run follows it, and a reader at the run's end reads the text.
+            existing = (
+                await session.execute(
+                    select(run_artifacts.c.run_id, run_artifacts.c.kind, run_artifacts.c.session_id)
+                    .where(run_artifacts.c.artifact_id == artifact_id)
+                    .with_for_update()
+                )
+            ).first()
+            now = time.time()
+            if existing is None:
+                inserted = (
+                    await session.execute(
+                        pg_insert(run_artifacts)
+                        .values(
+                            artifact_id=artifact_id,
+                            run_id=run_id,
+                            session_id=None,
+                            kind="answer",
+                            title=title,
+                            status="ready",
+                            revision=1,
+                            updated_by="agent",
+                            content_markdown=content_markdown,
+                            payload={},
+                            refs=[],
+                            created_at=now,
+                            updated_at=now,
+                        )
+                        .on_conflict_do_nothing()
+                        .returning(run_artifacts.c.revision)
+                    )
+                ).scalar_one_or_none()
+                if inserted is None:
+                    landed = await _find_upsert_target(
+                        session, artifact_id=artifact_id, session_id=None, run_id=run_id, kind="answer"
+                    )
+                    raise ArtifactRevisionConflict(landed.revision if landed is not None else 0)
+                revision = inserted
+            else:
+                if existing.run_id != run_id or existing.kind != "answer" or existing.session_id is not None:
+                    raise ArtifactNotFound(artifact_id)
+                complete = (
+                    await session.execute(
+                        select(literal(1))
+                        .where(
+                            run_artifact_revisions.c.artifact_id == artifact_id,
+                            run_artifact_revisions.c.status.in_(COMPLETE_ANSWER_REVISION_STATUSES),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if complete is not None:
+                    return None
+                revision = (
+                    await session.execute(
+                        update(run_artifacts)
+                        .where(run_artifacts.c.artifact_id == artifact_id)
+                        .values(
+                            title=title,
+                            status="ready",
+                            revision=run_artifacts.c.revision + 1,
+                            updated_by="agent",
+                            content_markdown=content_markdown,
+                            updated_at=now,
+                        )
+                        .returning(run_artifacts.c.revision)
+                    )
+                ).scalar_one()
+            await session.execute(
+                insert(run_artifact_revisions).values(
+                    artifact_id=artifact_id,
+                    revision=revision,
+                    created_by="agent",
+                    content_markdown=content_markdown,
+                    created_at=now,
+                    status="interrupted",
+                )
+            )
+            row = (
+                await session.execute(select(run_artifacts).where(run_artifacts.c.artifact_id == artifact_id))
+            ).mappings().one()
+            return _artifact_from_row(row)
 
     async def revise_session_artifacts_atomically(
         self,
@@ -1069,21 +1271,18 @@ class PostgresAgentControlStore(BaseSessionStore):
             ]
 
     async def get_session_artifact_by_id(
-        self, session_id: str, artifact_id: str
+        self, session_id: str, artifact_id: str, *, require_revision: int | None = None,
     ) -> ArtifactRecord:
+        query = select(run_artifacts).where(
+            run_artifacts.c.session_id == session_id, run_artifacts.c.artifact_id == artifact_id,
+        )
+        if require_revision is not None:
+            query = query.where(exists(select(run_artifact_revisions.c.revision).where(
+                run_artifact_revisions.c.artifact_id == run_artifacts.c.artifact_id,
+                run_artifact_revisions.c.revision == require_revision,
+            )))
         async with self._session() as session:
-            row = (
-                (
-                    await session.execute(
-                        select(run_artifacts).where(
-                            run_artifacts.c.session_id == session_id,
-                            run_artifacts.c.artifact_id == artifact_id,
-                        )
-                    )
-                )
-                .mappings()
-                .first()
-            )
+            row = (await session.execute(query)).mappings().first()
             if row is None:
                 raise ArtifactNotFound(artifact_id)
             return _artifact_from_row(row)
@@ -1095,7 +1294,7 @@ class PostgresAgentControlStore(BaseSessionStore):
             rows = (
                 (
                     await session.execute(
-                        select(run_artifacts)
+                        select(*_ARTIFACT_META_COLUMNS)
                         .where(run_artifacts.c.session_id == session_id)
                         .order_by(
                             run_artifacts.c.created_at.asc(),
@@ -1189,6 +1388,33 @@ async def _clarification_cas_miss(
 ) -> Exception:
     stored = await _get_clarification_tx(session, run_id, clarification_id)
     return ClarificationAlreadyAnswered(stored)
+
+
+async def _ensure_run_attempt(
+    session: "AsyncSession", run_id: str, expected_run_attempt: int | None, *, stop_allowed: bool = False
+) -> None:
+    """Lock the run row and raise ``RunAttemptFenced`` unless it is running, not stopping and at *expected_run_attempt*.
+
+    Every durable write of a segment (artifact, clarification round) asks this once inside its
+    transaction; ``None`` is a write without a claim to check. ``stop_allowed`` is the stop path's own
+    write (:func:`~inqtrix.harness.contracts.ports.ensure_run_attempt`).
+    """
+    if expected_run_attempt is None:
+        return
+    row = (
+        await session.execute(
+            select(runs.c.status, runs.c.attempt, runs.c.cancel_requested)
+            .where(runs.c.run_id == run_id)
+            .with_for_update()
+        )
+    ).first()
+    ensure_run_attempt(
+        status=str(row[0]) if row else None,
+        attempt=int(row[1]) if row else None,
+        cancel_requested=bool(row[2]) if row else False,
+        expected_attempt=expected_run_attempt,
+        stop_allowed=stop_allowed,
+    )
 
 
 async def _get_clarification_tx(
@@ -1346,4 +1572,19 @@ def _artifact_from_row(row: Any, *, meta_only: bool = False) -> ArtifactRecord:
         refs=tuple(_json_list(row["refs"])),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+    )
+
+
+def _delivery_filters(ctx):
+    return (
+        agent_inputs.c.tenant_id == ctx.tenant_id,
+        agent_inputs.c.session_id == ctx.session_id,
+        or_(
+            (agent_inputs.c.target_run_id == ctx.run_id) & (agent_inputs.c.delivery == "next_step"),
+            agent_inputs.c.followup_run_id == ctx.run_id,
+        ),
+        agent_inputs.c.hold_reason.is_(None),
+        agent_inputs.c.author_user_id.is_not_distinct_from(
+            uuid.UUID(ctx.owner_user_id) if ctx.owner_user_id else None
+        ),
     )

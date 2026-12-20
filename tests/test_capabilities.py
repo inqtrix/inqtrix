@@ -19,7 +19,6 @@ from typing import get_args
 
 import pytest
 
-from inqtrix.providers.attempts import report_retry
 from inqtrix.harness.contracts.evidence import WebRecency
 from inqtrix.harness.contracts.errors import ErrorCode, OperationError
 from inqtrix.auth.identity_memory import MemoryIdentityStore
@@ -124,7 +123,7 @@ def scoped_context(sub: str):
 
 def test_knowledge_search_capability_matches_direct_service_call():
     service = make_knowledge_service()
-    registry = catalog(host=HOST, knowledge=service)
+    registry = catalog(knowledge=service)
 
     collection = asyncio.run(service.create_collection(name="Recht"))
     asyncio.run(
@@ -191,7 +190,7 @@ def test_knowledge_search_capability_exposes_retrieval_degradation(
         )
 
     service.search_reported = degraded_search  # type: ignore[method-assign]
-    registry = catalog(host=HOST, knowledge=service)
+    registry = catalog(knowledge=service)
 
     output = asyncio.run(
         call(registry,
@@ -256,7 +255,7 @@ def test_knowledge_search_warning_distinguishes_complete_final_evidence(
         )
 
     service.search_reported = candidate_pool_underfilled  # type: ignore[method-assign]
-    registry = catalog(host=HOST, knowledge=service)
+    registry = catalog(knowledge=service)
 
     output = asyncio.run(
         call(registry,
@@ -283,7 +282,7 @@ def test_knowledge_search_warning_distinguishes_complete_final_evidence(
 
 def test_knowledge_document_read_capability_returns_full_text():
     service = make_knowledge_service()
-    registry = catalog(host=HOST, knowledge=service)
+    registry = catalog(knowledge=service)
     collection = asyncio.run(service.create_collection(name="Recht"))
     document = asyncio.run(
         service.add_document(
@@ -299,7 +298,7 @@ def test_knowledge_document_read_capability_returns_full_text():
 
 def test_knowledge_document_read_unknown_is_capability_error_404():
     service = make_knowledge_service()
-    registry = catalog(host=HOST, knowledge=service)
+    registry = catalog(knowledge=service)
     with pytest.raises(OperationError) as excinfo:
         asyncio.run(
             call(registry,
@@ -313,7 +312,7 @@ def test_knowledge_capabilities_enforce_pinned_run_collection_scope():
     """Live visibility may grow, but one admitted run never widens its corpus."""
     identity = MemoryIdentityStore()
     service = make_knowledge_service(identity)
-    registry = catalog(host=HOST, knowledge=service)
+    registry = catalog(knowledge=service)
     recipient = scoped_context("scope-recipient")
     owner = scoped_context("scope-owner")
 
@@ -421,7 +420,7 @@ def test_knowledge_capabilities_enforce_pinned_run_collection_scope():
 
 def test_knowledge_capability_empty_pinned_scope_never_expands_to_visible_data():
     service = make_knowledge_service()
-    registry = catalog(host=HOST, knowledge=service)
+    registry = catalog(knowledge=service)
     collection = asyncio.run(service.create_collection(name="Visible"))
     document = asyncio.run(
         service.add_document(
@@ -475,7 +474,7 @@ def test_knowledge_capability_empty_pinned_scope_never_expands_to_visible_data()
 
 def test_web_instant_capability_wraps_one_search_call():
     search = _StubSearch()
-    registry = catalog(host=HOST, search=search)
+    registry = catalog(search=search)
     out = asyncio.run(
         call(registry,
             "web.search.instant",
@@ -504,7 +503,7 @@ def test_web_instant_accepts_every_window_of_the_recency_type(window):
     """The search reads its windows from the one recency type, so a window the
     type knows is accepted and reaches the provider."""
     search = _StubSearch()
-    registry = catalog(host=HOST, search=search)
+    registry = catalog(search=search)
     asyncio.run(
         call(registry, "web.search.instant", {"query": "Q", "recency": window}, ANON)
     )
@@ -512,7 +511,7 @@ def test_web_instant_accepts_every_window_of_the_recency_type(window):
 
 
 def test_web_instant_refuses_a_window_outside_the_recency_type():
-    registry = catalog(host=HOST, search=_StubSearch())
+    registry = catalog(search=_StubSearch())
     with pytest.raises(OperationError) as refused:
         asyncio.run(
             call(registry,
@@ -528,7 +527,7 @@ def test_web_instant_refuses_a_window_outside_the_recency_type():
 def test_web_instant_searches_the_query_the_model_sent():
     """The segment's context carries no question; the search runs the model's query."""
     search = _StubSearch()
-    registry = catalog(host=HOST, search=search)
+    registry = catalog(search=search)
     context = HOST.open(principal=_ANON_PRINCIPAL, run_id="run_query_lineage")
 
     out = asyncio.run(
@@ -557,7 +556,7 @@ def test_web_instant_preserves_source_metadata_through_ledger_projection():
                 )],
             )
 
-    registry = catalog(host=HOST, search=SourceMetadataSearch())
+    registry = catalog(search=SourceMetadataSearch())
     out = asyncio.run(call(registry, "web.search.instant", {"query": "Alpha"}, ANON))
     sources = [source.model_dump(mode="json") for source in out.sources]
     ledger = build_instant_web_search_ledger(
@@ -584,7 +583,7 @@ def test_web_instant_keeps_one_source_and_records_every_place_the_answer_cites_i
                 )],
             )
 
-    registry = catalog(host=HOST, search=TwiceCitedSearch())
+    registry = catalog(search=TwiceCitedSearch())
     out = asyncio.run(call(registry, "web.search.instant", {"query": "Alpha"}, ANON))
     sources = [source.model_dump(mode="json") for source in out.sources]
     ledger = build_instant_web_search_ledger(
@@ -614,7 +613,7 @@ def test_web_instant_attributes_search_and_restores_the_enclosing_purpose(outer)
     before = current_purpose()
     context = bind_purpose("enclosing") if outer else nullcontext()
     with context:
-        registry = catalog(host=HOST, search=PurposeSearch())
+        registry = catalog(search=PurposeSearch())
         asyncio.run(call(registry, "web.search.instant", {"query": "question"}, ANON))
         if outer:
             assert current_purpose().purpose == "enclosing"
@@ -640,7 +639,7 @@ def test_web_instant_redacts_provider_credential_urls_before_output_and_bundle()
                 ],
             )
 
-    registry = catalog(host=HOST, search=CredentialSearch())
+    registry = catalog(search=CredentialSearch())
     out = asyncio.run(
         call(registry,
             "web.search.instant",
@@ -655,45 +654,8 @@ def test_web_instant_redacts_provider_credential_urls_before_output_and_bundle()
     assert "x-api-key=[REDACTED]" in out.sources[0].url
 
 
-def test_web_instant_forwards_provider_retry_notice_with_query_context():
-    notices: list[dict[str, object]] = []
-
-    class RetryingSearch(_StubSearch):
-        def search(self, query, **kwargs):
-            report_retry("search", {
-                "attempt": 1,
-                "max_attempts": 3,
-                "delay_seconds": 1.0,
-                "error_code": "upstream_5xx",
-            })
-            return super().search(query, **kwargs)
-
-    registry = catalog(host=HOST, search=RetryingSearch())
-    context = HOST.open(provider_retry_observer=lambda notice: notices.append(notice))
-
-    asyncio.run(
-        call(registry,
-            "web.search.instant",
-            {"query": "Current market evidence"},
-            context,
-        )
-    )
-
-    assert notices == [
-        {
-            "attempt": 1,
-            "max_attempts": 3,
-            "delay_seconds": 1.0,
-            "error_code": "upstream_5xx",
-            "progress_emitted": True,
-            "operation": "web.search.instant",
-            "query": "Current market evidence",
-        }
-    ]
-
-
 def test_web_instant_rejects_bad_recency():
-    registry = catalog(host=HOST, search=_StubSearch())
+    registry = catalog(search=_StubSearch())
     with pytest.raises(OperationError) as excinfo:
         asyncio.run(
             call(registry,
@@ -707,7 +669,7 @@ def test_web_instant_rejects_bad_recency():
 
 def test_web_instant_preserves_provider_failure_instead_of_empty_evidence(
 ) -> None:
-    registry = catalog(host=HOST, search=_FallbackSearch())
+    registry = catalog(search=_FallbackSearch())
     with pytest.raises(OperationError) as excinfo:
         asyncio.run(
             call(registry,
@@ -721,8 +683,7 @@ def test_web_instant_preserves_provider_failure_instead_of_empty_evidence(
 
 
 def test_web_instant_preserves_provider_timeout_code() -> None:
-    registry = catalog(host=HOST, 
-        search=_ProviderTimeoutFallbackSearch()
+    registry = catalog(search=_ProviderTimeoutFallbackSearch()
     )
     with pytest.raises(OperationError) as excinfo:
         asyncio.run(
@@ -751,7 +712,7 @@ def test_web_capabilities_use_run_resolved_search_provider() -> None:
 
     default_search = LabelledSearch("default")
     named_search = LabelledSearch("named")
-    registry = catalog(host=HOST, search=default_search)
+    registry = catalog(search=default_search)
     context = HOST.open(principal=_ANON_PRINCIPAL, search_provider=named_search)
 
     search_output = asyncio.run(
@@ -767,7 +728,7 @@ def test_web_capabilities_use_run_resolved_search_provider() -> None:
 
 
 def test_web_source_read_is_not_registered() -> None:
-    registry = catalog(host=HOST, search=_StubSearch())
+    registry = catalog(search=_StubSearch())
 
     assert "web.source.read" not in operation_ids(registry)
     with pytest.raises(OperationError) as refused:
@@ -784,11 +745,11 @@ def test_web_source_read_is_not_registered() -> None:
 def test_registry_registers_only_wired_catalogs():
     # No services wired -> only the kernel's own operations, the canvas, which writes and reads
     # over the segment's own ports, and the skills plugin, whose guard every call meets.
-    assert operation_ids(catalog(host=HOST)) == (
+    assert operation_ids(catalog()) == (
         "agent.delegate", "evidence.read", "interaction.ask_user", "research.report.read", "web.research", "canvas.write", "canvas.read",
         "skills.load",
     )
-    only_web = catalog(host=HOST, search=_StubSearch())
+    only_web = catalog(search=_StubSearch())
     assert operation_ids(only_web) == (
         "agent.delegate", "evidence.read", "interaction.ask_user", "research.report.read", "web.research", "web.search.instant", "canvas.write", "canvas.read",
         "skills.load",
@@ -803,7 +764,7 @@ def test_knowledge_search_strict_denies_hidden_collection_for_scoped_caller():
     lean on, so it is tested against a hidden-but-existing collection,
     not merely an absent id."""
     service = make_knowledge_service()
-    registry = catalog(host=HOST, knowledge=service)
+    registry = catalog(knowledge=service)
     owner = scoped_context("owner-1")
     owned = asyncio.run(
         service.create_collection(
@@ -848,7 +809,7 @@ def test_editor_document_read_capability_bundles_doc_and_comments():
     )
 
     service = EditorPersistenceService(store=MemoryEditorStore(), durable=False)
-    registry = catalog(host=HOST, editor_documents=service)
+    registry = catalog(editor_documents=service)
     asyncio.run(
         service.save_document(
             id="ed_1",
@@ -886,7 +847,7 @@ def test_editor_document_read_capability_uses_exact_collaboration_projection():
 
     store = MemoryEditorStore()
     service = EditorPersistenceService(store=store, durable=False)
-    registry = catalog(host=HOST, editor_documents=service)
+    registry = catalog(editor_documents=service)
     context = scoped_context("projection-owner")
     document_id = "ed_collaboration_capability"
     asyncio.run(
@@ -952,7 +913,7 @@ def test_editor_document_read_capability_rejects_stale_collaboration_projection(
 
     store = MemoryEditorStore()
     service = EditorPersistenceService(store=store, durable=False)
-    registry = catalog(host=HOST, editor_documents=service)
+    registry = catalog(editor_documents=service)
     context = scoped_context("projection-owner-failed")
     document_id = "ed_collaboration_capability_failed"
     asyncio.run(
@@ -1020,7 +981,7 @@ def test_editor_readers_carry_the_content_mode_of_the_document_they_read():
 
     store = MemoryEditorStore()
     service = EditorPersistenceService(store=store, durable=False)
-    registry = catalog(host=HOST, editor_documents=service)
+    registry = catalog(editor_documents=service)
     context = scoped_context("mode-owner")
     document_id = "ed_mode_capability"
     asyncio.run(
@@ -1090,12 +1051,12 @@ def _window_document(kind, body):
         collection = asyncio.run(service.create_collection(name="Source window"))
         document = asyncio.run(service.add_document(collection_id=collection.id, title="Original", text=body))
         assert document.text == body
-        return service, catalog(host=HOST, knowledge=service), document.id, "knowledge.document.read", "text"
+        return service, catalog(knowledge=service), document.id, "knowledge.document.read", "text"
     from inqtrix.project.editor_memory import MemoryEditorStore
     from inqtrix.services.editor_persistence_service import EditorPersistenceService
     service = EditorPersistenceService(store=MemoryEditorStore(), durable=False)
     _save_window_editor(service, body, 1)
-    return service, catalog(host=HOST, editor_documents=service), "ed_window", "editor.document.read", "content_markdown"
+    return service, catalog(editor_documents=service), "ed_window", "editor.document.read", "content_markdown"
 
 
 def _save_window_editor(service, body, revision):
@@ -1265,7 +1226,7 @@ def test_editor_continuation_rechecks_current_access(operation):
     store = MemoryEditorStore()
     service = EditorPersistenceService(store=store, durable=False)
     _save_window_editor(service, "needle " * 4_000, 1)
-    registry = catalog(host=HOST, editor_documents=service)
+    registry = catalog(editor_documents=service)
     capability = "editor.document." + operation
     arguments = {"document_id": "ed_window", **({"query": "needle"} if operation == "search" else {})}
     first = asyncio.run(call(registry, capability, arguments, ANON))
@@ -1324,7 +1285,7 @@ def _paragraph(index: int) -> str:
 
 def _cite_fixture(text: str | None = None):
     service = make_knowledge_service()
-    registry = catalog(host=HOST, knowledge=service)
+    registry = catalog(knowledge=service)
     collection = asyncio.run(service.create_collection(name="Zitate"))
     body = text if text is not None else "\n\n".join(_paragraph(index) for index in range(1, 6))
     document = asyncio.run(
@@ -1440,7 +1401,7 @@ def test_document_cite_and_read_respect_pin_and_visibility():
     """Cite shares read's access path: outside the pin or invisible is 404."""
     identity = MemoryIdentityStore()
     service = make_knowledge_service(identity)
-    registry = catalog(host=HOST, knowledge=service)
+    registry = catalog(knowledge=service)
     owner = scoped_context("cite-owner")
     stranger = scoped_context("cite-stranger")
     pinned = asyncio.run(service.create_collection(name="Pinned", created_by_user_id=HOST.principal(owner).user_id))

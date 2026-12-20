@@ -14,6 +14,10 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { PageHead, PageHeadActions } from '@/components/ui/page-head'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import {
+  AgentSources, readingSources, reportSources, useReadingCopy, agentCitationLabelFromHref,
+  type ExportSource,
+} from '@/features/agent'
 import { bindingEndText } from '@/features/agent/bindingEnd'
 import type { AgentRunRecord } from '@/features/agent/model'
 import type { ResearchRunRecord } from '@/features/project/types'
@@ -29,7 +33,7 @@ import { useReportOutline } from './reportOutline'
 import { researchFacts } from './researchWords'
 import { Course, NowLine } from './ResearchLive'
 import { rememberRound, researchCourse, researchNow } from './researchProgress'
-import { researchChildOf } from './researchLibrary'
+import { researchChildrenOf } from './researchLibrary'
 import type { AgentReportView } from './agentReport'
 import type { RestartNotice } from './DeepResearchWorkspace'
 import { fill } from '@/i18n/fill'
@@ -47,6 +51,8 @@ export function ResearchPage({
   actions,
   agent = null,
   entry,
+  saveRegistry, artifactId,
+  exportSource,
   loading,
   onBack,
   onRetryResult,
@@ -63,7 +69,7 @@ export function ResearchPage({
       notice: RestartNotice | null
       onConfirm: () => void
       onDismiss: () => void
-      onRestart: () => void
+      onRestart?: false | (() => void)
       run: AgentRunRecord
     } | null
     /** The gate the research waits at, drawn as the Agent Desk draws it. */
@@ -77,6 +83,9 @@ export function ResearchPage({
   /** The research, or null where it is not (or no longer) here. */
   entry: ResearchEntry | null
   /** The list of researches is still on its way: an unknown one may yet come. */
+  saveRegistry?: import('@/features/agent').CanvasSaveRegistry
+  artifactId?: string
+  exportSource?: ExportSource
   loading: boolean
   onBack: () => void
   onRetryResult: (runId: string) => void
@@ -92,12 +101,20 @@ export function ResearchPage({
   const d = t.deepResearch
   const scrollerRef = useRef<HTMLDivElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
-  const markdown = run?.result?.markdown ?? agent?.report.markdown ?? undefined
+  const clipboard = useReadingCopy(saveRegistry, artifactId)
+  const original = run?.result?.markdown ?? agent?.report.original ?? undefined
+  const reading = useMemo(() => {
+    if (!original) return null
+    if (agent) return readingSources(original, agent.report.references, locale)
+    return reportSources(original, run?.result?.references ?? [], locale)
+  }, [original, agent, run?.result?.references, locale])
+  const markdown = reading?.linked
   const running = entry?.end === 'running'
-  const snapshot = agent ? researchChildOf(agent.runs)?.child.snapshot : undefined
   // What a round brought is the difference of the states it ended with; the
-  // state is kept before the course is drawn from it.
-  if (entry?.sessionId) rememberRound(entry.sessionId, snapshot)
+  // state of each research is kept before the course is drawn from it.
+  if (entry?.sessionId && agent) {
+    for (const child of researchChildrenOf(agent.runs)) rememberRound(entry.sessionId, child)
+  }
   const outline = useReportOutline(bodyRef, scrollerRef, markdown)
   const agentReferences = agent?.report.references
   const labels = useMemo(
@@ -112,7 +129,7 @@ export function ResearchPage({
     const body = bodyRef.current
     if (!body) return
     for (const anchor of body.querySelectorAll<HTMLAnchorElement>('a')) {
-      anchor.toggleAttribute('data-cited-lit', lit !== null && citedLabel(anchor.textContent, labels) === lit)
+      anchor.toggleAttribute('data-cited-lit', lit !== null && (agentCitationLabelFromHref(anchor.getAttribute('href')) ?? citedLabel(anchor.textContent, labels)) === lit)
     }
   }, [labels, lit, markdown])
 
@@ -125,7 +142,7 @@ export function ResearchPage({
       return
     }
     const anchor = (event.target as HTMLElement | null)?.closest('a')
-    const label = citedLabel(anchor?.textContent, labels)
+    const label = agentCitationLabelFromHref(anchor?.getAttribute('href')) ?? citedLabel(anchor?.textContent, labels)
     if (!label || event.metaKey || event.ctrlKey || event.shiftKey) return
     event.preventDefault()
     onSheet('sources', label)
@@ -196,7 +213,10 @@ export function ResearchPage({
             <TooltipContent>{d.askHint}</TooltipContent>
           </Tooltip>
         ) : null}
-        {entry ? <ResearchMore actions={actions} entry={entry} run={run} /> : null}
+        {entry ? <ResearchMore actions={actions} entry={entry} run={run}
+          copyBlocked={clipboard.blocked || clipboard.state === 'copying'}
+          onCopy={entry.end === 'done' && reading ? () => void clipboard.copy(reading.markdown, exportSource) : undefined}
+        /> : null}
         {entry ? (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -269,6 +289,7 @@ export function ResearchPage({
       {head}
       {stopDialog}
       <div className="min-h-0 flex-1 overflow-y-auto" data-research-page={entry.id} ref={scrollerRef}>
+        {clipboard.message && <p className="inqtrix-page-column t-meta" role="status">{clipboard.message}</p>}
         <div className="inqtrix-report-page">
           <article className="inqtrix-report-article" data-research-article>
             <h1 className="t-display text-foreground" data-research-title>{entry.title}</h1>
@@ -299,15 +320,18 @@ export function ResearchPage({
                 {entry.end === 'failed' ? d.failed : t.status.cancelled}. {d.endedNote}
               </p>
             ) : markdown ? (
-              <MarkdownSelectionCopyMenu aiGenerated className="w-full min-w-0 max-w-full [overflow-wrap:anywhere]" markdown={markdown}>
+              <MarkdownSelectionCopyMenu aiGenerated className="w-full min-w-0 max-w-full [overflow-wrap:anywhere]" markdown={reading?.selectable ?? markdown}>
                 <div
                   className="inqtrix-research-report"
                   data-research-report
+                  data-numbered-sources
                   onClickCapture={openCitation}
                   onKeyDown={openMarkByKey}
                   ref={bodyRef}
                 >
                   <MarkdownRenderer claimMarks={agent?.report.marks} markdown={markdown} variant="report" />
+                  {reading && <AgentSources reading={reading} onOpenEvidence={label => onSheet('sources', label)} />}
+                  {reading?.tail && <MarkdownRenderer markdown={reading.tail} variant="report" />}
                 </div>
               </MarkdownSelectionCopyMenu>
             ) : run?.resultError ? (
@@ -368,15 +392,16 @@ function EndedLine({ ended, round }: {
           {round ? ` · ${fill(d.stoppedIn, { round: String(round) })}` : ''}
         </p>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <Button data-research-restart onClick={ended.onRestart} size="sm" title={d.restartHint} type="button" variant="outline">
+          <Button data-research-restart disabled={!ended.onRestart} onClick={ended.onRestart || undefined} size="sm" title={d.restartHint} type="button" variant="outline">
             <RotateCcw />
             {d.restart}
           </Button>
+          {ended.onRestart === false && <span className="t-meta text-muted-foreground">{d.requiresThorough}</span>}
           {ended.notice?.kind === 'read_failed' ? (
             <p className="t-meta text-destructive" data-research-restart-failed role="alert">{timeline.restartReadFailed}</p>
           ) : null}
         </div>
-        {ended.notice?.kind === 'replace' ? (
+        {ended.onRestart && ended.notice?.kind === 'replace' ? (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-research-restart-replace role="group">
             <p className="t-meta text-foreground">{timeline.restartReplacePrompt}</p>
             <Button onClick={ended.onConfirm} size="sm" type="button" variant="outline">{timeline.restartReplace}</Button>

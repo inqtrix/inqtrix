@@ -3,9 +3,10 @@
 This module calls the Anthropic Messages API with ``httpx`` on the process
 loop, one async client per adapter and loop — no SDK, no gateway.
 Each request is one attempt of the shared retry loop
-(:func:`~inqtrix.providers.attempts.call_with_retries`), and the sync methods
-are faces of the async ones.  The direct approach gives full control over
-headers and extended-thinking configuration, but it also means we must
+(:func:`~inqtrix.providers.attempts.call_with_retries`, for a streamed chat
+turn :func:`~inqtrix.providers.attempts.stream_with_retries`), and the sync
+methods are faces of the async ones.  The direct approach gives full control
+over headers and extended-thinking configuration, but it also means we must
 handle error parsing and token-budget adjustments ourselves.
 
 Key design decisions:
@@ -42,6 +43,9 @@ import logging
 import threading
 import weakref
 from collections import Counter
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 import httpx
@@ -50,13 +54,11 @@ from inqtrix.constants import (
     DEFAULT_LLM_MAX_OUTPUT_TOKENS,
     REASONING_TIMEOUT,
 )
-from inqtrix.exceptions import (
-    AgentModelCapacityError,
-    AgentRateLimited,
-    AgentRequiredToolCallMissing,
-    AnthropicAPIError,
-)
+from inqtrix.exceptions import AgentRateLimited, AnthropicAPIError
+from inqtrix.harness.contracts.errors import AgentModelCapacityError, AgentRequiredToolCallMissing
+from inqtrix.harness.contracts.model import ModelDelta, UsageBlock
 from inqtrix.providers._anthropic_messages import (
+    MessageStream,
     anthropic_tool_choice,
     chat_turn,
     to_anthropic,
@@ -74,9 +76,13 @@ from inqtrix.providers._claude import (
     with_block_binding,
 )
 from inqtrix.providers.attempts import (
+    AttemptSettlement,
+    AttemptUsage,
     AsyncNativeLLMProvider,
+    IncompleteStreamError,
     call_with_retries,
     estimate_request_tokens,
+    stream_with_retries,
 )
 from inqtrix.providers.base import (
     close_loop_client,
@@ -87,12 +93,9 @@ from inqtrix.providers.base import (
     _check_deadline,
     _operation_deadline,
     model_capacity_reason,
-    extract_usage_tokens,
-    cache_usage_details,
     parse_structured_response_content,
 )
 from inqtrix.settings import ModelSettings
-from inqtrix.state import track_tokens
 
 log = logging.getLogger(__name__)
 
@@ -237,6 +240,58 @@ def _retry_request_id(exc: BaseException) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
         return str(_error_details(exc.response)["request_id"] or "")
     return ""
+
+
+_STREAM_ERROR_STATUS = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "request_too_large": 413,
+    "rate_limit_error": 429,
+    "api_error": 500,
+    "overloaded_error": 529,
+}
+"""The HTTP status of each error type the Messages API names."""
+
+
+def _stream_error(response: httpx.Response, event: Mapping[str, Any]) -> httpx.HTTPStatusError:
+    """The status error an ``error`` event stands for, as if the stream's request had failed with it.
+
+    The stream began with HTTP 200, so the event's type names the status; a type the table does not
+    know counts as a server error. The one retry loop and the failure path read it like any failed
+    request, with the stream's request-id.
+    """
+    error = event.get("error")
+    kind = str(error.get("type") or "") if isinstance(error, Mapping) else ""
+    failed = httpx.Response(
+        _STREAM_ERROR_STATUS.get(kind, 500),
+        json=dict(event),
+        headers={name: response.headers[name] for name in ("request-id", "anthropic-request-id") if name in response.headers},
+        request=response.request,
+    )
+    return httpx.HTTPStatusError(
+        f"The stream failed with {kind or 'an error'}.", request=response.request, response=failed
+    )
+
+
+@dataclass(frozen=True)
+class _ChatRequest:
+    """One chat turn as the Messages API takes it, and what its answer is held to.
+
+    Attributes:
+        payload: The request body, without ``stream``.
+        model: The model the turn runs on.
+        beta: The beta the request sends, for a turn that returns bound thinking blocks.
+        instruction: The instruction to call a tool, where the request could not force one.
+        tool_names: The tools the turn offers.
+    """
+
+    payload: dict[str, Any]
+    model: str
+    beta: str | None
+    instruction: str | None
+    tool_names: tuple[str, ...]
 
 
 class AnthropicLLM(
@@ -547,6 +602,80 @@ class AnthropicLLM(
         """Close the client of the running loop; a serving process calls it at shutdown."""
         await close_loop_client(self._clients)
 
+    def _headers(self, beta: str | None) -> httpx.Headers:
+        """The headers of one request that sends *beta*, for a whole answer and a stream alike."""
+        # Header names ignore case: an extra header replaces the adapter's own
+        # of the same name, and the key and content type replace any extra.
+        headers = httpx.Headers({
+            "User-Agent": self._user_agent,
+            "anthropic-version": self._anthropic_version,
+            **({"anthropic-beta": beta} if beta else {}),
+        })
+        headers.update(self._default_headers)
+        if beta:
+            # An operator's beta joins this request's beta instead of
+            # replacing it: the binding of thinking blocks needs its value.
+            betas = [b.strip() for b in headers.get("anthropic-beta", "").split(",") if b.strip()]
+            headers["anthropic-beta"] = ",".join([*betas, *([] if beta in betas else [beta])])
+        headers["Content-Type"] = "application/json"
+        headers["x-api-key"] = self._api_key
+        return headers
+
+    def _loop_options(
+        self,
+        payload: dict[str, Any],
+        *,
+        model: str,
+        timeout: float,
+        deadline: float | None,
+        operation_deadline: float,
+    ) -> dict[str, Any]:
+        """How the one retry loop runs the requests of *payload*, for a whole answer and a stream alike."""
+        return {
+            "provider_label": "Anthropic",
+            "model": model,
+            "operation": "messages",
+            "deadline": operation_deadline,
+            "outer_deadline": deadline,
+            "timeout_label": "Anthropic call",
+            "configured_timeout_seconds": timeout,
+            "error_code_for": _retry_error_code,
+            "request_id_for": _retry_request_id,
+            "estimated_input_tokens": estimate_request_tokens(payload),
+            "max_output_tokens": int(payload.get("max_tokens") or 0) or None,
+        }
+
+    def _failure(self, exc: Exception, *, model: str) -> Exception:
+        """The error a call ends with once the one retry loop gave up on *exc*.
+
+        HTTP 429 becomes ``AgentRateLimited``, a refused capacity
+        ``AgentModelCapacityError``, and any other failure an
+        ``AnthropicAPIError`` with the request-id and error details.
+        """
+        if not isinstance(exc, httpx.HTTPStatusError):
+            return self._build_api_error(model=model, original=exc)
+        if exc.response.status_code == 429:
+            return AgentRateLimited(model, exc)
+        api_error = self._build_api_error(
+            model=model, details=_error_details(exc.response), original=exc
+        )
+        capacity_reason = model_capacity_reason(api_error)
+        if capacity_reason is None:
+            return api_error
+        log.warning(
+            "ALGO-FAIL model_capacity "
+            "(model=%s, error_type=%s)",
+            model,
+            type(api_error).__name__,
+        )
+        return AgentModelCapacityError(
+            model,
+            "llm_complete",
+            str(api_error),
+            reason=capacity_reason,
+            original=api_error,
+        )
+
     async def _arequest_json(
         self,
         *,
@@ -568,73 +697,33 @@ class AnthropicLLM(
         """
         use_model = str(payload.get("model") or self._default_model)
         operation_deadline = _operation_deadline(timeout, deadline)
-        # Header names ignore case: an extra header replaces the adapter's own
-        # of the same name, and the key and content type replace any extra.
-        headers = httpx.Headers({
-            "User-Agent": self._user_agent,
-            "anthropic-version": self._anthropic_version,
-            **({"anthropic-beta": beta} if beta else {}),
-        })
-        headers.update(self._default_headers)
-        if beta:
-            # An operator's beta joins this request's beta instead of
-            # replacing it: the binding of thinking blocks needs its value.
-            betas = [b.strip() for b in headers.get("anthropic-beta", "").split(",") if b.strip()]
-            headers["anthropic-beta"] = ",".join([*betas, *([] if beta in betas else [beta])])
-        headers["Content-Type"] = "application/json"
-        headers["x-api-key"] = self._api_key
+        headers = self._headers(beta)
         body = json.dumps(payload).encode("utf-8")
         client = self._async_client()
 
-        async def send() -> dict[str, Any]:
+        async def send(settlement: AttemptSettlement) -> dict[str, Any]:
             response = await client.post(
                 self._base_url,
                 content=body,
                 headers=headers,
-                timeout=_bounded_timeout(timeout, operation_deadline),
+                timeout=_bounded_timeout(timeout, settlement.deadline),
             )
             response.raise_for_status()
             data = json.loads(response.text)
-            return data if isinstance(data, dict) else {}
+            result = data if isinstance(data, dict) else {}
+            settlement.response_model = str(result.get("model") or "")
+            settlement.finish_reason = str(result.get("stop_reason") or "")
+            settlement.usage = self._attempt_usage(result)
+            return result
 
+        options = self._loop_options(
+            payload, model=use_model, timeout=timeout, deadline=deadline,
+            operation_deadline=operation_deadline,
+        )
         try:
-            return await call_with_retries(
-                send,
-                provider_label="Anthropic",
-                model=use_model,
-                operation="messages",
-                deadline=operation_deadline,
-                outer_deadline=deadline,
-                timeout_label="Anthropic call",
-                configured_timeout_seconds=timeout,
-                error_code_for=_retry_error_code,
-                request_id_for=_retry_request_id,
-                estimated_input_tokens=estimate_request_tokens(payload),
-                max_output_tokens=int(payload.get("max_tokens") or 0) or None,
-            )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 429:
-                raise AgentRateLimited(use_model, exc) from exc
-            api_error = self._build_api_error(
-                model=use_model, details=_error_details(exc.response), original=exc
-            )
-            if (capacity_reason := model_capacity_reason(api_error)) is not None:
-                log.warning(
-                    "ALGO-FAIL model_capacity "
-                    "(model=%s, error_type=%s)",
-                    use_model,
-                    type(api_error).__name__,
-                )
-                raise AgentModelCapacityError(
-                    use_model,
-                    "llm_complete",
-                    str(api_error),
-                    reason=capacity_reason,
-                    original=api_error,
-                ) from exc
-            raise api_error from exc
-        except (httpx.TransportError, ValueError) as exc:
-            raise self._build_api_error(model=use_model, original=exc) from exc
+            return await call_with_retries(send, **options)
+        except (httpx.HTTPStatusError, httpx.TransportError, ValueError) as exc:
+            raise self._failure(exc, model=use_model) from exc
 
     @staticmethod
     def _extract_text(payload: dict[str, Any]) -> str:
@@ -657,22 +746,8 @@ class AnthropicLLM(
         return "".join(parts)
 
     @staticmethod
-    def _extract_usage(payload: dict[str, Any]) -> tuple[int, int]:
-        prompt_tokens, completion_tokens = extract_usage_tokens(
-            payload,
-            input_keys=("input_tokens",),
-            output_keys=("output_tokens",),
-        )
-        details = AnthropicLLM._cache_usage(payload)
-        return prompt_tokens + sum(value or 0 for value in details.values()), completion_tokens
-
-    @staticmethod
-    def _cache_usage(payload: dict[str, Any]) -> dict[str, int | None]:
-        # Native input_tokens excludes both cache buckets.
-        return cache_usage_details(
-            payload.get("usage"), read_key="cache_read_input_tokens",
-            creation_key="cache_creation_input_tokens",
-        )
+    def _attempt_usage(payload: dict[str, Any]) -> AttemptUsage:
+        return AttemptUsage.from_native(payload.get("usage"), converse=False)
 
     def _call_thinking_and_effort(
         self, reasoning_effort: str | None, *, use_model: str
@@ -734,7 +809,6 @@ class AnthropicLLM(
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
     ) -> str:
@@ -746,7 +820,6 @@ class AnthropicLLM(
             model: Optional per-call model override. When omitted, the
                 provider uses ``self._default_model``.
             timeout: Per-call timeout budget in seconds.
-            state: Optional mutable agent state for token tracking.
             deadline: Optional absolute monotonic deadline for the full
                 run.
 
@@ -766,7 +839,6 @@ class AnthropicLLM(
             model=model,
             max_output_tokens=max_output_tokens,
             timeout=timeout,
-            state=state,
             deadline=deadline,
             reasoning_effort=reasoning_effort,
         )
@@ -780,7 +852,6 @@ class AnthropicLLM(
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
     ) -> LLMResponse:
@@ -802,8 +873,6 @@ class AnthropicLLM(
                 provider uses ``self._default_model``.
             timeout: Per-call timeout budget in seconds before retry and
                 deadline clamping. The default is ``REASONING_TIMEOUT``.
-            state: Optional mutable agent state that receives token counts
-                through ``track_tokens()`` when provided.
             deadline: Optional absolute monotonic deadline for the full
                 agent run.
 
@@ -855,19 +924,18 @@ class AnthropicLLM(
             deadline=deadline,
         )
 
-        prompt_tokens, completion_tokens = self._extract_usage(raw)
+        usage = self._attempt_usage(raw)
         response = LLMResponse(
             content=self._extract_text(raw),
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            **self._cache_usage(raw),
+            prompt_tokens=usage.input_tokens or 0,
+            completion_tokens=usage.output_tokens or 0,
+            cache_read_tokens=usage.cache_read_tokens,
+            cache_creation_tokens=usage.cache_creation_tokens,
             model=use_model,
             finish_reason=str(raw.get("stop_reason") or raw.get("stopReason") or ""),
             raw=raw,
             request_max_tokens=int(payload.get("max_tokens") or 0),
         )
-        if state is not None:
-            track_tokens(state, response)
         return response
 
     def supports_tool_calls(self, *, model: str | None = None) -> bool:
@@ -895,7 +963,7 @@ class AnthropicLLM(
         ``required`` forces a tool where the model and the request's thinking allow
         it; elsewhere the turn gets ``auto`` and an instruction in the system
         prompt, and a text answer raises
-        :class:`~inqtrix.exceptions.AgentRequiredToolCallMissing` for the kernel's
+        :class:`~inqtrix.harness.contracts.errors.AgentRequiredToolCallMissing` for the kernel's
         bounded correction. On a model whose thinking blocks are bound to an
         unchanged prefix, a request that returns blocks asks the API to drop a
         block whose prefix changed (the kernel's own compaction changes it).
@@ -912,6 +980,132 @@ class AnthropicLLM(
         """
         if deadline is not None:
             _check_deadline(deadline)
+        request = self._chat_request(
+            messages, tools=tools, model=model, max_output_tokens=max_output_tokens,
+            reasoning_effort=reasoning_effort, tool_choice=tool_choice,
+        )
+        raw = await self._arequest_json(
+            payload=request.payload, timeout=timeout, deadline=deadline, beta=request.beta
+        )
+        return self._chat_turn(raw, request)
+
+    def supports_streaming(self, *, model: str | None = None) -> bool:
+        """Claude streams the turns of every model this adapter serves."""
+        return True
+
+    async def astream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        max_output_tokens: int | None = None,
+        timeout: float = REASONING_TIMEOUT,
+        deadline: float | None = None,
+        reasoning_effort: str | None = None,
+        tool_choice: str | None = None,
+    ) -> AsyncIterator[ModelDelta]:
+        """The turn of :meth:`achat` in parts while Claude writes it: the same request, streamed.
+
+        Text goes on as it arrives and each tool call from its start; thinking, its
+        signature and redacted thinking go on only as finished blocks of the
+        provider's state (:class:`~inqtrix.providers._anthropic_messages.MessageStream`).
+        After ``message_stop`` the turn is held to the request as on the block path,
+        with the same errors, and its usage and finish follow. A stream that ends
+        without ``message_stop`` is incomplete
+        (:class:`~inqtrix.providers.attempts.IncompleteStreamError`), and an ``error``
+        event is the status error of its type; the one loop sends either again only
+        while no part went on. Closing the stream closes the response.
+        """
+        if deadline is not None:
+            _check_deadline(deadline)
+        request = self._chat_request(
+            messages, tools=tools, model=model, max_output_tokens=max_output_tokens,
+            reasoning_effort=reasoning_effort, tool_choice=tool_choice,
+        )
+        operation_deadline = _operation_deadline(timeout, deadline)
+        headers = self._headers(request.beta)
+        body = json.dumps({**request.payload, "stream": True}).encode("utf-8")
+        client = self._async_client()
+        answered: list[MessageStream] = []
+
+        async def send(settlement: AttemptSettlement) -> AsyncIterator[ModelDelta]:
+            async with client.stream(
+                "POST",
+                self._base_url,
+                content=body,
+                headers=headers,
+                timeout=_bounded_timeout(timeout, settlement.deadline),
+            ) as response:
+                if not response.is_success:
+                    await response.aread()
+                    response.raise_for_status()
+                settlement.accepted = True
+                message = MessageStream(request.model)
+                data: list[str] = []
+                async for line in response.aiter_lines():
+                    # Server-sent events: an event's data lines, then a blank line.
+                    if line.startswith("data:"):
+                        data.append(line[5:].removeprefix(" "))
+                    if line or not data:
+                        continue
+                    event = json.loads("\n".join(data))
+                    data = []
+                    if event.get("type") == "error":
+                        raise _stream_error(response, event)
+                    deltas = message.take(event)
+                    if event.get("type") in ("message_start", "message_delta"):
+                        settlement.usage = AttemptUsage.from_native(
+                            message.response()["usage"], converse=False,
+                            output_final=event["type"] == "message_delta" and "output_tokens" in (event.get("usage") or {}),
+                        )
+                    for delta in deltas:
+                        yield delta
+                    if message.stopped:
+                        settlement.response_model = str(message.response().get("model") or "")
+                        settlement.finish_reason = str(message.response().get("stop_reason") or "")
+                        answered.append(message)
+                        return
+            raise IncompleteStreamError("The Anthropic stream ended without message_stop.")
+
+        options = self._loop_options(
+            request.payload, model=request.model, timeout=timeout, deadline=deadline,
+            operation_deadline=operation_deadline,
+        )
+        try:
+            async with aclosing(stream_with_retries(send, **options)) as parts:
+                async for part in parts:
+                    yield part
+        except (httpx.HTTPStatusError, httpx.TransportError, ValueError) as exc:
+            raise self._failure(exc, model=request.model) from exc
+        turn = self._chat_turn(answered[-1].response(), request)
+        yield ModelDelta(
+            kind="usage",
+            usage=UsageBlock(
+                input_tokens=turn.prompt_tokens,
+                output_tokens=turn.completion_tokens,
+                cache_read_tokens=turn.cache_read_tokens,
+                cache_creation_tokens=turn.cache_creation_tokens,
+                reasoning_tokens=turn.reasoning_tokens,
+            ),
+        )
+        yield ModelDelta(kind="finish", finish_reason=turn.finish_reason, model=turn.model)
+
+    def _chat_request(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None,
+        model: str | None,
+        max_output_tokens: int | None,
+        reasoning_effort: str | None,
+        tool_choice: str | None,
+    ) -> _ChatRequest:
+        """The request of one chat turn (:meth:`achat`), for a whole answer and a stream alike.
+
+        Raises:
+            ValueError: The conversation has no Messages API form.
+        """
         use_model = model or self._default_model
         thinking_cfg, effort_value = self._call_thinking_and_effort(
             reasoning_effort, use_model=use_model
@@ -952,23 +1146,30 @@ class AnthropicLLM(
             payload["thinking"] = thinking_cfg
         if effort_value is not None:
             payload["output_config"] = {"effort": effort_value}
+        return _ChatRequest(payload, use_model, beta, instruction, tuple(tool_names))
 
-        raw = await self._arequest_json(
-            payload=payload, timeout=timeout, deadline=deadline, beta=beta
-        )
-        if bound:
-            _check_beta_arrival(raw, model=use_model)
-        prompt_tokens, completion_tokens = self._extract_usage(raw)
+    def _chat_turn(self, raw: dict[str, Any], request: _ChatRequest) -> ChatTurn:
+        """The turn of *raw*, the answer to *request*, held to the request as on every path.
+
+        Raises:
+            AgentStructuredOutputError: The model declined the request.
+            AgentToolArgumentsError: The output limit stopped the turn while it
+                wrote tool calls, or a tool call's input is no JSON object.
+            AgentRequiredToolCallMissing: A turn that had to call a tool answered in text.
+        """
+        if request.beta:
+            _check_beta_arrival(raw, model=request.model)
+        usage = self._attempt_usage(raw)
         turn = chat_turn(
             raw,
-            model=use_model,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cache=self._cache_usage(raw),
+            model=request.model,
+            prompt_tokens=usage.input_tokens or 0,
+            completion_tokens=usage.output_tokens or 0,
+            cache={"cache_read_tokens": usage.cache_read_tokens, "cache_creation_tokens": usage.cache_creation_tokens},
         )
-        if instruction and not turn.tool_calls:
+        if request.instruction and not turn.tool_calls:
             raise AgentRequiredToolCallMissing(
-                use_model, turn=turn, tool_names=tuple(tool_names)
+                request.model, turn=turn, tool_names=request.tool_names
             )
         return turn
 
@@ -996,7 +1197,6 @@ class AnthropicLLM(
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = REASONING_TIMEOUT,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
     ) -> StructuredLLMResponse:
@@ -1016,7 +1216,6 @@ class AnthropicLLM(
                 ``self._default_model``.
             max_output_tokens: Optional output-token budget.
             timeout: Per-call timeout before deadline clamping.
-            state: Optional mutable token-accounting state.
             deadline: Optional absolute monotonic deadline.
 
         Returns:
@@ -1072,7 +1271,7 @@ class AnthropicLLM(
             deadline=deadline,
         )
 
-        prompt_tokens, completion_tokens = self._extract_usage(raw)
+        usage = self._attempt_usage(raw)
         content = self._extract_text(raw)
         response = StructuredLLMResponse(
             parsed=parse_structured_response_content(
@@ -1081,17 +1280,16 @@ class AnthropicLLM(
                 schema_name=schema_name,
             ),
             content=content,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            **self._cache_usage(raw),
+            prompt_tokens=usage.input_tokens or 0,
+            completion_tokens=usage.output_tokens or 0,
+            cache_read_tokens=usage.cache_read_tokens,
+            cache_creation_tokens=usage.cache_creation_tokens,
             model=use_model,
             finish_reason=str(raw.get("stop_reason") or raw.get("stopReason") or ""),
             raw=raw,
             request_max_tokens=int(payload.get("max_tokens") or 0),
             schema_name=schema_name,
         )
-        if state is not None:
-            track_tokens(state, response)
         return response
 
     def is_available(self) -> bool:

@@ -22,15 +22,13 @@ pytest.importorskip("langchain")
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from inqtrix.providers.attempts import report_retry
-from inqtrix.agents.kernel.compaction import COMPACTION_STATE
-from inqtrix.agents.kernel.interrupts import (
-    TOOL_APPROVAL_INTERRUPT,
-    ask_user_clarification_id,
-    translate_kernel_interrupt,
-)
+from inqtrix.providers.attempts import AttemptUsage, call_with_retries
+from inqtrix.harness.runtime.compaction import COMPACTION_STATE
+from inqtrix.harness.runtime.interrupts import translate_kernel_interrupt
+from inqtrix.harness.contracts.ports import TOOL_APPROVAL_INTERRUPT
+from inqtrix.agents.kernel.projections.interaction import ask_user_clarification_id
 from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT
-from inqtrix.agents.kernel.middleware import KERNEL_SUMMARY_PROMPT
+from inqtrix.agents.kernel.compaction_texts import KERNEL_SUMMARY_PROMPT
 from inqtrix.harness.contracts.events import CONTEXT_COMPACTED_EVENT
 from inqtrix.providers.base import ChatTurn, LLMProvider, ToolCallRequest
 from inqtrix.server.routes import create_router, register_routes
@@ -42,8 +40,9 @@ from inqtrix.settings import (
     Settings,
     StorageSettings,
 )
-from inqtrix.untrusted_content import UNTRUSTED_FENCE_CLOSE
-from tests._segments import SegmentsHost, read_in_kernel_segment
+from inqtrix.harness.contracts.untrusted_content import UNTRUSTED_FENCE_CLOSE
+from tests.harness.runtime.test_compaction import _summary_turn
+from tests._segments import SegmentsHost
 
 HOST = SegmentsHost()
 
@@ -81,30 +80,34 @@ class ScriptedToolLLM(LLMProvider):
         return self._turns.pop(0)
 
 
-class RetryNotifyingToolLLM(ScriptedToolLLM):
-    """Kernel provider that reports one retry where a provider reports its retries."""
+class MeteredToolLLM(ScriptedToolLLM):
+    """Report each turn at the transport, optionally retrying the first request."""
 
-    def __init__(self, turns: list[ChatTurn]) -> None:
+    manages_provider_attempts = True
+
+    def __init__(self, turns: list[ChatTurn], *, retry: bool = False) -> None:
         super().__init__(turns)
-        self._retry_emitted = False
+        self._retry = retry
 
-    def chat(
-        self, messages: Any, *, tools: Any = None, model: Any = None, **kwargs: Any
-    ) -> ChatTurn:
-        if not self._retry_emitted:
-            self._retry_emitted = True
-            report_retry("model", {
-                "attempt": 1,
-                "max_attempts": 3,
-                "delay_seconds": 0.5,
-                "error_code": "rate_limited",
-                "operation": "chat",
-            })
-        return super().chat(
-            messages,
-            tools=tools,
-            model=model,
-            **kwargs,
+    async def achat(self, messages: Any, **kwargs: Any) -> ChatTurn:
+        async def send(settlement) -> ChatTurn:
+            if self._retry:
+                self._retry = False
+                raise RuntimeError("provider busy")
+            turn = self.chat(messages, **kwargs)
+            settlement.usage = AttemptUsage(turn.prompt_tokens, turn.completion_tokens, turn.cache_read_tokens)
+            return turn
+
+        return await call_with_retries(
+            send,
+            estimated_input_tokens=40, max_output_tokens=25,
+            provider_label="Scripted",
+            model="high-model",
+            operation="chat",
+            deadline=time.monotonic() + 30.0,
+            outer_deadline=None,
+            timeout_label="Scripted",
+            transient_for=lambda _exc: True,
         )
 
 
@@ -128,14 +131,9 @@ class SummarizingToolLLM(ScriptedToolLLM):
         if not prompt.startswith(self._SUMMARY_HEAD):
             return super().chat(messages, tools=tools, model=model, **kwargs)
         self.summary_requests.append(prompt)
-        return ChatTurn(
-            text=f"Zusammenfassung {len(self.summary_requests)}.",
-            tool_calls=(),
-            finish_reason="stop",
-            model="high-model",
-            prompt_tokens=30,
-            completion_tokens=5,
-            raw=None,
+        return replace(
+            _summary_turn(f"Zusammenfassung {len(self.summary_requests)}."),
+            model="high-model", prompt_tokens=30, completion_tokens=5,
         )
 
 
@@ -214,8 +212,6 @@ def make_kernel_client(
     llm: ScriptedToolLLM,
     *,
     max_tokens_per_run: int = 0,
-    max_tool_calls: int = 30,
-    max_iterations: int = 73,
     platform_overrides: dict[str, Any] | None = None,
 ) -> TestClient:
     settings = Settings(
@@ -226,8 +222,6 @@ def make_kernel_client(
     settings.agent_platform = AgentPlatformSettings(
         INQTRIX_AGENT_ALLOW_VOLATILE=True,
         INQTRIX_AGENT_KERNEL_ENABLED=True,
-        INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS=max_tool_calls,
-        INQTRIX_AGENT_KERNEL_MAX_ITERATIONS=max_iterations,
         **(platform_overrides or {}),
     )
     if max_tokens_per_run:
@@ -264,8 +258,10 @@ def wait_status(
     pytest.fail(f"run {run_id} never reached {statuses}")
 
 
-def run_events(client: TestClient, run_id: str) -> list[dict[str, Any]]:
-    with client.stream("GET", f"/v1/runs/{run_id}/events") as stream:
+def run_events(client: TestClient, run_id: str, *, after: int | None = None) -> list[dict[str, Any]]:
+    """The frames of the run's event stream, from its start or, as a viewer reconnects, after *after*."""
+    params = {} if after is None else {"after": after}
+    with client.stream("GET", f"/v1/runs/{run_id}/events", params=params) as stream:
         body = stream.read().decode("utf-8")
     return [
         json.loads(line[6:])
@@ -276,7 +272,7 @@ def run_events(client: TestClient, run_id: str) -> list[dict[str, Any]]:
 
 def test_default_mode_flip_requires_registered_kernel():
     settings = Settings(
-        agent=AgentSettings(DEPTH="deep"),
+        agent=AgentSettings(AGENT_TIER="tief"),
         server=ServerSettings(),
         storage=StorageSettings(backend="memory", database_url=""),
     )
@@ -287,7 +283,7 @@ def test_default_mode_flip_requires_registered_kernel():
     with _client_for(settings, ScriptedToolLLM([])) as client:
         agent = client.get("/v1/capabilities").json()["agent"]
         assert agent["default_mode"] == "agent_kernel"
-        assert agent["default_depth"] == "deep"
+        assert agent["default_tier"] == "tief"
 
     # Kernel configured as default but NOT registered (rollout switch
     # off): no mode is published, so the desk never submits a 400 mode;
@@ -305,14 +301,32 @@ def test_default_mode_flip_requires_registered_kernel():
         payload = client.get("/v1/capabilities").json()
         agent = payload["agent"]
         assert agent["default_mode"] is None
-        assert agent["default_depth"] == "normal"
+        assert agent["default_tier"] == "standard"
         assert payload["features"]["agent_desk"] is True
         assert "workspace_agent" not in payload["features"]
         assert payload["feature_status"]["agent_kernel"]["reason_code"] == "operator_disabled"
 
 
-def test_kernel_model_retries_use_agent_activity_channel():
-    llm = RetryNotifyingToolLLM([_answer_turn()])
+def test_kernel_model_retries_show_as_the_model_turns_liveness(monkeypatch):
+    """A retried model call lives in its turn's progress, as numbers: no stored row, no sentence."""
+    from inqtrix.providers import base
+    from inqtrix.runs import live_channel
+    from inqtrix.services import execution_context
+
+    monkeypatch.setattr(base, "_retry_delay_seconds", lambda *_args: 0.0)
+    sent: list[Any] = []
+
+    def recording_sender(channel: Any, **route: Any) -> Any:
+        send = live_channel.progress_sender(channel, **route)
+
+        async def record(frames: Any) -> None:
+            sent.extend(frames)
+            await send(frames)
+
+        return record
+
+    monkeypatch.setattr(execution_context, "progress_sender", recording_sender)
+    llm = MeteredToolLLM([_answer_turn()], retry=True)
     client = make_kernel_client(llm)
     with client:
         response = client.post(
@@ -322,18 +336,15 @@ def test_kernel_model_retries_use_agent_activity_channel():
         assert response.status_code == 202, response.text
         run_id = response.json()["run_id"]
         wait_status(client, run_id, {"completed"})
-        retries = [
-            event["data"]
-            for event in run_events(client, run_id)
-            if event["type"] == "inqtrix.agent.activity"
-            and event["data"].get("retry")
-        ]
+        events = run_events(client, run_id)
 
-    assert len(retries) == 1
-    assert retries[0]["scope"] == "run"
-    assert retries[0]["phase"] == "execution"
-    assert retries[0]["purpose"] == "Agent-Antwort wird fortgesetzt"
-    assert retries[0]["retry"]["max_attempts"] == 3
+    turn = [
+        frame.liveness
+        for frame in sent
+        if (frame.scope, frame.scope_id) == ("run", "model_turn") and frame.liveness is not None
+    ]
+    assert turn and (turn[-1].provider_calls, turn[-1].retries) == (2, 1)
+    assert [event for event in events if event["type"] == "inqtrix.agent.activity"] == []
 
 
 def test_kernel_completion_materializes_answer_artifact():
@@ -464,7 +475,7 @@ def test_an_answer_wakes_only_the_run_whose_open_question_it_answers():
 
     with client:
         first, second = (
-            client.post("/v1/runs", json={"question": question, "mode": "agent_kernel"}).json()["run_id"]
+            client.post("/v1/runs", json={"question": question, "mode": "agent_kernel", "agent_overrides": {"tier": "tief"}}).json()["run_id"]
             for question in ("Fasse den EU AI Act zusammen.", "Fasse den Data Act zusammen.")
         )
         for run_id in (first, second):
@@ -494,10 +505,64 @@ def test_an_answer_wakes_only_the_run_whose_open_question_it_answers():
     assert (still_waiting, len(llm.chat_calls)) == ("waiting_for_input", 5)
 
 
-def test_tool_limit_extension_resumes_checkpoint_without_repeating_model_call():
+def test_a_batch_over_the_tool_limit_counts_the_calls_before_it_and_asks_room_for_all(monkeypatch):
+    """The limit card counts the calls made before the overflowing batch as used and proposes a
+    limit that holds the whole batch; the segment that resumes starts from the calls counted
+    before it and announces its work with them."""
+    first = _two_read_calls_turn()
+
+    def reads(*indexes: int) -> ChatTurn:
+        return replace(
+            first,
+            tool_calls=tuple(
+                ToolCallRequest(id=f"call_read000{index}", name="read_canvas", arguments={"artifact_id": f"missing-{index}"})
+                for index in indexes
+            ),
+        )
+
+    llm = ScriptedToolLLM([reads(1), reads(3, 4, 5), reads(6), _answer_turn()])
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
+    client = make_kernel_client(llm)
+    with client:
+        run_id = client.post(
+            "/v1/runs", json={"question": "Auftrag.", "mode": "agent_kernel"}
+        ).json()["run_id"]
+        cards: list[str] = []
+        for _ in range(2):
+            wait_status(client, run_id, {"waiting_for_input"})
+            [card] = [
+                row for row in client.get(f"/v1/runs/{run_id}/clarifications").json()["data"]
+                if row["status"] == "pending"
+            ]
+            cards.append(card["clarification_id"].split("_limit_")[1])
+            answered = client.post(
+                f"/v1/runs/{run_id}/clarifications/{card['clarification_id']}",
+                json={"option_id": "extend"},
+            )
+            assert answered.status_code == 200, answered.text
+        wait_status(client, run_id, {"completed"})
+        events = run_events(client, run_id)
+
+    # A card's id carries kind, used calls, limit, proposed limit and ceiling. One call ran before
+    # the batch of three, so the proposed limit has room for all four; the resumed segment starts
+    # from those four, and its next call overflows again.
+    assert cards == ["tool_calls_1_1_4_60", "tool_calls_4_4_8_60"]
+    # Each segment writes the run's snapshot as its work begins.
+    announced = [
+        event["data"]["snapshot"]["execution"]["limits"]["tool_calls"]["used"]
+        for event in events
+        if event["type"] == "inqtrix.run.snapshot"
+    ]
+    assert announced == [0, 4, 5]
+
+
+def test_tool_limit_extension_resumes_checkpoint_without_repeating_model_call(monkeypatch):
     """An explicit extension continues the rejected batch exactly once."""
     llm = ScriptedToolLLM([_two_read_calls_turn(), _answer_turn()])
-    client = make_kernel_client(llm, max_tool_calls=1)
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
+    client = make_kernel_client(llm)
     with client:
         run_id = client.post(
             "/v1/runs", json={"question": "Auftrag.", "mode": "agent_kernel"}
@@ -541,10 +606,46 @@ def test_tool_limit_extension_resumes_checkpoint_without_repeating_model_call():
         assert stored[0]["option_id"] == "extend"
 
 
-def test_tool_limit_partial_requires_explicit_choice_and_calls_no_model():
+def test_a_raised_tool_limit_resumes_on_the_graph_the_run_started_with(monkeypatch):
+    """The tool limit is read when a call is made: raising it compiles no second graph."""
+    from inqtrix.harness.runtime import graph_build as harness
+
+    compiled: list[int] = []
+    build = harness.build_kernel_agent
+
+    def counting_build(*args: Any, **kwargs: Any) -> Any:
+        compiled.append(1)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(harness, "build_kernel_agent", counting_build)
+    llm = ScriptedToolLLM([_two_read_calls_turn(), _answer_turn()])
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
+    client = make_kernel_client(llm)
+    with client:
+        run_id = client.post(
+            "/v1/runs", json={"question": "Auftrag.", "mode": "agent_kernel"}
+        ).json()["run_id"]
+        wait_status(client, run_id, {"waiting_for_input"})
+        [row] = client.get(f"/v1/runs/{run_id}/clarifications").json()["data"]
+        answered = client.post(
+            f"/v1/runs/{run_id}/clarifications/{row['clarification_id']}",
+            json={"option_id": "extend"},
+        )
+        assert answered.status_code == 200, answered.text
+        wait_status(client, run_id, {"completed"})
+
+        limits = client.get(f"/v1/runs/{run_id}/result").json()["execution"]["limits"]
+    assert limits["tool_calls"]["used"] == 2 and limits["tool_calls"]["limit"] == 2
+    assert len(compiled) == 1
+
+
+def test_tool_limit_partial_requires_explicit_choice_and_calls_no_model(monkeypatch):
     """A reached limit remains parked until the user accepts a partial."""
     llm = ScriptedToolLLM([_two_read_calls_turn()])
-    client = make_kernel_client(llm, max_tool_calls=1)
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
+    client = make_kernel_client(llm)
     with client:
         run_id = client.post(
             "/v1/runs", json={"question": "Auftrag.", "mode": "agent_kernel"}
@@ -576,59 +677,25 @@ def test_tool_limit_partial_requires_explicit_choice_and_calls_no_model():
         assert len(llm.chat_calls) == 1
 
 
-def test_step_limit_extensions_use_cumulative_checkpoint_coordinate():
-    """Repeated resumes widen one cumulative allowance, not fresh segments."""
-    llm = ScriptedToolLLM([_answer_turn()])
-    client = make_kernel_client(llm, max_iterations=3)
-    with client:
-        run_id = client.post(
-            "/v1/runs", json={"question": "Auftrag.", "mode": "agent_kernel"}
-        ).json()["run_id"]
-
-        answered_limits = 0
-        for _ in range(4):
-            summary = wait_status(
-                client, run_id, {"waiting_for_input", "completed", "failed"}
-            )
-            if summary["status"] == "completed":
-                break
-            assert summary["status"] == "waiting_for_input", summary
-            rows = client.get(
-                f"/v1/runs/{run_id}/clarifications"
-            ).json()["data"]
-            pending = [row for row in rows if row["status"] == "pending"]
-            assert len(pending) == 1
-            # "Auftrag." carries no resolvable language signal, so the card
-            # is written in the neutral fallback (English), never silently
-            # in German. The DE/EN pair itself is pinned as a unit in
-            # tests/agents/test_limit_contract.py.
-            assert "work steps" in pending[0]["question"]
-            response = client.post(
-                f"/v1/runs/{run_id}/clarifications/"
-                f"{pending[0]['clarification_id']}",
-                json={"option_id": "extend"},
-            )
-            assert response.status_code == 200, response.text
-            answered_limits += 1
-        result_summary = wait_status(client, run_id, {"completed", "failed"})
-        assert result_summary["status"] == "completed", result_summary
-        assert answered_limits >= 1
-        assert len(llm.chat_calls) == 1
-        step_limit = client.get(f"/v1/runs/{run_id}/result").json()[
-            "execution"
-        ]["limits"]["steps"]
-        assert step_limit["used"] <= step_limit["limit"]
-        assert step_limit["limit"] <= step_limit["ceiling"]
+def test_a_completed_answer_does_not_advertise_an_internal_recursion_limit():
+    model = MeteredToolLLM([_answer_turn()])
+    with make_kernel_client(model) as client:
+        rid = client.post("/v1/runs", json={"question": "Auftrag.", "mode": "agent_kernel"}).json()["run_id"]
+        wait_status(client, rid, {"completed"})
+        assert len(model.chat_calls) == 1
+        limits = client.get(f"/v1/runs/{rid}/result").json()["execution"]["limits"]
+        assert "steps" not in limits
+        assert not any(row["type"] == "inqtrix.agent.limit.reached" for row in run_events(client, rid))
 
 
 def test_input_from_the_prompt_cache_stays_out_of_the_run_budget():
     """A long run sends the same text with every call: that is repetition, not work."""
     cached = {"prompt_tokens": 1000, "cache_read_tokens": 950, "completion_tokens": 10}
-    llm = ScriptedToolLLM(
+    llm = MeteredToolLLM(
         [replace(_ask_turn(), **cached), replace(_answer_turn(), **cached)]
     )
-    # 1,010 tokens sent per call are far beyond this limit, 60 counted are not.
-    client = make_kernel_client(llm, max_tokens_per_run=200)
+    # Each call sends 1,010 tokens. The two calls charge only 120 of the 150-token allowance.
+    client = make_kernel_client(llm, max_tokens_per_run=150)
     with client:
         run_id = client.post(
             "/v1/runs", json={"question": "Auftrag.", "mode": "agent_kernel"}
@@ -644,7 +711,9 @@ def test_input_from_the_prompt_cache_stays_out_of_the_run_budget():
 
     assert result["usage"]["prompt_tokens"] == 100
     assert result["usage"]["completion_tokens"] == 20
-    assert result["execution"]["limits"]["tokens"]["used"] == 120
+    tokens = result["execution"]["limits"]["tokens"]
+    assert tokens["used"] == 120
+    assert (tokens["limit"], tokens["ceiling"], tokens["extendable"]) == (150, 150, False)
 
 
 def test_two_ask_user_rounds_use_distinct_rows():
@@ -676,7 +745,7 @@ def test_two_ask_user_rounds_use_distinct_rows():
     client = make_kernel_client(llm)
     with client:
         run_id = client.post(
-            "/v1/runs", json={"question": "Auftrag.", "mode": "agent_kernel"}
+            "/v1/runs", json={"question": "Auftrag.", "mode": "agent_kernel", "agent_overrides": {"tier": "tief"}}
         ).json()["run_id"]
 
         wait_status(client, run_id, {"waiting_for_input"})
@@ -705,22 +774,17 @@ def test_two_ask_user_rounds_use_distinct_rows():
 
 
 def test_token_budget_stops_the_kernel_across_segments():
-    """The per-run cap counts checkpointed spend from earlier segments.
-
-    Segment 1 books 52 tokens (over the 30-token cap); the resumed
-    segment's first model call must abort BEFORE reaching the provider and
-    terminate with the distinct token-budget failure type.
-    """
-    llm = ScriptedToolLLM([_ask_turn(), _answer_turn()])
-    client = make_kernel_client(llm, max_tokens_per_run=30)
+    """The first turn fits, leaving too little capacity for even one more request."""
+    llm = MeteredToolLLM([_ask_turn(), _answer_turn()])
+    client = make_kernel_client(llm, max_tokens_per_run=90)
     with client:
         token_limit = client.get("/v1/capabilities").json()["agent"]["limits"][
             "tokens"
         ]
         assert token_limit == {
             "enabled": True,
-            "limit": 30,
-            "ceiling": 30,
+            "limit": 90,
+            "ceiling": 90,
             "recoverable": False,
             "extendable": False,
             "reason": "operator_ceiling_exactly_once_required",
@@ -730,6 +794,7 @@ def test_token_budget_stops_the_kernel_across_segments():
         ).json()["run_id"]
         wait_status(client, run_id, {"waiting_for_input"})
         rows = client.get(f"/v1/runs/{run_id}/clarifications").json()["data"]
+        assert len(llm.chat_calls) == 1, rows[0]["question"]
         client.post(
             f"/v1/runs/{run_id}/clarifications/"
             f"{rows[0]['clarification_id']}",
@@ -737,21 +802,18 @@ def test_token_budget_stops_the_kernel_across_segments():
         )
         summary = wait_status(client, run_id, {"failed", "completed"})
         assert summary["status"] == "failed"
-        assert summary["error"]["type"] == "token_budget_exceeded"
+        assert summary["error"]["type"] == "budget_exhausted"
+        assert summary["error"]["meter"] == "input_tokens"
+        assert summary["snapshot"]["budget"]["meters"]["input_tokens"]["committed"] == 40
+        assert summary["snapshot"]["budget"]["meters"]["output_tokens"]["committed"] == 12
         limit_events = [
             event
             for event in run_events(client, run_id)
             if event["type"] == "inqtrix.agent.limit.reached"
         ]
         assert limit_events[-1]["data"] == {
-            "kind": "tokens",
-            "used": 52,
-            "limit": 30,
-            "ceiling": 30,
-            "extendable": False,
-            "recoverable": False,
-            "reason": "operator_ceiling_exactly_once_required",
-            "state": "failed_at_model_boundary",
+            "kind": "input_tokens", "meter": "input_tokens", "extendable": False,
+            "recoverable": False, "state": "failed_at_model_boundary",
         }
         # The second scripted turn was never consumed: the abort fired
         # at the model boundary, not after another paid call.
@@ -844,11 +906,8 @@ def test_a_second_compaction_after_a_park_folds_the_first_and_keeps_the_assignme
         sections = [
             json.loads(
                 asyncio.run(
-                    read_in_kernel_segment(
-                        segment := HOST.open(principal=None, run_id=run_id),
-                        lambda: client.container.agent_source_service.read_archive(  # type: ignore[attr-defined]
-                            section_id, segment
-                        ),
+                    client.container.agent_source_service.read_archive(  # type: ignore[attr-defined]
+                        section_id, HOST.open(principal=None, run_id=run_id)
                     )
                 )[0].text
             )
@@ -1116,13 +1175,11 @@ def test_ask_user_discards_empty_question_without_parking():
     from inqtrix.agents.kernel.deps import (
         KernelDeps,
         run_coro,
-        set_kernel_deps,
     )
     from tests._catalog import bound_kernel_tools, kernel_segment
 
     store = MemoryAgentControlStore()
-    set_kernel_deps(
-        kernel_segment(
+    deps = kernel_segment(
             KernelDeps(
                 run_id="run_guard",
                 control=store,
@@ -1133,23 +1190,19 @@ def test_ask_user_discards_empty_question_without_parking():
                 timeout=1.0,
             )
         )
+    ask_user = {tool.name: tool for tool in bound_kernel_tools(deps)}["ask_user"]
+    message = ask_user.invoke(
+        {
+            "name": "ask_user",
+            "type": "tool_call",
+            "id": "call_guard1",
+            "args": {
+                "question": "   ",
+                "options": [],
+                "default_assumption": "Kompakt",
+            },
+        }
     )
-    try:
-        ask_user = {tool.name: tool for tool in bound_kernel_tools()}["ask_user"]
-        message = ask_user.invoke(
-            {
-                "name": "ask_user",
-                "type": "tool_call",
-                "id": "call_guard1",
-                "args": {
-                    "question": "   ",
-                    "options": [],
-                    "default_assumption": "Kompakt",
-                },
-            }
-        )
-    finally:
-        set_kernel_deps(None)
     result = str(message.content)
     assert "discarded" in result
     assert "Kompakt" in result
@@ -1212,7 +1265,7 @@ def test_result_usage_and_metrics_sum_all_segments():
     the run.completed metrics carried only the resumed segment's 60/25
     while the limits said 137.
     """
-    llm = ScriptedToolLLM([_ask_turn(), _answer_turn()])
+    llm = MeteredToolLLM([_ask_turn(), _answer_turn()])
     client = make_kernel_client(llm, max_tokens_per_run=1000)
     with client:
         run_id = client.post(
@@ -1277,12 +1330,12 @@ def test_partial_answer_names_what_the_run_already_wrote():
 
     from inqtrix.agents.kernel.algorithm import _partial_limit_answer
 
-    gate = SimpleNamespace(kind="steps")
+    gate = SimpleNamespace(kind="model_calls")
     answer = _partial_limit_answer(
         gate,  # type: ignore[arg-type]
         [],
         language="de",
-        documents=["memo [Pilot]  Sonderregeln.md"],
+        documents=["memo [Pilot]  Sonderregeln.md"], higher_tier=True,
     )
     assert "### Bereits im Canvas\n\n- memo (Pilot) Sonderregeln.md" in answer
     assert "höheren Stufe" in answer
@@ -1306,7 +1359,7 @@ def test_partial_answer_gives_one_document_one_line():
     from inqtrix.agents.kernel.algorithm import _partial_limit_answer
 
     answer = _partial_limit_answer(
-        SimpleNamespace(kind="steps"),  # type: ignore[arg-type]
+        SimpleNamespace(kind="model_calls"),  # type: ignore[arg-type]
         [
             {"label": "K1", "title": "Leitfaden"},
             {"label": "K2", "title": "Leitfaden"},
@@ -1391,13 +1444,14 @@ def test_the_durable_request_hands_over_the_users_half_of_its_transcript():
     from inqtrix.agents.kernel.algorithm import _request_user_text
     from inqtrix.harness.contracts.results import RunRequest
 
-    text = _request_user_text(RunRequest(
+    extra, history = _request_user_text(RunRequest(
         question="Fasse zusammen.",
         history="User: bitte kd_user\nAssistant: laut kd_model gilt X.",
         report_requirement="Beziehe dich auf kd_guide.",
     ))
-    assert "kd_user" in text and "kd_guide" in text
-    assert "kd_model" not in text
+    assert history == "bitte kd_user"
+    assert "kd_guide" in extra
+    assert "kd_model" not in extra and "kd_user" not in extra
 
 
 def test_an_answered_round_is_recorded_as_clarified_once():
@@ -1406,7 +1460,7 @@ def test_an_answered_round_is_recorded_as_clarified_once():
     from types import SimpleNamespace
 
     from inqtrix.agents.control_memory import MemoryAgentControlStore
-    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps
     from inqtrix.agents.kernel.projections.interaction import ask_user_text
 
     deps = KernelDeps(
@@ -1423,14 +1477,299 @@ def test_an_answered_round_is_recorded_as_clarified_once():
         option_id="", default_assumption="EU",
     )
     unanswered = SimpleNamespace(**{**vars(answered), "answer": ""})
-    set_kernel_deps(deps)
-    try:
-        first, _ = ask_user_text(answered)
-        again, _ = ask_user_text(answered)
-        silent, _ = ask_user_text(unanswered)
-    finally:
-        set_kernel_deps(None)
+    first, _ = ask_user_text(deps, answered)
+    again, _ = ask_user_text(deps, answered)
+    silent, _ = ask_user_text(deps, unanswered)
 
     assert first == again == "Question: Welche Region?\nUser's answer: Nur EU"
     assert silent == "The user did not answer. Continue with the assumption: EU."
     assert deps.clarified_answers == [first]
+
+
+def test_an_answered_round_is_recorded_on_the_segment_whose_host_projects_it():
+    """The host hands its own segment to the projection; a segment the calling context holds stays untouched."""
+    from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.agents.kernel.deps import KernelDeps
+    from inqtrix.agents.kernel.tool_host import KernelToolHost
+    from tests._process_loop import run_on_configured_loop
+
+    def segment(run_id: str) -> KernelDeps:
+        return KernelDeps(
+            run_id=run_id, control=MemoryAgentControlStore(), platform=None, llm=None,  # type: ignore[arg-type]
+            model=None, reasoning_effort=None, timeout=1.0,
+        )
+
+    own, other = segment("run_own"), segment("run_other")
+    answered = SimpleNamespace(
+        questions=[], question="Welche Region?", options=[], answers={}, answer="Nur EU",
+        option_id="", default_assumption="EU",
+    )
+    text, _ = run_on_configured_loop(KernelToolHost(own.segment_context()).project(
+        SimpleNamespace(operation_id="interaction.ask_user"), SimpleNamespace(output=answered), {},
+    ))
+
+    assert own.clarified_answers == [text]
+    assert other.clarified_answers == []
+
+
+def test_a_viewer_reconnecting_on_a_row_the_log_no_longer_holds_keeps_its_chain():
+    """A viewer reconnects with its cursor on a row deleted from the run's log, and the chain holds.
+
+    The viewer last applied the question the run asked. Once the run has finished, that row leaves
+    the log, as the compaction of a finished log will delete rows, and the viewer reconnects after it.
+    The reply anchors its chain at the cursor: the first frame names the cursor as its
+    ``prev_sequence``, each further frame the one before it, and the reply holds every row the log
+    still has after the cursor, in order. A viewer applies a frame only where it names the last
+    sequence it applied and loads again after that sequence at a break: a chain anchored at the row
+    before the cursor would send it after the same cursor again and again.
+    """
+    from inqtrix.harness.contracts.events import CLARIFICATION_REQUESTED_EVENT
+
+    client = make_kernel_client(ScriptedToolLLM([_ask_turn(), _answer_turn()]))
+    with client:
+        run_id = client.post(
+            "/v1/runs", json={"question": "Fasse den EU AI Act zusammen.", "mode": "agent_kernel"}
+        ).json()["run_id"]
+        wait_status(client, run_id, {"waiting_for_input"})
+        [row] = client.get(f"/v1/runs/{run_id}/clarifications").json()["data"]
+        answered = client.post(
+            f"/v1/runs/{run_id}/clarifications/{row['clarification_id']}", json={"option_id": "q1_o1"}
+        )
+        assert answered.status_code == 200, answered.text
+        wait_status(client, run_id, {"completed"})
+        [cursor] = [
+            event["sequence"]
+            for event in run_events(client, run_id)
+            if event["type"] == CLARIFICATION_REQUESTED_EVENT
+        ]
+        store = client.container.run_store  # type: ignore[attr-defined]
+        with store._lock:
+            log = store._records[run_id].events
+            log.remove(next(event for event in log if event["sequence"] == cursor))
+            kept = [event["sequence"] for event in log]
+        frames = run_events(client, run_id, after=cursor)
+        past_the_end = run_events(client, run_id, after=frames[-1]["sequence"])
+
+    # The row before the cursor is still logged: a chain anchored there would not name the cursor.
+    assert cursor - 1 in kept and cursor not in kept
+    sequences = [frame["sequence"] for frame in frames]
+    assert frames[0]["prev_sequence"] == cursor
+    assert sequences == [sequence for sequence in kept if sequence > cursor]
+    # The viewer applies the whole reply in one pass and finds nothing after its last frame: it
+    # loads after the cursor once, and never again.
+    assert [frame["prev_sequence"] for frame in frames] == [cursor, *sequences[:-1]]
+    assert past_the_end == []
+
+
+def reload_with_cursor_reset(
+    client: TestClient, run_id: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Reload a run as a viewer does with its cursor reset: the summary, then the log replayed from 0.
+
+    The replay takes the viewer's way for a run that is not over, the JSON page of its events. It
+    comes whole and chained from 0: the sequences run without a gap, each row names the one before
+    it, and the summary's ``last_event_sequence`` names the last row, so summary and log tell one
+    state.
+    """
+    summary = client.get(f"/v1/runs/{run_id}").json()
+    page = client.get(f"/v1/runs/{run_id}/events", params={"format": "json", "after": 0}).json()
+    sequences = [event["sequence"] for event in page["data"]]
+    assert sequences == list(range(1, len(sequences) + 1)), sequences
+    assert [event["prev_sequence"] for event in page["data"]] == [0, *sequences[:-1]]
+    assert (page["has_more"], page["next_after"]) == (False, sequences[-1])
+    assert summary["last_event_sequence"] == sequences[-1]
+    return summary, page["data"]
+
+
+def test_two_parallel_children_hold_their_parent_through_a_reload_and_wake_it_once(monkeypatch):
+    """Two children of one delegation work at the same time; a reload finds the waiting tree as stored.
+
+    A child opens no interaction of its own: a role asks nobody, and research and knowledge never
+    park. So the tree waits on work alone: the parent waits for its children, and no run of it holds
+    a question or an approval. A viewer that reloads with its cursor reset finds that state in the
+    stored rows and in the parent's log, with a line for each child. The children then end one
+    after the other: the first end leaves the parent waiting, the last one wakes it, once.
+    """
+    import threading
+
+    import inqtrix.research.web_research as web_research_module
+    from inqtrix.harness.contracts.events import CHILD_PROGRESS_EVENT, RUN_COMPLETED_EVENT
+    from tests.contract._app import minimal_agent_result
+
+    strands = ("Strang A", "Strang B")
+    entered = {strand: threading.Event() for strand in strands}
+    released = {strand: threading.Event() for strand in strands}
+
+    def held_child_graph(question: str, **kwargs: Any) -> dict[str, Any]:
+        # Each child works until the test releases it.
+        [strand] = [strand for strand in strands if strand in question]
+        entered[strand].set()
+        released[strand].wait(timeout=10)
+        return minimal_agent_result(answer=f"Bericht zu {strand}.")
+
+    monkeypatch.setattr(web_research_module, "run_web_graph", held_child_graph)
+    batch = replace(
+        _ask_turn(),
+        tool_calls=(
+            ToolCallRequest(
+                id="call_batch0001",
+                name="delegate_batch",
+                arguments={"assignments": [{"objective": strand, "mode": "research"} for strand in strands]},
+            ),
+        ),
+    )
+    llm = ScriptedToolLLM([batch, _answer_turn()])
+    client = make_kernel_client(llm)
+    with client:
+        try:
+            parent = client.post(
+                "/v1/runs",
+                json={
+                    "question": "Vergleiche beide Stränge.",
+                    "agent_overrides": {"tier": "gruendlich"},
+                    "mode": "agent_kernel",
+                    "autonomy": "autonomous",
+                    "tool_directives": ["web_research"],
+                },
+            ).json()["run_id"]
+            wait_status(client, parent, {"waiting_for_children"})
+            assert all(entered[strand].wait(timeout=10) for strand in strands), "the children never ran together"
+            children = {
+                child["origin_key"]: child
+                for child in client.get(f"/v1/runs/{parent}/children").json()["data"]
+            }
+            summary, events = reload_with_cursor_reset(client, parent)
+            interactions = [
+                client.get(f"/v1/runs/{run_id}/{rows}").json()["data"]
+                for run_id in (parent, *(child["run_id"] for child in children.values()))
+                for rows in ("clarifications", "approvals")
+            ]
+            first, last = (children[f"call_batch0001:{index}"]["run_id"] for index in (0, 1))
+            released["Strang A"].set()
+            wait_status(client, first, {"completed"})
+            between = client.get(f"/v1/runs/{parent}").json()
+            released["Strang B"].set()
+            done = wait_status(client, parent, {"completed"})
+            log = run_events(client, parent)
+        finally:
+            for event in released.values():
+                event.set()
+
+    assert {key: (child["status"], child["parent_run_id"]) for key, child in children.items()} == {
+        "call_batch0001:0": ("running", parent),
+        "call_batch0001:1": ("running", parent),
+    }
+    assert summary["status"] == "waiting_for_children"
+    assert {event["data"]["child_run_id"] for event in events if event["type"] == CHILD_PROGRESS_EVENT} == {
+        first,
+        last,
+    }
+    assert interactions == [[]] * 6
+    # The first child's end leaves the parent waiting; the last one wakes it, once.
+    assert (between["status"], between["timing"]["resume_count"]) == ("waiting_for_children", 0)
+    assert done["timing"]["resume_count"] == 1
+    # Each child ends once, as its parent's log records it.
+    assert sorted(
+        event["data"]["child_run_id"]
+        for event in log
+        if event["type"] == CHILD_PROGRESS_EVENT and event["data"]["event_type"] == RUN_COMPLETED_EVENT
+    ) == sorted([first, last])
+    assert len(llm.chat_calls) == 2
+
+
+def test_two_runs_waiting_on_their_questions_survive_a_reload_and_an_answer_wakes_its_own():
+    """Two runs wait at the same time, each on its own question; a reload finds both as stored.
+
+    A viewer that reloads both runs with its cursor reset finds two pending rows under two ids,
+    both runs waiting for input, and each run's log naming its own row. The answer to one question
+    then wakes only its run: the other keeps waiting on its unchanged row until its own answer
+    comes, and each run wakes once.
+    """
+    from inqtrix.harness.contracts.events import CLARIFICATION_REQUESTED_EVENT
+
+    llm = ScriptedToolLLM([_ask_turn(), _ask_turn(), _answer_turn(), _answer_turn()])
+    client = make_kernel_client(llm)
+    with client:
+        runs = [
+            client.post("/v1/runs", json={"question": question, "mode": "agent_kernel"}).json()["run_id"]
+            for question in ("Fasse den EU AI Act zusammen.", "Fasse den Data Act zusammen.")
+        ]
+        parked = [
+            wait_status(client, run_id, {"waiting_for_input", "completed", "failed"})["status"]
+            for run_id in runs
+        ]
+        assert parked == ["waiting_for_input"] * 2, "a run did not wait on its own question"
+        reloaded = [reload_with_cursor_reset(client, run_id) for run_id in runs]
+        rows = [client.get(f"/v1/runs/{run_id}/clarifications").json()["data"] for run_id in runs]
+        approvals = [client.get(f"/v1/runs/{run_id}/approvals").json()["data"] for run_id in runs]
+        first, second = runs
+        answered = client.post(
+            f"/v1/runs/{first}/clarifications/{rows[0][0]['clarification_id']}", json={"option_id": "q1_o1"}
+        )
+        wait_status(client, first, {"completed"})
+        left = client.get(f"/v1/runs/{second}").json()
+        left_rows = client.get(f"/v1/runs/{second}/clarifications").json()["data"]
+        calls_for_one_answer = len(llm.chat_calls)
+        own = client.post(
+            f"/v1/runs/{second}/clarifications/{rows[1][0]['clarification_id']}", json={"option_id": "q1_o1"}
+        )
+        ended = [wait_status(client, run_id, {"completed"}) for run_id in runs]
+
+    assert [summary["status"] for summary, _events in reloaded] == ["waiting_for_input"] * 2
+    assert [[row["status"] for row in run_rows] for run_rows in rows] == [["pending"], ["pending"]]
+    ids = [run_rows[0]["clarification_id"] for run_rows in rows]
+    assert len(set(ids)) == 2
+    assert [
+        [event["data"]["clarification_id"] for event in events if event["type"] == CLARIFICATION_REQUESTED_EVENT]
+        for _summary, events in reloaded
+    ] == [[ids[0]], [ids[1]]]
+    assert approvals == [[], []]
+    # The first answer woke its own run alone: the other still waits on its unchanged row.
+    assert answered.status_code == 200, answered.text
+    assert (left["status"], left["timing"]["resume_count"]) == ("waiting_for_input", 0)
+    assert left_rows == rows[1]
+    assert calls_for_one_answer == 3
+    assert own.status_code == 200, own.text
+    assert [summary["timing"]["resume_count"] for summary in ended] == [1, 1]
+    assert len(llm.chat_calls) == 4
+
+
+def test_a_root_refuses_an_unfunded_first_attempt_without_disclosing_the_allowance():
+    llm = MeteredToolLLM([_answer_turn()])
+    with make_kernel_client(llm, max_tokens_per_run=30) as client:
+        created = client.post("/v1/runs", json={"question": "Auftrag.", "mode": "agent_kernel"})
+        assert created.status_code == 202
+        rid = created.json()["run_id"]
+        result = wait_status(client, rid, {"failed", "completed", "waiting_for_input"})
+        assert result["status"] == "failed", client.get(f"/v1/runs/{rid}/clarifications").json()["data"]
+        assert result["error"]["type"] == "budget_exhausted"
+        assert result["error"]["meter"] == "input_tokens"
+        assert not llm.chat_calls
+        events = run_events(client, rid)
+        [limit] = [row["data"] for row in events if row["type"] == "inqtrix.agent.limit.reached"]
+        assert limit["meter"] == "input_tokens"
+        assert "limit" not in limit and "used" not in limit
+
+
+def test_a_thorough_run_uses_the_answer_and_continues_instead_of_asking_a_second_round():
+    first = _ask_turn()
+    second = replace(first, tool_calls=(replace(first.tool_calls[0], id="different"),))
+    llm = ScriptedToolLLM([first, second, _answer_turn()])
+    with make_kernel_client(llm) as client:
+        rid = client.post("/v1/runs", json={
+            "question": "Was gilt für diese Unterlagen?", "mode": "agent_kernel",
+            "agent_overrides": {"tier": "gruendlich"},
+        }).json()["run_id"]
+        path = f"/v1/runs/{rid}/clarifications"
+        wait_status(client, rid, {"waiting_for_input"})
+        row, = client.get(path).json()["data"]
+        result = client.post(f"{path}/{row['clarification_id']}", json={"answer": "Kompakt."})
+        assert result.status_code == 200
+        final = wait_status(client, rid, {"completed", "failed", "waiting_for_input"})
+        assert final["status"] == "completed", final.get("error")
+        answered, = client.get(path).json()["data"]
+        assert answered["status"] == "answered"
+        assert len(llm.chat_calls) == 3
+        last = llm.chat_calls[-1]["messages"]
+        assert "Kompakt." in str(last)
+        assert any("clarification limit" in str(m.get("content")) for m in last if m.get("role") == "tool")

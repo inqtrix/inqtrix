@@ -1514,6 +1514,28 @@ describe('report redaction and cleanup', () => {
     }
   })
 
+  test('concurrent registrations and completions persist in order in the same ledger', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'inqtrix-cleanup-ledger-'))
+    try {
+      const ledger = new CleanupLedger(directory, createRedactor({}))
+      const saved = () => JSON.parse(readFileSync(join(directory, 'cleanup-ledger.json'), 'utf8'))
+      const results = await Promise.allSettled(['first', 'second', 'third'].map(
+        label => ledger.register('resource', label, async () => {}),
+      ))
+      const handles = results.map(result => {
+        assert.equal(result.status, 'fulfilled')
+        return result.value
+      })
+      assert.deepEqual(saved(), ledger.snapshot())
+      await Promise.all(handles.map(handle => ledger.complete(handle)))
+      assert.deepEqual(saved(), ledger.snapshot())
+      assert.equal(saved().length, 3)
+      assert.ok(ledger.snapshot().every(record => record.status === 'cleaned'))
+    } finally {
+      rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('persists an empty cleanup ledger for a run with no registered resources', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'inqtrix-empty-cleanup-ledger-'))
     try {
@@ -3149,6 +3171,22 @@ describe('run-load profile', () => {
     )
   })
 
+  test('the promises of the live channel count only in the stage that measures them', () => {
+    const ids = (stage: string) => scenariosForProfile('run-load', { INQTRIX_RUN_LOAD_STAGE: stage })
+      .map((scenario) => scenario.id)
+    assert.deepEqual(ids('fairness'), [...SCENARIOS_WITHOUT_BASE, 'run-load.fairness'])
+    assert.deepEqual(ids('l1-live'), [...SCENARIOS_WITHOUT_BASE, 'run-load.live-promises'])
+    for (const stage of ['smoke', 'l05', 'l1', 'l2']) assert.deepEqual(ids(stage), SCENARIOS_WITHOUT_BASE)
+  })
+
+  test('the scenario of a fault counts only with that fault', () => {
+    const ids = (fault: string) => scenariosForProfile('run-load', { INQTRIX_RUN_LOAD_FAULT: fault })
+      .map((scenario) => scenario.id)
+    assert.deepEqual(ids('worker-stop'), [...SCENARIOS_WITHOUT_BASE, 'run-load.worker-stop'])
+    assert.deepEqual(ids(' valkey-restart '), [...SCENARIOS_WITHOUT_BASE, 'run-load.valkey-restart'])
+    assert.deepEqual(ids('valkey-loss-worker-stop'), [...SCENARIOS_WITHOUT_BASE, 'run-load.valkey-loss-worker-stop'])
+  })
+
   test('without a base report a run can pass and the base scenario stays not_run', async () => {
     const repositoryRoot = mkdtempSync(join(tmpdir(), 'inqtrix-run-load-no-base-'))
     try {
@@ -3336,7 +3374,7 @@ describe('run-load profile', () => {
             statusOf(await preflight('inqv-run-load-refuse-02', { INQTRIX_RUN_LOAD_STAGE: 'l3' }), 'stage'),
             'failed',
           )
-          for (const [index, stage] of ['smoke', 'l05', 'l1', 'l2'].entries()) {
+          for (const [index, stage] of ['smoke', 'l05', 'l1', 'l2', 'l1-live', 'fairness'].entries()) {
             assert.equal(
               statusOf(await preflight(`inqv-run-load-stage-0${index}`, { INQTRIX_RUN_LOAD_STAGE: stage }), 'stage'),
               'passed',
@@ -3357,11 +3395,34 @@ describe('run-load profile', () => {
             'passed',
           )
           assert.equal(
+            statusOf(
+              await preflight('inqv-run-load-viewer-03', { INQTRIX_RUN_LOAD_VIEWER_REFERENCE: join(repositoryRoot, 'gone.json') }),
+              'viewer-reference',
+            ),
+            'failed',
+          )
+          assert.equal(
+            statusOf(
+              await preflight('inqv-run-load-viewer-01', { INQTRIX_RUN_LOAD_VIEWER_REFERENCE: baseline }),
+              'viewer-reference',
+            ),
+            'passed',
+          )
+          assert.equal(statusOf(await preflight('inqv-run-load-viewer-02', {}), 'viewer-reference'), 'passed')
+          assert.equal(
             statusOf(await preflight('inqv-run-load-fault-01', { INQTRIX_RUN_LOAD_FAULT: 'unplug-everything' }), 'fault'),
             'failed',
           )
           assert.equal(
             statusOf(await preflight('inqv-run-load-fault-02', { INQTRIX_RUN_LOAD_FAULT: 'worker-stop' }), 'fault'),
+            'passed',
+          )
+          assert.equal(
+            statusOf(await preflight('inqv-run-load-fault-04', { INQTRIX_RUN_LOAD_FAULT: 'valkey-restart' }), 'fault'),
+            'passed',
+          )
+          assert.equal(
+            statusOf(await preflight('inqv-run-load-fault-05', { INQTRIX_RUN_LOAD_FAULT: 'valkey-loss-worker-stop' }), 'fault'),
             'passed',
           )
           assert.equal(

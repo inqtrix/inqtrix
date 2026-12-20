@@ -42,7 +42,7 @@ from inqtrix import aio
 from inqtrix.logging_config import configure_logging, log_status_line
 from inqtrix.runs.postgres_store import PostgresRunStore
 from inqtrix.runs.valkey_queue import ValkeyRunQueue
-from inqtrix.server.container import build_container
+from inqtrix.server.container import build_container, provider_capacity, set_run_event_catalog
 from inqtrix.settings import Settings, check_retired_settings
 from inqtrix.worker.indexing_loop import IndexingWorkerLoop
 from inqtrix.worker.loop import (
@@ -50,6 +50,7 @@ from inqtrix.worker.loop import (
     WorkerClaimGuardError,
     WorkerClaimUnavailableError,
     WorkerLoop,
+    job_lease_seconds,
 )
 
 # Run as ``python -m inqtrix.worker`` this module's ``__name__`` is
@@ -570,15 +571,24 @@ def _compose_worker(
     settings: Settings, database_claim_guard: _DatabaseClaimGuard
 ) -> _Worker:
     """Build stores, queues, container and claim loops, off the event loop."""
+    # The stores come before the container here: the catalog they write run logs against comes first.
+    set_run_event_catalog(settings)
     worker_id = (
         f"{socket.gethostname()}-{os.getpid()}-{secrets.token_hex(4)}"
     )
 
-    from inqtrix.storage.db import build_process_engine, build_session_factory
+    from inqtrix.storage.db import build_process_engine
 
     engine = build_process_engine(settings.storage)
     queue = ValkeyRunQueue(
-        url=settings.queue.valkey_url, consumer=worker_id
+        url=settings.queue.valkey_url, consumer=worker_id, weights=settings.server.run_lane_weights,
+    )
+    # The lease a claim of this process holds in the row of a run, an indexing
+    # job or a deletion; the claim loops renew it on every heartbeat, and
+    # refuse a store without it. Uploads keep a lease of their own.
+    lease_seconds = job_lease_seconds(
+        heartbeat_seconds=settings.queue.worker_heartbeat_seconds,
+        claim_idle_seconds=settings.queue.worker_claim_idle_seconds,
     )
     store = PostgresRunStore(
         engine=engine,
@@ -603,9 +613,9 @@ def _compose_worker(
         ),
         max_queue_size=settings.server.run_queue_max_size,
         # DURABLE retention (default 90d), NEVER the in-memory replay TTL
-        # (run_completed_ttl_seconds, 300s): the worker's lazy cleanup
-        # runs on every store access. Applying the short replay TTL here
-        # would delete terminal reports, answers, and child runs after
+        # (run_completed_ttl_seconds, 300s): the API process sweeps with the
+        # durable window, and a sweep of this store with the short replay
+        # TTL would delete terminal reports, answers, and child runs after
         # only a few minutes.
         completed_ttl_seconds=settings.server.run_durable_retention_seconds,
         incognito_ttl_seconds=settings.server.run_incognito_retention_seconds,
@@ -619,11 +629,13 @@ def _compose_worker(
         # submission. It does NOT re-check already-admitted runs the
         # worker merely claims and executes.
         max_concurrent_per_user=settings.server.run_max_concurrent_per_user,
+        lane_weights=settings.server.run_lane_weights,
         restrict_to_workspace_members=(
             settings.sharing.restrict_to_workspace_members
         ),
         sharing_enabled=settings.sharing.enabled,
         audit_service_starts=settings.observability.audit_service_starts,
+        lease_seconds=lease_seconds,
     )
     # The reindex consumer runs in the SAME process when knowledge is
     # enabled: its store claims rows itself (queue=None worker-claim
@@ -658,6 +670,7 @@ def _compose_worker(
                 settings.sharing.restrict_to_workspace_members
             ),
             sharing_enabled=settings.sharing.enabled,
+            lease_seconds=lease_seconds,
         )
         index_queue = ValkeyIndexingQueue(
             url=settings.queue.valkey_url, consumer=worker_id
@@ -686,6 +699,7 @@ def _compose_worker(
             settings.sharing.restrict_to_workspace_members
         ),
         sharing_enabled=settings.sharing.enabled,
+        lease_seconds=lease_seconds,
     )
     deletion_queue = ValkeyDeletionQueue(
         url=settings.queue.valkey_url, consumer=worker_id
@@ -740,29 +754,6 @@ def _compose_worker(
             user_lookup=container.run_user_lookup,
         )
 
-    # The worker has no auth provider, so the container's quota service
-    # (gated on oidc) is never built here. Build it directly when quotas
-    # are enabled: the worker meters by the canonical user UUID persisted on
-    # the job row, not by a live principal, so the auth-mode gate does not apply.
-    # It records from the job body's thread (record_blocking) — never admits
-    # (admission stays in the API).
-    quota_service = None
-    if settings.quota.enabled:
-        from inqtrix.services.quota_service import QuotaService
-        from inqtrix.storage.quota_postgres import PostgresQuotaStore
-
-        quota_service = QuotaService(
-            store=PostgresQuotaStore(
-                session_factory=build_session_factory(engine),
-                app_role=settings.storage.app_role,
-            ),
-            settings=settings.quota,
-        )
-    if container.asset_deletion_service is not None:
-        container.asset_deletion_service.bind_quota_service(quota_service)
-    if container.upload_operation_service is not None:
-        container.upload_operation_service.bind_quota_service(quota_service)
-
     loops: list[BaseWorkerLoop] = [
         WorkerLoop(
             store=store,
@@ -774,7 +765,8 @@ def _compose_worker(
             max_attempts=settings.queue.worker_max_attempts,
             heartbeat_seconds=settings.queue.worker_heartbeat_seconds,
             claim_idle_seconds=settings.queue.worker_claim_idle_seconds,
-            quota_service=quota_service,
+            quota_service=container.quota_service,
+            start_followups=container.run_service.start_followups,
             dependency_authorizer=container.run_service.dependency_authorizer,
             answer_publisher=container.run_service.answer_publisher,
             claim_guard=database_claim_guard,
@@ -797,7 +789,7 @@ def _compose_worker(
                 max_attempts=settings.queue.worker_max_attempts,
                 heartbeat_seconds=settings.queue.worker_heartbeat_seconds,
                 claim_idle_seconds=settings.queue.worker_claim_idle_seconds,
-                quota_service=quota_service,
+                quota_service=container.quota_service,
                 authority=indexing_authority,
                 claim_guard=database_claim_guard,
             )
@@ -874,6 +866,11 @@ async def _close_at_shutdown(
 
 
 async def _serve(worker: _Worker) -> None:
+    async with provider_capacity(worker.settings, service="worker"):
+        await _serve_loops(worker)
+
+
+async def _serve_loops(worker: _Worker) -> None:
     """Run the claim loops on the process loop until a signal or a fatal failure.
 
     Leaves through ``os._exit`` when work is still running: the bodies are not
@@ -1022,6 +1019,10 @@ async def _serve(worker: _Worker) -> None:
     if drained:
         for store in worker.stores:
             await _close_at_shutdown(worker_id, "job store", store.aclose)
+        # The worker only publishes; the last commits of its stores did so by now.
+        close_live_channel = getattr(getattr(container, "live_channel", None), "aclose", None)
+        if close_live_channel is not None:
+            await _close_at_shutdown(worker_id, "live channel", close_live_channel)
         if container.agent_checkpointer is not None:
             await _close_at_shutdown(
                 worker_id, "agent checkpointer", container.agent_checkpointer.aclose

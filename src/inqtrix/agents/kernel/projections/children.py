@@ -10,18 +10,18 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from inqtrix.agents.kernel.deps import kernel_deps, RESEARCH_WINDOWS
+from inqtrix.agents.kernel.deps import KernelDeps, RESEARCH_WINDOWS
 from inqtrix.agents.kernel.projections.common import (
     _fail_call,
     _knowledge_material,
     _offload_bulky_result,
+    _evidence_ids,
     _ref_note,
     _require_allowed,
     _source_name,
 )
 from inqtrix.agents.kernel.projections.knowledge import _knowledge_search_note
 from inqtrix.agents.scheduler import task_result_summary
-from inqtrix.agents.tier_policy import resolve_tier_policy
 from inqtrix.citation_labels import (
     citation_pattern,
     cited_labels,
@@ -29,13 +29,16 @@ from inqtrix.citation_labels import (
     mark_malformed_citations,
 )
 from inqtrix.evidence import evidence_cut_words
-from inqtrix.harness import batch_assignment_mode, MAX_BATCH_ASSIGNMENTS
+from inqtrix.harness import batch_assignment_mode
 from inqtrix.harness.contracts.errors import SOURCE_TOOL_FAILURE_PREFIXES
+from inqtrix.harness.contracts.events import RUN_CANCELLED_EVENT, USER_CANCEL_REASONS
+from inqtrix.harness.contracts.narration import RelatedKey
 from inqtrix.harness.contracts.ports import ChildRunPort
 from inqtrix.harness.contracts.workflows import ChildOutcome, ChildStatus
 from inqtrix.i18n import t
-from inqtrix.text import LOG_CUT_MARKER, shorten_visibly
-from inqtrix.untrusted_content import untrusted_fence as _untrusted_fence
+from inqtrix.harness.contracts.shortening import shorten_visibly
+from inqtrix.text import LOG_CUT_MARKER
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence as _untrusted_fence
 
 log = logging.getLogger(__name__)
 
@@ -125,8 +128,8 @@ def translate_child_citations(
     )
 
 
-def kernel_child_port(deps: Any = None) -> ChildRunPort | None:
-    """The child-run port of the running kernel segment (or of *deps*, outside a tool body).
+def kernel_child_port(deps: KernelDeps) -> ChildRunPort | None:
+    """The child-run port of the kernel segment *deps*.
 
     The host builds it from what a child inherits of this run: a child never
     sees more than its parent. It runs on the same provider stack, within the
@@ -135,7 +138,6 @@ def kernel_child_port(deps: Any = None) -> ChildRunPort | None:
     answers in the language this run decided. ``None`` where the server
     wires no child runs.
     """
-    deps = deps or kernel_deps()
     if deps.child_ports is None or deps.run_service is None or deps.resolver is None:
         return None
     # The port reads the session, the stack, the workspace, the pinned
@@ -150,9 +152,9 @@ def kernel_child_port(deps: Any = None) -> ChildRunPort | None:
         model_overrides=dict(deps.model_overrides),
         knowledge_scope_explicit=deps.knowledge_scope_explicit,
         knowledge_scope=deps.knowledge_scope,
-        depth=deps.depth or "",
         answer_language_code=deps.answer_language.code or "",
         time_zone=deps.time_zone,
+        fence_attempt=deps.fence_attempt,
     )
 
 
@@ -201,8 +203,9 @@ def knowledge_child_refusal(deps: Any) -> str | None:
 
 
 async def _merge_child_evidence(
+    deps: KernelDeps,
     answer: str, references: list[dict[str, Any]], *, gathered: bool
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, list[str]]:
     """Register child refs and translate the child text's labels.
 
     A child label that collides with a parent-ledger owner is
@@ -211,19 +214,28 @@ async def _merge_child_evidence(
     never be trusted with the mapping: a verbatim-copied [W3] would
     silently resolve to the parent's DIFFERENT W3, and write_canvas
     only catches unknown labels, not wrong-source ones). Returns
-    ``(translated_text, rename_note, source_lines)``.
+    ``(translated_text, rename_note, source_lines, reference_ids)``.
 
     *gathered* says whose work the references are: a research this run
     delegated found them for it; an attached report the run reads only
     hands them over (``KernelDeps.gathered_reference_ids``).
     """
-    deps = kernel_deps()
+    from inqtrix.source_list import displayed_sources, same_source_version, source_list
+
     raw_child_refs = [dict(ref) for ref in references]
     trusted_refs = await deps.register_references(raw_child_refs, gathered=gathered)
     registered = {
         str(ref.get("reference_id") or ""): ref for ref in trusted_refs
     }
     mapping = child_label_mapping(raw_child_refs, registered, deps.reference_id)
+    numbers = ""
+    if not gathered:
+        display_mapping = {
+            label: mapping[label] for raw in raw_child_refs
+            if (label := str(raw.get("label") or "")) in mapping
+            and same_source_version(raw, registered[deps.reference_id(raw)])
+        }
+        numbers = displayed_sources(source_list(answer, raw_child_refs).groups, display_mapping)
     renames = {old: new for old, new in mapping.items() if old != new}
     answer = translate_child_citations(
         answer,
@@ -245,15 +257,13 @@ async def _merge_child_evidence(
         f"— {_ref_note(ref)}"
         for ref in trusted_refs
     )
-    return answer, rename_note, source_lines
+    if numbers:
+        rename_note += "\n\n" + numbers
+    return answer, rename_note, source_lines, list(registered)
 
 
 def _coverage_words(metrics: dict[str, Any], language: str | None) -> str:
-    """Reader wording of a child's evidence-budget cut ('' when none).
-
-    ``language`` selects the reader wording: the run's answer language
-    for the transcript line, English for the note the model reads.
-    """
+    """Reader wording of a child's evidence-budget cut ('' when none), in *language*."""
     lost = int(metrics.get("omitted_evidence_record_count", 0) or 0)
     if lost <= 0:
         return ""
@@ -268,29 +278,43 @@ def _coverage_words(metrics: dict[str, Any], language: str | None) -> str:
 async def _emit_child_result_line(
     deps: Any,
     child: dict[str, Any],
-    report: str,
     *,
-    coverage: str = "",
+    partial: bool,
 ) -> None:
-    """One narration line per finished child (assignment: report head;
-    a partial reading of the evidence is named on the same line)."""
-    from inqtrix.agents.narration import emit_narration, task_narration
-
+    """One narration line per finished child: its assignment's title, and
+    whether it read all the evidence it found (*partial* where its budget
+    cut it). The report is the child's prose and stays on the child's row;
+    the line names the delegation call that started the child."""
+    # The title is the assignment the model wrote; the emitter passes it
+    # through this run's reader guard.
     title = shorten_visibly(child.get("question"), 90, marker="...")
-    text = task_narration(title, report)
-    if not text:
-        return
-    if coverage:
-        text = f"{text} — {coverage}"
-    # ``text`` is the child's own title and report head: model text
-    # from another run, read here by this run's reader.
-    await emit_narration(
-        deps.aemit,
+    coverage = "partial" if partial else "complete"
+    origin = str(child.get("origin_key") or "")
+    await deps.narrate(
         narration_id=f"n-child-{child['run_id']}",
-        kind="task",
-        text=text,
-        phase="execution",
-        guard=deps.guard_reader_text,
+        kind="finding",
+        template_key="kernel_child_finished",
+        params={"title": title, "coverage": coverage},
+        # A delegation's origin key is ``<invocation_id>:<index>``.
+        related=(RelatedKey(kind="invocation", key=origin.split(":", 1)[0]),) if origin else (),
+    )
+
+
+async def _stopped_by_user(deps: KernelDeps, child: Mapping[str, Any]) -> bool:
+    """Whether the user stopped this cancelled child, read from the cancel that ended it.
+
+    A cancel keeps its reason on the run's terminal event, never on its row, and the
+    log ends with that event. A stop of the whole run hands its children the same
+    reasons, but ends this run with them: no model reads their reports.
+    """
+    last = int(child.get("last_event_sequence") or 0)
+    tail = await deps.run_service.run_store.asubscribe(
+        str(child["run_id"]), visible_to=deps.visible_to, stream=False, after=max(0, last - 1), limit=1
+    )
+    tail.close()
+    return any(
+        event.get("type") == RUN_CANCELLED_EVENT and (event.get("data") or {}).get("reason") in USER_CANCEL_REASONS
+        for event in tail.replay
     )
 
 
@@ -308,10 +332,12 @@ def child_cited_references(result: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 async def _child_report(
+    deps: KernelDeps,
     child: dict[str, Any],
     *,
     mode: str,
     condensed: bool,
+    evidence_ids: list[str],
     materials: list[tuple[str, str]] | None = None,
 ) -> str:
     """Return one child's report without discarding provider evidence.
@@ -326,7 +352,6 @@ async def _child_report(
     to its tool message: the text handed over was written from all of
     them.
     """
-    deps = kernel_deps()
     store = deps.run_service.run_store
     child_id = str(child["run_id"])
     if child["status"] != "completed":
@@ -342,6 +367,14 @@ async def _child_report(
         # woken once all of its children are terminal. The parent reads
         # the type of the failure, never its message: the message can
         # quote the model and stays on the child's own run.
+        if outcome.status == ChildStatus.CANCELLED and await _stopped_by_user(deps, child):
+            # The user's stop answers the subtask: its topic is researched
+            # again only when the user asks for it.
+            return (
+                f"The user stopped the subtask ({mode}). No partial result is "
+                "available. Do not research its topic again unless the user "
+                "asks for it: answer with the gap and offer to research it."
+            )
         ended = "was cancelled" if outcome.status == ChildStatus.CANCELLED else "failed"
         return (
             f"The subtask ({mode}) {ended}: {outcome.stop_reason}. No "
@@ -389,28 +422,21 @@ async def _child_report(
         references = attach_web_search_lineage(
             references, raw_ledger
         )
-    text, rename_note, source_lines = await _merge_child_evidence(
+    text, rename_note, source_lines, registered = await _merge_child_evidence(
+        deps,
         text, references, gathered=True
     )
+    evidence_ids.extend(registered)
     search_note = (
         _knowledge_search_note(stored_result) if mode == "knowledge" else ""
     )
     raw_metrics = stored_result.get("metrics")
     metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
-    # The parent's transcript gets ONE line per finished child — the
-    # assignment plus the report's head — so a kernel run with research
-    # children tells the reader what came back instead of only that a
-    # tool ran.
-    await _emit_child_result_line(
-        deps,
-        child,
-        text,
-        coverage=_coverage_words(
-            metrics,
-            deps.answer_language.code,
-        ),
-    )
     coverage = _coverage_words(metrics, "en")
+    # The parent's transcript gets ONE line per finished child, so a kernel
+    # run with research children tells the reader that the assignment came
+    # back, and whether its evidence was read in full.
+    await _emit_child_result_line(deps, child, partial=bool(coverage))
     evidence_state = research_evidence_note(metrics)
     evidence_note = f"\n\n{evidence_state}" if evidence_state else ""
     # A budget cut in the child is partial coverage, never "no
@@ -424,6 +450,7 @@ async def _child_report(
         else ""
     )
     return await _offload_bulky_result(
+        deps,
         f"Result of the subtask (run {child_id}):\n\n"
         + _untrusted_fence(text, "subtask")
         + rename_note
@@ -442,7 +469,7 @@ async def _child_report(
 
 
 async def _admit_batch_assignment(
-    deps: Any, mode: str
+    deps: KernelDeps, mode: str
 ) -> tuple[str, dict[str, Any]] | str:
     """Per-assignment admission through the EXISTING chokepoints.
 
@@ -454,21 +481,15 @@ async def _admit_batch_assignment(
     adds what only a child needs (:func:`knowledge_child_refusal`).
     """
     if mode == "knowledge":
-        blocked = await _require_allowed("search_project_knowledge")
+        blocked = await _require_allowed(deps, "search_project_knowledge")
         if blocked:
             return blocked
         refusal = knowledge_child_refusal(deps)
         if refusal:
             return refusal
-        # The profile of the tier, which a run without a tier has none
-        # of: its child searches with the profile of the knowledge run.
-        profile = (
-            resolve_tier_policy(deps.tier).rag_default_profile
-            if deps.tier
-            else None
-        )
+        profile = deps.execution.plans["knowledge"].profile
         return "knowledge", ({"knowledge_profile": profile} if profile else {})
-    blocked = await _require_allowed("run_web_research")
+    blocked = await _require_allowed(deps, "run_web_research")
     if blocked:
         return blocked
     profile = deps.web_research_profile
@@ -477,13 +498,12 @@ async def _admit_batch_assignment(
     return "research", {"report_profile": profile}
 
 
-def web_research_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
+def web_research_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
     """The research child the host admits: a known window, the server's profile.
 
     A tier without multi-step web research takes the tool away, and its guard refuses the call
     before this preparation; an unknown window fails the call before any child starts.
     """
-    deps = kernel_deps()
     question = str(args.get("question") or "")
     # The shared server policy owns the profile; the model cannot select
     # a slower or weaker child after admission.
@@ -504,27 +524,28 @@ def web_research_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[st
     }
 
 
-async def web_research_text(output: Any) -> tuple[str, Mapping[str, object]]:
+async def web_research_text(deps: KernelDeps, output: Any) -> tuple[str, Mapping[str, object]]:
     """The child's full report for the model; the call counts one use of the web (a call without a child fails earlier)."""
-    deps = kernel_deps()
     deps.record_source_tool_use("web")
     child = await deps.run_service.run_store.aget(output.child_run_id, visible_to=deps.visible_to)
-    return await _child_report(child, mode="research", condensed=False), {}
+    ids: list[str] = []
+    text = await _child_report(deps, child, mode="research", condensed=False, evidence_ids=ids)
+    return text, _evidence_ids(ids)
 
 
-async def delegate_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
+async def delegate_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
     """The children a batch asks for, admitted as the single tools admit them; or why none starts.
 
     Every assignment is checked before the first child is submitted: a batch with one unusable
     assignment starts none of them, and every refusal of the batch is a failure under the one
     contract of the tool texts.
     """
-    deps = kernel_deps()
     assignments = args.get("assignments")
-    if not isinstance(assignments, list) or not (1 <= len(assignments) <= MAX_BATCH_ASSIGNMENTS):
+    width = deps.preset.limits.children_parallel
+    if not isinstance(assignments, list) or not (1 <= len(assignments) <= width):
         return (
             "Tool error (subtask.batch_invalid): 1 to "
-            f"{MAX_BATCH_ASSIGNMENTS} assignments expected. No subtask "
+            f"{width} assignments expected. No subtask "
             "was started."
         )
     admitted: list[dict[str, object]] = []
@@ -574,7 +595,7 @@ async def delegate_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[
     return {"assignments": admitted}
 
 
-async def delegate_text(output: Any) -> tuple[str, Mapping[str, object]]:
+async def delegate_text(deps: KernelDeps, output: Any) -> tuple[str, Mapping[str, object]]:
     """The reports of a batch's children for the model, and what its message names.
 
     Each source the batch reaches counts once, never per child; the artifact
@@ -582,7 +603,6 @@ async def delegate_text(output: Any) -> tuple[str, Mapping[str, object]]:
     message. The reports carry text written from project documents: the
     documents the children's results name bind the transcript of this run.
     """
-    deps = kernel_deps()
     # A slot whose child did not start reached no source.
     modes = {slot.workflow_id for slot in output.slots if slot.child_run_id}
     sources = [
@@ -593,6 +613,7 @@ async def delegate_text(output: Any) -> tuple[str, Mapping[str, object]]:
     for source in sources:
         deps.record_source_tool_use(source)
     blocks: list[str] = []
+    ids: list[str] = []
     materials: list[tuple[str, str]] = []
     for index, slot in enumerate(output.slots):
         if not slot.child_run_id:
@@ -604,9 +625,12 @@ async def delegate_text(output: Any) -> tuple[str, Mapping[str, object]]:
         child = await deps.run_service.run_store.aget(slot.child_run_id, visible_to=deps.visible_to)
         blocks.append(
             f"## Subtask {index + 1}\n"
-            + await _child_report(child, mode=slot.workflow_id, condensed=True, materials=materials)
+            + await _child_report(
+                deps, child, mode=slot.workflow_id, condensed=True, materials=materials, evidence_ids=ids
+            )
         )
     return "\n\n".join(blocks), {
+        **_evidence_ids(ids),
         SOURCE_USES: sources,
         **(_knowledge_material(*materials) if materials else {}),
     }

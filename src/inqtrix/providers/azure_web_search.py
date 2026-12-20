@@ -18,22 +18,22 @@ from inqtrix.providers.headers import check_extra_headers
 import asyncio
 import logging
 import re
-import time
 import weakref
 from dataclasses import replace
 from typing import Any, Mapping
 
 from openai import APIStatusError, AsyncOpenAI, OpenAIError, RateLimitError
 
-from inqtrix.exceptions import (
-    AgentCancelled,
-    AgentRateLimited,
-    AgentProviderTimeout,
-    AgentTimeout,
-)
+from inqtrix.exceptions import AgentRateLimited, AgentProviderTimeout, AgentTimeout
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.constants import SEARCH_TIMEOUT
 from inqtrix.providers._azure_common import extract_azure_api_error_details
+from inqtrix.harness.contracts.capacity import CapacityKey
+from inqtrix.harness.contracts.budget import BudgetContextMissing
+from inqtrix.harness.contracts.errors import BudgetExhausted
 from inqtrix.providers.attempts import (
+    AttemptSettlement,
+    AttemptUsage,
     AsyncNativeSearchProvider,
     call_with_retries,
     estimate_request_tokens,
@@ -45,7 +45,6 @@ from inqtrix.providers.base import (
     _bounded_timeout,
     _build_recency_language_hints,
     _check_deadline,
-    _check_provider_operation_deadline,
     _operation_deadline,
     responses_usage_details,
     response_raw_payload,
@@ -65,6 +64,13 @@ def _annotation_offset(value: Any) -> int | None:
     """Normalize an optional Responses API citation character offset."""
 
     return value if isinstance(value, int) and value >= 0 else None
+
+
+def _search_call_count(response: Any) -> int | None:
+    output = getattr(response, "output", None)
+    if not isinstance(output, list):
+        return None
+    return sum(getattr(item, "type", None) == "web_search_call" for item in output)
 
 
 def _incomplete_reason(response: Any) -> str | None:
@@ -115,7 +121,6 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
         agent_version: str = "",
         api_key: str | None = None,
         timeout: float = SEARCH_TIMEOUT,
-        max_concurrency: int = 6,
         default_headers: Mapping[str, str] | None = None,
         # Internal: accept a pre-built async OpenAI client from tests.
         _client: Any | None = None,
@@ -132,8 +137,6 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
             api_key: Foundry project key, sent in the ``api-key`` header.
                 Required unless a prebuilt client is given.
             timeout: Default per-call timeout budget in seconds.
-            max_concurrency: Maximum simultaneous calls on this provider
-                instance. Research and Agent Desk callers share this gate.
             default_headers: Optional headers sent with every request, for
                 example the subscription header of an API gateway. The
                 project key's ``api-key`` header always wins.
@@ -159,8 +162,6 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
             raise ValueError("project_endpoint is required")
         if not agent_name:
             raise ValueError("agent_name is required")
-        if max_concurrency < 1:
-            raise ValueError("max_concurrency must be at least 1")
         if _client is None and not (api_key or "").strip():
             raise ValueError("api_key is required: the Foundry project key")
 
@@ -168,12 +169,6 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
         self._agent_name = agent_name
         self._agent_version = agent_version
         self._timeout = timeout
-        self.max_search_concurrency = int(max_concurrency)
-        # One gate per loop: an asyncio semaphore belongs to the loop it waits on.
-        self._gates: weakref.WeakKeyDictionary[
-            asyncio.AbstractEventLoop, asyncio.Semaphore
-        ] = weakref.WeakKeyDictionary()
-
         self._prebuilt_client = _client
         self._client_kwargs: dict[str, Any] = {
             "base_url": f"{self._project_endpoint}/openai/v1/",
@@ -203,15 +198,6 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
         """Close the client of the running loop; a serving process calls it at shutdown."""
         await close_loop_client(self._clients)
 
-    def _gate(self) -> asyncio.Semaphore:
-        """The concurrency gate of the running loop, ``max_search_concurrency`` wide."""
-        loop = asyncio.get_running_loop()
-        gate = self._gates.get(loop)
-        if gate is None:
-            gate = asyncio.Semaphore(self.max_search_concurrency)
-            self._gates[loop] = gate
-        return gate
-
     _extract_api_error_details = staticmethod(extract_azure_api_error_details)
 
     # ------------------------------------------------------------------
@@ -229,52 +215,6 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
         search_mode: str | None = None,
         return_related: bool = False,
         deadline: float | None = None,
-        answer_form: str | None = None,
-    ) -> GroundedSearchResult:
-        """Execute one deadline-bounded search through the shared gate."""
-        operation_deadline = _operation_deadline(self._timeout, deadline)
-        gate = self._gate()
-        try:
-            async with asyncio.timeout(max(0.0, operation_deadline - time.monotonic())):
-                await gate.acquire()
-        except TimeoutError:
-            _check_provider_operation_deadline(
-                operation_deadline,
-                deadline,
-                label="Azure-Foundry-WebSearch",
-            )
-            raise AgentProviderTimeout(
-                ("Azure Foundry web search reached the operation deadline while waiting "
-                "for a concurrency slot.")
-            ) from None
-        try:
-            return await self._asearch_with_slot(
-                query,
-                search_context_size=search_context_size,
-                recency_filter=recency_filter,
-                language_filter=language_filter,
-                domain_filter=domain_filter,
-                search_mode=search_mode,
-                return_related=return_related,
-                deadline=operation_deadline,
-                outer_deadline=deadline,
-                answer_form=answer_form,
-            )
-        finally:
-            gate.release()
-
-    async def _asearch_with_slot(
-        self,
-        query: str,
-        *,
-        search_context_size: str = "high",
-        recency_filter: str | None = None,
-        language_filter: list[str] | None = None,
-        domain_filter: list[str] | None = None,
-        search_mode: str | None = None,
-        return_related: bool = False,
-        deadline: float | None = None,
-        outer_deadline: float | None = None,
         answer_form: str | None = None,
     ) -> GroundedSearchResult:
         """Execute a search through the Foundry agent's Responses API.
@@ -308,6 +248,7 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
         if deadline is not None:
             _check_deadline(deadline)
 
+        operation_deadline = _operation_deadline(self._timeout, deadline)
         effective_query = _apply_domain_filters(query, domain_filter)
         hint = _build_recency_language_hints(recency_filter, language_filter)
         user_content = f"{hint}\n\n{effective_query}" if hint else effective_query
@@ -332,21 +273,32 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
         if self._agent_version:
             agent_ref["version"] = self._agent_version
         client = self._async_client()
+
+        async def send(settlement: AttemptSettlement) -> Any:
+            response = await client.responses.create(
+                input=request_input,
+                extra_body={"agent_reference": agent_ref},
+                timeout=_bounded_timeout(self._timeout, settlement.deadline),
+            )
+            settlement.response_model = str(getattr(response, "model", "") or "")
+            settlement.usage = AttemptUsage.from_openai(
+                getattr(response, "usage", None), search_tool_calls=_search_call_count(response),
+            )
+            return response
+
         try:
             response = await call_with_retries(
-                lambda: client.responses.create(
-                    input=request_input,
-                    extra_body={"agent_reference": agent_ref},
-                    timeout=_bounded_timeout(self._timeout, deadline),
-                ),
+                send,
                 provider_label=type(self).__name__,
+                capacity_key=CapacityKey.foundry(self._project_endpoint, self.search_model),
                 model=self.search_model,
                 operation="web_search",
-                deadline=deadline,
-                outer_deadline=outer_deadline,
+                deadline=operation_deadline,
+                outer_deadline=deadline,
                 timeout_label="Azure-Foundry-WebSearch",
                 configured_timeout_seconds=self._timeout,
                 kind="search",
+                search_tool="bing_grounding",
                 estimated_input_tokens=estimate_request_tokens(
                     f"{brief}\n{user_content}" if brief else user_content
                 ),
@@ -395,7 +347,7 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
                 code="temporary_transport",
                 http_status=503,
             ),))
-        except AgentCancelled:
+        except (AgentCancelled, AgentRateLimited, BudgetContextMissing, BudgetExhausted):
             # Run cancellation is not a provider failure: it must unwind
             # into the run's cancelled terminal state, never degrade into
             # a fake empty result with a provider_error notice.
@@ -527,7 +479,6 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
 
         usage = getattr(response, "usage", None)
         raw = response_raw_payload(response)
-        output = getattr(response, "output", None)
         return GroundedSearchResult(
             answer=answer,
             sources=sources,
@@ -535,10 +486,7 @@ class AzureFoundryWebSearch(AsyncNativeSearchProvider):
             completion_tokens=int(getattr(usage, "output_tokens", 0) or 0),
             model=str(getattr(response, "model", "") or ""),
             **responses_usage_details(usage),
-            tool_call_count=(
-                sum(getattr(item, "type", None) == "web_search_call" for item in output)
-                if isinstance(output, list) else None
-            ),
+            tool_call_count=_search_call_count(response),
             raw=raw if isinstance(raw, dict) else None,
         )
 

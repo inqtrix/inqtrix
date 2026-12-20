@@ -12,6 +12,7 @@ from inqtrix.runs.upload_operations import UploadAttemptSuperseded
 from inqtrix.services.upload_operation_service import (
     UploadBytesRequired,
     UploadExecutionDeferred,
+    upload_stale_age,
 )
 from inqtrix.worker.loop import (
     _RECONCILE_MIN_AGE_SECONDS,
@@ -33,6 +34,13 @@ log = logging.getLogger(__name__)
 class UploadWorkerLoop(
     BaseWorkerLoop["QueuedUploadOperation", "ClaimedUploadOperation"]
 ):
+    _waiting_resend_age_seconds = _RECONCILE_MIN_AGE_SECONDS
+    """Uploads follow their outbox: their feed returns every queued upload its outbox lets go, whatever its age.
+
+    The age marks a running upload stale by its own lease, its row's update time, which a lost broker leaves alive;
+    at no age every running upload would be queued anew.
+    """
+
     def __init__(
         self,
         *,
@@ -59,7 +67,7 @@ class UploadWorkerLoop(
     def _entity_id(self, job: "QueuedUploadOperation") -> str:
         return job.operation_id
 
-    async def _stale_dispatch(self) -> list[tuple[str, str]]:
+    async def _stale_dispatch(self, *, older_than_seconds: float) -> list[tuple[str, str]]:
         # Uploads execute here, so preparations skipped for want of a parser
         # are queued and dispatched here too; failing that never blocks the
         # stale pass below.
@@ -72,7 +80,7 @@ class UploadWorkerLoop(
                 type(exc).__name__,
             )
         return await self._store.astale_dispatches(
-            older_than_seconds=_RECONCILE_MIN_AGE_SECONDS,
+            older_than_seconds=upload_stale_age(older_than_seconds, self._heartbeat_seconds)
         )
 
     async def _cancel_requested(self, watched: dict[str, str]) -> set[str]:

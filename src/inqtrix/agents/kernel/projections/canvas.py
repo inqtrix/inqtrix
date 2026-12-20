@@ -16,10 +16,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from inqtrix.agents.context_archive import catalogue_page, encode_archive_data
-from inqtrix.agents.context_sources import SOURCE_COVERAGE, SOURCE_RECEIPT, SourceCoverageRecord
-from inqtrix.agents.kernel.deps import kernel_deps, named_tools
+from inqtrix.harness.contracts.sources import (
+    SOURCE_COVERAGE,
+    SOURCE_RECEIPT,
+    ArchiveCataloguePage,
+    SourceCoverageRecord,
+)
+from inqtrix.agents.kernel.deps import KernelDeps, named_tools
 from inqtrix.agents.kernel.projections.common import (
     _fail_unless_released,
+    _evidence_ids,
     _ref_note,
     _source_name,
     _window_coverage,
@@ -29,9 +35,8 @@ from inqtrix.agents.run_access import arun_visible_to_both
 from inqtrix.artifact_names import deliverable_artifact_id as _deliverable_artifact_id, NAMED_ARTIFACT_KINDS
 from inqtrix.harness.contracts.operations import TrustedArtifact
 from inqtrix.harness.contracts.ports import ArchiveRead, ArtifactNotFound
-from inqtrix.harness.contracts.sources import ArchiveCataloguePage
 from inqtrix.markdown_text import normalize_writer_markdown
-from inqtrix.untrusted_content import neutralize_fence_delimiters, untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters, untrusted_fence
 
 log = logging.getLogger(__name__)
 
@@ -90,7 +95,7 @@ def _merged_refs(
     return merged
 
 
-async def canvas_write_input(tool_call_id: str, args: Mapping[str, Any]) -> dict[str, Any] | str:
+async def canvas_write_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> dict[str, Any] | str:
     """The input of one canvas write as the kernel checks and builds it, or the answer that refuses it.
 
     The kernel still does this for the tool generated from ``canvas.write``, as the tool
@@ -99,7 +104,6 @@ async def canvas_write_input(tool_call_id: str, args: Mapping[str, Any]) -> dict
     add, the labels it cites and the brackets it writes. *args* carry the defaults the
     model sees; a new document's id comes from the creating call.
     """
-    deps = kernel_deps()
     title = str(args["title"])
     content_markdown = str(args["content_markdown"])
     deliverable_kind = str(args["deliverable_kind"])
@@ -299,13 +303,12 @@ class KernelArchivePort:
         return ArchiveRead(window)
 
 
-def canvas_read_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
+def canvas_read_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
     """The read, once a role run may re-read the document it names; a block fails the call."""
-    deps = kernel_deps()
     artifact_id = str(args.get("artifact_id") or "")
     if not artifact_id.startswith(deps.context_archive_prefix):
         # The run's own archives are its own offloaded results.
-        _fail_unless_released("canvas", artifact_id)
+        _fail_unless_released(deps, "canvas", artifact_id)
     return dict(args)
 
 
@@ -360,13 +363,22 @@ def _window_text(deps: Any, window: Any) -> tuple[str, list[dict[str, Any]]]:
     )
 
 
-async def _document_text(deps: Any, document: Any) -> tuple[str, list[dict[str, Any]]]:
+async def _document_text(deps: Any, document: Any) -> tuple[str, list[dict[str, Any]], dict[str, list[str]]]:
+    from inqtrix.source_list import displayed_sources, same_source_version, source_list
+
     # A document's references are handed to the run with its text, so that its labels
     # stay citable; reading it gathers none of them.
     registered = {
         str(ref.get("reference_id") or ""): ref
         for ref in await deps.register_references([dict(ref) for ref in document.refs], gathered=False)
     }
+    labels = {
+        str(raw.get("label")): str(ref.get("label") or "")
+        for raw in document.refs
+        if (ref := registered.get(deps.ledger_id(dict(raw)))) is not None
+        and same_source_version(raw, ref)
+    }
+    note = displayed_sources(source_list(document.content_markdown, document.refs).groups, labels)
     # The text cites the DOCUMENT's labels; the run's ledger may have renumbered the same
     # sources. Each line leads with the label the text uses, so a cited [W1] is never
     # resolved through another source that happens to own W1 in this run.
@@ -380,23 +392,24 @@ async def _document_text(deps: Any, document: Any) -> tuple[str, list[dict[str, 
         f"artifact_id: {document.artifact_id}\n"
         f"revision: {document.revision}\n\n"
         f"{untrusted_fence(document.content_markdown, 'canvas-document')}\n\n"
-        f"Evidence (labels as this document uses them):\n{ref_lines}",
+        f"Evidence (labels as this document uses them):\n{ref_lines}" + (f"\n{note}" if note else ""),
         # A canvas is read whole; the record makes that visible next to the windowed
         # readers instead of leaving a silent gap.
         [_window_coverage(
             "canvas", document.artifact_id, str(document.revision),
             0, len(document.content_markdown), len(document.content_markdown),
         )],
+        _evidence_ids(registered),
     )
 
 
-async def canvas_read_text(output: Any) -> tuple[str, Mapping[str, object]]:
+async def canvas_read_text(deps: KernelDeps, output: Any) -> tuple[str, Mapping[str, object]]:
     """What the model reads of a canvas or archive read, with the run's receipt and what was read."""
-    deps = kernel_deps()
+    evidence = {}
     if output.catalogue is not None:
         text, coverage = _catalogue_text(deps, output.catalogue)
     elif output.window is not None:
         text, coverage = _window_text(deps, output.window)
     else:
-        text, coverage = await _document_text(deps, output.document)
-    return text, {SOURCE_RECEIPT: deps.source_receipt(), SOURCE_COVERAGE: coverage}
+        text, coverage, evidence = await _document_text(deps, output.document)
+    return text, {SOURCE_RECEIPT: deps.source_receipt(), SOURCE_COVERAGE: coverage, **evidence}

@@ -3,12 +3,12 @@
 Three layers:
 
 * unit — the router guard helpers no-op when quotas are unwired, the
-  container builds the service only for an enabled oidc deployment, and
+  container builds the service for an enabled cookie-session deployment, and
   the per-run token budget aborts via :func:`check_cancel_event`.
 * HTTP admission — a caller already over a dimension is blocked with the
   429 quota envelope BEFORE any cost (runs, chat, editor, text,
   knowledge ingestion, file upload).
-* HTTP accounting — the real spend is booked after the fact (run/chat
+* HTTP accounting — runs count on admission and spend is booked after the fact (run/chat
   LLM tokens from provider usage; editor/text/embedding estimates;
   stored bytes charged on upload and freed on delete against the owner).
 
@@ -38,7 +38,6 @@ from inqtrix.auth.principal import (
 )
 from inqtrix.auth.identity_memory import MemoryIdentityStore
 from inqtrix.auth.permissions import AuthorizationService
-from inqtrix.exceptions import AgentCancelled
 from inqtrix.knowledge.stores.memory import MemoryKnowledgeStore
 from inqtrix.knowledge.stores.ports import KnowledgeProviderContext
 from inqtrix.providers.base import ProviderContext
@@ -74,7 +73,7 @@ from inqtrix.settings import (
 )
 from inqtrix.state import check_cancel_event, initial_state
 
-from tests.contract._app import StubSearch, minimal_agent_result
+from tests.contract._app import StubSearch, minimal_agent_result, record_model_attempt
 from tests.test_knowledge_engine import StubEmbeddings
 
 SUB_HEADER = "X-Test-Sub"
@@ -96,19 +95,21 @@ STUB_CALL_TOKENS = STUB_PROMPT_TOKENS + STUB_COMPLETION_TOKENS
 class _Stub429LLM:
     """LLM stub returning JSON valid for text + editor-suggest parsing.
 
-    Reports real usage through the ``state`` accumulator (as the
-    production providers do via ``track_tokens``) so the editor/text
-    recording assertions exercise the real-usage path, not an estimate.
+    The result includes measured usage for both the editor and text routes.
     """
 
-    def complete(self, prompt=None, *, state=None, **kwargs) -> str:
-        if state is not None:
-            state["total_prompt_tokens"] = (
-                state.get("total_prompt_tokens", 0) + STUB_PROMPT_TOKENS
-            )
-            state["total_completion_tokens"] = (
-                state.get("total_completion_tokens", 0) + STUB_COMPLETION_TOKENS
-            )
+    complete_uses_metadata = True
+
+    def complete_with_metadata(self, prompt, **kwargs):
+        from inqtrix.providers.base import LLMResponse
+
+        assert "state" not in kwargs
+        return LLMResponse(
+            content=self.complete(prompt, **kwargs),
+            prompt_tokens=STUB_PROMPT_TOKENS, completion_tokens=STUB_COMPLETION_TOKENS,
+        )
+
+    def complete(self, prompt=None, **kwargs) -> str:
         return (
             '{"improved_text": "Verbesserter Text.", '
             '"rewritten_text": "Verbesserter Text.", "changes": []}'
@@ -124,8 +125,7 @@ class _Stub429LLM:
 class _InstructStubLLM(_Stub429LLM):
     """Stub returning a valid editor-INSTRUCT response (one append edit)."""
 
-    def complete(self, prompt=None, *, state=None, **kwargs) -> str:
-        super().complete(prompt, state=state, **kwargs)  # accumulate usage
+    def complete(self, prompt=None, **kwargs) -> str:
         return (
             '{"assistant_message": "Erledigt.", "edits": [{"find": "", '
             '"quote_before": "", "quote_after": "", "position": "append", '
@@ -223,6 +223,10 @@ def make_quota_client(
     assert container.quota_service is not None
     app = FastAPI()
     app.include_router(runs_router.build_router(container))
+    if container.agent_control_service is not None:
+        from inqtrix.server.routers import agent_runs
+
+        app.include_router(agent_runs.build_router(container))
     app.include_router(chat_router.build_router(container))
     app.include_router(editor_router.build_router(container))
     app.include_router(text_router.build_router(container))
@@ -306,27 +310,8 @@ def test_container_builds_quota_only_for_enabled_oidc():
     assert oidc_on.quota_service is not None
 
 
-def test_initial_state_seeds_token_budget():
-    seeded = initial_state("Frage", token_budget=500)
-    assert seeded["_token_budget"] == 500
-    off = initial_state("Frage")
-    assert "_token_budget" not in off
-
-
-def test_check_cancel_event_token_budget():
-    state = initial_state("Frage", token_budget=100)
-    # Under budget: no-op.
-    state["total_prompt_tokens"] = 40
-    state["total_completion_tokens"] = 40
-    check_cancel_event(state)
-    # At/over budget: graceful abort.
-    state["total_completion_tokens"] = 60
-    with pytest.raises(AgentCancelled):
-        check_cancel_event(state)
-
-
 def test_check_cancel_event_no_budget_never_caps():
-    state = initial_state("Frage")  # token_budget=0 -> key absent
+    state = initial_state("Frage")
     state["total_prompt_tokens"] = 10_000_000
     state["total_completion_tokens"] = 10_000_000
     check_cancel_event(state)  # must not raise
@@ -357,10 +342,134 @@ def _complete_run(client: TestClient, sub: str = USER_A):
     raise AssertionError("run did not complete")
 
 
+def _report(result):
+    record_model_attempt()
+    return result
+
+
+def _measured_graph(*args, **kwargs):
+    record_model_attempt()
+    return minimal_agent_result()
+
+
+@pytest.mark.parametrize("route", ["run", "chat", "stream"])
+def test_reported_totals_cannot_override_an_attempt_receipt(tmp_path, monkeypatch, route):
+    def graph(*args, **kwargs):
+        record_model_attempt(13, 5)
+        return minimal_agent_result(prompt_tokens=999, completion_tokens=999)
+
+    monkeypatch.setattr("inqtrix.research.web_research.run_web_graph", graph)
+    client, container = make_quota_client(tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100))
+    with client:
+        if route == "run":
+            rid = _complete_run(client).json()["run_id"]
+            response = client.get(f"/v1/runs/{rid}/result", headers={SUB_HEADER: USER_A})
+            assert response.status_code == 200
+            assert response.json()["usage"]["total_tokens"] == 18
+        else:
+            response = client.post("/v1/chat/completions", headers={SUB_HEADER: USER_A}, json={
+                "messages": [{"role": "user", "content": "Hallo"}], "stream": route == "stream",
+            })
+            assert response.status_code == 200
+        assert used(container, USER_A, QuotaDimension.LLM_TOKENS) == 18
+
+
+def test_two_submissions_share_the_last_run_allowance(tmp_path, monkeypatch):
+    """Both requests reach the queue together. Only the winner starts work."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    monkeypatch.setattr(
+        "inqtrix.research.web_research.run_web_graph",
+        _measured_graph,
+    )
+    client, container = make_quota_client(tmp_path, QuotaSettings(enabled=True, runs_default=1))
+    submit = container.run_service.submit
+    both = Barrier(2, timeout=10)
+
+    def together(**kwargs):
+        both.wait()
+        return submit(**kwargs)
+
+    monkeypatch.setattr(container.run_service, "submit", together)
+    with client, ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: _complete_run(client), range(2)))
+        assert sorted(r.status_code for r in responses) == [202, 429]
+        assert used(container, USER_A, QuotaDimension.RUNS) == 1
+        assert used(container, USER_A, QuotaDimension.LLM_TOKENS) == 18
+
+
+@pytest.mark.parametrize(("run_cap", "expected"), [(0, 82), (50, 50)])
+def test_a_native_root_is_limited_by_the_unspent_monthly_allowance(tmp_path, monkeypatch, run_cap, expected):
+    monkeypatch.setattr("inqtrix.research.web_research.run_web_graph", _measured_graph)
+    client, container = make_quota_client(tmp_path, QuotaSettings(
+        enabled=True, llm_tokens_default=100, max_tokens_per_run=run_cap,
+    ))
+    with client:
+        _complete_run(client)
+        rid = _complete_run(client).json()["run_id"]
+        assert container.run_store.budget_accounts[rid].limits.total_tokens == expected
+        assert used(container, USER_A, QuotaDimension.LLM_TOKENS) == 36
+
+
+@pytest.mark.parametrize(("choice", "expected"), [("partial", "completed"), ("cancel", "cancelled"), ("extend", "failed")])
+def test_an_exhausted_balance_still_allows_the_confirmed_free_finish(tmp_path, monkeypatch, choice, expected):
+    pytest.importorskip("langchain")
+    from tests.agents.test_kernel_walking_skeleton import ScriptedToolLLM, _two_read_calls_turn, wait_status
+    from tests.contract._app import metered_llm
+
+    monkeypatch.setenv("INQTRIX_AGENT_ALLOW_VOLATILE", "true")
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
+    model = ScriptedToolLLM([_two_read_calls_turn()])
+    client, container = make_quota_client(
+        tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100000), llm=metered_llm(model),
+    )
+    client.headers[SUB_HEADER] = USER_A
+    with client:
+        response = client.post("/v1/runs", json={"question": "Prüfe den Auftrag.", "mode": "agent_kernel"})
+        assert response.status_code == 202, response.text
+        rid = response.json()["run_id"]
+        waiting = wait_status(client, rid, {"waiting_for_input", "failed", "completed"})
+        assert waiting["status"] == "waiting_for_input", waiting.get("error")
+        path = f"/v1/runs/{rid}/clarifications"
+        question, = client.get(path).json()["data"]
+        previously = used(container, USER_A, QuotaDimension.LLM_TOKENS)
+        asyncio.run(container.quota_service.record_subject(
+            QuotaSubject("default", _user_id(USER_A)), QuotaDimension.LLM_TOKENS, 100000 - previously,
+        ))
+        decision = client.post(f"{path}/{question['clarification_id']}", json={"option_id": choice})
+        assert decision.status_code == 200, decision.text
+        result = wait_status(client, rid, {"completed", "failed", "cancelled"})
+        assert result["status"] == expected, result.get("error")
+        assert len(model.chat_calls) == 1
+        if choice == "extend":
+            assert result["error"]["type"] == "quota_exceeded"
+        if choice == "partial":
+            assert "Teilstand" in client.get(f"/v1/runs/{rid}/result").json()["answer"]
+
+
+def test_native_run_checks_token_allowance_before_queue_admission(tmp_path, monkeypatch):
+    client, container = make_quota_client(tmp_path, QuotaSettings(enabled=True, llm_tokens_default=1))
+    asyncio.run(container.quota_service.record_subject(
+        QuotaSubject("default", _user_id(USER_A)), QuotaDimension.LLM_TOKENS, 1
+    ))
+
+    def unexpected(**kwargs):
+        raise AssertionError("A user with no tokens left reached the queue")
+
+    monkeypatch.setattr(container.run_service, "submit", unexpected)
+    with client:
+        response = _complete_run(client)
+        assert response.status_code == 429
+        assert response.json()["error"]["dimension"] == "llm_tokens"
+        assert used(container, USER_A, QuotaDimension.RUNS) == 0
+
+
 def test_runs_admission_and_recording(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "inqtrix.research.web_research.run_web_graph",
-        lambda *a, **k: minimal_agent_result(),
+        _measured_graph,
     )
     client, container = make_quota_client(
         tmp_path, QuotaSettings(enabled=True, runs_default=1)
@@ -390,10 +499,14 @@ def test_runs_admission_and_recording(tmp_path, monkeypatch):
         assert used(container, USER_B, QuotaDimension.RUNS) == 0
 
 
-def test_runs_passes_token_budget_to_graph(tmp_path, monkeypatch):
+def test_runs_apply_the_token_limit_before_dispatch_without_a_graph_counter(tmp_path, monkeypatch):
+    from inqtrix.harness.contracts.budget import current_budget_guard
+
     captured: list[dict] = []
+    allowance = []
 
     def _capture(*args, **kwargs):
+        allowance.append(current_budget_guard().limits.total_tokens)
         captured.append(kwargs)
         return minimal_agent_result()
 
@@ -406,7 +519,8 @@ def test_runs_passes_token_budget_to_graph(tmp_path, monkeypatch):
     )
     with client:
         assert _complete_run(client).status_code == 202
-    assert captured and captured[0].get("token_budget") == 500
+    assert captured and "token_budget" not in captured[0]
+    assert allowance == [500]
 
 
 def test_runs_no_budget_omits_token_budget_kwarg(tmp_path, monkeypatch):
@@ -433,7 +547,7 @@ def test_runs_no_budget_omits_token_budget_kwarg(tmp_path, monkeypatch):
 def test_chat_admission_and_recording(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "inqtrix.research.web_research.run_web_graph",
-        lambda *a, **k: minimal_agent_result(),
+        _measured_graph,
     )
     client, container = make_quota_client(
         tmp_path, QuotaSettings(enabled=True, llm_tokens_default=10)
@@ -465,7 +579,7 @@ def test_chat_terminal_failure_records_consumed_tokens(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(
         "inqtrix.research.web_research.run_web_graph",
-        lambda *a, **k: rejected,
+        lambda *a, **k: _report(rejected),
     )
     client, container = make_quota_client(
         tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100_000)
@@ -494,6 +608,35 @@ def test_chat_terminal_failure_records_consumed_tokens(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize(("path", "body", "stub"), [
+    ("text/improvements", {"context": "chat_input", "text": "Bitte verbessern."}, _Stub429LLM),
+    ("editor/suggest", {"block_text": "Ein Satz.", "instruction": "Kürze ihn."}, _Stub429LLM),
+    ("editor/instruct", {"instruction": "Ergänze einen Absatz.", "document_markdown": ""}, _InstructStubLLM),
+])
+def test_standalone_editor_requests_keep_their_own_budget_and_actor(tmp_path, path, body, stub):
+    from inqtrix.harness.contracts.budget import (
+        BudgetPurpose, current_budget_guard, current_budget_purpose, current_capacity_subject,
+    )
+
+    observed = []
+
+    class Provider(stub):
+        def complete(self, *args, **kwargs):
+            observed.append((current_capacity_subject().user_id, current_budget_purpose(), current_budget_guard()))
+            return super().complete(*args, **kwargs)
+
+    client, container = make_quota_client(tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100), llm=Provider())
+    with client:
+        for actor in (USER_A, USER_B):
+            response = client.post(f"/v1/{path}", json=body, headers={SUB_HEADER: actor})
+            assert response.status_code == 200, response.text
+            assert used(container, actor, QuotaDimension.LLM_TOKENS) == STUB_CALL_TOKENS
+    assert [(user, purpose) for user, purpose, _ in observed] == [
+        (_user_id(actor), BudgetPurpose.ANSWER) for actor in (USER_A, USER_B)
+    ]
+    assert observed[0][2] is not observed[1][2]
+
+
 def test_text_records_real_usage(tmp_path):
     client, container = make_quota_client(
         tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100_000)
@@ -505,8 +648,6 @@ def test_text_records_real_usage(tmp_path):
             headers={SUB_HEADER: USER_A},
         )
         assert resp.status_code == 200
-        # The provider's real usage (via the state accumulator), not a
-        # char estimate.
         assert (
             used(container, USER_A, QuotaDimension.LLM_TOKENS)
             == STUB_CALL_TOKENS
@@ -833,7 +974,7 @@ def test_chat_stream_records_tokens(tmp_path, monkeypatch):
     # SAME seam as the non-stream/run path (inqtrix.research.web_research.run_web_graph).
     monkeypatch.setattr(
         "inqtrix.research.web_research.run_web_graph",
-        lambda *a, **k: minimal_agent_result(),
+        _measured_graph,
     )
     client, container = make_quota_client(
         tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100_000)
@@ -861,7 +1002,7 @@ def test_chat_stream_books_abandoned_run(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         "inqtrix.research.web_research.run_web_graph",
-        lambda *a, **k: cancelled,
+        lambda *a, **k: _report(cancelled),
     )
     client, container = make_quota_client(
         tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100_000)
@@ -916,11 +1057,16 @@ def test_run_cancelled_still_books_spend(tmp_path, monkeypatch):
     """When a run ends cancelled (incl. the per-run budget abort), its
     consumed tokens are recorded before the early return — that spend is
     what blocks the NEXT submission."""
-    cancelled = minimal_agent_result()
+    cancelled = minimal_agent_result(prompt_tokens=14, completion_tokens=4)
     cancelled["result_state"]["cancelled"] = True
+
+    def stop_after_use(*args, **kwargs):
+        record_model_attempt(14, 4)
+        return cancelled
+
     monkeypatch.setattr(
         "inqtrix.research.web_research.run_web_graph",
-        lambda *a, **k: cancelled,
+        stop_after_use,
     )
     client, container = make_quota_client(
         tmp_path,
@@ -1046,7 +1192,7 @@ def test_admission_and_the_meter_read_usage_and_limits_once():
 def test_self_usage_endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "inqtrix.research.web_research.run_web_graph",
-        lambda *a, **k: minimal_agent_result(),
+        _measured_graph,
     )
     client, _ = make_quota_client(
         tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100)
@@ -1081,3 +1227,123 @@ def test_self_usage_empty_for_unscoped(tmp_path):
         resp = client.get("/v1/quota/usage")
         assert resp.status_code == 200
         assert resp.json() == {"object": "list", "data": []}
+
+
+@pytest.mark.parametrize(("stream", "progress"), [(False, False), (True, False), (True, True)])
+def test_a_chat_timeout_does_not_discard_the_late_usage(tmp_path, monkeypatch, stream, progress):
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    booked = threading.Event()
+
+    def delayed(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return _report(minimal_agent_result(answer="late result"))
+
+    client, container = make_quota_client(tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100))
+    record = container.quota_service.record
+
+    async def observe(*args, **kwargs):
+        await record(*args, **kwargs)
+        booked.set()
+
+    monkeypatch.setattr(container.quota_service, "record", observe)
+    monkeypatch.setattr("inqtrix.research.web_research.run_web_graph", delayed)
+    monkeypatch.setattr("inqtrix.services.chat_service.request_timeout_seconds", lambda settings: 0.1)
+    monkeypatch.setattr("inqtrix.server.streaming.request_timeout_seconds", lambda settings: 0.1)
+    with client:
+        try:
+            response = client.post("/v1/chat/completions", headers={SUB_HEADER: USER_A}, json={
+                "messages": [{"role": "user", "content": "Wie lange dauert es?"}],
+                "stream": stream, "include_progress": progress,
+            })
+            assert started.is_set() and "late result" not in response.text
+            if stream:
+                assert response.status_code == 200 and "[DONE]" in response.text
+            else:
+                assert response.status_code == 504
+                assert response.json()["error"] == {"type": "timeout_error", "message": "Chat request timed out."}
+        finally:
+            release.set()
+        assert booked.wait(3)
+        assert used(container, USER_A, QuotaDimension.LLM_TOKENS) == 18
+
+
+@pytest.mark.parametrize(("stream", "progress"), [(False, False), (True, False), (True, True)])
+def test_a_slow_quota_write_does_not_time_out_a_finished_answer(tmp_path, monkeypatch, stream, progress):
+    client, container = make_quota_client(tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100))
+    record = container.quota_service.record
+
+    async def delayed_booking(*args, **kwargs):
+        await asyncio.sleep(0.35)
+        await record(*args, **kwargs)
+
+    monkeypatch.setattr(container.quota_service, "record", delayed_booking)
+    monkeypatch.setattr("inqtrix.research.web_research.run_web_graph", lambda *a, **k: _report(minimal_agent_result(answer="ready")))
+    monkeypatch.setattr("inqtrix.services.chat_service.request_timeout_seconds", lambda settings: 0.2)
+    monkeypatch.setattr("inqtrix.server.streaming.request_timeout_seconds", lambda settings: 0.2)
+    with client:
+        response = client.post("/v1/chat/completions", headers={SUB_HEADER: USER_A}, json={
+            "messages": [{"role": "user", "content": "Wie lange dauert es?"}],
+            "stream": stream, "include_progress": progress,
+        })
+        assert response.status_code == 200 and "ready" in response.text
+        assert used(container, USER_A, QuotaDimension.LLM_TOKENS) == 18
+
+
+def test_native_run_uses_the_admitted_account_and_folds_before_completion(tmp_path, monkeypatch):
+    from inqtrix import aio
+    from inqtrix.harness.contracts.budget import BudgetPurpose, current_budget_guard, current_capacity_subject
+
+    observed = []
+
+    def graph(*args, **kwargs):
+        guard = current_budget_guard()
+        observed.append((guard.lease.run_id, current_capacity_subject().user_id))
+
+        async def use():
+            ticket = await guard.reserve_call(
+                purpose=BudgetPurpose.ANSWER, provider="local", model="m", est_input_tokens=5, max_output_tokens=5,
+            )
+            guard.settle_call(ticket, input_tokens=11, output_tokens=7, sent=True)
+
+        aio.call_from_thread(use())
+        return minimal_agent_result()
+
+    monkeypatch.setattr("inqtrix.research.web_research.run_web_graph", graph)
+    client, container = make_quota_client(
+        tmp_path, QuotaSettings(enabled=True, llm_tokens_default=1000, max_tokens_per_run=200),
+    )
+    with client:
+        response = _complete_run(client)
+        rid = response.json()["run_id"]
+        assert observed == [(rid, _user_id(USER_A))]
+        account = container.run_store.budget_accounts[rid]
+        assert account.lease is None and account.last_settlement.llm_tokens == 18
+        assert account.limits.total_tokens == 200
+        assert used(container, USER_A, QuotaDimension.LLM_TOKENS) == 18
+        container.run_store.delete(rid, requester_user_id=_user_id(USER_A))
+        assert rid not in container.run_store.budget_accounts
+
+
+def test_a_failed_fold_preserves_the_answer_without_a_second_booking(tmp_path, monkeypatch, caplog):
+    from inqtrix.harness import InMemoryBudgetLedger
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("Storage unavailable")
+
+    monkeypatch.setattr(InMemoryBudgetLedger, "fold_segment", unavailable)
+    monkeypatch.setattr("inqtrix.research.web_research.run_web_graph", _measured_graph)
+    client, container = make_quota_client(tmp_path, QuotaSettings(enabled=True, llm_tokens_default=100))
+    with client:
+        response = _complete_run(client)
+        rid = response.json()["run_id"]
+        from inqtrix.harness.contracts.budget import SettlementStatus
+
+        account = container.run_store.budget_accounts[rid]
+        assert account.lease is None and account.unknown_leases == 1
+        assert account.last_settlement.status == SettlementStatus.CHARGED_UNKNOWN
+        assert used(container, USER_A, QuotaDimension.LLM_TOKENS) == 0
+        assert "closing step budget failed" in caplog.text

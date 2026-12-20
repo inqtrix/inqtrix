@@ -19,7 +19,7 @@ pytest.importorskip("langchain")
 
 from langchain.agents.middleware import AgentMiddleware  # noqa: E402
 
-from inqtrix.agents.harness import (  # noqa: E402
+from inqtrix.harness.runtime.graph_build import (
     KERNEL_WORKFLOW,
     MiddlewareContribution,
     MiddlewareSlot,
@@ -28,7 +28,8 @@ from inqtrix.agents.harness import (  # noqa: E402
     compose_middleware,
     kernel_contributions,
 )
-from tests._catalog import kernel_tooling  # noqa: E402
+from tests._catalog import kernel_turn_middleware  # noqa: E402
+from inqtrix.agents.prompts import KERNEL_TODO_TEXTS  # noqa: E402
 
 SYNC_ONLY_NODE_HOOKS: dict[str, str] = {}
 """Middleware of the kernel graph whose node hook has no awaited twin, by name, with the reason it may stand."""
@@ -45,11 +46,12 @@ def _contributions() -> list[MiddlewareContribution]:
     """The kernel's contributions with every member a conversation in production has."""
     return kernel_contributions(
         conversation=True,
-        max_tool_calls=40,
+        tool_budget=True,
         uncounted_tools=frozenset(),
         context_keep_messages=6,
         interrupt_on={"write_canvas": True},
-        turn_middleware=kernel_tooling()["turn_middleware"],
+        turn_middleware=kernel_turn_middleware(),
+        todo_texts=KERNEL_TODO_TEXTS,
     )
 
 
@@ -85,6 +87,7 @@ def test_the_wraps_keep_their_order():
     assert _overriding(composed, "wrap_model_call", "awrap_model_call") == [
         "KernelModelTurnMiddleware",
         "TodoListMiddleware",
+        "KernelToolBudgetMiddleware",
         "InqtrixCompactionMiddleware",
         "KernelModelRecoveryMiddleware",
     ]

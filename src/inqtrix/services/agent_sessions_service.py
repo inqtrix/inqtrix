@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import uuid
 import time
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
+
+from inqtrix.harness.contracts.ports import AgentInput
+from inqtrix.project.agent_inputs import Submission
 
 from inqtrix.auth.permissions import require_owned_access
 from inqtrix.project.agent_sessions_ports import (
@@ -38,14 +42,19 @@ class AgentSessionsService:
         store: AgentSessionStore,
         run_store: "RunStorePort | None" = None,
         durable: bool = False,
+        control_store: Any = None,
+        start_followups: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._store = store
         self._run_store = run_store
+        self._start_followups = start_followups
         self._durable = durable
-        bind_retention = getattr(run_store, "bind_session_retention", None)
-        retained = getattr(store, "retains_run_context", None)
-        if callable(bind_retention) and callable(retained):
-            bind_retention(retained)
+        bind_sessions = getattr(run_store, "bind_agent_sessions", None)
+        if callable(bind_sessions) and callable(getattr(store, "bind_inputs", None)):
+            bind_inputs = getattr(control_store, "bind_session_inputs", None)
+            if callable(bind_inputs):
+                bind_inputs(store, run_store.aflush_events)
+            bind_sessions(store, getattr(control_store, "session_document", None))
 
     @property
     def durable(self) -> bool:
@@ -141,6 +150,38 @@ class AgentSessionsService:
             not_found=AgentSessionNotFound,
         )
         return session
+
+    async def input_session(
+        self, session_id: str, *, visible_to: "UserContext | None", workspace_id: str | None,
+    ) -> AgentSession:
+        """Check the private session before parsing a message. Never claim a missing session."""
+        owner = await self._store.get_session(session_id, metadata_only=True)
+        self._require_owner(owner, visible_to=visible_to)
+        self._require_namespace(owner, workspace_id)
+        if owner.lifecycle_status != "active":
+            raise AgentSessionNotFound(session_id)
+        return owner
+
+    async def submit_input(
+        self, owner: AgentSession, submission: Submission, *,
+        resolve_options: Callable[[], Awaitable[dict[str, Any]]],
+    ) -> AgentInput:
+        """Resolve mutable choices outside locks, and recheck identity inside admission."""
+        options = {}
+        if submission.delivery == "next_turn":
+            receipt = await self._store.replay_input(owner, submission)
+            if receipt is not None:
+                return receipt
+            options = await resolve_options()
+        receipt = await self._store.submit_input(owner, submission, options)
+        if (self._start_followups is not None and receipt.delivery == "next_turn"
+                and receipt.state == "pending" and receipt.hold_reason is None):
+            await self._start_followups(owner.id)
+            current = await self._store.replay_input(owner, submission)
+            if current is None:
+                raise AgentSessionNotFound(owner.id)
+            return current
+        return receipt
 
     async def save_session(
         self, *, id: str, title: str, items_json: str, group_id: str | None,

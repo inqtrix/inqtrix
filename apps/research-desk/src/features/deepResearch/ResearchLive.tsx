@@ -75,6 +75,7 @@ export function NowLine({ now }: { now: ResearchNow }) {
 
 function stepWords(step: CourseStep, t: TranslationDictionary): { detail: string | null; title: string } {
   const d = t.deepResearch
+  if (step.kind === 'subtask') return { detail: null, title: fill(d.steps.subtask, { number: String(step.number) }) }
   if (step.kind === 'classified') return { detail: null, title: d.steps.classified }
   if (step.kind === 'review') return { detail: null, title: d.steps.review }
   if (step.kind === 'report') {

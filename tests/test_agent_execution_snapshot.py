@@ -13,7 +13,7 @@ def test_build_run_snapshot_preserves_canonical_agent_execution() -> None:
     execution = {
         "effective_mode": "agent_kernel",
         "response_form": "chat",
-        "depth": "normal",
+        "tier": "standard",
         "model": "model-a",
         "reasoning_effort": "high",
         "source_policy": {"web": "disabled", "knowledge": "available"},
@@ -26,6 +26,7 @@ def test_build_run_snapshot_preserves_canonical_agent_execution() -> None:
         "limits": {},
         "tool_grants": [],
         "source_coverage": [],
+        "live_text": True,
         "work_profile": "review",
         "document_analyses": [],
     }
@@ -46,7 +47,7 @@ def test_snapshot_keeps_the_knowledge_boundary_and_defaults_older_payloads() -> 
     base = {
         "effective_mode": "agent_kernel",
         "response_form": "chat",
-        "depth": "normal",
+        "tier": "standard",
         "model": "model-a",
         "reasoning_effort": "",
         "source_policy": {"web": "disabled", "knowledge": "available"},

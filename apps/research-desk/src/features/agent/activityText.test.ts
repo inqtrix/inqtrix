@@ -3,7 +3,8 @@ import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
 import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import { translations } from '../../i18n/translations'
-import type { AgentRunRecord } from './model'
+import { applyRunEnvelope } from './events'
+import { agentRunFromSummary, type AgentRunRecord } from './model'
 import { activityText } from './timeline/AgentTimeline'
 
 const t = translations.de
@@ -117,6 +118,41 @@ describe('activityText shows the server label as the server wrote it', () => {
       } as unknown as AgentRunRecord
       expect(activityText(run, t, 'de')).toBe(label)
     }
+  })
+})
+
+describe('activityText during a review', () => {
+  // The findings type carries no label: the live line words it from the
+  // desk's texts, as the transcript row of the same event does.
+  const findings = (sequence: number, data: Record<string, unknown>) => ({
+    type: 'inqtrix.agent.review.findings', run_id: 'run_review', sequence, created_at: 1_700_000_100 + sequence, data,
+  })
+
+  it('names the findings while the revision runs, and how the revision ended after it', () => {
+    let record = agentRunFromSummary({
+      run_id: 'run_review', status: 'running', queue_position: null, question: 'Prüfe die Antwort.',
+      stack: 'default', access: { mode: 'owner' }, mode: 'agent_kernel', kind: 'agent',
+      agent_overrides: { autonomy: 'balanced' }, created_at: 1_700_000_000, started_at: 1_700_000_001, finished_at: null, elapsed_seconds: null,
+      snapshot: { current_node: 'agent_kernel', last_message: '' }, error: null, events_url: '/v1/runs/run_review/events',
+    })
+    record = applyRunEnvelope(record, findings(1, {
+      findings: [
+        { target: 'chat', finding: 'Ohne Beleg.', quote: 'Der Markt wuchs um 12 %.', marked: false },
+        { target: 'chat', finding: 'Bedingung fehlt.', quote: 'ab August 2026', marked: false },
+      ],
+      unapplied: [],
+      revision: null,
+    }))
+    const revising = activityText(record, t, 'de')
+    record = applyRunEnvelope(record, findings(2, {
+      findings: [],
+      unapplied: [{ target: 'chat', finding: 'Bedingung fehlt.', reason: 'write_conflict' }],
+      revision: 'partially_discarded',
+    }))
+    expect([revising, activityText(record, t, 'de')]).toEqual([
+      '2 Hinweise aus der Prüfung',
+      'Nur ein Teil der Änderungen wurde übernommen',
+    ])
   })
 })
 

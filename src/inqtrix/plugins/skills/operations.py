@@ -13,6 +13,7 @@ import logging
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.errors import ErrorCode, OperationError
 from inqtrix.harness.contracts.events import SKILL_LOADED_EVENT
 from inqtrix.harness.contracts.markers import SKILL_INPUTS_RESOLVED_MARKER, SKILL_LOADED_MARKER
@@ -28,6 +29,8 @@ from inqtrix.harness.contracts.operations import (
     OperationResult,
     OperationSpec,
     Presentation,
+    TargetKind,
+    TrustedArtifact,
 )
 from inqtrix.plugins.skills.inputs import INPUTS_UNAVAILABLE, resolve_inputs
 from inqtrix.plugins.skills.ports import SkillCatalogPort, SkillRefused
@@ -56,6 +59,7 @@ LOAD_SKILL_TOOL = ModelToolSpec(
     description=LOAD_SKILL_DESCRIPTION,
     args_model=LoadSkillArgs,
     interrupts=InterruptKind.INPUT,
+    trusted_artifacts=frozenset({TrustedArtifact.SKILL_ACTIVATION}),
 )
 """Not exempt from the skills' tool lists: once a restrictive skill is active, the model cannot widen its
 own tools by loading a more permissive one; the user can, by attaching it."""
@@ -116,7 +120,7 @@ def build_skill_operations(catalog: SkillCatalogPort) -> tuple[OperationSpec, ..
                 status=InvocationStatus.DEFERRED, output=None, model_text="", interrupt_payload=inputs.waiting
             )
         ctx.skills.record_load(skill.skill_id, skill.revision, skill.allowed_tools)
-        await ctx.events.emit(SKILL_LOADED_EVENT, {"skill_id": skill.skill_id, "label": skill.label})
+        ctx.events.emit(SKILL_LOADED_EVENT, {"skill_id": skill.skill_id, "label": skill.label})
         marker = SKILL_LOADED_MARKER.format(skill_id=skill.skill_id, revision=skill.revision)
         return OperationResult(
             status=InvocationStatus.COMPLETED,
@@ -127,6 +131,7 @@ def build_skill_operations(catalog: SkillCatalogPort) -> tuple[OperationSpec, ..
     return (
         OperationSpec(
             operation_id="skills.load",
+            budget_purpose=BudgetPurpose.EXTRACTION,
             version=1,
             summary="Load a skill of the user, ask for its missing inputs, and apply it from the next model turn on.",
             input_model=SkillLoadInput,
@@ -143,7 +148,7 @@ def build_skill_operations(catalog: SkillCatalogPort) -> tuple[OperationSpec, ..
                 gate_title_key="agent.timeline.gateSkillTitle",
                 gate_hint_key="agent.timeline.gateSkillHint",
                 approval_row="skill_activation",
-                target_args=("skill_id",),
+                target_args=(("skill_id", TargetKind.SKILL),),
             ),
             model_tool=LOAD_SKILL_TOOL,
             source_kind=None,

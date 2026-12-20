@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import Request, Response
 
 from inqtrix import aio
+from inqtrix.harness.contracts.capacity import TierLane
 from inqtrix.auth.api_key import build_bearer_guard
 
 if TYPE_CHECKING:
@@ -126,6 +127,12 @@ class _RunStoreCollector:
             "Native runs waiting in the queue (status=queued).",
             value=snapshot.queued,
         )
+        waiting = self._gauge(
+            "inqtrix_run_queue_waiting", "Queued runs by dispatch lane.", labels=["lane"],
+        )
+        for lane in TierLane:
+            waiting.add_metric([lane.value], snapshot.by_lane.get(lane, 0))
+        yield waiting
         yield self._gauge(
             "inqtrix_run_active",
             "Native runs currently executing (status=running).",

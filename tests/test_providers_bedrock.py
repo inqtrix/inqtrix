@@ -18,6 +18,9 @@ from inqtrix.providers import base as provider_base
 # Helpers
 # ---------------------------------------------------------------------------
 
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
+
 def _make_client_error(code: str, message: str = "error", status_code: int = 400, request_id: str = "req-123"):
     """Build a botocore ClientError with realistic response structure."""
     from botocore.exceptions import ClientError
@@ -100,16 +103,13 @@ def test_complete_with_metadata_returns_tokens(mock_boto3):
     mock_client.converse.return_value = _converse_response("Antwort", 10, 5)
 
     llm = BedrockLLM(default_model="eu.anthropic.claude-sonnet-4-6")
-    state = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
-    resp = llm.complete_with_metadata("Frage", state=state)
+    resp = llm.complete_with_metadata("Frage")
 
     assert resp.content == "Antwort"
     assert resp.prompt_tokens == 10
     assert resp.completion_tokens == 5
     assert resp.finish_reason == "end_turn"
     assert resp.raw is not None
-    assert state["total_prompt_tokens"] == 10
-    assert state["total_completion_tokens"] == 5
 
 
 def test_complete_structured_uses_bedrock_output_config(
@@ -424,7 +424,7 @@ def test_throttling_retries_then_raises_rate_limited(mock_boto3, monkeypatch):
 
     throttle = _make_client_error("ThrottlingException", "rate exceeded", 429)
     mock_client.converse.side_effect = [throttle] * 5
-    monkeypatch.setattr(provider_base, "_retry_delay_seconds", lambda *_args: 0.0)
+    monkeypatch.setattr(provider_base, "_retry_delay_seconds", lambda attempt, *_args: 0.0 if attempt < 2 else 3600.0)
 
     llm = BedrockLLM()
     with pytest.raises(AgentRateLimited):

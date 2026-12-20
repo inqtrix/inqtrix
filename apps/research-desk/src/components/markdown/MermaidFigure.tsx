@@ -4,6 +4,7 @@ import DOMPurify from 'dompurify'
 import { AlertTriangle, Copy, Download, Maximize2 } from '@/components/icons'
 import {
   MarkdownBlockFrame,
+  ScrollEdges,
   useMarkdownBlockAction,
   type MarkdownBlockAction,
 } from '@/components/markdown/MarkdownBlockFrame'
@@ -67,7 +68,7 @@ import { fill } from '@/i18n/fill'
  * variables (read once per cache key, so a theme switch re-renders with
  * the current values), one figure type size, styling directives in the
  * source stripped with a visible note, a bounded figure (never wider than
- * the column, at most 70 % shrink before it scrolls, a height cap) and an
+ * the column, a lower bound on label scale, a height cap) and an
  * SVG root that carries an image role and an accessible name. Charts that
  * mermaid can draw at a given width (plots, gantt) are redrawn at the
  * width the figure has — measured with a ResizeObserver — so their type
@@ -239,22 +240,11 @@ function themeVariablesFor(theme: MermaidTheme): Record<string, unknown> {
 
 const MERMAID_MEASUREMENT_HOST_ID = 'inqtrix-mermaid-measure'
 
-/** The out-of-flow host mermaid lays its diagram out in.
- *
- * Mermaid needs a REAL laid-out node to measure a diagram (`getBBox` has no
- * boxes under `display: none`). Given no container it appends that node to
- * `document.body` — and a body child below the fold gives the DOCUMENT
- * scroll extent. In this fixed-shell app (`main` is `h-svh overflow-hidden`,
- * the panes are the only scrollers) that painted a window scrollbar for the
- * ~175ms of a render and shifted the whole UI sideways by the scrollbar
- * width. Measured: document 900px -> 1050px, workspace 1470px -> 1455px.
- *
- * `position: fixed` is the fix: laid out, so measurement is unchanged, but
- * outside the document flow, where it can never contribute scroll extent.
- * `visibility: hidden` (not `display: none`) keeps the boxes.
- *
- * ONE shared host is safe: `serializeMermaidRender` runs renders one at a
- * time, and mermaid clears the container (`innerHTML = ''`) on entry. */
+/** Mermaid needs a laid-out node for getBBox. A fixed, hidden host keeps
+ * the measurement boxes outside the document's scrollable area so a
+ * large diagram cannot shift the workspace during rendering.
+ * serializeMermaidRender runs one render at a time and Mermaid clears
+ * the host on entry, so the renders can share it. */
 function mermaidMeasurementHost(): HTMLElement {
   const existing = document.getElementById(MERMAID_MEASUREMENT_HOST_ID)
   if (existing) return existing
@@ -556,22 +546,7 @@ export function MermaidFigure({
                 />
               </div>
             </div>
-            {/* Where the diagram goes on sideways, the shade of a wide
-                table says so at that edge; a saved picture holds none. */}
-            <span
-              aria-hidden
-              className="inqtrix-scroll-more"
-              data-edge="start"
-              data-shown={edges.start ? '' : undefined}
-              data-variant="figure"
-            />
-            <span
-              aria-hidden
-              className="inqtrix-scroll-more"
-              data-edge="end"
-              data-shown={edges.end ? '' : undefined}
-              data-variant="figure"
-            />
+            <ScrollEdges edges={edges} />
           </div>
         ) : (
           <p className="px-1 py-6 t-meta text-muted-foreground sm:px-3">

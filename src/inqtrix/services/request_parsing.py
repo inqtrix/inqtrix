@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from inqtrix.constants import REQUEST_WAIT_MARGIN_SECONDS
 from inqtrix.settings import AgentSettings, ServerSettings
 from inqtrix.agents.session_context import _owner_text
-from inqtrix.untrusted_content import untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence
 from inqtrix.urls import is_time_zone
 
 if TYPE_CHECKING:

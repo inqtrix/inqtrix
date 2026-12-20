@@ -14,7 +14,6 @@ from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import StrEnum
-from queue import Queue
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -39,6 +38,7 @@ __all__ = [
     "IndexingResumeUnavailable",
     "IndexingJobStatus",
     "IndexingQueueFull",
+    "STREAM_ENDING_INDEXING_STATUSES",
     "TERMINAL_INDEXING_EVENTS",
     "TERMINAL_INDEXING_STATUSES",
     "build_indexing_event",
@@ -136,6 +136,14 @@ TERMINAL_INDEXING_EVENTS = frozenset(
         "inqtrix.index.ready_raw_by_user_choice",
     }
 )
+"""The events after which a job's event stream ends: the job ended or paused."""
+
+STREAM_ENDING_INDEXING_STATUSES = TERMINAL_INDEXING_STATUSES | {
+    IndexingJobStatus.PAUSED_DEPENDENCY,
+    IndexingJobStatus.PAUSED_VALIDATION,
+    IndexingJobStatus.EXPIRED,
+}
+"""The statuses of a job whose event stream has sent its last event: a viewer joins no tail for it."""
 
 
 class IndexingQueueFull(RuntimeError):
@@ -215,7 +223,6 @@ class IndexingJobRecord:
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     event_seq: int = 0
     events: deque[dict[str, Any]] = field(default_factory=deque, repr=False)
-    subscribers: list[Queue] = field(default_factory=list, repr=False)
 
     @property
     def percent(self) -> int:
@@ -540,20 +547,6 @@ def build_indexing_job_summary(
         "last_event_sequence": record.event_seq,
         "events_url": f"/v1/knowledge/indexing-jobs/{record.job_id}/events",
     }
-
-
-@dataclass(frozen=True)
-class IndexingJobSubscription:
-    """Live event subscription with buffered replay."""
-
-    job_id: str
-    queue: Queue
-    replay: list[dict[str, Any]]
-    store: "IndexingJobStore"
-
-    def close(self) -> None:
-        """Detach the subscriber queue from the store."""
-        self.store.unsubscribe(self.job_id, self.queue)
 
 
 def _log_landed_pause(

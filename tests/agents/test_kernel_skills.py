@@ -222,7 +222,7 @@ def wait_status(
 
 def _submit(
     client, *, autonomy: str = "autonomous", skill_ids=None,
-    depth: str | None = None,
+    tier: str | None = None,
 ) -> str:
     body: dict[str, Any] = {
         "question": "Entwirf eine E-Mail an das Team.",
@@ -231,8 +231,8 @@ def _submit(
     }
     if skill_ids:
         body["skill_ids"] = skill_ids
-    if depth:
-        body["agent_overrides"] = {"depth": depth}
+    if tier:
+        body["agent_overrides"] = {"tier": tier}
     response = client.post("/v1/runs", json=body)
     assert response.status_code == 202, response.text
     return response.json()["run_id"]
@@ -651,7 +651,7 @@ def test_deep_review_receives_resolved_attached_skill_inputs():
             instructions_markdown="Schreibe fuer {{zielgruppe}}.",
             clarification_points=points,
         )
-        run_id = _submit(client, skill_ids=[skill_id], depth="deep")
+        run_id = _submit(client, skill_ids=[skill_id], tier="tief")
         wait_status(client, run_id, {"waiting_for_input"})
         row = client.get(
             f"/v1/runs/{run_id}/clarifications"
@@ -664,6 +664,27 @@ def test_deep_review_receives_resolved_attached_skill_inputs():
         wait_status(client, run_id, {"completed"})
         assert "RESOLVED SKILL INPUTS" in llm.review_prompt
         assert "Schreibe fuer Marketing" in llm.review_prompt
+
+
+def test_deep_review_receives_the_instructions_of_a_skill_the_model_loaded():
+    """The review checks against a skill the model loaded itself, read from the loader's result."""
+    llm = DeepSkillCheckingLLM(
+        [
+            _tool_turn("call_load_review", "load_skill", {"skill_id": "PENDING"}),
+            _text_turn("Knapp und freundlich erledigt."),
+        ]
+    )
+    client = make_client(llm)
+    with client:
+        skill_id = _create_skill(client)
+        llm._turns[0] = _tool_turn("call_load_review", "load_skill", {"skill_id": skill_id})
+        run_id = _submit(client, tier="tief")
+        wait_status(client, run_id, {"completed"})
+
+    _before, marker, resolved = llm.review_prompt.partition("RESOLVED SKILL INPUTS AND INSTRUCTIONS:")
+    assert marker
+    assert f"[skill_loaded:{skill_id}@" in resolved
+    assert "knapp und freundlich" in resolved
 
 
 # -- trust anchors are server-set metadata, never content ------------------- #
@@ -752,7 +773,7 @@ def test_deep_verifier_ignores_user_authored_marker_blocks():
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "skill_ids": [skill_id],
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         )
         assert response.status_code == 202, response.text
@@ -828,7 +849,7 @@ def test_a_skill_the_model_loads_restricts_the_calls_from_the_next_model_turn_on
 def test_a_skill_that_names_the_batch_holds_each_assignment_to_its_own_tool():
     """A skill may name ``delegate_batch``; the batch then starts a research child only where the
     list also names ``run_web_research``, so naming the batch opens no source the list keeps closed."""
-    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps
     from inqtrix.agents.kernel.projections.children import delegate_input
     from inqtrix.content.skills import SKILL_ALLOWED_TOOLS
 
@@ -839,20 +860,16 @@ def test_a_skill_that_names_the_batch_holds_each_assignment_to_its_own_tool():
     )
     deps.web_research_profile = "kompakt"
     batch = {"assignments": [{"objective": "Aktuelle Urteile zur Richtlinie.", "mode": "research"}]}
-    set_kernel_deps(deps)
-    try:
-        deps.allowed_tool_union = {"delegate_batch", "run_web_research"}
-        run_on_configured_loop(deps.require_tool_allowed("delegate_batch"))
-        assert run_on_configured_loop(delegate_input("call_batch", batch)) == {"assignments": [{
-            "objective": "Aktuelle Urteile zur Richtlinie.",
-            "workflow_id": "research",
-            "workflow_input": {"report_profile": "kompakt"},
-        }]}
-        deps.allowed_tool_union = {"delegate_batch", "search_project_knowledge"}
-        assert run_on_configured_loop(delegate_input("call_batch", batch)) == (
-            "Tool blocked: assignment 1: Tool run_web_research is not allowed by the activated skills "
-            "(allowed: delegate_batch, search_project_knowledge). Mention this restriction in the answer. "
-            "No subtask was started."
-        )
-    finally:
-        set_kernel_deps(None)
+    deps.allowed_tool_union = {"delegate_batch", "run_web_research"}
+    run_on_configured_loop(deps.require_tool_allowed("delegate_batch"))
+    assert run_on_configured_loop(delegate_input(deps, "call_batch", batch)) == {"assignments": [{
+        "objective": "Aktuelle Urteile zur Richtlinie.",
+        "workflow_id": "research",
+        "workflow_input": {"report_profile": "kompakt"},
+    }]}
+    deps.allowed_tool_union = {"delegate_batch", "search_project_knowledge"}
+    assert run_on_configured_loop(delegate_input(deps, "call_batch", batch)) == (
+        "Tool blocked: assignment 1: Tool run_web_research is not allowed by the activated skills "
+        "(allowed: delegate_batch, search_project_knowledge). Mention this restriction in the answer. "
+        "No subtask was started."
+    )

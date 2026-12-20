@@ -74,8 +74,9 @@ def test_worker_run_store_uses_durable_retention() -> None:
     """The worker's terminal-run TTL is the DURABLE retention.
 
     Wiring ``run_completed_ttl_seconds`` (the 300s in-memory replay
-    window) here would make the worker's lazy cleanup delete every terminal
-    run — reports, answers, child runs — five minutes after completion.
+    window) here would make a sweep of the worker's store delete every
+    terminal run — reports, answers, child runs — five minutes after
+    completion.
     AST-checked for the same reason as the sweep guard.
     """
     source = Path(worker_main.__file__).read_text(encoding="utf-8")

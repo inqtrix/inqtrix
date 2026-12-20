@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef } from 'react'
 import {
   cancelIndexingJob,
   hasHttpStatus,
+  INDEXING_STREAM_LAST_TYPES,
   listIndexingJobs,
   resumeIndexingJob,
   resumeIndexingJobWithoutContext,
   startIndexingJob,
   streamIndexingJobEvents,
 } from '@/api/inqtrixClient'
+import { followUntilLast, type BrowserEventStream } from '@/features/researchRuns'
 import {
   currentIndexingJobs,
   indexingJobDisposition,
@@ -102,6 +104,9 @@ type IndexingCallbacks = {
 type UseIndexingJobApiOptions = IndexingCallbacks & {
   apiKey?: string
   enabled: boolean
+  /** The browser's one event stream; `null` gives every job a stream of its
+   * own. */
+  events?: BrowserEventStream | null
   /** Cookie-session auth flip re-runs resume hydration (no remount). */
   sessionAuthed?: boolean
   /** User invalidation generation: re-list jobs started by another authorized
@@ -117,6 +122,7 @@ const PROGRESS_THROTTLE_MS = 150
 export function useIndexingJobApi({
   apiKey,
   enabled,
+  events = null,
   onCancelled,
   onComplete,
   onDocumentCompleted,
@@ -394,15 +400,22 @@ export function useIndexingJobApi({
     const controller = new AbortController()
     streamsRef.current.set(summary.job_id, controller)
     const collectionId = summary.collection_id
-    void streamIndexingJobEvents(summary.events_url, {
-      apiKey,
-      lastEventId: summary.last_event_sequence == null
-        ? undefined
-        : String(summary.last_event_sequence),
-      signal: controller.signal,
-      workspaceId,
-      onEvent: handleEvent,
-    })
+    const followed = events
+      ? followUntilLast(events, `job:${summary.job_id}`, summary.last_event_sequence ?? null, {
+        lastTypes: INDEXING_STREAM_LAST_TYPES,
+        onFrame: (frame) => handleEvent(frame.data as IndexingJobEvent),
+        signal: controller.signal,
+      })
+      : streamIndexingJobEvents(summary.events_url, {
+        apiKey,
+        lastEventId: summary.last_event_sequence == null
+          ? undefined
+          : String(summary.last_event_sequence),
+        signal: controller.signal,
+        workspaceId,
+        onEvent: handleEvent,
+      })
+    void followed
       .catch((error) => {
         if (controller.signal.aborted) return
         callbacksRef.current.onError(collectionId, messageFromError(error))
@@ -411,7 +424,7 @@ export function useIndexingJobApi({
         streamsRef.current.delete(summary.job_id)
         lastProgressRef.current.delete(summary.job_id)
       })
-  }, [apiKey, handleEvent, workspaceId])
+  }, [apiKey, events, handleEvent, workspaceId])
 
   const startReindex = useCallback(async (collectionId: string) => {
     const summary = await startIndexingJob(
@@ -477,7 +490,7 @@ export function useIndexingJobApi({
     jobCollectionRef.current.clear()
     jobSummaryRef.current.clear()
     lastProgressRef.current.clear()
-  }, [apiKey, enabled, sessionAuthed, workspaceId])
+  }, [apiKey, enabled, events, sessionAuthed, workspaceId])
 
   useEffect(() => {
     if (!enabled) return undefined

@@ -8,32 +8,27 @@ them drops them before sending.
 
 from __future__ import annotations
 
+import pytest
 import ast
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from inqtrix.agents.kernel.chat_bridge import (
-    PROVIDER_STATE_KWARG,
+from inqtrix.harness.runtime.model_bridge import (
     THREAD_CALL_IDS,
     build_tool_chat_model,
     messages_to_openai,
     provider_tool_choice,
 )
-from inqtrix.agents.kernel.compaction import InqtrixCompactionMiddleware, summary_request
-from inqtrix.agents.kernel.model_recovery import _rejected_messages
-from inqtrix.agents.kernel.transcript import public_message_dump
-from inqtrix.exceptions import AgentToolArgumentsError
-from inqtrix.providers.base import (
-    PROVIDER_STATE_FIELD,
-    ChatTurn,
-    LLMProvider,
-    ToolCallRequest,
-    redact_thinking,
-)
+from inqtrix.harness.runtime.compaction import condensed_conversation
+from inqtrix.agents.kernel.compaction_texts import summary_request
+from inqtrix.harness.runtime.recovery import _rejected_messages
+from inqtrix.harness.contracts.errors import AgentToolArgumentsError
+from inqtrix.providers.base import ChatTurn, LLMProvider, ToolCallRequest, redact_thinking
+from inqtrix.harness.contracts.model import PROVIDER_STATE_FIELD, PROVIDER_STATE_KWARG, public_message_dump
 from tests._sdk_doubles import serve_sdk_calls
 from tests._process_loop import run_on_configured_loop
 
@@ -130,13 +125,18 @@ def test_an_id_the_thread_carries_outside_the_view_gets_a_new_one() -> None:
 
 
 class _TurnRequest:
-    """The model request a turn's hook sees: the thread's state and the model settings."""
+    """The model request a turn's hook sees: the thread's state, the model settings and the segment's runtime."""
 
-    def __init__(self, state: dict[str, Any], model_settings: dict[str, Any]) -> None:
+    def __init__(self, state: dict[str, Any], model_settings: dict[str, Any], runtime: Any = None) -> None:
+        from types import SimpleNamespace
+
+        from tests._process_loop import test_segment
+
         self.state, self.model_settings = state, model_settings
+        self.runtime = runtime or SimpleNamespace(context=test_segment().segment_context())
 
     def override(self, **changes: Any) -> "_TurnRequest":
-        clone = _TurnRequest(self.state, self.model_settings)
+        clone = _TurnRequest(self.state, self.model_settings, self.runtime)
         for name, value in changes.items():
             setattr(clone, name, value)
         return clone
@@ -145,7 +145,7 @@ class _TurnRequest:
 def test_a_model_turn_hands_the_bridge_the_ids_of_the_whole_thread() -> None:
     from types import SimpleNamespace
 
-    from inqtrix.agents.kernel.middleware import KernelModelTurnMiddleware
+    from inqtrix.harness.runtime.middleware.model_turn import KernelModelTurnMiddleware
 
     _Request = _TurnRequest
     thread = [
@@ -164,13 +164,12 @@ def test_a_model_turn_hands_the_bridge_the_ids_of_the_whole_thread() -> None:
     assert seen == [frozenset({"call_0"})]
 
 
-def test_a_model_turn_the_run_stopped_ends_its_row_as_cancelled() -> None:
-    """The stop of a run cancels the turn in flight: its row says so, never ``failed``."""
+def test_a_model_turn_the_run_stopped_ends_with_the_stop_and_writes_no_row() -> None:
+    """The stop of a run cancels the turn in flight; the turn writes no row of its own, so none reads ``failed``."""
     import asyncio
     from types import SimpleNamespace
 
-    from inqtrix.agents.kernel.deps import set_kernel_deps
-    from inqtrix.agents.kernel.middleware import KernelModelTurnMiddleware
+    from inqtrix.harness.runtime.middleware.model_turn import KernelModelTurnMiddleware
 
     rows: list[str] = []
 
@@ -182,17 +181,18 @@ def test_a_model_turn_the_run_stopped_ends_its_row_as_cancelled() -> None:
 
     async def turn() -> bool:
         try:
-            await KernelModelTurnMiddleware().awrap_model_call(_TurnRequest({"messages": []}, {}), stopped)
+            await KernelModelTurnMiddleware().awrap_model_call(_TurnRequest({"messages": []}, {}, runtime), stopped)
         except asyncio.CancelledError:
             return True
         return False
 
-    set_kernel_deps(SimpleNamespace(aemit=aemit))  # type: ignore[arg-type]
-    try:
-        assert run_on_configured_loop(turn())
-    finally:
-        set_kernel_deps(None)
-    assert rows == ["started", "cancelled"]
+    runtime = SimpleNamespace(
+        context=SimpleNamespace(
+            product=SimpleNamespace(aemit=aemit, run_usage=dict), execution=SimpleNamespace(progress=None), inbox=None
+        )
+    )
+    assert run_on_configured_loop(turn())
+    assert rows == []
 
 
 def test_a_rejected_batch_takes_ids_new_to_the_thread() -> None:
@@ -221,8 +221,12 @@ def test_a_transcript_record_keeps_everything_but_the_provider_state() -> None:
 
 
 def test_no_kernel_module_dumps_a_message_but_through_the_one_serializer() -> None:
-    """Each sink of whole messages (transcript, archives) goes through public_message_dump."""
-    root = Path(__file__).resolve().parents[2] / "src" / "inqtrix" / "agents" / "kernel"
+    """Each sink of whole messages (transcript, archives) goes through public_message_dump.
+
+    The product's kernel, the runtime and the contracts, where the one serializer stands.
+    """
+    package = Path(__file__).resolve().parents[2] / "src" / "inqtrix"
+    roots = (package / "agents" / "kernel", package / "harness" / "runtime", package / "harness" / "contracts")
     offenders: list[str] = []
 
     class _Finder(ast.NodeVisitor):
@@ -246,28 +250,38 @@ def test_no_kernel_module_dumps_a_message_but_through_the_one_serializer() -> No
                 offenders.append(f"{self.name}:{node.lineno}")
             self.generic_visit(node)
 
-    for path in sorted(root.glob("*.py")):
-        _Finder(path.name).visit(ast.parse(path.read_text(encoding="utf-8")))
+    paths = sorted(path for root in roots for path in root.rglob("*.py"))
+    assert any(path.name == "model.py" for path in paths)
+    for path in paths:
+        _Finder(path.relative_to(package).as_posix()).visit(ast.parse(path.read_text(encoding="utf-8")))
     assert offenders == []
 
 
 def test_the_compaction_archive_keeps_the_provider_state_out() -> None:
-    written: list[str] = []
-    deps = MagicMock(context_sources_available=True)
-    deps.append_private_context_archive = AsyncMock(
-        side_effect=lambda title, text, messages, representation: written.append(text) or "src_1"
-    )
+    """The runtime hands the product a compacted message's public form and its text: the provider's state is in neither."""
+    from types import SimpleNamespace
+
+    from inqtrix.harness.runtime.compaction import InqtrixCompactionMiddleware
+
+    written: list[tuple[str, str]] = []
+
+    async def keep_history(encoded, text):
+        written.append((json.dumps(list(encoded)), text))
+        return "src_1"
+
+    segment = SimpleNamespace(product=SimpleNamespace(keep_history=keep_history))
     message = AIMessage(content="text", additional_kwargs={PROVIDER_STATE_KWARG: STATE})
 
-    run_on_configured_loop(InqtrixCompactionMiddleware._archive(deps, (message,)))
+    run_on_configured_loop(InqtrixCompactionMiddleware._archive(segment, (message,)))
 
-    assert written and SECRET not in written[0]
+    assert written and "text" in written[0][1]
+    assert all(SECRET not in part for part in written[0])
 
 
 def test_the_summary_prompt_never_carries_the_provider_state() -> None:
     message = AIMessage(content="visible text", additional_kwargs={PROVIDER_STATE_KWARG: STATE})
 
-    prompt = summary_request("", (HumanMessage(content="q"), message))
+    prompt = summary_request(condensed_conversation("", (HumanMessage(content="q"), message)))
 
     assert "visible text" in prompt
     assert SECRET not in prompt
@@ -287,6 +301,7 @@ def test_a_rejected_tool_turn_keeps_its_provider_state() -> None:
     assert rejected.additional_kwargs[PROVIDER_STATE_KWARG] == STATE
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_an_openai_compatible_adapter_never_sends_the_provider_state() -> None:
     from inqtrix.providers.azure import AzureOpenAILLM
 
@@ -326,6 +341,7 @@ def test_a_span_shows_that_the_model_thought_never_what() -> None:
     assert '"redacted": true' in shown
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_a_traced_chat_span_keeps_thinking_and_provider_state_out() -> None:
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor

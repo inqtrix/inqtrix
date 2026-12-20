@@ -534,7 +534,7 @@ def build_oidc_provider(settings: "Settings") -> AuthProvider:
     from inqtrix.auth.jwks import fetched_without_tls
     from inqtrix.auth.lifecycle import UserLifecycleService
     from inqtrix.auth.oidc import OidcAuthProvider, OidcClient
-    from inqtrix.auth.pat import PatService, PatVerifier
+    from inqtrix.auth.pat import DAY_SECONDS, PatService, PatVerifier
 
     auth = settings.auth
     if (
@@ -597,10 +597,15 @@ def build_oidc_provider(settings: "Settings") -> AuthProvider:
         users=users,
         registration=auth.registration,
     )
+    # Nothing tells Inqtrix that a person left the identity provider, so the
+    # two bounds of gateway mode end a token at the cap and once its owner
+    # stops signing in.
     pat_verifier = PatVerifier(
         store=pat_store,
         pepper=auth.pat_pepper,
         user_lookup=users,
+        max_ttl_seconds=auth.gateway_pat_max_ttl_days * DAY_SECONDS,
+        owner_inactive_seconds=auth.gateway_pat_inactive_days * DAY_SECONDS,
         sign_in_issuer=client.sign_in_issuer,
     )
     pat_service = PatService(
@@ -608,7 +613,15 @@ def build_oidc_provider(settings: "Settings") -> AuthProvider:
         pepper=auth.pat_pepper,
         max_per_user=auth.pat_max_per_user,
         default_ttl_days=auth.pat_default_ttl_days,
+        max_ttl_days=auth.gateway_pat_max_ttl_days,
     )
+    if auth.gateway_pat_max_ttl_days == 0 and auth.gateway_pat_inactive_days == 0:
+        log.warning(
+            "INQTRIX_GATEWAY_PAT_MAX_TTL_DAYS and INQTRIX_GATEWAY_PAT_INACTIVE_DAYS are both 0: "
+            "a personal access token of a person who left the identity provider stays valid "
+            "until it expires, and one without an expiry stays valid until an admin disables "
+            "the account."
+        )
     if lifecycle_transaction is None:
         from inqtrix.auth.lifecycle import MemoryUserLifecycleTransaction
 

@@ -27,7 +27,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from inqtrix.i18n import t
-from inqtrix.model_routing import resolve_effort, resolve_model
+from inqtrix.model_routing import describe_resolution
+from inqtrix.providers.attempts import call_on_loop
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.providers.base import provider_cancel_scope
 
 if TYPE_CHECKING:
@@ -83,42 +85,26 @@ def resolve_editor_model(resolved: Any, llm: Any) -> tuple[str | None, str | Non
         # explicit_request); works even without published model metadata.
         return requested_model, requested_effort or None, warnings
     if provider_models is not None:
-        model = resolve_model("direct_chat", provider_models, requested_tier) or None
-        effort = resolve_effort("direct_chat", provider_models, requested_tier) or None
-        return model, effort, warnings
+        selection = describe_resolution("editor_assist", provider_models, requested_tier)
+        return selection["model"] or None, selection["effort"] or None, warnings
     warnings.append(
         "Model chosen by provider default (no tier metadata available)."
     )
     return None, None, warnings
 
 
-def _usage_accumulator() -> dict[str, int]:
-    """A fresh ``state`` dict for one ``llm.complete`` token tally.
-
-    ``inqtrix.state.track_tokens`` accumulates with ``+=``, so the two
-    counters must pre-exist. Passed as ``state=`` so the raw-completion
-    path captures the provider's REAL usage (the structured path reads
-    it off the response object directly).
-    """
-    return {"total_prompt_tokens": 0, "total_completion_tokens": 0}
-
-
-def _accumulated_tokens(usage_state: dict[str, int]) -> int:
-    """Total tokens a :func:`_usage_accumulator` captured (prompt + completion)."""
-    return int(usage_state.get("total_prompt_tokens", 0) or 0) + int(
-        usage_state.get("total_completion_tokens", 0) or 0
-    )
-
-
-def _structured_tokens(structured: object) -> int:
-    """Real prompt+completion tokens off a structured-output response.
-
-    Defensive ``getattr`` so a provider/test double without usage fields
-    contributes 0 rather than raising.
-    """
-    return int(getattr(structured, "prompt_tokens", 0) or 0) + int(
-        getattr(structured, "completion_tokens", 0) or 0
-    )
+def _editor_completion(
+    gateway: ModelGateway, prompt: str, *, structured: bool, schema: dict[str, Any],
+    name: str, max_output_tokens: int, cancel_probe: Callable[[], bool] | None,
+) -> tuple[Any, int]:
+    """The editor validates each operation's result. Each call carries its own usage."""
+    with provider_cancel_scope(cancel_probe):
+        response = call_on_loop(gateway.complete_text(
+            "editor_assist", prompt, max_output_tokens=max_output_tokens,
+            schema=schema if structured else None, schema_name=name, text_only=not structured,
+        ))
+    tokens = int(getattr(response, "prompt_tokens", 0) or 0) + int(getattr(response, "completion_tokens", 0) or 0)
+    return (response.parsed if structured else response.content), tokens
 
 
 @operation_root_span("editor:suggest", **{semconv.INQTRIX_MODE: "editor_suggest"})
@@ -145,8 +131,7 @@ def run_editor_suggest(
     Args:
         request: Validated suggest payload (the router parses it; the
             agent builds it directly).
-        llm: The resolved LLM provider (its ``complete`` /
-            ``complete_structured`` are called synchronously here).
+        llm: The provider for the editor's model gateway.
         model: Concrete model id, or ``None`` for the provider default.
         reasoning_effort: Effort hint, or ``None``.
         structured_supported: Whether to use the native structured-output
@@ -217,54 +202,17 @@ def run_editor_suggest(
         )
     reference_block = render_reference_documents(reference_docs)
 
+    gateway = ModelGateway(
+        llm, timeout_seconds=timeout_seconds, requested_model=model or "", requested_effort=reasoning_effort or "",
+    )
+
     def complete_editor_prompt(prompt: str) -> tuple["EditorSuggestResult", int]:
-        """Run one suggest call; return ``(result, tokens_consumed)``.
-
-        Tokens come from the provider's REAL usage — the structured
-        response carries it directly; the raw path reads it back from
-        the ``state`` accumulator (:func:`inqtrix.state.track_tokens`).
-        This includes any reasoning tokens the char estimate would miss.
-        The cancel probe binds on THIS executor thread; providers
-        consult it before each attempt, in backoff sleeps and while the
-        call waits, so a client abort ends the waiting call at once. The
-        result is fitted to the text after the passage BEFORE validation:
-        a rewrite that only repeated the mark that follows the passage is
-        no change at all.
-        """
-        with provider_cancel_scope(cancel_probe):
-            result, tokens = _unscoped_complete(prompt)
-        return fit_rewrite_to_following_text(request, result), tokens
-
-    def _unscoped_complete(
-        prompt: str,
-    ) -> tuple["EditorSuggestResult", int]:
-        if structured_supported:
-            structured = llm.complete_structured(
-                prompt,
-                schema=EDITOR_SUGGEST_SCHEMA,
-                schema_name=EDITOR_SUGGEST_SCHEMA_NAME,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                max_output_tokens=4000,
-                timeout=timeout_seconds,
-            )
-            return (
-                result_from_parsed(structured.parsed, warnings=warnings),
-                _structured_tokens(structured),
-            )
-        usage_state = _usage_accumulator()
-        raw_response = llm.complete(
-            prompt,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            max_output_tokens=4000,
-            timeout=timeout_seconds,
-            state=usage_state,
+        body, tokens = _editor_completion(
+            gateway, prompt, structured=structured_supported, schema=EDITOR_SUGGEST_SCHEMA,
+            name=EDITOR_SUGGEST_SCHEMA_NAME, max_output_tokens=4000, cancel_probe=cancel_probe,
         )
-        return (
-            parse_editor_suggest_response(raw_response, warnings=warnings),
-            _accumulated_tokens(usage_state),
-        )
+        parse = result_from_parsed if structured_supported else parse_editor_suggest_response
+        return fit_rewrite_to_following_text(request, parse(body, warnings=warnings)), tokens
 
     prompt = build_editor_suggest_prompt(request, reference_block=reference_block)
     result, consumed = complete_editor_prompt(prompt)
@@ -377,50 +325,15 @@ def run_editor_instruct(
         )
     reference_block = render_reference_documents(reference_docs)
 
-    def complete_instruction_prompt(prompt: str) -> tuple["EditorInstructResult", int]:
-        """Run one instruct call; return ``(result, tokens_consumed)``.
-
-        Real provider usage, as in the suggest path — structured
-        response carries it; the raw path reads it back from the
-        ``state`` accumulator. The cancel probe binds on THIS executor
-        thread (see the suggest twin).
-        """
-        with provider_cancel_scope(cancel_probe):
-            return _unscoped_complete(prompt)
-
-    def _unscoped_complete(
-        prompt: str,
-    ) -> tuple["EditorInstructResult", int]:
-        if structured_supported:
-            structured = llm.complete_structured(
-                prompt,
-                schema=EDITOR_INSTRUCT_SCHEMA,
-                schema_name=EDITOR_INSTRUCT_SCHEMA_NAME,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                max_output_tokens=8000,
-                timeout=timeout_seconds,
-            )
-            return (
-                result_from_instruction_parsed(structured.parsed),
-                _structured_tokens(structured),
-            )
-        usage_state = _usage_accumulator()
-        raw_response = llm.complete(
-            prompt,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            max_output_tokens=8000,
-            timeout=timeout_seconds,
-            state=usage_state,
-        )
-        return (
-            parse_editor_instruct_response(raw_response),
-            _accumulated_tokens(usage_state),
-        )
-
     prompt = build_editor_instruct_prompt(request, reference_block=reference_block)
-    result, consumed = complete_instruction_prompt(prompt)
+    gateway = ModelGateway(
+        llm, timeout_seconds=timeout_seconds, requested_model=model or "", requested_effort=reasoning_effort or "",
+    )
+    body, consumed = _editor_completion(
+        gateway, prompt, structured=structured_supported, schema=EDITOR_INSTRUCT_SCHEMA,
+        name=EDITOR_INSTRUCT_SCHEMA_NAME, max_output_tokens=8000, cancel_probe=cancel_probe,
+    )
+    result = result_from_instruction_parsed(body) if structured_supported else parse_editor_instruct_response(body)
     if warnings:
         result = replace(result, warnings=[*warnings, *result.warnings])
     result = validate_editor_instruct_result(request, result)

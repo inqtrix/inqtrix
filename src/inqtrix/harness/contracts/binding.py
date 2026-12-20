@@ -104,7 +104,7 @@ def check_run_binding(
         binding: The run's binding.
         current: The contract version this worker carries, per registered mode.
         has_checkpoint_state: Whether the run has stored state to resume from,
-            today ``attempt > 0``. Without it an older binding is stamped anew
+            excluding validated restarts. Without it an older binding is stamped anew
             instead of ending the run.
 
     Returns:

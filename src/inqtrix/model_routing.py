@@ -50,6 +50,8 @@ NODE_TIER_ASSIGNMENT: dict[str, str] = {
     "plan": "mid",
     "answer": "high",
     "direct_chat": "mid",
+    "editor_assist": "mid",
+    "parity_analysis": "mid",
     "session_title": "fast",
     "knowledge_answer": "high",
     "knowledge_gate": "fast",
@@ -58,6 +60,8 @@ NODE_TIER_ASSIGNMENT: dict[str, str] = {
     "knowledge_rerank": "fast",
     # Agent calls beside the kernel loop: inexpensive models for
     # assembly-line steps, stronger ones only where the leverage is material.
+    "agent_citation_repair": "high",
+    "agent_context_compaction": "high",
     "agent_sufficiency": "fast",
     "agent_file_analysis": "mid",
     # Distilling a run into the agent's memory; it ran on the default tier before it had a row.
@@ -188,9 +192,8 @@ def describe_resolution(
 ) -> dict[str, str]:
     """Resolve a call site's model, effort and prose verbosity, and name where model and effort came from.
 
-    The single resolution function in this module: :func:`resolve_model` and
-    :func:`resolve_effort` are thin wrappers over it, and every visibility
-    surface reads its output -- the ``node_model_resolution`` run-event (React
+    Every visibility surface reads this decision, including the
+    ``node_model_resolution`` run-event (React
     live view), the forensic log, and the ``/v1/stacks`` discovery
     blocks. One place decides a node's effective model, and that decision is
     reported with provenance, so a default never grips silently and no
@@ -254,7 +257,9 @@ def describe_resolution(
             "requested_tier": requested_tier or "",
         }
     tier = resolve_tier(node, requested_tier)
-    per_node = (getattr(models, f"{node}_model", "") or "").strip()
+    # The editor shares the chat picker's pin but has its own generation purpose.
+    pin = "direct_chat" if node == "editor_assist" else node
+    per_node = (getattr(models, f"{pin}_model", "") or "").strip()
     tier_model = (getattr(models, f"tier_{tier}_model", "") or "").strip()
     if per_node:
         model, model_source = per_node, "per_node_override"
@@ -373,52 +378,3 @@ def describe_chat_model_options(
         )
         for tier in TIER_NAMES
     ]
-
-
-def resolve_model(
-    node: str,
-    models: "ModelSettings",
-    requested_tier: str | None = None,
-    *,
-    requested_model: str = "",
-    requested_effort: str = "",
-) -> str:
-    """Resolve the model id for a call site.
-
-    Thin wrapper over :func:`describe_resolution`; see there for the resolution
-    order (incl. the explicit ``requested_model`` short-circuit). Returns a
-    model identifier string (never empty unless ``reasoning_model`` itself is
-    empty, which has a non-empty default).
-    """
-    return describe_resolution(
-        node,
-        models,
-        requested_tier,
-        requested_model=requested_model,
-        requested_effort=requested_effort,
-    )["model"]
-
-
-def resolve_effort(
-    node: str,
-    models: "ModelSettings",
-    requested_tier: str | None = None,
-    *,
-    requested_model: str = "",
-    requested_effort: str = "",
-) -> str:
-    """Resolve the reasoning-effort token for a call site.
-
-    Thin wrapper over :func:`describe_resolution`. Returns an effort token
-    (``""``, ``"none"``, ``"minimal"``, ``"low"``, ``"medium"``, ``"high"``,
-    or ``"xhigh"``). ``""`` means "inherit provider default"; ``"none"`` means
-    "force reasoning off". A non-empty ``requested_effort`` (UI picker,
-    skill pin, or Deep mode) overrides the tier choice on every path.
-    """
-    return describe_resolution(
-        node,
-        models,
-        requested_tier,
-        requested_model=requested_model,
-        requested_effort=requested_effort,
-    )["effort"]

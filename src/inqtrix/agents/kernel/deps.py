@@ -1,42 +1,53 @@
-"""Per-segment kernel dependencies via ContextVar.
+"""Per-segment kernel dependencies.
 
 The compiled kernel graph is SHARED across runs and users (the graph
-itself is stateless, the thread_id separates runs) — everything one
-segment needs travels through :data:`_KERNEL_DEPS`. Tools and the
-delegating chat provider read it at call time; the algorithm sets/resets
-it around each segment.
+itself is stateless, the thread_id separates runs). Everything one
+segment needs travels with its calls: the graph's context carries the
+segment (:meth:`KernelDeps.segment_context`), the tools and the kernel's
+model turn read it from there, and the segment's execution context
+carries its host.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import hashlib
+import json
 import logging
 import threading
-from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, get_args
 
 from inqtrix import aio
+from inqtrix.agents.context_archive import runtime_texts
 from inqtrix.agents.context_sources import SourceCoverageLedger
+from inqtrix.agents.kernel.tool_spans import KernelToolSpans
+from inqtrix.agents.narration import emit_narration
 from inqtrix.agents.run_access import SAME_AS_ACTOR
-from inqtrix.agents.tier_policy import blocked_kernel_tools, resolve_tier_policy
+from inqtrix.agents.presets import TIER_PRESETS, blocked_kernel_tools
+from inqtrix.harness.contracts.tiers import TierId, TierPreset
+from inqtrix.harness.contracts.budget import BudgetReport, current_budget_report
+from inqtrix.harness.contracts.ports import InputInboxPort
 from inqtrix.harness.contracts.results import SourcePolicy
 # The facade as a whole: its function ``dispatch`` shares the name of the module it lives in.
 from inqtrix import harness
 from inqtrix.harness import role_refusal, skill_allows, skill_refusal, source_refusal, tier_refusal
 from inqtrix.harness.contracts.context import PolicySnapshot
+from inqtrix.harness.contracts.segments import SegmentContext, SegmentCounters, SegmentLimits, SufficiencyAdvice
 from inqtrix.harness.contracts.evidence import SourceKind, WebRecency
-from inqtrix.harness.contracts.operations import render_tool_names
+from inqtrix.harness.contracts.narration import NarrationKind, NarrationPayload, RelatedKey
+from inqtrix.harness.contracts.operations import GateState, PreviewContext, TrustedArtifact, render_tool_names
+from inqtrix.harness.contracts.sources import SourceCoverageRecord
 from inqtrix.harness.contracts.telemetry import INQTRIX_OPERATION_PURPOSE, INQTRIX_TOOL_CAPABILITY
+from inqtrix.i18n import message_language, t
 from inqtrix.prompt_language import AnswerLanguage
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
 
-    from inqtrix.agents.control_ports import AgentControlStore
+    from inqtrix.harness.contracts.control import AgentControlStore
     from inqtrix.providers.base import LLMProvider
     from inqtrix.settings import AgentPlatformSettings
 
@@ -49,9 +60,6 @@ tool may name for a research child, read from the type of the run request
 so the two cannot drift apart."""
 
 
-SOURCE_RECEIPT_TOOLS = frozenset({"read_context", "search_context", "read_canvas"})
-"""The tools whose message carries a source receipt; a resumed segment and the transcript read it there."""
-
 def kernel_policy(deps: "KernelDeps") -> PolicySnapshot:
     """The rules of the segment *deps* runs, as the guards of the call path read them.
 
@@ -62,12 +70,13 @@ def kernel_policy(deps: "KernelDeps") -> PolicySnapshot:
     holds alike for a model's call and for a check the kernel makes by name.
     """
     profile = deps.work_profile
-    tier = deps.tier or ""
+    preset = deps.preset
     return PolicySnapshot(
         role=profile.name if profile is not None else "",
         role_tools=frozenset(profile.allowed_tools) if profile is not None else None,
-        tier=tier,
-        tier_blocked_tools=blocked_kernel_tools(resolve_tier_policy(tier)) if tier else frozenset(),
+        tier=preset.tier,
+        clarification_rounds=preset.interaction.clarification_rounds,
+        tier_blocked_tools=blocked_kernel_tools(preset),
         # Web and knowledge follow the run's switches; a kind without a switch is open.
         source_access={
             **{kind.value: "available" for kind in SourceKind},
@@ -80,42 +89,12 @@ def kernel_policy(deps: "KernelDeps") -> PolicySnapshot:
     )
 
 
-_TIER_SOURCE_BUDGETS: dict[str, tuple[str, str, str]] = {
-    # tool name -> (policy field, KernelDeps counter of that tool's own
-    # successful calls, label). A cap on a search tool counts its searches:
-    # ``tool_use_counts`` counts every use of a source, a document read
-    # included, and is no measure of them.
-    "web_instant": ("web_instant_budget", "web_searches", "web search(es)"),
-    "search_project_knowledge": (
-        "knowledge_search_budget",
-        "knowledge_searches",
-        "project-knowledge search(es)",
-    ),
-}
-
-
 def _refuse(text: str | None) -> None:
     """Raise the refusal *text* of a rule as the loud policy error of the chokepoint."""
     if text:
         from inqtrix.exceptions import AgentPolicyDenied
 
         raise AgentPolicyDenied(text)
-
-
-def _tier_source_budget(
-    tier: str, tool_name: str
-) -> tuple[int, str, str] | None:
-    """The (limit, counter attribute, label) a tier puts on one source tool,
-    or ``None`` when the tier does not cap it. Read from the frozen tier
-    table so published (``/v1/capabilities`` ``agent.tiers``) equals
-    enforced — no literal budget lives here."""
-    if not tier or tool_name not in _TIER_SOURCE_BUDGETS:
-        return None
-    field_name, counter, label = _TIER_SOURCE_BUDGETS[tool_name]
-    limit = getattr(resolve_tier_policy(tier), field_name)
-    if limit is None:
-        return None
-    return int(limit), counter, label
 
 
 @dataclass
@@ -158,9 +137,7 @@ class KernelDeps:
             (``None`` leaves questions to the user unavailable, visibly).
         principal: The verified submitting identity, threaded into
             child submissions for attribution/quota.
-        depth: The run's thoroughness: ``normal`` or
-            ``deep``. Deep forces the DEEP child research profile and
-            gates the extra verification pass.
+        tier: The admission tier, also used to resolve the segment policy.
         autonomy: The run's wire autonomy mode; research and batch children
             inherit it, a role run works in ``autonomous``.
         skill_service: Skill lookups for the disclosure block (``None``
@@ -186,37 +163,17 @@ class KernelDeps:
             explicit, durable extension decisions into the configured base.
         tool_call_ceiling: Operator maximum for that allowance; models and
             clients cannot widen it.
-        step_limit: Effective cumulative checkpointed graph-step allowance.
-        step_ceiling: Operator maximum for an explicit step extension.
-        checkpointed_steps: Steps already committed before this segment.
-        tool_calls_used: All model-requested tool calls committed in the
-            checkpoint, including non-source tools.
         cancel_token: Per-run cancel event; observed before every model
             call (the kernel's node boundary — a tool loop has no other
             deterministic chokepoint).
-        token_budget: Optional HARD per-run token cap
-            (``RunContext.token_budget``, 0 = off). Checked against the
-            RUN-cumulative total: ``usage`` restarts per segment, so
-            ``prior_usage`` carries what earlier segments spent.
-        prior_usage: Token totals of all EARLIER segments, reconstructed
-            from the ``usage_metadata`` stamped on checkpointed AI
-            messages (``_checkpointed_usage``) — the checkpoint itself is
-            the bookkeeping channel, not the run row. Feeds the budget
-            check and the run-cumulative ``usage_total`` (``run_usage``),
-            never the per-segment quota delta.
-        usage: THIS segment's token accumulator — fresh per ``run()``
-            call, so the returned delta can never double-book earlier
-            segments against the quota.
+        budget_report: The host's measured run totals, also available to the transcript at close.
         context_trigger_tokens: Per-run compaction threshold in tokens
             (0 = compaction disabled for the segment). Resolved at
             deps-build time from the platform pin or the resolved
-            model's card; the shared compiled graph reads it through
-            the deps ContextVar, so one graph serves every model.
-        compaction_hold_tokens: View size below which this segment does
-            not try another compaction after one that did not shrink the
-            view (0 = no hold).
-        compaction_stall_warned: Whether this segment already warned that
-            only the kept messages are left above the trigger.
+            model's card; the shared compiled graph reads it from the
+            segment's context (its route), so one graph serves every model.
+        counters: What the segment counts while it runs, shared with its
+            context (the compaction's hold and its one warning).
         context_offload_chars: Bulk tool results above this many
             characters are archived in full without shortening the model
             handover (0 disables eager archival).
@@ -230,7 +187,7 @@ class KernelDeps:
     reasoning_effort: str | None
     timeout: float
     model_overrides: dict[str, str] = field(default_factory=dict)
-    """Selected model, model tier and effort before the Deep-mode fallback.
+    """Selected model, model tier and effort before applying the execution preset.
 
 Includes effective request settings and skill pins, but no model or effort
 inferred from the kernel's own role. Final review, roles and knowledge
@@ -241,22 +198,15 @@ routing.
     clarified_answers: list[str] = field(default_factory=list)
     """Question/answer pairs the user already settled via ``ask_user``.
 
-    The answer reaches the MODEL through the tool result, but the
-    coverage judge only ever saw ``question`` — so after the user named
-    what was missing, the verdict still reported it as missing and the
-    run kept working against the original wording. Rebuilt on
-    resume because the tool re-executes; deduped for that reason.
+    The model receives answers through tool results. The coverage judge
+    needs the same clarifications to assess the current task. Deduplicate
+    the pairs because resuming the run re-executes the tool.
     """
     request_user_text: str = ""
-    """The user's own words on the durable request, as one block.
-
-    ``session_history`` and ``memory_briefing`` are filled only where a
-    segment builds a user message, so a resumed segment no longer holds
-    what the user wrote in an earlier turn or as a result requirement. The
-    writer guard needs exactly that text to tell an identifier the USER
-    named from one the model introduced, and the request payload is
-    rebuilt from storage on every attempt - so the guard reads it here.
-    """
+    """The user's current instructions on the request, separate from the conversation history."""
+    saved_user_words: str | None = None
+    """Only earlier user lines, either from an explicit history or from the first graph input."""
+    inbox: InputInboxPort | None = None
     attached_report_ids: tuple[str, ...] = ()
     """Research-Desk reports the USER attached to this run.
 
@@ -272,7 +222,18 @@ routing.
     aevent_sink: Any = None
     plugin_registry: Any = None
     tool_names: Mapping[str, str] = field(default_factory=dict)
+    tool_phases: Mapping[str, str] = field(default_factory=dict)
+    """The phase each tool's calls serve, by tool name, as the declared catalog hints it
+    (``Presentation.phase_hint``); a tool that names none is absent. The tool span of such a call carries it."""
+    trusted_tools: Mapping[TrustedArtifact, frozenset[str]] = field(default_factory=dict)
+    """The model tools whose message a reader may trust, by what it may trust there, from the declared
+    catalog (:func:`~inqtrix.harness.tools_by_trusted_artifact`): a resumed segment takes source receipts
+    only from these messages, and the transcript names material dependencies only from these."""
     execution: Any = None
+    answer_writer: Any = None
+    """The segment's answer writer (``harness.AnswerStreamWriter``), which the stream of its graph feeds the text
+    of its model turns; ``None`` where the host wires no outlet for live text, and for a role, whose turns end in a
+    typed result nobody reads as an answer."""
     visible_to: Any = None
     """The segment actor's visibility context (UserContext or None).
 
@@ -287,14 +248,15 @@ routing.
     search_provider: Any = None
     """The run's search provider, guarded by its authority; capability calls
     get it through the segment host."""
-    provider_retry_observer: Any = None
-    """Shows one provider retry in the segment's answer language; ``None``
-    without an event stream."""
     run_service: Any = None
     resolver: Any = None
     child_ports: Any = None
     child_workflows: frozenset[str] = frozenset()
     interaction_ports: Any = None
+    fence_attempt: int | None = None
+    """The claim attempt a write of this segment must still hold: the child-run and the interaction
+    port hand it to the store, which refuses the write of a superseded attempt. ``None`` where the run
+    cannot be reclaimed."""
     principal: Any = None
     owner_visible_to: Any = SAME_AS_ACTOR
     """The run owner's visibility, for reads that both subjects must pass.
@@ -306,18 +268,8 @@ routing.
     sets it once; :data:`~inqtrix.agents.run_access.SAME_AS_ACTOR` when the
     actor is the owner or the run has no recorded owner."""
     autonomy: str = "balanced"
-    depth: str = "normal"
-    tier: str = ""
-    """Selected Agent-Desk Stufe ('' = legacy depth semantics). The
-    schnell rules are enforced deterministically at the tool chokepoint
-    (``require_tool_allowed``: one-web-search budget, blocked tools) —
-    the run's user message merely RESTATES them for the model."""
-    verify_level: str = ""
-    """This run's published report-quality level (see
-    ``tier_policy.resolve_verify_level``), which decides whether the run
-    owes a review pass. Empty is NOT a level: the segment resolves it
-    before the loop, and an empty value means the resolution was
-    skipped rather than that the run verifies nothing."""
+    tier: TierId = TierId.STANDARD
+    max_tier: TierId = TierId.TIEF
     skill_service: Any = None
     skills: list[Any] = field(default_factory=list)
     loaded_skills: list[Any] = field(default_factory=list)
@@ -343,6 +295,9 @@ routing.
     this run's transcripts only while the rules are unchanged and still
     visible to it."""
     session_history: str = ""
+    _summary_documents: str | None = None
+    """Document headers at the segment's latest compaction or resume, outside the checkpoint."""
+
     artifact_registry: tuple[dict[str, Any], ...] = ()
     collection_catalog: tuple[Any, ...] | None = None
     """Knowledge collections this run may reach, listed for the
@@ -413,22 +368,16 @@ routing.
     not_asked: set[str] = field(default_factory=set)
     """The calls of a resumed turn that the rule gates by now and nobody was asked about (tool-call
     ids). Each is answered without running, in the same state update as the decision
-    (:class:`~inqtrix.agents.kernel.middleware.KernelApprovalMiddleware`), so the checkpoint
+    (:class:`~inqtrix.harness.runtime.middleware.approval.KernelApprovalMiddleware`), so the checkpoint
     holds the answer when the run parks again or the process ends before the tools run: the
     model reads that it needs an approval of its own, and a new call of the tool asks for it."""
     tool_grants: frozenset[str] = frozenset()
     """Run-wide tool grants: tools the user approved with
     ``approval_scope='run'``, folded from decided approval rows at every
-    segment start (``effective_tool_grants``). Only the balanced-mode
+    segment start (``effective_tool_grants``); a grant of one read-only
+    tool holds for every read-only tool of the run. Only the balanced-mode
     gate predicates consult this — strict stays per-call and
     the tools gated in every mode are excluded by construction."""
-    knowledge_batch_granted: bool = False
-    """Whether the user granted, for the run, a batch with a knowledge
-    assignment at a card that named the collections; folded with the
-    grants above (``knowledge_batch_granted`` in ``limit_contract``). Such
-    a grant covers later batches over the same boundary; the agent's own
-    knowledge search still asks for itself. Only the balanced mode reads
-    it; unset means no grant."""
     target_document_id: str = ""
     """Editor document the run explicitly targets, mirrored from
     ``RunRequest.document_id``. When set, the editor tools refuse every
@@ -462,6 +411,10 @@ routing.
     producing-tool check — losing a receipt only forces a re-read
     (fail-closed), unlike a lost skill RESTRICTION, which aborts the
     resume."""
+    editor_read_titles: dict[str, str] = field(default_factory=dict)
+    """document_id -> title the run's reads of the editor document found, from the read
+    tool's own record like :attr:`editor_read_modes`; an approval card names a proposal's
+    document by it."""
     editor_read_modes: dict[str, str] = field(default_factory=dict)
     """document_id -> content mode (``markdown`` or ``collaboration``) the
     run's LAST read of the document found, set by the two editor read tools
@@ -471,23 +424,6 @@ routing.
     the result text. A document missing here is not known to be in
     collaboration mode, and a proposal to it asks for approval as before.
     Read through :func:`collaboration_document_read` only."""
-    step_limit: int = 0
-    step_ceiling: int = 0
-    checkpointed_steps: int = 0
-    tool_calls_used: int = 0
-    emitted_tool_start_ids: dict[str, str] = field(default_factory=dict)
-    emitted_tool_finish_ids: set[str] = field(default_factory=set)
-    """Logical tool invocations already represented in the durable event
-    stream. Starts retain the tool name by invocation ID because middleware
-    replies can omit it. Seeded from the checkpoint before every segment so approval,
-    clarification, and child-wait resumes do not replay start/finish events."""
-    tool_call_ordinals: dict[str, int] = field(default_factory=dict)
-    """Each counted call's position in the run's sequence of calls, by
-    invocation ID, taken when its start is emitted. Its finish event carries
-    it: the counter in the finish snapshot says how many calls settled, not
-    which one this is, and a batch of parallel calls shares one counter.
-    Live only; a role never parks, and a resumed segment's earlier calls
-    have settled already."""
     evidence_refs: dict[str, dict[str, Any]] = field(default_factory=dict)
     gathered_reference_ids: set[str] = field(default_factory=set)
     """The ledger ids this run's own source tools registered or found again:
@@ -514,21 +450,12 @@ routing.
     the analysis tool at every segment start, and extended by each analysis
     of this segment as it ends."""
     document_windows_used: int = 0
-    """Windows this run's document analyses claimed from the run's window
-    budget, read or not: the stored analyses' sum at segment start, then
-    every claim of this segment (:meth:`claim_document_windows`)."""
-    _analysis_lock: threading.Lock = field(
-        default_factory=threading.Lock, repr=False
-    )
-    _usage_lock: threading.Lock = field(
+    """The granted windows of all reading records this run has received."""
+    _source_use_lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False
     )
     cancel_token: threading.Event | None = None
-    token_budget: int = 0
-    prior_usage: dict[str, int] = field(default_factory=dict)
-    usage: dict[str, int] = field(
-        default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0}
-    )
+    budget_report: BudgetReport | None = field(default_factory=current_budget_report, repr=False)
     context_trigger_tokens: int = 0
     context_offload_chars: int = 0
     context_input_budget: int = 0
@@ -536,8 +463,14 @@ routing.
     """The run's ``ModelPort`` (``providers.gateway.ModelGateway``); every model call of the segment goes through it."""
     model_route: Any = None
     """The route of the segment's own node, resolved once by the gateway."""
-    compaction_hold_tokens: int = 0
-    compaction_stall_warned: bool = False
+    counters: SegmentCounters = field(default_factory=SegmentCounters, repr=False)
+    phases: Any = field(default=None, repr=False)
+    """The run's phases (``harness.phases.EventPhaseReporter``), set once the segment's snapshot can be
+    built: the stream opens and ends the phases of the calls, the answer turn runs ``write``, the review
+    ``review`` and ``revise``."""
+    turn_started_ns: int | None = None
+    """When the segment's latest model turn began, in Unix nanoseconds; ``None`` before its first. A turn is
+    the answer turn only once it ended, so the span of ``write`` starts here (``algorithm._kernel_phase_span``)."""
     context_sources_available: bool = False
     _source_receipt: dict[str, Any] = field(default_factory=dict, repr=False)
     _source_receipt_lock: Any = field(default_factory=threading.RLock, repr=False)
@@ -562,10 +495,6 @@ routing.
     """disabled | used | empty | unavailable: the vocabulary of
     :meth:`~inqtrix.services.agent_memory_service.AgentMemoryService.recall_briefing`
     plus ``disabled`` for a recall the gates skipped."""
-    todo_in_progress_index: int | None = None
-    """Index of the first ``in_progress`` item of the LAST emitted todo
-    list; every following ``tool.started`` carries it as ``todo_index``
-    so the transcript can fold tool rows under the todo they served."""
     review_facts: dict[str, Any] = field(default_factory=dict)
     """What this segment's review decided, for the outcome record:
     ``last_review`` (its status, round and, when unavailable, reason) and, for
@@ -583,6 +512,11 @@ routing.
     review_line_open: bool = False
     """Whether the review's transcript line still says it is in progress; a
     stop ends it (``close_open_calls``)."""
+    phase_ids: frozenset[str] = frozenset()
+    """The phases the run's workflow declares; a transcript line may name one (:meth:`knows`)."""
+    kept_history: set[str] = field(default_factory=set)
+    """The archive parts this segment's compaction kept the history in; a
+    transcript line may name one (:meth:`knows`)."""
     transcript_archive_id: str = ""
     """The transcript this segment archived; the end of the segment archives
     one first where it is empty, and deletes the checkpoint only then."""
@@ -597,45 +531,272 @@ routing.
         if self.aevent_sink is not None:
             await self.aevent_sink(event_type, payload)
 
-    def book_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
-        # Tool calls of one model turn run side by side and book here.
-        with self._usage_lock:
-            self.usage["prompt_tokens"] += max(0, int(prompt_tokens or 0))
-            self.usage["completion_tokens"] += max(0, int(completion_tokens or 0))
+    @property
+    def preset(self) -> TierPreset:
+        """The policy for this tier on the current deployment."""
+        return TIER_PRESETS[self.tier]
 
-    def claim_document_windows(self, wanted: int) -> int:
-        """Grant up to *wanted* windows from the run's document-analysis budget.
+    def segment_context(self) -> SegmentContext:
+        """The context this segment's graph reads at call time, built fresh for every stream call."""
+        return SegmentContext(
+            execution=self.execution,
+            route=self.model_route,
+            limits=SegmentLimits(
+                tool_call_limit=self.tool_call_limit,
+                max_concurrency=self.preset.max_concurrency,
+                tool_caps={
+                    self.tool_names[operation]: cap
+                    for plan in self.execution.plans.values()
+                    for operation, cap in plan.operation_caps.items()
+                } if self.execution is not None else {},
+            ),
+            counters=self.counters,
+            phases=self.phases,
+            texts=runtime_texts(
+                self.tool_names, self.trusted_tools,
+                evidence_refs=self.evidence_refs if not self.narrowed and self.work_profile is None else None,
+            ),
+            spans=KernelToolSpans(self.tool_phases),
+            product=self,
+            narrate=self.narrate,
+            inbox=self.inbox,
+            answer=self.answer_writer,
+        )
 
-        Thread-safe: the analyses of one model turn run side by side and
-        share the budget. What is granted stays booked, read or not.
+    def title_of(self, item_id: str) -> str:
+        """The title the run knows for *item_id*.
+
+        A reference's title or URL, a search's query, an attached report's title, the title of a
+        project document a reference of the run comes from, or the label of a skill the segment's
+        catalog offers.
         """
-        with self._analysis_lock:
-            left = max(
-                0,
-                int(self.platform.document_analysis_max_windows_per_run)
-                - self.document_windows_used,
+        with self._evidence_lock:
+            reference = self.evidence_refs.get(item_id)
+            if reference is not None:
+                title = reference.get("title") or reference.get("url") or ""
+                return title if isinstance(title, str) else ""
+            search = (self.web_search_ledger.get("searches") or {}).get(item_id)
+            if search is not None:
+                query = search.get("query") or ""
+                return query if isinstance(query, str) else ""
+            document_titles = (
+                reference.get("title") for reference in self.evidence_refs.values() if reference.get("document_id") == item_id
             )
-            granted = max(0, min(int(wanted), left))
-            self.document_windows_used += granted
-            return granted
+            document_title = next((title for title in document_titles if isinstance(title, str) and title.strip()), "")
+        if document_title:
+            return document_title
+        title = self.attached_report_titles.get(item_id) or self.offered_skills.get(item_id, "")
+        return title if isinstance(title, str) else ""
+
+    def preview_context(self) -> PreviewContext:
+        return PreviewContext(run_id=self.run_id, language=self.answer_language.code, title_of=self.title_of)
+
+    def absorb_coverage(self, records: Sequence[SourceCoverageRecord]) -> None:
+        self.source_coverage.absorb_many(records)
+
+    async def review_line(
+        self,
+        kind: NarrationKind,
+        template_key: str,
+        *,
+        final: bool,
+        params: Mapping[str, int | str] | None = None,
+        related: Sequence[RelatedKey] = (),
+    ) -> None:
+        """The review pass's one transcript line, in its phase; a line still in progress stays open until a final one.
+
+        The pass names a template of its own and its count; *related* adds what the
+        line is about beside the phase (the closing line names the outcome record).
+        """
+        self.review_line_open = not final
+        await self.narrate(
+            narration_id="kernel_deep_review",
+            kind=kind,
+            template_key=template_key,
+            params=params,
+            related=(RelatedKey(kind="phase", key="review"), *related),
+            phase_id="review",
+            final=final,
+        )
+
+    async def clarifications(self) -> Sequence[Any]:
+        """The run's clarification rounds as the control store keeps them, newest first."""
+        from inqtrix.agents.clarification import run_clarifications
+
+        return run_clarifications(await self.control.list_clarifications(self.run_id))
+
+    async def keep_history(self, encoded: Sequence[Mapping[str, Any]], text: str) -> str:
+        """Keep the messages a compaction takes out of the view in the run archive; the part's id.
+
+        With context sources the exact messages go in privately, as a later read of a source needs
+        them; otherwise their text goes in as it reads.
+        """
+        if self.context_sources_available:
+            rendered = json.dumps(list(encoded), ensure_ascii=False)
+            kept = await self.append_private_context_archive(
+                "Compacted history", rendered, list(encoded), "compaction_json"
+            )
+        else:
+            kept = await self.append_context_archive("Compacted history", text)
+        self.kept_history.add(kept)
+        return kept
+
+    async def keep_result(self, encoded: Mapping[str, Any]) -> str:
+        """Keep one tool result that leaves the model's view in the run archive; the part's id.
+
+        With context sources the exact message goes in privately, as a later read of a source needs
+        it; otherwise its text goes in, in parts where it is long.
+        """
+        original = json.dumps(encoded, ensure_ascii=False)
+        if self.context_sources_available:
+            return await self.append_private_context_archive(
+                "Model context recovery", original, [encoded], "message_json"
+            )
+        parts = await self.append_context_archive_chunked("Model context recovery", original)
+        return parts[0] if parts else ""
+
+    async def judge_sufficiency(self, judged: Sequence[int]) -> SufficiencyAdvice | None:
+        """The advice on the evidence so far, or ``None``; *judged* are the states advised before."""
+        from inqtrix.agents.kernel.sufficiency import sufficiency_advice
+
+        return await sufficiency_advice(self, judged)
+
+    def counted_input(self, tokens: int) -> AbstractContextManager[None]:
+        from inqtrix.observability.context import bind_counted_input
+
+        return bind_counted_input(tokens)
+
+    def summary_call(self) -> AbstractContextManager[Any]:
+        from inqtrix.agents.telemetry import COMPACTION_PURPOSE
+        from inqtrix.observability.context import bind_purpose
+
+        return bind_purpose(COMPACTION_PURPOSE)
+
+    @contextmanager
+    def attempt_scope(self, deadline: float) -> Iterator[Any]:
+        from inqtrix.providers.base import (
+            ProviderAttemptBudget,
+            current_provider_attempt_budget,
+            provider_attempt_scope,
+        )
+
+        budget = current_provider_attempt_budget() or ProviderAttemptBudget(deadline=deadline)
+        with provider_attempt_scope(budget):
+            yield budget
+
+    def gate_state(self, knowledge_search_tool: str) -> GateState:
+        """What an approval rule reads of the segment: its run-wide grants, its picked scope, its documents."""
+        grants = frozenset(self.tool_grants or ())
+        return GateState(
+            granted_tools=grants,
+            knowledge_scope_picked=bool(self.knowledge_scope_explicit),
+            knowledge_search_granted=bool(knowledge_search_tool) and knowledge_search_tool in grants,
+            collaboration_documents=collaboration_documents(self),
+        )
+
+    async def summary_hints(self, tools: frozenset[str], *, refresh: bool) -> tuple[str, bool]:
+        """Only this segment's reading options, never carried into the next summary."""
+        from inqtrix.agents.kernel.compaction_texts import summary_documents
+
+        if self.work_profile is not None or self.narrowed:
+            return "", False
+        hints = []
+        fetched = False
+        reader = runtime_texts(self.tool_names, self.trusted_tools).archive_reader
+        if reader and reader in tools and self.execution.session_id:
+            if refresh or self._summary_documents is None:
+                self._summary_documents = summary_documents(await self.execution.artifacts.list_for_session(), reader)
+                fetched = True
+            if self._summary_documents:
+                hints.append(self._summary_documents)
+        if self.context_sources_available:
+            search = named_tools("{tool:context.search}", self)
+            if search in tools:
+                hints.append(f"Exact wording of earlier turns: {search} over this conversation.")
+        return "\n".join(hints), fetched
+
+    def summary_request(self, conversation: str) -> str:
+        """The request to the model that condenses *conversation*, the history a compaction takes out."""
+        from inqtrix.agents.kernel.compaction_texts import summary_request
+
+        return summary_request(conversation)
+
+    def summary_message(
+        self,
+        *,
+        assignment: str,
+        clarifications: Sequence[Any],
+        summary: str,
+        archive_refs: Sequence[str],
+        todos: Any,
+        skills: Sequence[str],
+    ) -> str:
+        """The message that stands for the compacted history: the run's own words outside the fence."""
+        from inqtrix.agents.kernel.compaction_texts import render_summary_message
+
+        return render_summary_message(
+            assignment=assignment,
+            question=str(self.question or "").strip(),
+            clarifications=clarifications,
+            summary=summary,
+            archive_refs=list(archive_refs),
+            archive_prefix=self.context_archive_prefix,
+            archive_pointer=runtime_texts(self.tool_names, self.trusted_tools).archive_pointer,
+            todos=todos,
+            skills=list(skills),
+        )
+
+    async def narrate(
+        self,
+        *,
+        narration_id: str,
+        kind: NarrationKind,
+        template_key: str,
+        params: Mapping[str, int | str] | None = None,
+        related: Sequence[RelatedKey] = (),
+        phase_id: str | None = None,
+        final: bool = True,
+    ) -> None:
+        """One transcript line by its template, for the desk to word in the run's answer language.
+
+        Its strings pass the run's reader guard, and its references are held
+        against what the run knows (:func:`~inqtrix.agents.narration.emit_narration`).
+        """
+        await emit_narration(
+            self.aemit,
+            NarrationPayload(
+                narration_id=narration_id,
+                kind=kind,
+                template_key=template_key,
+                params=dict(params or {}),
+                language=message_language(self.answer_language.code),
+                phase_id=phase_id,
+                related=tuple(related),
+                final=final,
+            ),
+            guard=self.guard_reader_text,
+            knows=self.knows,
+        )
+
+    def knows(self, ref: RelatedKey) -> bool:
+        """Whether the run knows what *ref* names, from what it holds in memory; no store is asked.
+
+        A call the run started (its checkpoint and its stream name it), a phase
+        its workflow declares, and an entity it wrote: its outcome record, or
+        an archive part its compaction kept the history in.
+        """
+        from inqtrix.agents.run_outcome import outcome_id
+
+        if ref.kind == "invocation":
+            return ref.key in self.counters.emitted_tool_start_ids
+        if ref.kind == "phase":
+            return ref.key in self.phase_ids
+        return ref.key == outcome_id(self.run_id) or ref.key in self.kept_history
 
     def remember_document_analysis(self, record: dict[str, Any]) -> None:
-        """Keep the reading record of an analysis this segment ran."""
-        with self._analysis_lock:
-            self.document_analyses.append(record)
-
-    def run_usage(self) -> dict[str, int]:
-        """Run-cumulative spend: earlier segments plus this one.
-
-        THE accumulator behind the token budget and the published
-        ``usage_total`` — ``usage`` alone is the segment delta the quota
-        books exactly once.
-        """
-        return {
-            key: int(self.prior_usage.get(key, 0) or 0)
-            + int(self.usage.get(key, 0) or 0)
-            for key in ("prompt_tokens", "completion_tokens")
-        }
+        """A child returned one reading record. The next child sees the remaining allowance."""
+        self.document_analyses.append(record)
+        self.document_windows_used += record["windows_granted"]
 
     def activate_skill(self, record: Any) -> None:
         """Track one activated skill and widen the tool allowlist."""
@@ -661,7 +822,7 @@ routing.
     async def require_tool_allowed(self, tool_name: str) -> None:
         """Every rule over *tool_name*, asked by name: per assignment of a batch, and before a re-read is offered.
 
-        The run's authority, the role, the tier's search budget, the tools the
+        The run's authority, the role, the tools the
         tier takes away, the activated skills and the source policy, in that
         order. Role, tier, the activated skills and the source policy are the
         rules the guards of the call path ask for a generated tool
@@ -678,7 +839,6 @@ routing.
         policy = kernel_policy(self)
         await self._require_authority()
         _refuse(role_refusal(policy, tool_name))
-        self._require_search_budget(tool_name)
         _refuse(tier_refusal(policy, tool_name, self._tier_hint(tool_name)))
         _refuse(self._skill_reason(policy, tool_name))
         if tool_name in WEB_TOOL_NAMES or tool_name in KNOWLEDGE_TOOL_NAMES:
@@ -689,18 +849,8 @@ routing.
             require_kernel_tool_allowed(tool_name, policy=self.source_policy)
 
     async def require_call_allowed(self, tool_name: str) -> None:
-        """What a generated tool's call still meets before the call path: authority and search budget.
-
-        Role, tier, source policy and the activated skills check the guards of
-        the call path (:mod:`inqtrix.harness.core_guards`, the plugin
-        ``skills``); the tier's search budget counts within the segment and
-        stays here.
-
-        Raises:
-            PermissionError: The tier's search budget refuses the tool.
-        """
+        """Check authority before entering the generated tool path."""
         await self._require_authority()
-        self._require_search_budget(tool_name)
 
     def _model_tool(self, tool_name: str) -> Any:
         """How the catalog declares *tool_name* as a model tool, or ``None`` where no operation of it declares one."""
@@ -742,30 +892,6 @@ routing.
         if self.execution is not None:
             await self.execution.authority_check()
 
-    def _require_search_budget(self, tool_name: str) -> None:
-        source_budget = _tier_source_budget(self.tier, tool_name)
-        if source_budget is None:
-            return
-        limit, counter, label = source_budget
-        used = int(getattr(self, counter))
-        if used >= limit:
-            # The published tier budget (tier table, `/v1/capabilities`)
-            # is enforced here; the checkpoint-derived counter survives
-            # park/resume, so the bound holds across the whole run
-            # (never prompt-only).
-            log.warning(
-                "%s blocked by the '%s' tier budget (%d of %d %s used).",
-                tool_name,
-                self.tier,
-                used,
-                limit,
-                label,
-            )
-            _refuse(
-                f"The '{self.tier}' tier allows at most {limit} {label} "
-                "per run — answer from the results you already have."
-            )
-
     def require_released(self, kind: str, source_id: str) -> None:
         """A role re-reads what its parent run reached — nothing else.
 
@@ -793,8 +919,17 @@ routing.
         """Increment one successful source-tool invocation."""
         if source not in ("web", "knowledge"):
             raise ValueError(f"Unknown source-tool counter: {source!r}")
-        with self._usage_lock:
+        with self._source_use_lock:
             self.tool_use_counts[source] = self.tool_use_counts.get(source, 0) + 1
+
+    def earlier_user_text(self) -> str:
+        """Earlier user lines, already projected on resume, followed by confirmed hints."""
+        from inqtrix.agents.report_quality import user_authored_text
+
+        prior = self.saved_user_words
+        if prior is None:
+            prior = user_authored_text(history=self.session_history)
+        return user_authored_text(prior, *(self.inbox.user_words if self.inbox is not None else ()))
 
     def user_text(self) -> str:
         """Every text of this run the user wrote, as one guard haystack.
@@ -809,22 +944,13 @@ routing.
         extraction call (the skills plugin's input check) unless the user was
         asked, so they are model output wearing the user's shape.
 
-        KNOWN GAP, deliberate: ``session_history`` is hydrated only where
-        a segment composes a user message, and a segment RESUMED from an
-        interrupt composes none. Its earlier turns are then missing here,
-        so an id the user wrote two turns ago is read as the model's and
-        the writer guard asks for a repair it did not need. That is the
-        safe direction - a guard without a user side would ask for the
-        same repair - but it makes one run answer differently before and
-        after a resume. Closing that gap would change what a resumed
-        segment loads, which is graph-resume semantics.
+        The graph's separate user projection survives a resume without treating
+        the rest of the prompt or the model's choices as user instructions.
         """
         from inqtrix.agents.report_quality import user_authored_text
 
         return user_authored_text(
-            self.question,
-            self.request_user_text,
-            history=self.session_history,
+            self.question, self.request_user_text, self.earlier_user_text(),
             clarifications=self.clarified_answers,
         )
 
@@ -849,7 +975,6 @@ routing.
             guarded_reader_text,
             writer_identifiers,
         )
-        from inqtrix.i18n import t
 
         with self._evidence_lock:
             registered = list(self.evidence_refs.values())
@@ -862,6 +987,22 @@ routing.
                 "agent_reader_identifier_removed",
             ),
         )
+
+    def hold_back(self, text: str) -> int:
+        """How many characters at the end of *text* wait for what follows.
+
+        The longest end that may still become a citation label, or an
+        identifier of the run's ledger that :meth:`guard_reader_text` would
+        take out: the answer the model writes reaches the reader in parts, and
+        a label or an identifier cut by the border of two parts would pass the
+        guard unseen.
+        """
+        from inqtrix.agents.report_quality import open_identifier_tail, writer_identifiers
+        from inqtrix.citation_labels import open_citation_tail
+
+        with self._evidence_lock:
+            registered = list(self.evidence_refs.values())
+        return max(open_citation_tail(text), open_identifier_tail(text, writer_identifiers(registered)))
 
     @staticmethod
     def reference_id(ref: dict[str, Any]) -> str:
@@ -1228,12 +1369,11 @@ routing.
         return ids[0]
 
     async def append_private_context_archive(
-        self, title: str, text: str, messages: list[Any], representation: str
+        self, title: str, text: str, encoded: list[Mapping[str, Any]], representation: str
     ) -> str:
-        from inqtrix.agents.kernel.transcript import public_message_dump, transcript_descriptor
+        from inqtrix.agents.kernel.transcript_archive import transcript_descriptor
 
         await self.source_service.assert_scope(self.execution)
-        encoded = [public_message_dump(message) for message in messages]
         descriptor = transcript_descriptor(self, encoded, text, representation)
         records = await self.control.put_context_archive(
             run_id=self.run_id, title=title, text=text, transcript=descriptor,
@@ -1259,7 +1399,7 @@ routing.
         return [record.artifact_id for record in records]
 
     def remember_source_receipt(self, receipt: dict[str, Any]) -> None:
-        from inqtrix.agents.context_sources import merge_source_receipts
+        from inqtrix.harness.contracts.sources import merge_source_receipts
 
         if receipt:
             with self._source_receipt_lock:
@@ -1272,12 +1412,13 @@ routing.
             return deepcopy(self._source_receipt)
 
     def hydrate_source_receipts(self, state: Any) -> None:
-        from inqtrix.agents.context_sources import SOURCE_RECEIPT
+        from inqtrix.harness.contracts.sources import SOURCE_RECEIPT
 
         values = dict(getattr(state, "values", {}) or {})
         self.remember_source_receipt(values.get(SOURCE_RECEIPT) or {})
+        receipt_tools = self.trusted_tools.get(TrustedArtifact.SOURCE_RECEIPT, frozenset())
         for message in values.get("messages") or []:
-            if getattr(message, "type", "") != "tool" or getattr(message, "name", "") not in SOURCE_RECEIPT_TOOLS:
+            if getattr(message, "type", "") != "tool" or getattr(message, "name", "") not in receipt_tools:
                 continue
             artifact = getattr(message, "artifact", None)
             if isinstance(artifact, dict):
@@ -1291,60 +1432,32 @@ routing.
 
             if self.source_service is None:
                 raise AuthorizationRevoked("Conversation source authorization is unavailable.")
-            # The check also runs after the model loop (the review pass), where no tool binds the
-            # segment, and the service reads the segment's values from that binding: like a host
-            # call, it binds the segment it checks.
-            token = _KERNEL_DEPS.set(self)
+            # The service reads the segment's values from the host its context carries.
             try:
                 await self.source_service.validate_receipt(self.execution, receipt)
             except OperationError as exc:
                 raise AuthorizationRevoked("Previously read conversation sources are no longer authorized.") from exc
-            finally:
-                _KERNEL_DEPS.reset(token)
 
     def check_abort(self) -> None:
         """:meth:`acheck_abort` from the transition lane (the review pass)."""
         run_coro(self.acheck_abort())
 
     async def acheck_abort(self) -> None:
-        """Stop the loop at the model-call boundary (cancel, source authority or budget).
+        """Stop the loop at the model-call boundary (cancel or source authority).
 
         Mirrors the research graph's node-boundary check
         (``state.raise_if_cancelled``): a model call in flight ends
         through the provider cancel probe, this check stops the next turn.
 
         Raises:
-            AgentCancelled: The cancel event is set, or the configured
-                token budget is reached by the run-cumulative total.
+            AgentCancelled: The cancel event is set.
             AuthorizationRevoked: A source the run read is no longer authorized.
         """
-        from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
+        from inqtrix.harness.contracts.errors import AgentCancelled
 
         if self.cancel_token is not None and self.cancel_token.is_set():
             raise AgentCancelled("Run cancelled.")
         await self.acheck_source_authority()
-        if self.token_budget:
-            used = sum(self.run_usage().values())
-            if used >= self.token_budget:
-                log.warning(
-                    "Kernel run stopped by token budget: %d/%d tokens "
-                    "(INQTRIX_QUOTA_MAX_TOKENS_PER_RUN).",
-                    used,
-                    self.token_budget,
-                )
-                raise AgentTokenBudgetExceeded(
-                    "Run stopped by token budget (max_tokens_per_run)."
-                )
-
-
-_KERNEL_DEPS: contextvars.ContextVar[KernelDeps | None] = (
-    contextvars.ContextVar("inqtrix_kernel_deps", default=None)
-)
-NOT_ASKED_TEXT = (
-    "This call needs an approval of its own: the decision that resumed the run did not ask about it. "
-    "Call the tool again if you still need it."
-)
-"""What the model reads for a call of a resumed turn that nobody was asked about."""
 
 
 def collaboration_document_read(deps: Any, document_id: Any) -> bool:
@@ -1355,7 +1468,7 @@ def collaboration_document_read(deps: Any, document_id: Any) -> bool:
     ``when`` predicate keeps the approval card away from exactly these calls,
     and the kernel's preparation of ``propose_editor_patch`` refuses them without calling the
     operation — one authority per call, as for the child tools'
-    :func:`~inqtrix.agents.kernel.middleware.last_turn_child_calls`. No path
+    :func:`~inqtrix.harness.runtime.middleware.child_batch.last_turn_child_calls`. No path
     turns a collaboration document back into a Markdown one, so a recorded
     collaboration mode stays true. Everything else is not known to be such a
     proposal: an unread document, a read without a recorded mode, and an
@@ -1370,32 +1483,15 @@ def collaboration_documents(deps: Any) -> frozenset[str]:
     return frozenset(document_id for document_id, mode in modes.items() if mode == "collaboration")
 
 
-def bound_kernel_deps() -> KernelDeps | None:
-    """The deps of the kernel segment bound to this context, if any."""
-    return _KERNEL_DEPS.get()
+def named_tools(text: str, deps: KernelDeps) -> str:
+    """*text* with each ``{tool:<operation id>}`` named as the catalog of the segment *deps* declares the tool.
 
-
-def kernel_deps() -> KernelDeps:
-    deps = _KERNEL_DEPS.get()
-    if deps is None:  # pragma: no cover - graph never runs undepped
-        raise RuntimeError("Kernel dependencies are not set for this segment.")
-    return deps
-
-
-def named_tools(text: str, deps: KernelDeps | None = None) -> str:
-    """*text* with each ``{tool:<operation id>}`` named as the catalog declares the tool.
-
-    *deps* defaults to the segment bound to the calling context. Only the server's own
-    sentences are rendered, never a user's or a source's text.
+    Only the server's own sentences are rendered, never a user's or a source's text.
 
     Raises:
         ValueError: *text* names an operation the catalog declares no model tool for.
     """
-    return render_tool_names(text, (deps or kernel_deps()).tool_names)
-
-
-def set_kernel_deps(deps: KernelDeps | None) -> None:
-    _KERNEL_DEPS.set(deps)
+    return render_tool_names(text, deps.tool_names)
 
 
 def run_coro(coro: Any) -> Any:
@@ -1432,16 +1528,13 @@ async def acall_operation(
     if not purpose:
         raise ValueError(f"A call of {operation_id} the host makes on its own names its purpose.")
     registry = deps.plugin_registry
-    invocation = harness.invocation_for(registry, operation_id, payload, run_id=deps.execution.run_id, purpose=purpose)
-    # The call binds the segment it names: the kernel also calls operations before
-    # and after its model loop, where no tool binds the segment, and a handler reads
-    # the host's values of the segment from that binding.
-    token = _KERNEL_DEPS.set(deps)
-    try:
-        with _host_call_span(operation_id, purpose):
-            return (await harness.dispatch(registry, operation_id, payload, invocation, deps.execution)).output
-    finally:
-        _KERNEL_DEPS.reset(token)
+    ctx = deps.execution
+    invocation = harness.invocation_for(registry, operation_id, payload, run_id=ctx.run_id, purpose=purpose)
+    # The segment's context carries its host, before and after the model loop as inside it, and its publisher.
+    with _host_call_span(operation_id, purpose):
+        return (
+            await harness.dispatch(registry, operation_id, payload, invocation, ctx, progress=harness.call_progress(ctx))
+        ).output
 
 
 def _host_call_span(operation_id: str, purpose: str) -> AbstractContextManager[Any]:

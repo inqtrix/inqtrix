@@ -22,11 +22,13 @@ from typing import Any
 
 from inqtrix.harness.contracts.operations import (
     ApprovalRule,
+    Effect,
     GateMode,
     GatePredicate,
     GateState,
     Presentation,
     ToolCallView,
+    TrustedArtifact,
 )
 from inqtrix.harness.registry import PluginRegistry, UnknownOperation
 
@@ -110,6 +112,20 @@ def always_gated_tools(registry: PluginRegistry | None) -> frozenset[str]:
     )
 
 
+def read_only_tools(registry: PluginRegistry | None) -> frozenset[str]:
+    """The tools of *registry* that only read; a grant of one of them for the run holds for all of them.
+
+    Reading changes nothing, so whoever frees one search or read for the run frees the run's
+    searching and reading. A tool that writes keeps its own question, and so does one that asks
+    about every call. None without a catalog.
+    """
+    return frozenset(
+        spec.model_tool.name
+        for spec in (registry.operations() if registry is not None else ())
+        if spec.model_tool is not None and spec.effect is Effect.READ and not spec.approval.always
+    )
+
+
 GATE_DECISIONS = ("approve", "edit", "reject")
 """The decisions an approval card offers: the approval verbs, one to one."""
 
@@ -132,6 +148,14 @@ def tool_presentations(catalog: PluginRegistry | None) -> dict[str, Presentation
     }
 
 
+def document_tools(catalog: PluginRegistry | None) -> frozenset[str]:
+    """The tools of *catalog* whose call writes a document (``Presentation.writes_document``); none without a catalog.
+
+    Known by how an operation presents itself, never by its tool's name.
+    """
+    return frozenset(tool for tool, shown in tool_presentations(catalog).items() if shown.writes_document)
+
+
 def tool_manifest(catalog: PluginRegistry | None) -> list[dict[str, object]]:
     """Every operation *catalog* declares, as the interface reads them."""
     return list(catalog.manifest()) if catalog is not None else []
@@ -144,6 +168,22 @@ def tool_names_by_operation(catalog: PluginRegistry | None) -> dict[str, str]:
         for spec in (catalog.operations() if catalog is not None else ())
         if spec.model_tool is not None
     }
+
+
+def tools_by_trusted_artifact(catalog: PluginRegistry | None) -> dict[TrustedArtifact, frozenset[str]]:
+    """The model tools of *catalog* whose message a reader may trust, by what it may trust there.
+
+    Only the producing tool's own message counts: a text another tool relays (a web answer
+    quoting a document id, say) never becomes a receipt or a dependency. Read from the declared
+    catalog, the sets are the same in every configuration, so a transcript keeps the dependencies
+    of a plugin that a later start leaves out.
+    """
+    trusted: dict[TrustedArtifact, set[str]] = {artifact: set() for artifact in TrustedArtifact}
+    for spec in catalog.operations() if catalog is not None else ():
+        if spec.model_tool is not None:
+            for artifact in spec.model_tool.trusted_artifacts:
+                trusted[artifact].add(spec.model_tool.name)
+    return {artifact: frozenset(names) for artifact, names in trusted.items()}
 
 
 def tool_guidance(catalog: PluginRegistry | None, tool_names: Iterable[str]) -> list[str]:

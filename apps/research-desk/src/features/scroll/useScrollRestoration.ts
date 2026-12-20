@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import { createRestoreAnchorLock, isScrollIntentKey } from './restoreAnchorLock'
 import {
@@ -39,13 +39,16 @@ type ScrollRestorationOptions = {
 }
 
 type ScrollRestorationHandle = {
+  following: boolean
+  /** An explicit request to read earlier material takes precedence over growth. */
+  pauseFollowing: () => void
   /** Run the follow decision when a new message/answer lands. `instant`
    * skips the smooth scroll for the one update that only settles content
    * the user already watched stream (a run finishing): smoothing there
    * reads as the answer moving after it was done. */
   onContentAppended: (options?: { instant?: boolean }) => void
   /** Force an instant jump to the bottom (composer send). */
-  scrollToBottom: () => void
+  scrollToBottom: (focus?: boolean) => void
 }
 
 /**
@@ -87,6 +90,13 @@ export function useScrollRestoration({
   // never touches it, so onContentAppended can decide "follow?" on the
   // pre-growth state instead of measuring the already-grown DOM.
   const followingRef = useRef(true)
+  const [following, setFollowing] = useState(true)
+  const follow = useCallback((value: boolean) => {
+    if (followingRef.current === value) return
+    followingRef.current = value
+    setFollowing(value)
+  }, [])
+  const pauseFollowing = useCallback(() => follow(false), [follow])
   const pendingScrollToBottomKeyRef = useRef<string | null>(null)
 
   getViewportRef.current = getViewport
@@ -96,7 +106,7 @@ export function useScrollRestoration({
   reduceMotionRef.current = reduceMotion
   thresholdRef.current = nearBottomThresholdPx
 
-  const scrollToBottom = useCallback(() => {
+  const scrollToBottom = useCallback((focus = false) => {
     const viewport = getViewportRef.current()
     const key = memoryKeyRef.current
     if (!contentReadyRef.current || !viewport) {
@@ -104,10 +114,14 @@ export function useScrollRestoration({
       return
     }
     pendingScrollToBottomKeyRef.current = null
+    if (focus) {
+      viewport.tabIndex = -1
+      viewport.focus({ preventScroll: true })
+    }
     viewport.scrollTop = viewport.scrollHeight
-    followingRef.current = true
+    follow(true)
     if (key) writeScrollMemory(key, { distanceFromBottom: 0, pinnedToBottom: true })
-  }, [])
+  }, [follow])
 
   const onContentAppended = useCallback((options?: { instant?: boolean }) => {
     if (!contentReadyRef.current) return
@@ -137,20 +151,23 @@ export function useScrollRestoration({
     } else {
       viewport.scrollTop = viewport.scrollHeight
     }
-    followingRef.current = true
+    follow(true)
     if (key) writeScrollMemory(key, { distanceFromBottom: 0, pinnedToBottom: true })
-  }, [])
+  }, [follow])
 
   useLayoutEffect(() => {
     const key = memoryKey
     if (!contentReady) {
       activeKeyRef.current = null
-      followingRef.current = true
+      follow(true)
       return undefined
     }
     activeKeyRef.current = key
     const viewport = getViewportRef.current()
-    if (!key || !viewport) return undefined
+    if (!key || !viewport) {
+      follow(true)
+      return undefined
+    }
 
     const content = viewport.firstElementChild as HTMLElement | null
     const forceBottom = pendingScrollToBottomKeyRef.current === key
@@ -160,7 +177,7 @@ export function useScrollRestoration({
     const target: 'bottom' | number = forceBottom || !memo || memo.pinnedToBottom
       ? 'bottom'
       : memo.distanceFromBottom
-    followingRef.current = target === 'bottom'
+    follow(target === 'bottom')
 
     const applyTarget = () => {
       if (target === 'bottom') {
@@ -177,13 +194,13 @@ export function useScrollRestoration({
       writeScrollMemory(key, { distanceFromBottom: 0, pinnedToBottom: true })
     }
 
+    let lastHeight = viewport.scrollHeight
     let observer: ResizeObserver | null = null
     const lock = createRestoreAnchorLock({
       applyTarget,
       clearTimeout: (handle) => window.clearTimeout(handle),
       onRelease: () => {
-        observer?.disconnect()
-        observer = null
+        lastHeight = viewport.scrollHeight
       },
       quietMs: LOCK_QUIET_MS,
       safetyMs: LOCK_SAFETY_MS,
@@ -193,7 +210,16 @@ export function useScrollRestoration({
 
     if (content && typeof ResizeObserver !== 'undefined') {
       observer = new ResizeObserver((entries) => {
-        lock.onContentResize(observedBlockSize(entries, content))
+        lastHeight = viewport.scrollHeight
+        if (lock.isActive()) {
+          lock.onContentResize(observedBlockSize(entries, content))
+        } else if (!followingRef.current && isNearBottom(readScrollMetrics(viewport), thresholdRef.current)) {
+          follow(true)
+        } else if (isStreamingRef.current && followingRef.current) {
+          // A diagram or a highlighted block can settle between two
+          // frames. Only a reader still at the end follows that reflow.
+          viewport.scrollTop = viewport.scrollHeight
+        }
       })
       observer.observe(content)
     } else {
@@ -207,6 +233,7 @@ export function useScrollRestoration({
     // An active user gesture ends the hold immediately — programmatic scrollTop
     // writes never fire these events, so they are unambiguous user intent.
     const onUserScrollIntent = () => {
+      lastHeight = viewport.scrollHeight
       if (lock.isActive()) lock.onUserScrollIntent()
     }
     const onScrollIntentKey = (event: KeyboardEvent) => {
@@ -224,11 +251,14 @@ export function useScrollRestoration({
       // Ignore the scroll events our own lock produces; only remember the user's.
       if (lock.isActive()) return
       const metrics = readScrollMetrics(viewport)
+      // Replacing a placeholder with a shorter figure can clamp scrollTop
+      // before ResizeObserver runs. That event is not a scroll by the reader.
+      if (isStreamingRef.current && followingRef.current && metrics.scrollHeight < lastHeight) return
       const atBottom = isNearBottom(metrics, thresholdRef.current)
       // Track the live follow state from real user scrolls only (this handler is
       // skipped while the lock drives programmatic scrolls), so onContentAppended
       // reads the user's intent, not a transient position.
-      followingRef.current = atBottom
+      follow(atBottom)
       // Capture synchronously while THIS conversation is on screen. The flush on
       // cleanup uses this snapshot rather than re-reading the viewport, because
       // the ScrollArea element is reused and already shows the next conversation
@@ -252,14 +282,16 @@ export function useScrollRestoration({
       viewport.removeEventListener('keydown', onScrollIntentKey)
       if (writeTimer != null) window.clearTimeout(writeTimer)
       lock.release()
+      observer?.disconnect()
       // Flush the last position captured while this conversation was shown.
       if (pendingEntry) writeScrollMemory(key, pendingEntry)
     }
-  }, [contentReady, memoryKey])
+  }, [contentReady, follow, memoryKey])
 
-  // Stable handle so consumers can list it in effect deps without re-running
-  // onContentAppended on every render (both callbacks are already stable).
-  return useMemo(() => ({ onContentAppended, scrollToBottom }), [onContentAppended, scrollToBottom])
+  return useMemo(
+    () => ({ following, onContentAppended, pauseFollowing, scrollToBottom }),
+    [following, onContentAppended, pauseFollowing, scrollToBottom],
+  )
 }
 
 function observedBlockSize(entries: ResizeObserverEntry[], fallback: HTMLElement): number {

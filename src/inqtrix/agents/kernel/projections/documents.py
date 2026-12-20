@@ -9,28 +9,29 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from inqtrix.agents.kernel.deps import kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.kernel.projections.common import (
     _fail_unless_released,
     _knowledge_material,
     _offload_bulky_result,
+    _evidence_ids,
     _ref_note,
 )
-from inqtrix.untrusted_content import untrusted_fence as _untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence as _untrusted_fence
 
 
-def analyze_document_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object]:
+def analyze_document_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object]:
     """The analysis of knowledge documents, once a role run may re-read each one it names; a block fails the call.
 
     A named id is checked as the analysis reads it, trimmed; an empty one is refused by the analysis's own rules.
     """
     for document_id in args.get("document_ids") or []:
         if str(document_id).strip():
-            _fail_unless_released("knowledge_document", str(document_id).strip())
+            _fail_unless_released(deps, "knowledge_document", str(document_id).strip())
     return dict(args)
 
 
-async def analyze_document_text(output: Any) -> tuple[str, Mapping[str, object]]:
+async def analyze_document_text(deps: KernelDeps, output: Any) -> tuple[str, Mapping[str, object]]:
     """The table of one analysis with the verified text of its cited sections, its record and the documents it opened.
 
     The record stays with the run also when the reading delivered nothing: the windows it
@@ -44,7 +45,6 @@ async def analyze_document_text(output: Any) -> tuple[str, Mapping[str, object]]
         reading_record,
     )
 
-    deps = kernel_deps()
     report = output.report
     registered = {
         str(ref.get("reference_id") or ""): ref
@@ -93,17 +93,20 @@ async def analyze_document_text(output: Any) -> tuple[str, Mapping[str, object]]
             if window_limited else None
         ),
     )
+    if output.stop_reason is not None:
+        text = f"Partial reading: {output.stop_reason.value} budget reached. Name the uncovered ranges.\n\n{text}"
     failure = analysis_failure(report, output.halted)
     if failure:
         # A failed step under the contract of the tool texts; the record stays.
         text = f"Tool error ({failure}): the analysis read nothing it could report.\n\n{text}"
     else:
         deps.record_source_tool_use("knowledge")
-    artifact: dict[str, Any] = {RECORD_KEY: record}
+    artifact: dict[str, Any] = {RECORD_KEY: record, **_evidence_ids(registered)}
     if output.opened:
         artifact.update(_knowledge_material(*output.opened.items()))
     return (
         await _offload_bulky_result(
+            deps,
             text,
             tool="analyze_document",
             reference_lines="\n".join(f"- {evidence_note(ref)}" for ref in sections.values()),

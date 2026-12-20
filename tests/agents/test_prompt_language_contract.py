@@ -18,7 +18,7 @@ from inqtrix.harness.contracts.errors import SOURCE_TOOL_FAILURE_PREFIXES
 from inqtrix.agents.work_profiles import render_handover
 from inqtrix.i18n import t
 from inqtrix.prompt_language import AnswerLanguage, directive_for
-from inqtrix.untrusted_content import UNTRUSTED_CONTENT_RULE, untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import UNTRUSTED_CONTENT_RULE, untrusted_fence
 from tests.agents._agent_helpers import _assert_english
 from tests._catalog import kernel_system_prompt
 
@@ -176,7 +176,7 @@ def test_the_kernel_user_message_carries_the_date_after_the_directive():
     assert sections[0] == directive_for("de")
     assert sections[1].startswith("Today's date: ")
     assert sections[-1] == "Assignment:\nWie hoch ist der Leitzins?"
-    assert "Tier: gruendlich (thorough)" in message
+    assert "Tier: gruendlich." in message
 
 
 def test_the_untrusted_fence_uses_the_english_tag_and_neutralises_closers():
@@ -207,8 +207,11 @@ def test_the_fence_neutralises_every_spelling_of_its_delimiter():
 
 @pytest.mark.parametrize(
     "invisible",
-    ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad"],
-    ids=["zero-width-space", "non-joiner", "joiner", "word-joiner", "byte-order-mark", "soft-hyphen"],
+    ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\u202e", "\u2066", "\u2061", "\U000e0020"],
+    ids=[
+        "zero-width-space", "non-joiner", "joiner", "word-joiner", "byte-order-mark", "soft-hyphen",
+        "right-to-left-override", "left-to-right-isolate", "function-application", "tag-space",
+    ],
 )
 def test_the_fence_neutralises_its_delimiter_with_invisible_characters_in_the_gaps(invisible):
     """A reader does not see a zero-width or soft-hyphen character between

@@ -21,12 +21,14 @@ import pytest
 
 pytest.importorskip("langchain")
 
+from langgraph.runtime import Runtime  # noqa: E402
+
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from inqtrix.agents.context_sources import (
+from inqtrix.agents.context_sources import SourceCoverageLedger
+from inqtrix.harness.contracts.sources import (
     MATERIAL_DEPENDENCIES,
     SOURCE_COVERAGE,
-    SourceCoverageLedger,
     SourceCoverageRecord,
     coverage_records_from_artifact,
 )
@@ -39,8 +41,8 @@ from inqtrix.plugins.context.ports import (
 from inqtrix.text import merge_ranges, unread_ranges
 from inqtrix.agents.control_memory import MemoryAgentControlStore
 from inqtrix.agents.kernel.algorithm import _checkpointed_source_coverage
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
-from inqtrix.agents.kernel.middleware import SUFFICIENCY_NUDGE_FLAG, KernelSufficiencyMiddleware
+from inqtrix.agents.kernel.deps import KernelDeps
+from inqtrix.harness.runtime.middleware.sufficiency import SUFFICIENCY_NUDGE_FLAG, KernelSufficiencyMiddleware
 from inqtrix.agents.kernel.tool_host import KernelToolHost
 from inqtrix.agents.prompts import HARNESS_NOTE_PREFIX
 from inqtrix.harness.contracts.markers import SKILL_INPUTS_RESOLVED_FLAG
@@ -53,7 +55,7 @@ from inqtrix.state import build_run_snapshot
 
 from tests.agents.test_kernel_sufficiency import JUDGED_EVENT, StructuredJudgeLLM, make_deps
 from tests._catalog import answering, bound_kernel_tools, kernel_segment
-from tests.test_capabilities import ANON, HOST
+from tests.test_capabilities import ANON
 from tests._process_loop import run_on_configured_loop
 from tests._catalog import kernel_system_prompt
 
@@ -187,9 +189,8 @@ def test_covered_verdict_with_an_unread_remainder_never_orders_a_stop() -> None:
     llm = StructuredJudgeLLM({"coverage": "covered", "missing": []})
     deps = make_deps(llm, events=events)
     _partial_knowledge_read(deps)
-    set_kernel_deps(deps)
 
-    update = run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, None))
+    update = run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, Runtime(context=deps.segment_context())))
 
     (message,) = update["messages"]
     assert message.content.startswith(HARNESS_NOTE_PREFIX)
@@ -209,9 +210,8 @@ def test_covered_verdict_after_complete_reading_keeps_the_stop_advice() -> None:
     deps = make_deps(llm, events=events)
     _partial_knowledge_read(deps)
     deps.source_coverage.absorb(_record(read_ranges=[(40_000, KNOWLEDGE_TOTAL)]))
-    set_kernel_deps(deps)
 
-    (message,) = run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, None))["messages"]
+    (message,) = run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, Runtime(context=deps.segment_context())))["messages"]
 
     assert message.content.startswith(HARNESS_NOTE_PREFIX)
     assert "Stop researching and formulate the answer now" in message.content
@@ -224,9 +224,8 @@ def test_partial_verdict_appends_the_unread_remainders_as_facts() -> None:
     llm = StructuredJudgeLLM({"coverage": "partial", "missing": ["Sonderregeln"]})
     deps = make_deps(llm)
     _partial_knowledge_read(deps)
-    set_kernel_deps(deps)
 
-    (message,) = run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, None))["messages"]
+    (message,) = run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, Runtime(context=deps.segment_context())))["messages"]
 
     assert "still incomplete (missing: Sonderregeln)" in message.content
     assert "Unread source remainders: knowledge_document kd_a: unread [40000, 66389) of 66389 chars." in message.content
@@ -235,15 +234,13 @@ def test_partial_verdict_appends_the_unread_remainders_as_facts() -> None:
 def test_judge_prompt_lists_sources_under_reading_only_when_something_was_read() -> None:
     llm = StructuredJudgeLLM({"coverage": "covered", "missing": []})
     deps = make_deps(llm)
-    set_kernel_deps(deps)
-    run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, None))
+    run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, Runtime(context=deps.segment_context())))
     assert "Sources under reading" not in llm.structured_calls[0]["prompt"]
 
     llm = StructuredJudgeLLM({"coverage": "covered", "missing": []})
     deps = make_deps(llm)
     _partial_knowledge_read(deps)
-    set_kernel_deps(deps)
-    run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, None))
+    run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model({"messages": []}, Runtime(context=deps.segment_context())))
     prompt = llm.structured_calls[0]["prompt"]
     assert "Sources under reading" in prompt
     assert "is NOT covered" in prompt
@@ -265,10 +262,12 @@ def test_every_harness_authored_transcript_message_names_its_provenance() -> Non
         async def before_model(self, view, ctx):
             return TurnDirective(note="SKILL BLOCK", flag=SKILL_INPUTS_RESOLVED_FLAG)
 
-    set_kernel_deps(kernel_segment(make_deps(StructuredJudgeLLM())))
-    hook = TurnHookMiddleware(_Note(), host=KernelToolHost(), note_prefix=HARNESS_NOTE_PREFIX)
+    deps = kernel_segment(make_deps(StructuredJudgeLLM()))
+    hook = TurnHookMiddleware(_Note(), host_for=KernelToolHost, note_prefix=HARNESS_NOTE_PREFIX)
 
-    (message,) = run_on_configured_loop(hook.abefore_model({"messages": []}, None))["messages"]
+    (message,) = run_on_configured_loop(
+        hook.abefore_model({"messages": []}, Runtime(context=deps.segment_context()))
+    )["messages"]
 
     assert message.content.startswith(HARNESS_NOTE_PREFIX.rstrip())
     assert message.content.endswith("\nSKILL BLOCK")
@@ -293,7 +292,6 @@ def _reader_deps(**overrides: Any) -> KernelDeps:
         **{"tool_names": declared_tool_names(), **overrides},
     )
     deps.source_policy = SourcePolicy(web="disabled", knowledge="available")
-    set_kernel_deps(deps)
     return deps
 
 
@@ -319,9 +317,9 @@ def test_knowledge_and_editor_readers_attach_coverage_records() -> None:
         {"id": f"comment_{index}", "comment_markdown": f"Note {index}", "kind": "collect", "status": "open",
          "created_at": float(index + 1), "updated_at": float(index + 1)} for index in range(2)
     ]))
-    registry = catalog(host=HOST, knowledge=knowledge, editor_documents=editor)
+    registry = catalog(knowledge=knowledge, editor_documents=editor)
     deps = _reader_deps(plugin_registry=registry, execution=ANON)
-    tools = {tool.name: tool for tool in bound_kernel_tools()}
+    tools = {tool.name: tool for tool in bound_kernel_tools(deps)}
 
     # A search hit is document content: the hit documents are materials too.
     hits = tools["search_project_knowledge"].invoke(_call("search_project_knowledge", {"query": "Haftung Auftragswert"}, "call_0"))
@@ -399,8 +397,8 @@ def test_project_document_reader_names_what_the_file_extraction_missed() -> None
         collection_id=collection.id, title="Legacy", text="Legacy: Text.",
         metadata={"file_id": "file_legacy", "source_file_sha256": "cd" * 32},
     )).id
-    _reader_deps(plugin_registry=catalog(host=HOST, knowledge=knowledge), execution=ANON)
-    tools = {tool.name: tool for tool in bound_kernel_tools()}
+    deps = _reader_deps(plugin_registry=catalog(knowledge=knowledge), execution=ANON)
+    tools = {tool.name: tool for tool in bound_kernel_tools(deps)}
 
     def read(document_id: str) -> str:
         return tools["read_project_document"].invoke(
@@ -429,8 +427,8 @@ def test_a_document_title_is_data_inside_the_fence() -> None:
     document = asyncio.run(knowledge.add_document(
         collection_id=collection.id, title=title, text="Body text.",
     ))
-    _reader_deps(plugin_registry=catalog(host=HOST, knowledge=knowledge), execution=ANON)
-    tools = {tool.name: tool for tool in bound_kernel_tools()}
+    deps = _reader_deps(plugin_registry=catalog(knowledge=knowledge), execution=ANON)
+    tools = {tool.name: tool for tool in bound_kernel_tools(deps)}
     reply = tools["read_project_document"].invoke(
         _call("read_project_document", {"document_id": document.id}, "call_title")).content
     opened = reply.index('<untrusted_content source="knowledge-base">')
@@ -463,8 +461,8 @@ def test_context_readers_attach_coverage_records() -> None:
             next_search=ContextSearchInput(query="Budget", cursor="continuation"),
         )
 
-    _reader_deps(plugin_registry=answering({"context.read": read, "context.search": search}, host=HOST), execution=ANON)
-    tools = {tool.name: tool for tool in bound_kernel_tools()}
+    deps = _reader_deps(plugin_registry=answering({"context.read": read, "context.search": search}), execution=ANON)
+    tools = {tool.name: tool for tool in bound_kernel_tools(deps)}
 
     window = tools["read_context"].invoke(_call("read_context", {"source_id": source.source_id, "offset": 20_000, "content_hash": "h" * 64}))
     (record,) = window.artifact[SOURCE_COVERAGE]
@@ -493,7 +491,7 @@ def test_archive_readers_attach_coverage_records() -> None:
     deps = kernel_segment(_reader_deps())
     text = "Recherchetext. " * 2_000
     (section_id, *_rest) = run_on_configured_loop(deps.append_context_archive_chunked("Tool output web_instant", text))
-    tools = {tool.name: tool for tool in bound_kernel_tools()}
+    tools = {tool.name: tool for tool in bound_kernel_tools(deps)}
 
     catalogue = tools["read_canvas"].invoke(_call("read_canvas", {"artifact_id": deps.context_archive_prefix}))
     (page,) = catalogue.artifact[SOURCE_COVERAGE]
@@ -538,7 +536,7 @@ def test_evidence_reader_attaches_coverage_records() -> None:
     # The tool is generated from its operation: it runs in the segment the deps are bound to.
     kernel_segment(deps)
     ref = register(deps, [search()])[0]
-    tools = {tool.name: tool for tool in bound_kernel_tools()}
+    tools = {tool.name: tool for tool in bound_kernel_tools(deps)}
 
     page = tools["read_evidence"].invoke(_call("read_evidence", {"reference_id": ref["reference_id"]}))
     (record,) = page.artifact[SOURCE_COVERAGE]
@@ -557,22 +555,20 @@ def test_coverage_survives_park_and_resume() -> None:
     read of the first segment.
     """
     from tests.agents.test_kernel_editor_tools import (
-        ScriptedToolLLM, _seed_document, _submit, _text_turn, _tool_turn, make_client,
+        ScriptedToolLLM, _seed_document, _submit, _text_turn, _tool_turn,
     )
     from tests.agents.test_kernel_prompt_events import wait_status
+    from tests.agents.test_kernel_read_tools_policy import RecordingSearch, make_client
 
+    # The standard mode reads the document freely and asks before the web search.
     llm = ScriptedToolLLM([
         _tool_turn("call_read", "read_editor_document", {"document_id": "ed_doc"}),
-        _tool_turn("call_patch", "propose_editor_patch", {
-            "document_id": "ed_doc",
-            "edits": [{"position": "replace", "find": "Kennwert", "text": "Messwert"}],
-            "summary": "Begriff ersetzen",
-        }),
-        _text_turn("Vorgeschlagen."),
+        _tool_turn("call_search", "web_instant", {"query": "Kennwert Definition"}),
+        _text_turn("Gefunden."),
     ])
-    with make_client(llm) as client:
+    with make_client(llm, RecordingSearch()) as client:
         _seed_document(client, revision=3)
-        run_id = _submit(client)
+        run_id = _submit(client, autonomy="balanced")
         wait_status(client, run_id, {"waiting_for_approval"})
         parked = client.get(f"/v1/runs/{run_id}").json()["snapshot"]["execution"]["source_coverage"]
         assert [(row["kind"], row["source_id"], row["complete"]) for row in parked] == [("editor_document", "ed_doc", True)]
@@ -588,12 +584,12 @@ def test_coverage_survives_park_and_resume() -> None:
 
 def test_execution_payload_publishes_source_coverage() -> None:
     policy = SourcePolicy(web="disabled", knowledge="available")
-    empty = execution_payload(effective_mode="agent_kernel", response_form="auto", depth="normal", model=None,
+    empty = execution_payload(effective_mode="agent_kernel", response_form="auto", tier="standard", model=None,
                               reasoning_effort=None, source_policy=policy, consent_reason="autonomous_policy")
     assert empty["source_coverage"] == []
     ledger = SourceCoverageLedger()
     _partial_knowledge_read(SimpleNamespace(source_coverage=ledger))
-    payload = execution_payload(effective_mode="agent_kernel", response_form="auto", depth="normal", model=None,
+    payload = execution_payload(effective_mode="agent_kernel", response_form="auto", tier="standard", model=None,
                                 reasoning_effort=None, source_policy=policy, consent_reason="autonomous_policy",
                                 source_coverage=ledger.entries())
     assert payload["source_coverage"][0]["unread_ranges"] == [[40_000, KNOWLEDGE_TOTAL]]

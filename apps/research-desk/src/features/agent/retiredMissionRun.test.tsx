@@ -1,11 +1,13 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { PUBLISHED_EVENT_CATALOG } from './eventCatalog.fixture'
+import { registerEventCatalog } from './presentation/eventRenderers'
 import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import type { ResearchRunEvent, ResearchRunSummary } from '@/features/researchRuns/types'
 import { translations } from '@/i18n/translations'
-import { applyAgentRunEvent } from './events'
+import { applyRunEnvelope } from './events'
 import { agentRunFromSummary, type AgentApprovalRecord, type AgentRunRecord } from './model'
 import { RETIRED_MISSION_RUN_EVENTS } from './retiredMissionRun.fixture'
 import { AgentRunTurn, type AgentTimelineActions } from './timeline/AgentTimeline'
@@ -51,7 +53,7 @@ function storedRun(
 
 function replay(record: AgentRunRecord, events: readonly ResearchRunEvent[]): AgentRunRecord {
   return events.reduce(
-    (current, event) => applyAgentRunEvent(current, event, { arrivedLive: false }),
+    (current, event) => applyRunEnvelope(current, event, { arrivedLive: false }),
     record,
   )
 }
@@ -108,9 +110,16 @@ const MISSION_EXECUTION = {
   tool_use_counts: { web: 3, knowledge: 0 },
 }
 
-// The desk shows every tool through the descriptors the server publishes.
-beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
-afterEach(() => registerOperationDescriptors([]))
+// The desk shows every tool through the descriptors the server publishes,
+// and a type it has no handler for as the server's event catalog presents it.
+beforeEach(() => {
+  registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS)
+  registerEventCatalog(PUBLISHED_EVENT_CATALOG)
+})
+afterEach(() => {
+  registerOperationDescriptors([])
+  registerEventCatalog(undefined)
+})
 
 describe('a stored run of the retired mission engine', () => {
   const run = () => replay(
@@ -122,15 +131,22 @@ describe('a stored run of the retired mission engine', () => {
     // The lines are spelled out, not read from the dictionary: a deleted
     // decision text, a deleted station name or an event type the reducer no
     // longer reads as retired changes them.
-    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} historical run={run()} />)
+    const record = run()
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} historical run={record} />)
+    // The full log keeps both transitions that have no heading in the transcript.
+    expect(record.stepLog).toHaveLength(32)
+    expect(record.stepLog.filter((step) => step.seq === 68 || step.seq === 447)).toMatchObject([
+      { seq: 68, kind: 'phase', phase: 'evidence' },
+      { seq: 447, kind: 'phase', phase: 'done' },
+    ])
     expect(visibleLines(html)).toEqual([
-      'Du TS Standard',
+      'Du TS Nachfragen',
       QUESTION,
-      'Arbeit abgeschlossen',
-      '00:07:33 Laufzeit ·',
-      '32 Schritte',
+      'Inqtrix TS gpt-5.4',
+      '30 Schritte',
       'Gegen Anbieterauswertungen geprüft, Originalseiten nicht gelesen · 6 Aussagen: 6 vom Anbieter zugeschrieben',
-      'Standard · gpt-5.4 · Aufwand Med · Web 3 Suchen · Wissen aus',
+      '00:07:30 Laufzeit · 00:00:03 auf dich gewartet',
+      'Nachfragen · gpt-5.4 · Aufwand mittel · Web 3 Suchen · Wissen aus',
       'Auftrag',
       'Plan',
       'Plan v1 vorgeschlagen',
@@ -138,7 +154,9 @@ describe('a stored run of the retired mission engine', () => {
       'Plan-Freigabe angefragt',
       'Plan freigegeben',
       'Ausführung',
-      'Instant-Websuche · Wie viele öffentlich zugängliche Ladepunkte für Elektroautos gab es in Deutschland um den 1. Juli 2026 laut Bundesnetzagentur oder einer anderen nachvollziehbaren Fachquelle, und auf welches Datum bezieht sich die Zahl? · 1/1',
+      // A stored activity row: the type is retired, so the row shows as the
+      // catalog presents it, by the detail it stored.
+      'Schritt · Wie viele öffentlich zugängliche Ladepunkte für Elektroautos gab es in Deutschland um den 1. Juli 2026 laut Bundesnetzagentur oder einer anderen nachvollziehbaren Fachquelle, und auf welches Datum bezieht sich die Zahl?',
       'Ladepunktzahl Mitte 2026 ermitteln',
       'Laut Bundesnetzagentur gab es 157.762 Normalladepunkte und 56.572 Schnellladepunkte in Deutschland, also zusammen 214.334 öffentlich zugängliche Ladepunkte. Die Bundesnetzagentur bezieht diese Zahl auf den …',
       'Entwicklung seit Anfang 2024 erfassen',
@@ -165,12 +183,12 @@ describe('a stored run of the retired mission engine', () => {
   it('offers no control on a line the retired engine wrote', () => {
     // A plan, task or decision line that opens nothing must not be a
     // button: a focus stop that does nothing is a dead end for a keyboard.
-    // What stays a control belongs to every run: the step toggle, the
-    // expandable search row and the document.
+    // What stays a control belongs to every run: the step toggle and the
+    // document. The stored search row is a retired activity row and opens
+    // nothing.
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} historical run={run()} />)
     expect(buttonTexts(html)).toEqual([
-      '32 Schritte',
-      'Instant-Websuche · Wie viele öffentlich zugängliche Ladepunkte für Elektroautos gab es in Deutschland um den 1. Juli 2026 laut Bundesnetzagentur oder einer anderen nachvollziehbaren Fachquelle, und auf welches Datum bezieht sich die Zahl? · 1/1',
+      '30 Schritte',
       'Öffentliche Ladepunkte in Deutschland: Entwicklung und Ausbaulücken Erstellt',
     ])
   })
@@ -253,8 +271,10 @@ describe('a stored kernel run that delegated a deep mission', () => {
   const event = (sequence: number, type: string, data: Record<string, unknown>): ResearchRunEvent => ({
     type, run_id: 'run-kernel-deep', sequence, created_at: at(sequence), data,
   })
+  // A stored child row carries its place in the tree since the migration of the envelope gave it one.
   const child = (sequence: number, data: Record<string, unknown>) => event(sequence, 'inqtrix.agent.child.progress', {
-    child_run_id: 'run-mission-child', task_id: 'call-deep', ...data,
+    child_run_id: 'run-mission-child', task_id: 'call-deep',
+    path: ['run-mission-child'], depth: 1, parent_invocation_id: 'call-deep', ...data,
   })
   const events: ResearchRunEvent[] = [
     event(1, 'inqtrix.run.started', { status: 'running' }),

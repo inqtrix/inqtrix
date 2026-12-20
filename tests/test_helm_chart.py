@@ -107,6 +107,15 @@ def _by_kind(docs: list[dict], kind: str) -> list[dict]:
     return [d for d in docs if d.get("kind") == kind]
 
 
+def _workload(docs: list[dict], suffix: str) -> dict:
+    """The workload of one bundled service, a StatefulSet or a Deployment."""
+    return next(
+        d
+        for d in _by_kind(docs, "StatefulSet") + _by_kind(docs, "Deployment")
+        if d["metadata"]["name"].endswith(f"-{suffix}")
+    )
+
+
 def _node_collaboration_env_names() -> set[str]:
     """Return environment names consumed by the Node settings parser."""
     source = (
@@ -763,7 +772,7 @@ def test_bundled_services_autowire_connections():
     names = {f"{d['kind']}/{d['metadata']['name']}" for d in docs}
     assert "StatefulSet/rel-inqtrix-postgres" in names
     assert "StatefulSet/rel-inqtrix-qdrant" in names
-    assert "StatefulSet/rel-inqtrix-valkey" in names
+    assert "Deployment/rel-inqtrix-valkey" in names
 
     secret = _by_kind(docs, "Secret")[0]["stringData"]
     assert "rel-inqtrix-postgres:5432" in secret["INQTRIX_DATABASE_URL"]
@@ -1122,7 +1131,7 @@ def test_chart_version_tracks_chart_contract_changes() -> None:
     below is for.
     """
     chart = yaml.safe_load((_CHART / "Chart.yaml").read_text(encoding="utf-8"))
-    assert chart["version"] == "0.5.13"
+    assert chart["version"] == "0.5.16"
 
 
 def test_observability_tracing_env_renders_for_api_and_worker() -> None:
@@ -1342,20 +1351,10 @@ def test_existing_secret_supplies_bundled_service_credentials() -> None:
             "s3.enabled=true",
         )
     )
-    statefulsets = {
-        document["metadata"]["name"]: document
-        for document in _by_kind(docs, "StatefulSet")
-    }
-
     def environment(service: str) -> dict[str, dict]:
-        statefulset = next(
-            value
-            for name, value in statefulsets.items()
-            if name.endswith(f"-{service}")
-        )
         return {
             item["name"]: item
-            for item in statefulset["spec"]["template"]["spec"][
+            for item in _workload(docs, service)["spec"]["template"]["spec"][
                 "containers"
             ][0]["env"]
         }
@@ -1388,12 +1387,9 @@ def test_valkey_probes_do_not_put_password_in_process_arguments() -> None:
             "valkey.enabled=true",
         )
     )
-    statefulset = next(
-        document
-        for document in _by_kind(docs, "StatefulSet")
-        if document["metadata"]["name"].endswith("-valkey")
-    )
-    container = statefulset["spec"]["template"]["spec"]["containers"][0]
+    container = _workload(docs, "valkey")["spec"]["template"]["spec"][
+        "containers"
+    ][0]
 
     for probe_name in ("readinessProbe", "livenessProbe"):
         command = " ".join(container[probe_name]["exec"]["command"])
@@ -1418,11 +1414,9 @@ def test_bundled_broker_binaries_follow_the_selected_engine(
             f"valkey.engine={engine}",
         )
     )
-    container = next(
-        document
-        for document in _by_kind(docs, "StatefulSet")
-        if document["metadata"]["name"].endswith("-valkey")
-    )["spec"]["template"]["spec"]["containers"][0]
+    container = _workload(docs, "valkey")["spec"]["template"]["spec"][
+        "containers"
+    ][0]
 
     assert container["command"][0] == f"{engine}-server"
     for probe_name in ("readinessProbe", "livenessProbe"):
@@ -1440,10 +1434,36 @@ def test_unknown_broker_engine_fails_the_render() -> None:
         )
 
 
+def test_bundled_valkey_keeps_nothing_on_disk() -> None:
+    """The bundled broker writes no append-only file and no snapshot, and its
+    working directory lives in memory, so even a ``SAVE`` by hand reaches no
+    disk. A Deployment that recreates its pod, never a StatefulSet with a
+    claim: no PVC to back up, and never two brokers behind the Service."""
+    docs = _docs(_template(_MANAGED_EXTERNAL, "valkey.enabled=true"))
+    valkey = _workload(docs, "valkey")
+    pod = valkey["spec"]["template"]["spec"]
+    command = pod["containers"][0]["command"]
+
+    assert valkey["kind"] == "Deployment"
+    assert valkey["spec"]["strategy"] == {"type": "Recreate"}
+    assert command[command.index("--appendonly") + 1] == "no"
+    assert command[command.index("--save") + 1] == ""
+    assert command[command.index("--dir") + 1] == "/data"
+    assert "--appendfsync" not in command
+    assert pod["volumes"] == [
+        {"name": "data", "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}}
+    ]
+    assert pod["containers"][0]["volumeMounts"] == [
+        {"name": "data", "mountPath": "/data"}
+    ]
+    assert not _by_kind(docs, "PersistentVolumeClaim")
+
+
 
 
 def test_bundled_services_pin_a_non_root_uid():
-    """The bundled services keep a fixed non-root UID so the data PVC is writable."""
+    """The bundled services keep a fixed non-root UID so the volume each one
+    writes to is writable."""
     rendered = _template(
         _EXTERNAL,
         "qdrant.enabled=true",
@@ -1452,11 +1472,7 @@ def test_bundled_services_pin_a_non_root_uid():
     )
     docs = _docs(rendered)
     for name, uid in {"qdrant": 1000, "valkey": 999, "minio": 1000}.items():
-        sts = next(
-            d for d in _by_kind(docs, "StatefulSet")
-            if d["metadata"]["name"].endswith(f"-{name}")
-        )
-        sc = sts["spec"]["template"]["spec"]["securityContext"]
+        sc = _workload(docs, name)["spec"]["template"]["spec"]["securityContext"]
         assert sc["runAsUser"] == uid
         assert sc["fsGroup"] == uid
 
@@ -1631,14 +1647,9 @@ def test_bundled_credential_change_rolls_its_backing_service(
                 f"{credential}={value}",
             )
         )
-        workload = next(
-            item
-            for item in _by_kind(docs, "StatefulSet")
-            if item["metadata"]["name"].endswith(f"-{suffix}")
-        )
-        return workload["spec"]["template"]["metadata"]["annotations"][
-            "checksum/secret"
-        ]
+        return _workload(docs, suffix)["spec"]["template"]["metadata"][
+            "annotations"
+        ]["checksum/secret"]
 
     assert checksum("SyntheticCredentialAlpha2026") != checksum(
         "SyntheticCredentialBeta2026"
@@ -1966,7 +1977,7 @@ def test_invalid_connection_ceiling_fails_the_render(value):
 #h.update(p.read_bytes()),h.update(b'\0')) for p in sorted(x for x in c.rglob('*') \
 #if x.is_file())];print(h.hexdigest())"
 _CHART_CONTRACT_DIGEST = (
-    "dc81d16664245a8ddf48ba5626602eee3a970ee5d839927f683460512be559af"
+    "f5c2a13f6f527eedd64beb29c7b145ed93eac1cb980daa6b6ae272bd773fd397"
 )
 
 
@@ -1994,13 +2005,8 @@ def _chart_contract_digest() -> str:
 def test_chart_contract_digest_catches_an_unacknowledged_chart_change() -> None:
     """Catch the direction the version pin above cannot see.
 
-    Precisely what this guarantees, and what it does not: any edit to any
-    chart file turns this red, so a chart change cannot reach review
-    unnoticed -- which is how a chart edit has already shipped unbumped.
-    It cannot force the version to MOVE; someone can update the digest
-    alone. What it forces is a deliberate edit here, in a hunk a reviewer
-    sees next to the chart change, with the message below telling them the
-    version belongs in the same commit.
+    The digest covers every chart file. The version pin and digest
+    must move together whenever the packaged chart changes.
 
     Comments count deliberately: in ``values.yaml`` they are the
     operator-facing contract, and a comment that quietly stops matching

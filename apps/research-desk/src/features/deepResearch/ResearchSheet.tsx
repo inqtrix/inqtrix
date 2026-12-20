@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 
-import { ExternalLink } from '@/components/icons'
+import { ChevronRight, ExternalLink } from '@/components/icons'
 import { Segmented } from '@/components/ui/segmented'
 import { Sheet, SheetBody, SheetHead, SheetTitle } from '@/components/ui/sheet'
 import type { ClaimMarkView } from '@/components/markdown/claimMarks'
@@ -168,7 +168,7 @@ function basisWords(basis: string | null, facts: ReturnType<typeof overviewFacts
 
 function agentFacts(runs: readonly AgentRunRecord[]): OverviewFacts {
   const seconds = runs.at(-1)?.elapsedSeconds
-  return snapshotOverviewFacts(researchChildOf(runs)?.child.snapshot, typeof seconds === 'number' ? seconds : null)
+  return snapshotOverviewFacts(researchChildOf(runs)?.snapshot, typeof seconds === 'number' ? seconds : null)
 }
 
 function Overview({ agent, entry, run }: {
@@ -382,6 +382,7 @@ function SourceItem({ focused, onFocus, row }: { focused: boolean; onFocus: () =
   useEffect(() => {
     if (focused) ref.current?.scrollIntoView({ block: 'nearest' })
   }, [focused])
+  const details = Boolean(row.snippet || row.url)
   const facts = [
     // A source without a title is named by its site already.
     row.kind === 'knowledge' ? d.knowledge : row.title === row.domain ? null : row.domain,
@@ -396,15 +397,17 @@ function SourceItem({ focused, onFocus, row }: { focused: boolean; onFocus: () =
       data-research-source={row.label}
       ref={ref}
     >
-      <button aria-pressed={focused} className="inqtrix-research-source-main" onClick={onFocus} type="button">
+      <button aria-pressed={focused} aria-expanded={details ? focused : undefined} className="inqtrix-research-source-main" onClick={onFocus} type="button">
         <span aria-hidden className="inqtrix-research-initial t-caption">{(row.domain || row.title).slice(0, 1).toUpperCase()}</span>
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate t-list text-foreground">{row.title}</span>
           <span className="truncate t-meta text-muted-foreground">{facts}</span>
         </span>
-        <span className="inqtrix-research-label t-caption tabular-nums">{row.label}</span>
+        <span className="inqtrix-research-label t-caption tabular-nums">{row.number ?? row.label}</span>
+        {details && <ChevronRight className={cn('icon-xs shrink-0 transition-transform motion-reduce:transition-none',
+          focused && 'rotate-90')} />}
       </button>
-      {focused ? (
+      {focused && details ? (
         <div className="flex flex-col gap-1.5 pl-9" data-research-source-detail>
           {row.snippet ? (
             <p className="t-meta text-muted-foreground">

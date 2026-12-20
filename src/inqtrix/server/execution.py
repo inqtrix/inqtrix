@@ -30,10 +30,9 @@ loop instead and costs nothing here).
     generation of headroom.
 
 ``streams``
-    One slot per open event stream while it waits for its next event. Sized
-    separately because the number of viewers is not bounded by the number of
-    runs — several people may watch the same run, and indexing streams are
-    counted here too.
+    One slot per streamed chat completion while it waits for its next
+    progress message. The run and indexing event streams take none: they
+    wait on the event loop for the tail of their store.
 
 ``titles``
     Two slots for optional short conversation labels. They neither consume
@@ -61,9 +60,10 @@ class ExecutionLanes:
                 admission ceiling: a call whose admission slot was released
                 on client disconnect keeps its thread until it reaches a
                 cancellation checkpoint.
-            stream_workers: Slots for event-stream readers. Each open stream
-                holds one while waiting; beyond this count readers are served
-                in rotation, which delays events rather than dropping them.
+            stream_workers: Slots for the readers of streamed chat
+                completions. Each holds one while waiting; beyond this count
+                readers are served in rotation, which delays events rather
+                than dropping them.
 
         Raises:
             ValueError: Either size is below one.

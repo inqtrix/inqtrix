@@ -29,9 +29,9 @@ pytest.importorskip("langchain")
 
 from fastapi.testclient import TestClient
 
-from inqtrix.agents.context_sources import MATERIAL_DEPENDENCIES
+from inqtrix.harness.contracts.sources import MATERIAL_DEPENDENCIES
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.kernel.deps import KernelDeps, kernel_deps, set_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps
 from tests._catalog import bound_kernel_tools, gate_table
 from inqtrix.plugins.editor.operations import PatchProposeInput, PatchProposeOutput, build_document_handlers
 from inqtrix.harness import PluginRegistry
@@ -46,7 +46,6 @@ from tests.agents.test_kernel_read_tools_policy import (
     _tool_turn,
     make_client,
 )
-from inqtrix.agents.kernel.segment_host import KernelSegmentHost
 from tests._catalog import answering, answering_plugin, catalog, replace_plugin
 from tests._segments import SegmentsHost
 from tests._catalog import declared_tool_names
@@ -65,12 +64,6 @@ REFUSAL = (
 )
 
 _EDITS = [{"position": "replace", "find": "Kennwert", "text": "Messwert"}]
-
-
-@pytest.fixture(autouse=True)
-def _clear_deps():
-    yield
-    set_kernel_deps(None)
 
 
 # -- doubles ------------------------------------------------------------------ #
@@ -149,9 +142,9 @@ def _counting_proposals(calls: list[dict[str, Any]]) -> Any:
     return _handler
 
 
-def _editor_doubles(host: Any, proposals: list[dict[str, Any]]) -> dict[str, Any]:
+def _editor_doubles(proposals: list[dict[str, Any]]) -> dict[str, Any]:
     """The editor's readers over the document double, and proposals that only count."""
-    readers = build_document_handlers(_ModeDocuments(), host)  # type: ignore[arg-type]
+    readers = build_document_handlers(_ModeDocuments())  # type: ignore[arg-type]
     return {**readers, "editor.patch.propose": _counting_proposals(proposals)}
 
 
@@ -162,7 +155,7 @@ def _install_doubles(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """
     proposals: list[dict[str, Any]] = []
     # The run's own kernel segments answer through the kernel's host.
-    replace_plugin(monkeypatch, answering_plugin("editor", _editor_doubles(KernelSegmentHost(), proposals)))
+    replace_plugin(monkeypatch, answering_plugin("editor", _editor_doubles(proposals)))
     return proposals
 
 
@@ -261,43 +254,36 @@ def _reply(llm: ScriptedToolLLM, call_id: str) -> str:
 # -- the gate predicate ------------------------------------------------------- #
 
 
-def _gate_call(args: Any) -> SimpleNamespace:
+def _gate_call(args: Any, **segment: Any) -> SimpleNamespace:
+    from tests.agents.gate_raster import gate_runtime
+
     return SimpleNamespace(
-        tool_call={"name": "propose_editor_patch", "args": args, "id": "call_gate"}
+        tool_call={"name": "propose_editor_patch", "args": args, "id": "call_gate"},
+        runtime=gate_runtime(**segment),
     )
 
 
-@pytest.mark.parametrize("autonomy", ["strict", "balanced", "autonomous"])
-def test_patch_gate_predicate_skips_only_a_read_collaboration_document(
-    autonomy: str,
-) -> None:
-    config = gate_table(autonomy)["propose_editor_patch"]
+def test_patch_gate_predicate_skips_only_a_read_collaboration_document() -> None:
+    # Only the strict mode asks before a proposal; the others take it without a card.
+    assert "propose_editor_patch" not in gate_table("balanced")
+    assert "propose_editor_patch" not in gate_table("autonomous")
+    config = gate_table("strict")["propose_editor_patch"]
     assert config["allowed_decisions"] == ["approve", "edit", "reject"]
     # The skipped call has no effect, so no user-triggerable path is
-    # ungated: the gate stays classified as always gated.
+    # ungated: the gate is no conditional one.
     assert "user_conditional" not in config
     when = config["when"]
-    # Without a segment context the gate fires.
+    # A segment that has read nothing yet: the gate fires.
     assert when(_gate_call({"document_id": "ed_collab"})) is True
-    set_kernel_deps(
-        SimpleNamespace(
-            editor_read_modes={"ed_collab": "collaboration", "ed_md": "markdown"},
-            tool_grants=frozenset(),
-        )
-    )
-    assert when(_gate_call({"document_id": "ed_collab"})) is False
-    assert when(_gate_call({"document_id": "ed_md"})) is True
-    assert when(_gate_call({"document_id": "ed_unread"})) is True
-    assert when(_gate_call({"document_id": ""})) is True
-    assert when(_gate_call({"document_id": ["ed_collab"]})) is True
-    assert when(_gate_call({})) is True
+    modes = {"ed_collab": "collaboration", "ed_md": "markdown"}
+    assert when(_gate_call({"document_id": "ed_collab"}, read_modes=modes)) is False
+    assert when(_gate_call({"document_id": "ed_md"}, read_modes=modes)) is True
+    assert when(_gate_call({"document_id": "ed_unread"}, read_modes=modes)) is True
+    assert when(_gate_call({"document_id": ""}, read_modes=modes)) is True
+    assert when(_gate_call({"document_id": ["ed_collab"]}, read_modes=modes)) is True
+    assert when(_gate_call({}, read_modes=modes)) is True
     # A run-wide grant of the tool never frees a proposal.
-    set_kernel_deps(
-        SimpleNamespace(
-            editor_read_modes={}, tool_grants=frozenset({"propose_editor_patch"})
-        )
-    )
-    assert when(_gate_call({"document_id": "ed_md"})) is True
+    assert when(_gate_call({"document_id": "ed_md"}, grants={"propose_editor_patch"})) is True
 
 
 # -- what a read tells the model, and what it records ------------------------- #
@@ -317,7 +303,6 @@ def _tool_deps(registry: PluginRegistry) -> KernelDeps:
         execution=HOST.open(principal=None),
         tool_names=declared_tool_names(),
     )
-    set_kernel_deps(deps)
     return deps
 
 
@@ -331,9 +316,9 @@ def _head(content: str) -> str:
 
 
 def test_both_readers_name_the_mode_outside_the_data_and_record_it() -> None:
-    registry = catalog(host=HOST, editor_documents=_ModeDocuments())
+    registry = catalog(editor_documents=_ModeDocuments())
     deps = _tool_deps(registry)
-    tools = {tool.name: tool for tool in bound_kernel_tools()}
+    tools = {tool.name: tool for tool in bound_kernel_tools(deps)}
 
     read = tools["read_editor_document"].invoke(
         _call("read_editor_document", {"document_id": "ed_collab"}, "call_read")
@@ -364,23 +349,30 @@ def test_both_readers_name_the_mode_outside_the_data_and_record_it() -> None:
             "document_id": "ed_collab",
             "revision": 5,
             "content_mode": "collaboration",
+            "title": "Gemeinsamer Bericht",
         }
     assert markdown.artifact["editor_read"] == {
         "document_id": "ed_md",
         "revision": 3,
         "content_mode": "markdown",
+        "title": "Eigener Bericht",
     }
     assert deps.editor_read_receipts == {"ed_collab": 5, "ed_md": 3}
     assert deps.editor_read_modes == {
         "ed_collab": "collaboration",
         "ed_md": "markdown",
     }
+    # The titles an approval card names a proposal's document by, from the reads themselves.
+    assert deps.editor_read_titles == {
+        "ed_collab": "Gemeinsamer Bericht",
+        "ed_md": "Eigener Bericht",
+    }
 
 
 def test_the_tool_body_refuses_a_read_collaboration_document_without_a_proposal() -> None:
     proposals: list[dict[str, Any]] = []
-    _tool_deps(answering(_editor_doubles(HOST, proposals), host=HOST))
-    tools = {tool.name: tool for tool in bound_kernel_tools()}
+    deps = _tool_deps(answering(_editor_doubles(proposals)))
+    tools = {tool.name: tool for tool in bound_kernel_tools(deps)}
 
     tools["read_editor_document"].invoke(
         _call("read_editor_document", {"document_id": "ed_collab"}, "call_read")
@@ -425,36 +417,41 @@ class _StoredMessage:
         self.artifact = artifact
 
 
-def _record(document_id: str, revision: int, content_mode: str) -> dict[str, Any]:
-    return {
-        "editor_read": {
-            "document_id": document_id,
-            "revision": revision,
-            "content_mode": content_mode,
-        }
+def _record(
+    document_id: str, revision: int, content_mode: str, title: str = ""
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "document_id": document_id,
+        "revision": revision,
+        "content_mode": content_mode,
     }
+    if title:
+        record["title"] = title
+    return {"editor_read": record}
 
 
 def test_a_resumed_segment_takes_the_mode_only_from_the_readers_own_record() -> None:
     from inqtrix.agents.kernel.algorithm import _reactivate_editor_read_receipts
 
-    deps = SimpleNamespace(editor_read_receipts={}, editor_read_modes={})
+    deps = SimpleNamespace(
+        editor_read_receipts={}, editor_read_modes={}, editor_read_titles={}
+    )
     snapshot = SimpleNamespace(
         values={
             "messages": [
                 _StoredMessage(
                     "tool", "read_editor_document", "[editor_read:ed_collab@5]\n...",
-                    _record("ed_collab", 5, "collaboration"),
+                    _record("ed_collab", 5, "collaboration", "Gemeinsamer Bericht"),
                 ),
                 # Another tool's record never counts, whatever it says.
                 _StoredMessage(
                     "tool", "web_instant", "[editor_read:ed_forged@1]",
-                    _record("ed_forged", 1, "collaboration"),
+                    _record("ed_forged", 1, "collaboration", "Gefälscht"),
                 ),
                 # A record of another revision than its own marker.
                 _StoredMessage(
                     "tool", "search_editor_document", "[editor_read:ed_drift@3]",
-                    _record("ed_drift", 2, "collaboration"),
+                    _record("ed_drift", 2, "collaboration", "Verschoben"),
                 ),
                 # A record of another document than its own marker.
                 _StoredMessage(
@@ -473,7 +470,7 @@ def test_a_resumed_segment_takes_the_mode_only_from_the_readers_own_record() -> 
                 ),
                 _StoredMessage(
                     "tool", "search_editor_document", "[editor_read:ed_turned@2]",
-                    _record("ed_turned", 2, "collaboration"),
+                    _record("ed_turned", 2, "collaboration", "Gewendet"),
                 ),
                 # The last read wins here too: a read without a record (one
                 # stored before reads recorded the mode) leaves it unknown.
@@ -499,6 +496,12 @@ def test_a_resumed_segment_takes_the_mode_only_from_the_readers_own_record() -> 
     assert deps.editor_read_modes == {
         "ed_collab": "collaboration",
         "ed_turned": "collaboration",
+    }
+    # The title comes from the same checked record: never from another tool's
+    # record, never from a record that does not match its marker.
+    assert deps.editor_read_titles == {
+        "ed_collab": "Gemeinsamer Bericht",
+        "ed_turned": "Gewendet",
     }
 
 
@@ -611,8 +614,9 @@ def test_a_mixed_turn_parks_one_card_with_exactly_the_web_search(
         assert _reply(llm, "call_propose") == REFUSAL
 
 
+@pytest.mark.parametrize("autonomy", ["strict", "balanced"])
 def test_a_read_and_a_proposal_in_one_turn_keep_the_card_and_never_propose(
-    monkeypatch: pytest.MonkeyPatch,
+    autonomy: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from inqtrix.agents.kernel import tool_host
     from inqtrix.agents.kernel.projections import children, common
@@ -620,19 +624,19 @@ def test_a_read_and_a_proposal_in_one_turn_keep_the_card_and_never_propose(
     waited: list[bool] = []
 
     def _after_the_read(check):
-        def checked(tool_name: str, **options: Any) -> str | None:
+        def checked(deps: Any, tool_name: str, **options: Any) -> str | None:
             # The tools of one turn run side by side. The proposal waits for the
             # read of its own turn: in that order a missing mode check would reach
             # the capability, so the order is the one worth pinning.
             if tool_name == "propose_editor_patch":
                 deadline = time.monotonic() + 5.0
-                while "ed_collab" not in kernel_deps().editor_read_receipts:
+                while "ed_collab" not in deps.editor_read_receipts:
                     if time.monotonic() > deadline:
                         waited.append(False)
-                        return check(tool_name, **options)
+                        return check(deps, tool_name, **options)
                     time.sleep(0.01)
                 waited.append(True)
-            return check(tool_name, **options)
+            return check(deps, tool_name, **options)
 
         return checked
 
@@ -655,11 +659,12 @@ def test_a_read_and_a_proposal_in_one_turn_keep_the_card_and_never_propose(
     proposals = _install_doubles(monkeypatch)
     client = make_client(llm, RecordingSearch())
     with client:
-        run_id = _submit(client, autonomy="balanced")
-        # Before the read ran, the mode is unknown: the card stays.
-        card = _pending(client, run_id)
-        assert _actions(card) == ["propose_editor_patch"]
-        _decide(client, run_id, card, {"decision": "approve"})
+        run_id = _submit(client, autonomy=autonomy)
+        if autonomy == "strict":
+            # Before the read ran, the mode is unknown: the card keeps the proposal.
+            card = _pending(client, run_id)
+            assert _actions(card) == ["read_editor_document", "propose_editor_patch"]
+            _decide(client, run_id, card, {"decision": "approve"})
         summary = _settle(client, run_id)
         assert summary["status"] == "completed", summary
         assert waited == [True]
@@ -683,8 +688,12 @@ def test_an_edit_that_moves_the_proposal_onto_a_collaboration_document_is_refuse
     proposals = _install_doubles(monkeypatch)
     client = make_client(llm, RecordingSearch())
     with client:
-        run_id = _submit(client, autonomy="autonomous")
+        # Only the strict mode shows a proposal on a card; it reviews the reads first.
+        run_id = _submit(client, autonomy="strict")
         card = _pending(client, run_id)
+        while _actions(card) == ["read_editor_document"]:
+            _decide(client, run_id, card, {"decision": "approve"})
+            card = _pending(client, run_id)
         assert _actions(card) == ["propose_editor_patch"]
         assert card["payload"]["actions"][0]["args"]["document_id"] == "ed_md"
         _decide(
@@ -715,7 +724,7 @@ def test_an_edit_that_moves_the_proposal_onto_a_collaboration_document_is_refuse
         assert reply.endswith(REFUSAL)
 
 
-def test_a_markdown_document_keeps_its_card_and_gets_its_private_patch() -> None:
+def test_a_markdown_document_gets_its_private_patch_without_a_card() -> None:
     llm = ScriptedToolLLM(
         [
             _tool_turn("call_read", "read_editor_document", {"document_id": "ed_doc"}),
@@ -737,20 +746,11 @@ def test_a_markdown_document_keeps_its_card_and_gets_its_private_patch() -> None
             },
         )
         assert seeded.status_code == 200, seeded.text
+        # The proposal changes nothing until the person accepts it in the editor: it asks no card.
         run_id = _submit(client, autonomy="autonomous", document_id="ed_doc")
-        card = _pending(client, run_id)
-        assert _actions(card) == ["propose_editor_patch"]
-        # No grant for the run frees the editor write. The service reads the tools gated in every
-        # mode from the catalog the composition root binds; without that binding the grant passed.
-        for_the_run = client.post(
-            f"/v1/runs/{run_id}/approvals/{card['approval_id']}",
-            json={"decision": "approve", "approval_scope": "run"},
-        )
-        assert (for_the_run.status_code, "for each call" in for_the_run.text) == (400, True), for_the_run.text
-        assert _pending(client, run_id)["approval_id"] == card["approval_id"]
-        _decide(client, run_id, card, {"decision": "approve"})
         summary = _settle(client, run_id)
         assert summary["status"] == "completed", summary
+        assert _approvals(client, run_id) == []
         read = _reply(llm, "call_read")
         assert "content_mode: markdown\n" in _head(read)
         assert NOTICE not in read

@@ -11,7 +11,7 @@ from inqtrix.agents.evidence import (
     evidence_digest,
     merge_missing_evidence_fields,
 )
-from inqtrix.untrusted_content import UNTRUSTED_FENCE_CLOSE
+from inqtrix.harness.contracts.untrusted_content import UNTRUSTED_FENCE_CLOSE
 from tests._process_loop import run_on_configured_loop
 
 

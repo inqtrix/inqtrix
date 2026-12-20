@@ -1,19 +1,10 @@
-import { ListChecks } from '@/components/icons'
-import { Button } from '@/components/ui/button'
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
-import { OptionMenuHeader, optionMenuContentClassName } from '@/components/ui/option-menu'
+import { DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
+import { OptionMenuHeader } from '@/components/ui/option-menu'
 import { StatusRow, SummaryGroup, type StatusRowTone } from '@/components/ui/status-summary'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { composerIconButtonClassName } from '@/features/composer/ComposerIconButton'
-import type { AgentTierId } from '@/features/researchRuns/types'
+import { agentTierIdOf, tierLabel } from './runSetupLabels'
+import type { AgentTierCapability, TierId } from '@/features/researchRuns/types'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { effortLevelLabel } from '@/lib/modelCard'
-import { cn } from '@/lib/utils'
 import type {
   AgentOverview,
   ApprovalRow,
@@ -22,19 +13,13 @@ import type {
   AgentExecutionSnapshot,
   AgentSourcePolicy,
 } from './executionPolicy'
+import { formatCost } from './budget/labels'
 import { operationName } from './presentation/operationDescriptors'
 import { resolveAgentExecutionDisplay } from './executionPolicy'
 import type { AgentRunRecord } from './model'
 import { knowledgeUseRow, webUseRow } from './runPresentation'
 
-/**
- * Read-only overview of what THIS run would actually do — the Agent Desk
- * counterpart of the Knowledge Desk's run overview (same icon, same
- * primitives, same tri-state honesty). Every row renders server-published
- * facts (`capabilities.agent`, published == enforced) or live composer
- * state; nothing here is a hardcoded claim.
- */
-
+/** Map the published permission mode to the value shown under the shield. */
 function approvalValue(
   row: ApprovalRow,
   o: ReturnType<typeof useLocale>['t']['agent']['overview'],
@@ -58,11 +43,9 @@ function kernelReasonText(
 }
 
 export function AgentStatusMenu({
-  autonomyHint,
   autonomyLabel,
   childRuns,
-  depthDeep = false,
-  disabled,
+  tiers,
   memoryEnabled,
   modelValue = '',
   overview,
@@ -72,16 +55,12 @@ export function AgentStatusMenu({
   execution = null,
   sourcePolicy,
 }: {
-  /** The selected mode's meaning, reused from the toggle tooltip. */
-  autonomyHint: string
-  /** Display label of the selected permission mode (header value). */
+  /** Display label of the permission mode selected for a new request. */
   autonomyLabel: string
   /** The accepted run's delegated children: a research child reports the
    * web searches it ran, which the "web used" row counts and names. */
   childRuns?: AgentRunRecord['children']
-  /** Live composer depth toggle: true = Deep selected. */
-  depthDeep?: boolean
-  disabled: boolean
+  tiers?: AgentTierCapability[] | null
   /** Account preference `enable_agent_memory` (live). */
   memoryEnabled: boolean
   /** Live model-override readout from the composer picker;
@@ -92,13 +71,13 @@ export function AgentStatusMenu({
   responseFormValue: string
   /** Raw selected values are needed to preview directive overrides. */
   responseForm: 'auto' | 'chat' | 'canvas'
-  /** Published thoroughness tier; null on legacy depth-only servers. */
-  tier?: AgentTierId | null
-  /** The execution snapshot of the session's latest run. */
+  /** The selected tier before a run starts. */
+  tier?: TierId | null
+  /** The executing run's snapshot, or null for a preview. */
   execution?: AgentExecutionSnapshot | null
   sourcePolicy: AgentSourcePolicy
 }) {
-  const { t } = useLocale()
+  const { t, locale } = useLocale()
   const o = t.agent.overview
   // Only a kernel run is shown as what it did. A stored run of the retired
   // mission engine is not a kernel run: its model, depth and spend would
@@ -106,7 +85,7 @@ export function AgentStatusMenu({
   const acceptedExecution = execution?.effectiveMode === 'agent_kernel' ? execution : null
   const display = resolveAgentExecutionDisplay({
     execution: acceptedExecution,
-    selectedDepth: depthDeep ? 'deep' : 'normal',
+    selectedTier: tier,
     selectedResponseForm: responseForm,
   })
   const effectiveSourcePolicy = acceptedExecution?.sourcePolicy ?? sourcePolicy
@@ -120,29 +99,28 @@ export function AgentStatusMenu({
   const effectiveModel = acceptedExecution
     ? acceptedExecution.model
       ? `${acceptedExecution.model}${acceptedExecution.reasoningEffort
-        ? ` · ${effortLevelLabel(acceptedExecution.reasoningEffort)}`
+        ? ` · ${effortLevelLabel(acceptedExecution.reasoningEffort, t.agent.timeline.effortLevels)}`
         : ''}`
       : o.modelAutoValue
     : modelValue
-  const effectiveDepthDeep = display.depth === 'deep'
+  const shownTier = agentTierIdOf(display.tier)
+  const limits = tiers?.find(item => item.id === shownTier)?.limits
   // What the run did with each source, counted where its settings line
   // counts; before a run there is nothing to count.
   const webUsed = acceptedExecution ? webUseRow(acceptedExecution, childRuns, t) : null
   const knowledgeUsed = acceptedExecution ? knowledgeUseRow(acceptedExecution, childRuns, t) : null
-  const kernelLimitKey = tier === 'schnell'
-    ? 'schnell'
-    : effectiveDepthDeep
-      ? 'deep'
-      : 'normal'
-  const depthLimits = overview.limits?.kernel[kernelLimitKey]
-  const tokenLimits = overview.limits?.tokens
+  const tokenLimit = acceptedExecution?.limits?.tokens?.limit ?? limits?.run_token_ceiling
+  const costLimit = acceptedExecution ? undefined : limits?.limits.cost_micros ?? overview.budget?.max_cost_micros_per_run
+  const exclusions = (overview.budget?.unpriced_exclusions ?? []).map(
+    key => (o.unpricedOperations as Record<string, string>)[key] ?? key,
+  )
   const liveLimits = acceptedExecution?.limits ?? {}
   // One limit row: the numbers in the pill, the words on the line under it.
   // The pill is narrow and cuts what does not fit, so a row that carried
   // both lost the ceiling a limit can be extended to.
   const limitRow = (
     key: string,
-    fallback: { limit: number; ceiling?: number } | null,
+    fallback: { limit: number; ceiling?: number },
   ): { hint?: string; value: string } => {
     const live = liveLimits[key]
     if (live) {
@@ -155,7 +133,6 @@ export function AgentStatusMenu({
         value: used ? `${live.used} / ${live.limit}` : String(live.limit),
       }
     }
-    if (!fallback) return { value: o.limitUnavailable }
     const ceiling = Math.max(fallback.limit, fallback.ceiling ?? fallback.limit)
     return {
       hint: ceiling > fallback.limit
@@ -176,6 +153,103 @@ export function AgentStatusMenu({
       : { tone: 'success', value: o.stateAvailable }
   }
 
+  return (
+    <>
+      <OptionMenuHeader count={0} title={o.title} value={acceptedExecution ? o.activeRun : o.nextRun} />
+      <div className="py-1">
+        <SummaryGroup label={o.groupExecution}>
+          {!acceptedExecution && <StatusRow label={t.agent.composer.autonomy} value={autonomyLabel} />}
+          {overview.kernel !== 'active' && (
+            <StatusRow
+              label={o.brainKernel}
+              tone="muted"
+              value={o.stateUnavailable}
+              hint={kernelReasonText(o.kernelReasons, overview.kernelReason)}
+            />
+          )}
+          <StatusRow label={t.agent.composer.responseForm} value={effectiveResponseForm} />
+          {effectiveModel && (
+            <StatusRow label={o.rowModel} value={effectiveModel} />
+          )}
+          {shownTier && <StatusRow label={t.agent.composer.tierTitle} value={tierLabel(shownTier, t)} />}
+          {!overview.durable && <StatusRow label={o.rowDurable} tone="warning" value={o.stateVolatile} />}
+          {!acceptedExecution && (
+            <StatusRow
+              label={o.rowMemory}
+              tone={memoryEnabled ? 'success' : 'muted'}
+              value={memoryEnabled ? o.stateOn : o.stateOff}
+            />
+          )}
+        </SummaryGroup>
+        {overview.limits ? (
+          <>
+            <DropdownMenuSeparator className="mx-0 my-1" />
+            <SummaryGroup label={o.groupLimits}>
+              {limits && (
+                <StatusRow
+                  label={o.rowToolCalls}
+                  {...limitRow('tool_calls', {
+                    limit: limits.limits.tool_calls,
+                    ceiling: limits.ceilings.tool_calls,
+                  })}
+                />
+              )}
+              <StatusRow
+                label={o.rowTokens}
+                tone={tokenLimit ? 'warning' : 'muted'}
+                {...(tokenLimit
+                  ? limitRow('tokens', { limit: tokenLimit, ceiling: limits?.token_extension_ceiling })
+                  : { value: o.limitDisabled })}
+              />
+              {costLimit ? (
+                <StatusRow
+                  label={o.usageCost}
+                  value={formatCost(costLimit, locale)}
+                  hint={exclusions.length
+                    ? o.usageCostHint + ' ' + o.usageExclusions.replace('{operations}', () => exclusions.join(', '))
+                    : o.usageCostHint}
+                />
+              ) : null}
+            </SummaryGroup>
+            <div className="px-2.5 pb-1 pt-1.5 t-meta-sm text-muted-foreground">
+              {o.limitExplanation}
+            </div>
+          </>
+        ) : null}
+        <DropdownMenuSeparator className="mx-0 my-1" />
+        <SummaryGroup label={o.groupTools}>
+          {overview.tools.map((row) => (
+            <StatusRow
+              key={row.id}
+              label={
+                row.id === 'web_search'
+                  ? o.toolWebSearch
+                  : row.id === 'knowledge_search'
+                    ? o.toolKnowledge
+                    : o.toolEditor
+              }
+              {...(row.id === 'editor_access'
+                ? row.available
+                  ? { tone: 'success' as const, value: o.stateReady }
+                  : { tone: 'warning' as const, value: o.stateUnavailable }
+                : sourceValue(row.id, row.available))}
+            />
+          ))}
+          {webUsed ? (
+            <StatusRow label={o.toolWebUsed} tone="success" {...webUsed} />
+          ) : null}
+          {knowledgeUsed ? (
+            <StatusRow label={o.toolKnowledgeUsed} tone="success" {...knowledgeUsed} />
+          ) : null}
+        </SummaryGroup>
+      </div>
+    </>
+  )
+}
+
+export function AgentPermissionDetails({ approvals }: { approvals: ApprovalRow[] }) {
+  const { t } = useLocale()
+  const o = t.agent.overview
   const approvalLabel = (row: ApprovalRow): string => {
     switch (row.id) {
       case 'web_search':
@@ -197,171 +271,13 @@ export function AgentStatusMenu({
   }
 
   return (
-    <DropdownMenu modal={false}>
-      <Tooltip>
-        <DropdownMenuTrigger asChild>
-          <TooltipTrigger asChild>
-            <Button
-              aria-label={o.title}
-              className={composerIconButtonClassName}
-              disabled={disabled}
-              type="button"
-              variant="ghost"
-            >
-              <ListChecks />
-            </Button>
-          </TooltipTrigger>
-        </DropdownMenuTrigger>
-        <TooltipContent>{o.title}</TooltipContent>
-      </Tooltip>
-      <DropdownMenuContent
-        align="end"
-        className={cn(optionMenuContentClassName, 'overflow-y-auto overflow-x-hidden')}
-        side="top"
-        sideOffset={8}
-      >
-        <OptionMenuHeader count={0} title={o.title} value={autonomyLabel} />
-        <div className="py-1">
-          <SummaryGroup label={o.groupExecution}>
-            <StatusRow
-              label={o.rowRoute}
-              value={o.routeAutomatic}
-            />
-            <StatusRow
-              label={o.rowBrain}
-              value={o.brainKernel}
-            />
-            {/* Feature transparency: the engine is listed even when the
-               deployment does not offer it. "Unavailable" means the
-               operator turned the kernel off or a registration gate was
-               missed; the reason travels in feature_status.agent_kernel. */}
-            <StatusRow
-              label={o.brainKernel}
-              {...(overview.kernel === 'active'
-                ? { tone: 'success' as const, value: o.stateActive }
-                : { tone: 'muted' as const, value: o.stateUnavailable })}
-              hint={kernelReasonText(o.kernelReasons, overview.kernelReason)}
-            />
-            <StatusRow label={t.agent.composer.responseForm} value={effectiveResponseForm} />
-            {effectiveModel && (
-              <StatusRow label={o.rowModel} value={effectiveModel} />
-            )}
-            <StatusRow
-              label={o.rowDepth}
-              {...(effectiveDepthDeep
-                ? { tone: 'success' as const, value: t.agent.composer.deep }
-                : { tone: 'muted' as const, value: o.depthNormal })}
-            />
-            <StatusRow
-              label={o.rowDurable}
-              {...(overview.durable
-                ? { tone: 'success' as const, value: o.stateOn }
-                : { tone: 'warning' as const, value: o.stateVolatile })}
-            />
-            <StatusRow
-              label={o.rowMemory}
-              {...(memoryEnabled
-                ? { tone: 'success' as const, value: o.stateOn }
-                : { tone: 'muted' as const, value: o.stateOff })}
-            />
-          </SummaryGroup>
-          {overview.limits ? (
-            <>
-              <DropdownMenuSeparator className="mx-0 my-1" />
-              <SummaryGroup label={o.groupLimits}>
-                {depthLimits ? (
-                  <>
-                    <StatusRow
-                      label={o.rowToolCalls}
-                      {...limitRow('tool_calls', {
-                        limit: depthLimits.tool_calls,
-                        ceiling: depthLimits.tool_calls_ceiling,
-                      })}
-                    />
-                    <StatusRow
-                      label={o.rowSteps}
-                      {...limitRow('steps', {
-                        limit: depthLimits.steps,
-                        ceiling: depthLimits.steps_ceiling,
-                      })}
-                    />
-                  </>
-                ) : null}
-                <StatusRow
-                  label={o.rowTokens}
-                  tone={tokenLimits?.enabled ? 'warning' : 'muted'}
-                  {...(tokenLimits?.enabled
-                    ? limitRow('tokens', { limit: tokenLimits.limit })
-                    : { value: o.limitDisabled })}
-                />
-              </SummaryGroup>
-              <div className="px-2.5 pb-1 pt-1.5 t-meta-sm text-muted-foreground">
-                {o.limitExplanation}
-              </div>
-            </>
-          ) : null}
-          {overview.approvals ? (
-            <>
-              <DropdownMenuSeparator className="mx-0 my-1" />
-              <SummaryGroup label={o.groupApprovals}>
-                {execution?.consentReason ? (
-                  <StatusRow
-                    label={o.rowConsentReason}
-                    value={execution.consentReason.startsWith('explicit_')
-                      ? o.stateThisMessage
-                      : execution.consentReason}
-                  />
-                ) : null}
-                {overview.approvals.map((row) => (
-                  <StatusRow
-                    key={row.id}
-                    label={approvalLabel(row)}
-                    {...approvalValue(row, o)}
-                  />
-                ))}
-                {execution && execution.toolGrants.length > 0 ? (
-                  <StatusRow
-                    label={o.rowRunGrants}
-                    tone="success"
-                    value={execution.toolGrants
-                      .map((tool) => operationName(tool, t))
-                      .join(', ')}
-                  />
-                ) : null}
-              </SummaryGroup>
-              <div className="px-2.5 pb-1 pt-1.5 t-meta-sm text-muted-foreground">
-                {autonomyHint}
-              </div>
-            </>
-          ) : null}
-          <DropdownMenuSeparator className="mx-0 my-1" />
-          <SummaryGroup label={o.groupTools}>
-            {overview.tools.map((row) => (
-              <StatusRow
-                key={row.id}
-                label={
-                  row.id === 'web_search'
-                    ? o.toolWebSearch
-                    : row.id === 'knowledge_search'
-                      ? o.toolKnowledge
-                      : o.toolEditor
-                }
-                {...(row.id === 'editor_access'
-                  ? row.available
-                    ? { tone: 'success' as const, value: o.stateReady }
-                    : { tone: 'warning' as const, value: o.stateUnavailable }
-                  : sourceValue(row.id, row.available))}
-              />
-            ))}
-            {webUsed ? (
-              <StatusRow label={o.toolWebUsed} tone="success" {...webUsed} />
-            ) : null}
-            {knowledgeUsed ? (
-              <StatusRow label={o.toolKnowledgeUsed} tone="success" {...knowledgeUsed} />
-            ) : null}
-          </SummaryGroup>
-        </div>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <>
+      <DropdownMenuSeparator className="mx-0 my-1" />
+      <SummaryGroup label={o.groupApprovals}>
+        {approvals.map((row) => (
+          <StatusRow key={row.id} label={approvalLabel(row)} {...approvalValue(row, o)} />
+        ))}
+      </SummaryGroup>
+    </>
   )
 }

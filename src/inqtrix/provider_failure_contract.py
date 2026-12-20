@@ -132,6 +132,27 @@ def _structured_code(exc: BaseException) -> str:
     return ""
 
 
+def permanent_quota_error(exc: BaseException) -> bool:
+    """Only explicit billing and daily quota codes make a throttle permanent."""
+    body = getattr(exc, "body", None)
+    if body is None and (response := getattr(exc, "response", None)) is not None:
+        if isinstance(response, dict):
+            body = response.get("Error")
+        elif getattr(response, "is_stream_consumed", False) is True:
+            try:
+                body = response.json()
+            except (TypeError, ValueError, RuntimeError):
+                body = None
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    codes = [_structured_code(exc)]
+    if isinstance(body, dict):
+        codes.extend(body.get(field) for field in ("code", "type", "Code"))
+    return any(isinstance(code, str) and code.lower() in {
+        "insufficient_quota", "billing_hard_limit_reached", "daily_limit_exceeded",
+    } for code in codes)
+
+
 def classify_provider_failure(
     exc: BaseException,
 ) -> ProviderFailureClassification:
@@ -143,6 +164,9 @@ def classify_provider_failure(
     """
 
     chain = tuple(exception_chain(exc))
+
+    if any(_status_code(error) == 429 and permanent_quota_error(error) for error in chain):
+        return ProviderFailureClassification(ProviderFailureKind.TERMINAL, 429)
 
     # Inqtrix wrappers are semantic outcomes produced only after the shared
     # provider attempt budget has been exhausted.  They therefore outrank

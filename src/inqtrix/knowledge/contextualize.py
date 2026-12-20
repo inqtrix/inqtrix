@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from inqtrix.constants import REASONING_TIMEOUT
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.contextualization_circuit import (
     ContextualizationCircuitBreaker,
     ContextualizationCircuitPermit,
@@ -35,17 +35,15 @@ from inqtrix.contextualization_circuit import (
 )
 from inqtrix.knowledge.chunking import ChunkSlice
 from inqtrix.model_cards import resolve_model_card
-from inqtrix.model_routing import resolve_model
+from inqtrix.model_routing import describe_resolution
 from inqtrix.provider_failure_contract import (
     ProviderFailureKind,
     classify_provider_failure,
 )
-from inqtrix.providers.base import (
-    INCOMPLETE_FINISH_REASONS,
-    get_llm_provider_capabilities,
-    provider_cancel_scope,
-)
-from inqtrix.observability.context import bind_purpose
+from inqtrix.providers.base import get_llm_provider_capabilities, provider_cancel_scope
+from inqtrix.harness.contracts.model import INCOMPLETE_FINISH_REASONS
+from inqtrix.providers.attempts import call_on_loop
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.prompts import (
     build_chunk_context_prompt,
     build_knowledge_followup_context_prompt,
@@ -519,9 +517,9 @@ class LLMChunkContextualizer(ChunkContextualizer):
         provider_models = getattr(self._llm, "models", None)
         if provider_models is None:
             return None
-        return resolve_model(
+        return describe_resolution(
             "knowledge_contextualize", provider_models, None
-        ) or None
+        )["model"] or None
 
     def _resolved_max_output_tokens(self) -> int:
         """Return the output ceiling shared by planning and invocation."""
@@ -1039,27 +1037,16 @@ class LLMChunkContextualizer(ChunkContextualizer):
                     if _cancel_probe():
                         cancel_check()
                 try:
-                    with bind_purpose("knowledge_contextualize"):
-                        if structured_output:
-                            response = self._llm.complete_structured(
-                                prompt,
-                                schema=self._response_schema(expected),
-                                schema_name=_CONTEXT_RESPONSE_SCHEMA_NAME,
-                                schema_description=(
-                                    "One source-grounded retrieval context per "
-                                    "document chunk."
-                                ),
-                                model=resolved_model,
-                                timeout=self._timeout,
-                                max_output_tokens=self._resolved_max_output_tokens(),
-                            )
-                        else:
-                            response = self._llm.complete_with_metadata(
-                                prompt,
-                                model=resolved_model,
-                                timeout=self._timeout,
-                                max_output_tokens=self._resolved_max_output_tokens(),
-                            )
+                    gateway = ModelGateway(
+                        self._llm, requested_model=resolved_model or "", timeout_seconds=self._timeout,
+                    )
+                    response = call_on_loop(gateway.complete_text(
+                        "knowledge_contextualize", prompt,
+                        schema=self._response_schema(expected) if structured_output else None,
+                        schema_name=_CONTEXT_RESPONSE_SCHEMA_NAME,
+                        schema_description="One source-grounded retrieval context per document chunk.",
+                        max_output_tokens=self._resolved_max_output_tokens(),
+                    ))
                 finally:
                     self._provider_gate.release()
             if cancel_check is not None:
@@ -1257,10 +1244,8 @@ def contextualize_followup_question(
         )
     prompt = build_knowledge_followup_context_prompt(original, history)
     try:
-        with bind_purpose("knowledge_contextualize"):
-            response = llm.complete_with_metadata(
-                prompt, model=model, timeout=timeout
-            )
+        gateway = ModelGateway(llm, timeout_seconds=timeout, requested_model=model or "")
+        response = call_on_loop(gateway.complete_text("knowledge_contextualize", prompt))
     except AgentCancelled:
         # A run cancellation is not a provider failure — swallowing it
         # into the fallback would keep a cancelled ask running.

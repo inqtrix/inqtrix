@@ -15,8 +15,11 @@ worker-loop mechanics:
 * the no-queue in-process dispatch (``_dispatch_pending`` /
   ``_run_segment``), a template method whose claim, handle, and
   terminal-on-success steps are subclass hooks;
-* :class:`PollingJobSubscription`, the DB-polling SSE tail, parameterized
-  by the terminal-event set and a thread label.
+* the lifecycle of the store's tail (``runs/event_tail.py``): a store
+  whose jobs have an event stream sets one, and its close stops it first;
+* the lease a worker's claim holds in the job's row (``lease_until``): the
+  condition a claim takes a row under, what it writes, the renewal, and the
+  reconcile's look for leases that ran out, all by the database clock.
 
 What stays per-store is everything schema-bearing: the SQL bodies, the
 run store's share/audit/owner_user_id/result surface, and the indexing
@@ -31,27 +34,27 @@ import logging
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from queue import Queue
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine
 
-from sqlalchemy import event
+from sqlalchemy import Float, and_, event, literal_column, or_, select, true, tuple_, update
 
 from inqtrix import aio
+from inqtrix.harness.contracts.capacity import TierLane
 from inqtrix.harness.contracts.segments import CancelSignal
-from inqtrix.observability.metrics_defs import active_metrics
 from inqtrix.storage.db import build_session_factory, tenant_session
 from inqtrix.urls import sanitize_error
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+    from inqtrix.runs.event_tail import TailHub
+
 log = logging.getLogger(__name__)
 
 DEFAULT_TENANT = "default"
-
-_SUBSCRIPTION_POLL_SECONDS = 0.3
 
 # Worker-side terminal writes retry through transient storage outages:
 # losing that one write leaves the row non-terminal with nobody executing
@@ -65,22 +68,103 @@ _TERMINAL_WRITE_BACKOFF_START_SECONDS = 1.0
 _TERMINAL_WRITE_BACKOFF_CAP_SECONDS = 15.0
 
 # Lost-execution fence (no-queue mode): active rows whose id is absent
-# from the in-process registry are terminalized on read. The grace period
-# only shields the submit→claim and wake→dispatch windows — ownership is
-# decided by registry membership, never by age.
+# from the in-process registry are terminalized by the recovery step, which
+# the API process runs on a clock of this interval, without a reader or an
+# open stream. The grace period only shields the submit→claim and
+# wake→dispatch windows — ownership is decided by registry membership,
+# never by age.
 _EXECUTION_LOST_GRACE_SECONDS = 60.0
 _EXECUTION_LOST_CHECK_INTERVAL_SECONDS = 15.0
 
-# A restart sweep that failed is tried again by a later cleanup pass, at most
-# this often, so a row it cannot end costs one wait per interval instead of one
-# in every request; the lost-execution fence keeps the same interval.
+# A restart sweep that failed is tried again by the recovery step, at most
+# this often, so a row it cannot end costs one wait per interval; the
+# lost-execution fence keeps the same interval.
 _RESTART_SWEEP_RETRY_SECONDS = _EXECUTION_LOST_CHECK_INTERVAL_SECONDS
+
+DATABASE_NOW = literal_column("date_part('epoch', now())", type_=Float)
+"""The database clock in epoch seconds, as every time column of the job tables counts.
+
+A lease is written and judged by this clock alone, so a worker host whose clock is off neither hands a healthy job
+to another worker nor keeps a dead one. ``now()`` is the start of the transaction: one instant for every statement of
+a claim, so a lease never seems to run out sooner than it does and never reaches past the true now plus its length.
+``date_part`` gives ``double precision``, the type of the column (``EXTRACT`` would give ``numeric``)."""
+
+
+def claim_condition(
+    status: Any,
+    lease_until: Any,
+    *,
+    queued: str,
+    running: Sequence[str],
+    allow_takeover: bool,
+    force_takeover: bool = False,
+) -> Any:
+    """The rows a claim may take, judged by the database clock.
+
+    A queued row every claim takes. A row in one of the *running* statuses a claim takes once its lease ran out; a
+    redelivery (*allow_takeover*) also when it holds none, as a claim of a process that renews nothing leaves it; the
+    account erasure (*force_takeover*) always. A living lease no other claim takes, so a duplicate message cannot
+    take a job from a holder that still renews it.
+    """
+    if force_takeover:
+        takeable: Any = true()
+    else:
+        takeable = lease_until < DATABASE_NOW
+        if allow_takeover:
+            takeable = or_(takeable, lease_until.is_(None))
+    return or_(status == queued, and_(status.in_(running), takeable))
+
+
+def lease_renewal(
+    key: Any,
+    attempts: Mapping[str, int],
+    *,
+    worker_id: str,
+    running: Sequence[str],
+    lease_seconds: float,
+) -> Any:
+    """The one statement that renews the leases a worker holds at exactly the given attempts.
+
+    A row another worker took over, or that this worker's account erasure claimed anew, has another holder or attempt
+    and keeps its lease. A row another transaction holds is skipped, never waited for: a claim locks a lineage root
+    to leaf, and a renewal of many rows in another order could deadlock with it; the next beat renews the row. The
+    statement returns the ids it renewed.
+    """
+    table = key.table
+    held = (
+        select(key)
+        .where(
+            tuple_(key, table.c.attempt).in_(list(attempts.items())),
+            table.c.claimed_by == worker_id,
+            table.c.status.in_(running),
+        )
+        .with_for_update(skip_locked=True)
+    )
+    return (
+        update(table)
+        .where(key.in_(held))
+        .values(lease_until=DATABASE_NOW + lease_seconds)
+        .returning(key)
+    )
+
+
+def expired_leases(key: Any, *, running: Sequence[str], grace_seconds: float) -> Any:
+    """The running rows whose lease ran out longer than *grace_seconds* ago by the database clock, with tenant and attempt.
+
+    A row without a lease never compares as run out: nothing promised to renew it.
+    """
+    table = key.table
+    return select(key, table.c.tenant_id, table.c.attempt).where(
+        table.c.status.in_(running),
+        table.c.lease_until < DATABASE_NOW - grace_seconds,
+    )
 
 
 @dataclass
 class _LocalJob:
     """In-process execution state for one job (no-queue mode only)."""
 
+    lane: TierLane = TierLane.CONTINUATION
     work: Any = field(repr=False, default=None)
     cancel_event: CancelSignal = field(default_factory=CancelSignal)
     parked: bool = False
@@ -94,119 +178,6 @@ class _LocalJob:
     resume_requested: bool = False
     """A resume arrived while ``park_in_flight``; the parking worker's
     unwind performs the deferred re-dispatch."""
-
-
-class PollingJobSubscription:
-    """Event subscription backed by short-interval database polling.
-
-    Offers the exact attribute trio the SSE route consumes from the
-    in-memory subscription: ``replay`` (already-stored events), ``queue``
-    (live events as they land in Postgres — including those written by
-    worker processes), and ``close()``. The terminal-event set and the
-    poller thread label are the only per-job-kind differences, so they
-    are constructor arguments — the seam :class:`StreamJobQueue` uses.
-
-    The backing store must expose
-    ``_events_after(entity_id, tenant_id, after_sequence) -> list[dict]``
-    and atomically register/start the poller through
-    ``_start_subscription(subscription, thread)``.
-    """
-
-    def __init__(
-        self,
-        store: Any,
-        entity_id: str,
-        tenant_id: str,
-        replay: list[dict[str, Any]],
-        *,
-        after_sequence: int = 0,
-        terminal_events: frozenset[str],
-        thread_label: str,
-        stream: bool = True,
-    ) -> None:
-        self.entity_id = entity_id
-        self.replay = replay
-        self.queue: Queue = Queue()
-        self._store = store
-        self._tenant_id = tenant_id
-        self._terminal_events = terminal_events
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        last_seq = (
-            replay[-1]["sequence"]
-            if replay
-            else max(0, int(after_sequence))
-        )
-        replay_is_terminal = bool(
-            replay and replay[-1]["type"] in terminal_events
-        )
-        # ``stream=False`` is the one-shot replay read (the ``?format=json``
-        # polling fallback): no poller thread, no registration — and no
-        # viewer-histogram observation, which must count STREAM joins only.
-        # A 3s polling cadence counted as joins would drown the 5b evidence
-        # gate in per-poll artifacts and read real overlap as 1.
-        if not replay_is_terminal and stream:
-            self._thread = threading.Thread(
-                target=self._poll,
-                args=(last_seq,),
-                name=f"{thread_label}-{entity_id}",
-                daemon=True,
-            )
-            self._store._start_subscription(self, self._thread)
-
-    def _poll(self, last_seq: int) -> None:
-        failures = 0
-        try:
-            while not self._stop.is_set():
-                try:
-                    events = self._store._events_after(
-                        self.entity_id, self._tenant_id, last_seq
-                    )
-                    failures = 0
-                except Exception:  # noqa: BLE001 — retry transient outages
-                    failures += 1
-                    log.warning(
-                        "Event poller for %s: database error (attempt %d); polling will"
-                        " retry.",
-                        self.entity_id,
-                        failures,
-                        exc_info=failures == 1,
-                    )
-                    # A transient blip must not freeze the SSE stream for
-                    # good; back off and keep polling until the client
-                    # disconnects (close()) or the job ends.
-                    self._stop.wait(min(5.0, failures))
-                    continue
-                if self._stop.is_set():
-                    return
-                for event in events:
-                    last_seq = event["sequence"]
-                    self.queue.put(event)
-                    if event["type"] in self._terminal_events:
-                        return
-                self._stop.wait(_SUBSCRIPTION_POLL_SECONDS)
-        finally:
-            self._store._unregister_subscription(self)
-
-    def close(self) -> None:
-        """Request poller shutdown without blocking the SSE event loop.
-
-        Request routes call this method from an async-generator ``finally``
-        block.  Joining there would turn a slow database read into a global
-        API event-loop stall.  The poller remains registered until its
-        ``finally`` block runs, so a simultaneous store shutdown still finds
-        and drains it before the engine goes.
-        """
-        self._stop.set()
-
-    def _drain_for_store_close(self) -> None:
-        """Stop and join this poller before its store closes."""
-
-        self._stop.set()
-        thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join()
-        self._store._unregister_subscription(self)
 
 
 def resolve_orphan_sweep(queue: Any, recover_orphans: bool | None) -> bool:
@@ -225,6 +196,10 @@ def resolve_orphan_sweep(queue: Any, recover_orphans: bool | None) -> bool:
     if recover_orphans is None:
         return queue is None
     return bool(recover_orphans)
+
+
+class ClaimDeferred(Exception):
+    """The queued job remains runnable when a personal slot becomes free."""
 
 
 class DurableJobStoreBase:
@@ -262,28 +237,35 @@ class DurableJobStoreBase:
         worker_id: str,
         queue: Any,
         recover_orphans: bool | None = None,
+        lease_seconds: float | None = None,
     ) -> None:
+        if lease_seconds is not None and float(lease_seconds) <= 0:
+            raise ValueError(f"lease_seconds must be > 0, got {lease_seconds}")
         self._session_factory = build_session_factory(engine)
         self._app_role = app_role
         self._worker_id = worker_id
         self._queue = queue
+        self._lease_seconds = None if lease_seconds is None else float(lease_seconds)
         # Guards the registry below for moments only, so the loop may take it:
         # nothing holds it across a bridge or an await.
         self._lock = threading.RLock()
         self._local: dict[str, _LocalJob] = {}
         self._pending: deque[str] = deque()
+        self._dispatch_requested = False
         self._running_count = 0
         self._dispatcher: asyncio.Task[None] | None = None
         self._segments: set[asyncio.Task[None]] = set()
         self._segment_threads: set[threading.Thread] = set()
-        self._subscriptions: set[PollingJobSubscription] = set()
+        # Set by a store whose jobs have an event stream; its close stops it first.
+        self._tail: TailHub | None = None
         self._closing = False
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
         # In-process execution: queued/running rows from a previous
         # process are unrecoverable orphans (their work closures died
-        # with it). Swept lazily on the first database touch; queue-mode
-        # API processes never sweep — workers own those rows. The sweep
+        # with it). Swept when the process starts and, after a failure, by
+        # the recovery step; queue-mode API processes never sweep — workers
+        # own those rows. The sweep
         # is decoupled from the queue-mode inference via
         # ``recover_orphans`` because the inference is WRONG for one
         # constructor: the queue-backed WORKER also builds its store
@@ -316,6 +298,71 @@ class DurableJobStoreBase:
         """Identity this process stamps into ``claimed_by``."""
         return self._worker_id
 
+    @property
+    def lease_seconds(self) -> float | None:
+        """How long a claim of this store keeps its row alive without a renewal.
+
+        Only the worker process, whose loops renew, builds its stores with a lease; ``None`` (the API process) means
+        its claims hold none.
+        """
+        return self._lease_seconds
+
+    def _claimed_lease(self, *, force_takeover: bool = False) -> Any:
+        """The ``lease_until`` a claim writes: the database clock plus the lease, or ``None``.
+
+        Every claim writes it, so no lease of an earlier holder stays behind. A forced claim (the account erasure)
+        writes ``None`` as a store without a lease does: nothing renews its claim.
+        """
+        if force_takeover or self._lease_seconds is None:
+            return None
+        return DATABASE_NOW + self._lease_seconds
+
+    async def _renew_leases_db(
+        self,
+        tenant_id: str,
+        attempts: Mapping[str, int],
+        *,
+        key: Any,
+        running: Sequence[str],
+    ) -> set[str]:
+        """Renew the leases of this worker's rows held at exactly the given attempts (:func:`lease_renewal`).
+
+        Returns:
+            The ids whose lease this call renewed.
+        """
+        if not attempts:
+            return set()
+        statement = lease_renewal(
+            key,
+            attempts,
+            worker_id=self._worker_id,
+            running=running,
+            lease_seconds=self._lease_seconds,
+        )
+        async with self._session(tenant_id) as session:
+            return set((await session.execute(statement)).scalars())
+
+    async def _expired_leases_db(
+        self,
+        *,
+        key: Any,
+        running: Sequence[str],
+        grace_seconds: float,
+    ) -> list[tuple[str, str, int]]:
+        """The ``(id, tenant_id, attempt)`` of running rows whose lease ran out longer than *grace_seconds* ago.
+
+        Read in the deployment tenant, as the feed of queued rows is (:func:`expired_leases`).
+        """
+        statement = expired_leases(key, running=running, grace_seconds=grace_seconds)
+        async with self._session(DEFAULT_TENANT) as session:
+            rows = (await session.execute(statement)).all()
+        return [(str(row[0]), str(row[1]), int(row[2])) for row in rows]
+
+    @property
+    def tail(self) -> "TailHub | None":
+        """The tail that feeds the live viewers of this store's jobs in this process; none without a stream."""
+        return self._tail
+
     def _call(self, coro: Coroutine[Any, Any, Any]) -> Any:
         """Run one operation on the process loop and wait for it, from a thread."""
         if self._closed:
@@ -329,13 +376,32 @@ class DurableJobStoreBase:
     async def astart(self) -> None:
         """The work a store does once when its process starts serving."""
 
+    async def _recover(self) -> None:
+        """The recovery step of a job store: a restart sweep still due, then the lost-execution fence.
+
+        The run and the indexing store run it once when the process starts
+        and then on a clock of its own every
+        ``_EXECUTION_LOST_CHECK_INTERVAL_SECONDS``, so a lost execution ends
+        without a reader or an open stream. No read runs it, and neither does
+        their sweep, so a failing recovery never costs the sweep its
+        retention. Only a store that recovers orphans (the no-queue
+        deployment) does anything here.
+        """
+        if self._sweep_orphans and self._restart_sweep_due():
+            await self._restart_sweep_db()
+        await self._expire_lost_executions()
+
+    async def _restart_sweep_db(self) -> None:
+        """End the open rows the previous process left, in one transaction; the flag clears with its commit."""
+        raise NotImplementedError
+
     def _restart_sweep_due(self) -> bool:
-        """Whether this cleanup pass runs the pending restart sweep.
+        """Whether this recovery step runs the pending restart sweep.
 
         The first attempt always does; after an attempt, the next one waits
         :data:`_RESTART_SWEEP_RETRY_SECONDS`, so a row the sweep cannot end
-        (a lock a lost connection still holds) delays one request per
-        interval instead of every request.
+        (a lock a lost connection still holds) delays one recovery step per
+        interval.
         """
         now = time.monotonic()
         tried = self._restart_sweep_tried_at
@@ -347,9 +413,8 @@ class DurableJobStoreBase:
     def _retire_restart_sweep_after_commit(self, session: "AsyncSession") -> None:
         """Clear the restart-sweep flag once *session*'s transaction committed.
 
-        A pass that rolls back (a failed statement, a failed commit, the
-        caller's own error) leaves the flag set, so a later cleanup pass
-        runs the sweep again.
+        A pass that rolls back (a failed statement, a failed commit) leaves
+        the flag set, so a later recovery step runs the sweep again.
         """
 
         @event.listens_for(session.sync_session, "after_commit", once=True)
@@ -391,14 +456,13 @@ class DurableJobStoreBase:
             self._closing = True
             for local in self._local.values():
                 local.cancel_event.set()
-            subscriptions = tuple(self._subscriptions)
 
-        # Stop database pollers while the engine is still alive. Otherwise an
-        # unclosed SSE subscription can retain an idle transaction that blocks
-        # schema maintenance indefinitely. Joining happens off the loop, which
-        # a poller may still need.
-        for subscription in subscriptions:
-            await aio.run_blocking(subscription._drain_for_store_close)
+        # The tail reads through the engine: it stops while the engine is still
+        # alive, a read in flight included, so no unclosed stream keeps a
+        # transaction open that blocks schema maintenance, and every open
+        # stream learns that nothing follows.
+        if self._tail is not None:
+            await self._tail.aclose()
         # A claim in flight still starts its segment, with the cancel set above.
         if self._dispatcher is not None:
             await asyncio.wait({self._dispatcher})
@@ -422,50 +486,6 @@ class DurableJobStoreBase:
                 type(exc).__name__,
             )
 
-    def _start_subscription(
-        self,
-        subscription: PollingJobSubscription,
-        thread: threading.Thread,
-    ) -> None:
-        """Atomically track and start a database event poller.
-
-        Registration and ``Thread.start`` share the lifecycle lock with the
-        subscription snapshot in :meth:`close`.  Without that boundary,
-        shutdown can observe a registered subscription after its thread
-        object has been assigned but before it has been started; joining that
-        object raises ``RuntimeError`` and leaves the store half-closed.
-        """
-        with self._lock:
-            if self._closing or self._closed:
-                raise RuntimeError(f"{self._job_kind} store is closing")
-            self._subscriptions.add(subscription)
-            # Concurrency this entity just reached, counted under the
-            # SAME lock that owns the registry. Feeds the deferred
-            # shared-poller decision; no entity ids leave this method.
-            concurrent = sum(
-                1
-                for existing in self._subscriptions
-                if existing.entity_id == subscription.entity_id
-            )
-            metrics = active_metrics()
-            if metrics is not None:
-                metrics.observe_stream_viewers(
-                    job_kind=self._job_kind, concurrent=concurrent
-                )
-            try:
-                thread.start()
-            except BaseException:
-                self._subscriptions.discard(subscription)
-                raise
-
-    def _unregister_subscription(
-        self, subscription: PollingJobSubscription
-    ) -> None:
-        """Forget a terminal or explicitly closed poller."""
-
-        with self._lock:
-            self._subscriptions.discard(subscription)
-
     def _session(self, tenant_id: str):
         return tenant_session(
             self._session_factory,
@@ -481,6 +501,7 @@ class DurableJobStoreBase:
         Nothing else drives it, so the cancelled request of one caller never
         leaves another caller's job claimed with nobody executing it.
         """
+        self._dispatch_requested = True
         task = self._dispatcher
         if task is None or task.done():
             # Whoever happens to start it lends it no request id and no user.
@@ -496,16 +517,23 @@ class DurableJobStoreBase:
         """Return once what waits has started; a cancelled caller leaves it running."""
         await asyncio.shield(self._kick_dispatch())
 
+    def _pop_pending(self, deferred: set[str]) -> str | None:
+        """Other job types have one FIFO and no personal admission."""
+        return self._pending.popleft()
+
     async def _dispatch_pending(self) -> None:
+        deferred: set[str] = set()
         while True:
             with self._lock:
-                if (
-                    self._closing
-                    or self._running_count >= self._max_concurrent
-                    or not self._pending
-                ):
+                # A slot can open while a claim is awaiting the database.
+                if self._dispatch_requested:
+                    deferred.clear()
+                    self._dispatch_requested = False
+                if self._closing or self._running_count >= self._max_concurrent or not self._pending:
                     return
-                entity_id = self._pending.popleft()
+                entity_id = self._pop_pending(deferred)
+                if entity_id is None:
+                    return
                 local = self._local.get(entity_id)
                 if local is None or local.work is None:
                     continue
@@ -514,6 +542,13 @@ class DurableJobStoreBase:
                 self._running_count += 1
             try:
                 claimed = await self._claim_local_db(entity_id)
+            except ClaimDeferred:
+                with self._lock:
+                    self._running_count -= 1
+                    if entity_id in self._local:
+                        deferred.add(entity_id)
+                        self._pending.append(entity_id)
+                continue
             except Exception:  # noqa: BLE001 — keep dispatch draining
                 # The claim did not commit (or its outcome is unknown):
                 # drop local ownership so the row converges through the
@@ -626,8 +661,8 @@ class DurableJobStoreBase:
         if self._closing or self._closed or attempt == _TERMINAL_WRITE_ATTEMPTS:
             log.error(
                 "Terminal write for %s %s abandoned after %d attempts; the row "
-                "remains active until lost-execution detection terminates it on"
-                " the next read.",
+                "remains active until lost-execution detection terminates it in"
+                " the recovery sweep.",
                 self._job_kind,
                 entity_id,
                 attempt,
@@ -651,8 +686,8 @@ class DurableJobStoreBase:
         """Terminalize active rows this process should execute but does not.
 
         No-queue mode only (queue mode: workers own the rows and stream
-        reclaim recovers them); read-triggered and throttled, so quiet
-        deployments pay nothing. Rows in ``self._local`` are owned
+        reclaim recovers them); run by the recovery step and before an
+        admission, throttled to one pass per interval. Rows in ``self._local`` are owned
         (running, parked, or pending dispatch) and never touched; the
         per-candidate status CAS in the terminal write makes a lost race
         harmless. A thread that is alive but stuck keeps its registry
@@ -781,6 +816,7 @@ class DurableJobStoreBase:
         """The park handoff of one finished body; the caller holds the lock."""
         local = self._local.get(entity_id)
         if local is not None and local.parked and not crashed:
+            local.lane = TierLane.CONTINUATION
             local.park_in_flight = False
             if local.resume_requested:
                 local.resume_requested = False

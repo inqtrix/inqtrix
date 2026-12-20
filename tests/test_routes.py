@@ -19,7 +19,7 @@ from inqtrix import __display_version__, __version__, aio
 from inqtrix.legal import ai_disclosure_metadata, legal_metadata
 from inqtrix.providers.base import ProviderContext
 from inqtrix.search_result import GroundedSearchResult
-from inqtrix.server.app import create_app
+from inqtrix.server.app import PERIODIC_SWEEPS, create_app
 from inqtrix.server.routes import create_router, register_routes
 from inqtrix.settings import AgentSettings, ModelSettings, ServerSettings, Settings
 
@@ -183,14 +183,17 @@ def test_native_runs_endpoint_returns_events_and_result(monkeypatch):
     client = _make_app()
 
     def fake_run(question, **kwargs):
+        from tests.contract._app import record_model_attempt
+
+        record_model_attempt()
         event_sink = kwargs["run_event_sink"]
         assert question == "Was ist neu?"
         assert kwargs["run_id"].startswith("run_")
         assert kwargs["settings"].max_rounds == 2
         event_sink(
-            "inqtrix.node.started",
+            "inqtrix.agent.phase.changed",
             {
-                "node": "classify",
+                "phase_id": "classify", "state": "active",
                 "snapshot": {"current_node": "classify", "active_round": 0},
             },
         )
@@ -307,9 +310,11 @@ def test_native_runs_endpoint_returns_events_and_result(monkeypatch):
         body = stream_response.read().decode("utf-8")
 
     assert "event: inqtrix.run.queued" in body
-    assert "event: inqtrix.run.snapshot" in body
-    assert "event: inqtrix.node.started" in body
-    assert "event: inqtrix.output_text.delta" in body
+    assert "event: inqtrix.run.snapshot" not in body
+    assert "event: inqtrix.agent.phase.changed" in body
+    assert "event: inqtrix.budget.updated" in body
+    assert "event: inqtrix.answer.started" in body
+    assert "event: inqtrix.answer.ready" in body
     assert "event: inqtrix.run.completed" in body
 
 
@@ -753,10 +758,11 @@ def test_run_retention_sweep_is_owned_by_the_app_lifespan_and_stops_first():
     assert events == ["sweep.start", "sweep.close", "store.close"]
 
 
-def test_the_api_process_sweeps_the_run_store_every_minute():
+def test_the_api_process_sweeps_the_run_store_every_minute(monkeypatch):
     """Retention windows hold while nobody reads the store: the container
     wires one sweep of the run store, inert until the application lifespan
-    starts it."""
+    starts it. A pass is the store's own, then the control rows of every run
+    that has ended, so no ended run keeps an open approval after a sweep."""
     from inqtrix.periodic_sweep import PeriodicSweep
     from inqtrix.runs.shared import RETENTION_SWEEP_SECONDS
 
@@ -766,9 +772,21 @@ def test_the_api_process_sweeps_the_run_store_every_minute():
 
     assert isinstance(sweep, PeriodicSweep)
     assert sweep.running is False
-    assert sweep._sweep == container.run_store.asweep
     assert sweep._label == "Run retention"
     assert sweep._interval == RETENTION_SWEEP_SECONDS == 60.0
+
+    steps: list[str] = []
+
+    async def store_pass() -> None:
+        steps.append("store")
+
+    async def control_step() -> None:
+        steps.append("control rows")
+
+    monkeypatch.setattr(container.run_store, "asweep", store_pass)
+    monkeypatch.setattr(container.agent_control_service, "reconcile_ended_runs", control_step)
+    asyncio.run(sweep._sweep())
+    assert steps == ["store", "control rows"]
 
     async def scenario() -> None:
         sweep.start()
@@ -781,6 +799,29 @@ def test_the_api_process_sweeps_the_run_store_every_minute():
 
     asyncio.run(scenario())
     assert sweep.running is False
+
+
+def test_a_job_store_that_recovers_lost_executions_gets_a_clock_of_its_own(monkeypatch):
+    """The recovery step runs every fifteen seconds without a reader or a stream; a store without it gets none."""
+    from inqtrix.periodic_sweep import PeriodicSweep
+    from inqtrix.runs import durable_store
+    from inqtrix.runs.memory_store import RunStore
+
+    providers = ProviderContext(llm=_DummyLLM(), search=_DummySearch())
+    assert create_app(settings=Settings(), providers=providers).state.container.run_recovery_sweep is None
+
+    async def arecover(self) -> None:
+        del self
+
+    monkeypatch.setattr(RunStore, "arecover", arecover, raising=False)
+    container = create_app(settings=Settings(), providers=providers).state.container
+    sweep = container.run_recovery_sweep
+
+    assert isinstance(sweep, PeriodicSweep)
+    assert sweep.running is False
+    assert sweep._sweep == container.run_store.arecover
+    assert sweep._interval == durable_store._EXECUTION_LOST_CHECK_INTERVAL_SECONDS == 15.0
+    assert "run_recovery_sweep" in PERIODIC_SWEEPS
 
 
 # ------------------------------------------------------------------ #
@@ -1139,31 +1180,11 @@ def _startup_warnings(settings) -> list[str]:
     return [record.getMessage() for record in records]
 
 
-@pytest.mark.parametrize("cap", [1, 2])
-def test_startup_warns_when_per_user_cap_cannot_fit_one_kernel_batch(cap):
-    """A per-user cap below the children of one kernel batch is loud.
-
-    The children of a ``delegate_batch`` count against their user's cap and
-    the parent does not, so a cap below the batch width (three children)
-    limits such a batch; the composition root says so at startup instead of
-    leaving it to be found as an incomplete agent run.
-    """
+@pytest.mark.parametrize("cap", [1, 2, 3])
+def test_a_small_root_limit_does_not_constrain_a_child_batch(cap):
     settings = Settings()
     settings.server.run_max_concurrent_per_user = cap
-    messages = _startup_warnings(settings)
-    assert any(
-        f"RUN_MAX_CONCURRENT_PER_USER={cap} is smaller than the 3 child runs" in message
-        for message in messages
-    ), messages
-
-
-def test_startup_silent_when_per_user_cap_fits_a_kernel_batch():
-    settings = Settings()
-    settings.server.run_max_concurrent_per_user = 3
-    messages = _startup_warnings(settings)
-    assert not any(
-        "RUN_MAX_CONCURRENT_PER_USER" in message for message in messages
-    ), messages
+    assert not any("RUN_MAX_CONCURRENT_PER_USER" in message for message in _startup_warnings(settings))
 
 
 def test_upload_reconciler_starts_even_when_database_contract_is_not_ready(

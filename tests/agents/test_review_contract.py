@@ -17,7 +17,8 @@ from inqtrix.agents.report_quality import writer_identifiers
 from inqtrix.prompt_language import AnswerLanguage
 from inqtrix.providers.gateway import ModelGateway
 from tests.harness.dispatch_probe import segment
-from tests.agents._agent_helpers import awaited, event_recorder
+from tests._segments import kernel_phases
+from tests.agents._agent_helpers import awaited, closing_review_words, event_recorder, review_lines
 from tests._catalog import declared_tool_names
 
 
@@ -568,11 +569,13 @@ def test_context_check_uses_the_existing_estimate_without_trimming():
 
 
 def _routed(deps: KernelDeps) -> KernelDeps:
-    """What ``_build_deps`` sets for a run's model: its gateway, and the compaction trigger of its route."""
+    """What a segment sets for a run's model: its gateway, the compaction trigger of its route, and its phases."""
     deps.model_gateway = ModelGateway(
         deps.llm, models=getattr(deps.llm, "models", None), platform=deps.platform, timeout_seconds=deps.timeout
     )
-    deps.context_trigger_tokens = deps.model_gateway.route("agent_kernel").context_trigger
+    deps.model_route = deps.model_gateway.route("agent_kernel", effort=deps.reasoning_effort or "")
+    deps.context_trigger_tokens = deps.model_route.context_trigger
+    deps.phases = kernel_phases()
     return deps
 
 
@@ -658,24 +661,19 @@ def test_deep_revision_uses_the_reviewed_version_and_preserves_concurrent_user_w
     )
     # The run's language is unresolved here, so the summary reads in English;
     # the run holds no source, so it is reviewed from general knowledge and
-    # nothing is re-checked.
-    assert [
-        payload["text"] for _, payload in events
-        if payload.get("narration_id") == "kernel_deep_review" and payload.get("final")
-    ] == [
-        "Verification pass: Reviewed from general knowledge, without sources · "
-        "1 finding not applied" if concurrent_edit
-        else "Verification pass: Reviewed from general knowledge, without sources · "
-        "1 finding revised"
-    ]
+    # nothing is re-checked. The closing line says what the segment's record
+    # says, which the segment sends at its end.
+    run_coro(kernel_algorithm._send_kernel_outcome(deps, final="completed"))
+    assert [line["final"] for line in review_lines(events)].count(True) == 1
+    assert closing_review_words(events) == (
+        "Reviewed from general knowledge, without sources · 1 finding not applied" if concurrent_edit
+        else "Reviewed from general knowledge, without sources · 1 finding revised"
+    )
     # The applied finding is named after all, with the conflict as its reason.
     assert [
-        payload["detail"] for _, payload in events
-        if payload.get("kind") == "critic_revision_discarded"
-    ] == (
-        ["Finding not applied (the document changed meanwhile): Gliederung ergänzen."]
-        if concurrent_edit else []
-    )
+        (entry["finding"], entry["reason"]) for event, payload in events
+        if event == "inqtrix.agent.review.findings" for entry in payload["unapplied"]
+    ] == ([("Gliederung ergänzen.", "write_conflict")] if concurrent_edit else [])
 
 
 @pytest.mark.parametrize("case", ["no_receipt", "base_unreadable"])

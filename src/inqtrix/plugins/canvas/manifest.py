@@ -17,6 +17,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, StrictInt, StrictStr, create_model
 
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.errors import ErrorCode, OperationError
 from inqtrix.harness.contracts.events import (
     ARTIFACT_CREATED_EVENT,
@@ -36,6 +37,7 @@ from inqtrix.harness.contracts.operations import (
     OperationSpec,
     Presentation,
     PreviewContext,
+    TargetKind,
     TrustedArtifact,
 )
 from inqtrix.harness.contracts.plugins import (
@@ -52,7 +54,7 @@ from inqtrix.harness.contracts.sources import (
     is_run_archive,
 )
 from inqtrix.i18n import reader_position, t
-from inqtrix.untrusted_content import neutralize_fence_delimiters
+from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters
 from inqtrix.version import __display_version__
 
 log = logging.getLogger(__name__)
@@ -230,7 +232,7 @@ READ_CANVAS_TOOL = ModelToolSpec(
     # The prompt asks for a read before every revision of a document, and the pointers to archived
     # results lead here: a skill's tool list must not close the way back to the session's own material.
     skill_exempt=True,
-    trusted_artifacts=frozenset({TrustedArtifact.SOURCE_RECEIPT}),
+    trusted_artifacts=frozenset({TrustedArtifact.SOURCE_RECEIPT, TrustedArtifact.EVIDENCE_IDS}),
 )
 
 
@@ -311,7 +313,7 @@ async def _write(payload: CanvasWriteInput, call: HandlerContext) -> OperationRe
             except ArtifactNotFound:
                 current = None
             if current is not None and current.revision == 1 and current.title == payload.title:
-                await call.ctx.events.emit(ARTIFACT_CREATED_EVENT, artifact_event_payload(current))
+                call.ctx.events.emit(ARTIFACT_CREATED_EVENT, artifact_event_payload(current))
             return OperationResult(
                 status=InvocationStatus.COMPLETED,
                 output=CanvasWriteOutput(artifact_id=payload.artifact_id, revision=1, title=payload.title),
@@ -328,7 +330,7 @@ async def _write(payload: CanvasWriteInput, call: HandlerContext) -> OperationRe
         raise OperationError.domain(
             "canvas.not_found", f"Canvas document not found: {payload.artifact_id}.", http_status=404
         ) from exc
-    await call.ctx.events.emit(
+    call.ctx.events.emit(
         ARTIFACT_CREATED_EVENT if record.revision == 1 else ARTIFACT_UPDATED_EVENT,
         artifact_event_payload(record),
     )
@@ -352,6 +354,7 @@ async def _write(payload: CanvasWriteInput, call: HandlerContext) -> OperationRe
 
 CANVAS_WRITE = OperationSpec(
     operation_id="canvas.write",
+    budget_purpose=BudgetPurpose.AGENT_TURN,
     version=1,
     summary="Create or revise one canvas document of the run's session.",
     input_model=CanvasWriteInput,
@@ -361,7 +364,13 @@ CANVAS_WRITE = OperationSpec(
     execution_kind=ExecutionKind.INLINE,
     approval=_GATED_IN_STRICT,
     handler=_write,
-    presentation=Presentation(label_key="agent.tools.writeCanvas", icon_key=IconKey.CANVAS),
+    presentation=Presentation(
+        label_key="agent.tools.writeCanvas", icon_key=IconKey.CANVAS,
+        # The card names the one change to approved text that does not ask again: the revision of a final review.
+        gate_hint_key="agent.timeline.gateCanvasWriteHint",
+        target_args=(("artifact_id", TargetKind.CANVAS_DOCUMENT),),
+        writes_document=True,
+    ),
     model_tool=WRITE_CANVAS_TOOL,
     source_kind=None,
     counts_source_use=False,
@@ -480,6 +489,7 @@ def _canvas_preview(args: Mapping[str, object], context: PreviewContext) -> str:
 
 CANVAS_READ = OperationSpec(
     operation_id="canvas.read",
+    budget_purpose=BudgetPurpose.EXTRACTION,
     version=1,
     summary="Read one canvas document of the run's session whole, or the run's own archive in pages and windows.",
     input_model=CanvasReadInput,
@@ -490,7 +500,8 @@ CANVAS_READ = OperationSpec(
     approval=_GATED_IN_STRICT,
     handler=_read,
     presentation=Presentation(
-        label_key="agent.tools.readCanvas", icon_key=IconKey.CANVAS, preview=_canvas_preview, artifact_arg="artifact_id"
+        label_key="agent.tools.readCanvas", icon_key=IconKey.CANVAS, preview=_canvas_preview, artifact_arg="artifact_id",
+        target_args=(("artifact_id", TargetKind.CANVAS_DOCUMENT),),
     ),
     model_tool=READ_CANVAS_TOOL,
     source_kind=None,

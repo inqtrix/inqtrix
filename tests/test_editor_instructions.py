@@ -7,7 +7,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from inqtrix.exceptions import AgentStructuredOutputError
+from inqtrix.harness.contracts.errors import AgentStructuredOutputError
 from inqtrix.providers.base import ProviderContext, StructuredLLMResponse
 from inqtrix.search_result import GroundedSearchResult
 from inqtrix.server.app import create_app

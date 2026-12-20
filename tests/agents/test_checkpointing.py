@@ -15,11 +15,7 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from inqtrix.agents.checkpointing import (
-    CheckpointerHandle,
-    _psycopg_conninfo,
-    build_checkpointer_handle,
-)
+from inqtrix.runs.checkpointing import CheckpointerHandle, _psycopg_conninfo, build_checkpointer_handle
 from inqtrix.settings import (
     AgentPlatformSettings,
     AuthSettings,

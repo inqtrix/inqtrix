@@ -1,3 +1,5 @@
+import { COMPOSER_COMMAND_OPTIONS, type ComposerCommandId } from './skillSlash'
+
 /** Persistent source availability for one Agent Desk session. */
 export type AgentSourcePolicyState = 'available' | 'disabled'
 
@@ -18,7 +20,7 @@ export type AgentExecutionLimit = {
 export type AgentExecutionSnapshot = {
   effectiveMode: string | null
   responseForm: string | null
-  depth: string | null
+  tier: string | null
   model: string | null
   reasoningEffort: string | null
   sourcePolicy: AgentSourcePolicy
@@ -48,7 +50,7 @@ export type AgentKnowledgeScopeReport = 'all' | 'pinned' | 'inherited'
 
 export type AgentExecutionDisplay = {
   responseForm: string
-  depth: string
+  tier: string | null
 }
 
 export const DEFAULT_AGENT_SOURCE_POLICY: AgentSourcePolicy = {
@@ -62,22 +64,22 @@ export const DEFAULT_AGENT_SOURCE_POLICY: AgentSourcePolicy = {
  */
 export function resolveAgentExecutionDisplay({
   execution,
-  selectedDepth,
+  selectedTier,
   selectedResponseForm,
 }: {
   execution: AgentExecutionSnapshot | null
-  selectedDepth: string
+  selectedTier: string | null
   selectedResponseForm: string
 }): AgentExecutionDisplay {
   if (execution) {
     return {
       responseForm: execution.responseForm ?? selectedResponseForm,
-      depth: execution.depth ?? selectedDepth,
+      tier: execution.tier ?? selectedTier,
     }
   }
   return {
     responseForm: selectedResponseForm,
-    depth: selectedDepth,
+    tier: selectedTier,
   }
 }
 
@@ -93,55 +95,40 @@ export function normalizeAgentSourcePolicy(value: unknown): AgentSourcePolicy {
   }
 }
 
-/** The composer's direct commands. `/web` turns the session's web search ON
- * (a no-op when it already is — depth is the tier's job, so there is no
- * second web control); `/wissen` turns the session's knowledge switch ON:
- * every collection the user may see, until switched off; `/canvas` pins the
- * session's response form to the canvas document.
- *
- * The name says "composer", not "source": the response form is not a
- * source, and a table called SOURCE that carries it would lie about what
- * it holds. */
-export type AgentComposerCommand = 'web' | 'wissen' | 'canvas'
-
+// The command list is the set of effects available by name. Queuing a
+// separate run always requires an explicit menu selection.
 /**
  * Converts an exact trailing composer command into its intent and strips it
  * from the question. Slashes inside URLs and prose are untouched; the
  * command must be its own final whitespace-delimited token.
  */
 export function extractTrailingComposerCommand(value: string): {
-  command: AgentComposerCommand
+  command: ComposerCommandId
   question: string
 } | null {
-  const match = /(?:^|\s)\/(web|wissen|canvas)\s*$/i.exec(value)
+  const match = /(?:^|\s)\/([a-z0-9-]+)\s*$/i.exec(value)
   if (!match) return null
-  const command = match[1].toLowerCase() as AgentComposerCommand
-  const question = value.slice(0, match.index).trim()
-  return { command, question }
+  const command = COMPOSER_COMMAND_OPTIONS.find(({ token }) => token === match[1].toLowerCase())
+  return command ? { command: command.id, question: value.slice(0, match.index).trim() } : null
 }
 
-/** What a composer command does to the session — ONE definition for the
- * palette pick and for a trailing token on send, so neither path can drift
- * back to attaching chips: `/web` switches the web search on, `/wissen`
- * switches project knowledge on (every visible collection), `/canvas` pins
- * the response form. Every command changes SESSION state, never the
- * question text and never a chip. */
+/** The menu and an exact trailing token apply the same source or format choice. */
 export function composerCommandEffect(
-  command: AgentComposerCommand,
+  command: ComposerCommandId,
 ): {
   web?: 'available'
   knowledgeSwitch?: 'all'
-  responseForm?: 'canvas'
+  responseForm?: 'canvas' | 'chat'
 } {
   if (command === 'web') return { web: 'available' }
-  if (command === 'canvas') return { responseForm: 'canvas' }
+  if (command === 'canvas' || command === 'chat') return { responseForm: command }
   return { knowledgeSwitch: 'all' }
 }
 
 /**
  * The session knowledge switch. `undefined` = the session never asked for
  * project knowledge (no glyph, no filters); `'all'` = every collection the
- * user may see (`/wissen` or the glyph); `'off'` = switched off again (the
+ * user may see (`/knowledge` or the glyph); `'off'` = switched off again (the
  * glyph stays, struck through). An attached `@`-collection always wins: it
  * pins the scope to that collection and hides the glyph.
  */
@@ -194,13 +181,6 @@ export function knowledgePolicyForScope(
   return scope === 'off' ? 'disabled' : 'available'
 }
 
-export function toolUseCountsFromSnapshot(snapshot: unknown): {
-  web: number
-  knowledge: number
-} | null {
-  return normalizeAgentExecutionSnapshot(snapshot)?.toolUseCounts ?? null
-}
-
 /** Canonical adapter for the server-published execution block. All status
  * surfaces consume this one normalized value rather than reading snapshot
  * keys independently. */
@@ -249,7 +229,7 @@ export function normalizeAgentExecutionSnapshot(
   return {
     effectiveMode: stringOrNull(record.effective_mode ?? record.mode),
     responseForm: stringOrNull(record.response_form),
-    depth: stringOrNull(record.depth),
+    tier: stringOrNull(record.tier),
     model: stringOrNull(record.model),
     reasoningEffort: stringOrNull(record.reasoning_effort),
     sourcePolicy: normalizeAgentSourcePolicy(record.source_policy),

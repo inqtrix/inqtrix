@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.nodes import _map_cancellable, answer, search
 from inqtrix.providers.base import LLMResponse, ProviderContext
 from inqtrix.report_profiles import ReportProfile

@@ -89,6 +89,22 @@ describe('replayTerminalEventPages', () => {
       onEvent: () => undefined,
     })).rejects.toThrow('before a terminal page')
   })
+
+  it('replays nothing of a server that speaks another event contract', async () => {
+    // A finished run's stream has no live marker: the capabilities are the
+    // only place its server named the version.
+    const delivered: number[] = []
+    await replayTerminalEventPages({
+      appliesFrames: () => false,
+      fetchPage: async () => ({
+        data: [{ created_at: 1, data: {}, run_id: 'r1', sequence: 1, type: 'inqtrix.run.completed' }],
+        terminal: true,
+      }),
+      onEvent: (event) => delivered.push(event.sequence),
+      onHistory: (events) => delivered.push(...events.map((event) => event.sequence)),
+    })
+    expect(delivered).toEqual([])
+  })
 })
 
 function summaryWithStatus(status: ResearchRunStatus): ResearchRunSummary {

@@ -4,8 +4,10 @@ import { createHash } from 'node:crypto'
 
 import { chromium, firefox, webkit } from '@playwright/test'
 
-import { assertFixture as assert, fetchActorJson as fetchJson } from './api.mjs'
+import { assertFixture as assert, fetchActorJson as fetchJson, fetchRunEvents } from './api.mjs'
 import { attemptCleanup } from './cleanup-step.mjs'
+import { judgeCompleteReading, sourceReference, toolSucceeded } from './document-reading.mjs'
+import { verifyPublishedAnswer } from './conversation-synthesis.mjs'
 import { createSessionFixtures } from './sessions.mjs'
 
 const CASES = [
@@ -85,7 +87,7 @@ export async function runAgentRecovery(options) {
   try {
     assert(Number.isInteger(hold) && hold >= 0 && hold <= 600, 'Visual review hold must be between 0 and 600 seconds.')
     await mkdir(screenshotDirectory, { recursive: true })
-    browser = await chromium.launch({ executablePath, headless: true })
+    browser = await chromium.launch({ executablePath, headless: process.env.INQTRIX_E2E_HEADED !== '1' })
     const fixtures = createSessionFixtures({
       baseURL, browser, ignoreHTTPSErrors, lifecycle, runId: runKey,
       screenshotDirectory, parseCollaborationFrame: () => null,
@@ -118,6 +120,7 @@ export async function runAgentRecovery(options) {
           data: { content_markdown: body, expected_revision: source.revision },
         })
       }
+      let originalRunId
       if (scenario.id === 'conversation-originals') {
         const original = 'Projekt Polar: verbindliche Ausgangsnotiz. '
           + 'Neutrale Arbeitsnotiz ohne weitere Vorgaben. '.repeat(240)
@@ -126,6 +129,7 @@ export async function runAgentRecovery(options) {
           + 'Bestätige diese Notiz nur kurz, ohne die Werte zu wiederholen.'
         for (let note = 0; note < 4; note += 1) {
           const seed = await submit(session, title, 'MARKE13', note === 0 ? original : 'Bestätige diese weitere neutrale Notiz kurz.')
+          if (note === 0) originalRunId = seed.run_id
           assert((await terminal(seed.run_id)).status === 'completed', 'A saved history seed did not complete.')
         }
         await writeFile(join(reportDirectory, 'conversation-original.json'), JSON.stringify({ text: original }), { mode: 0o600 })
@@ -155,21 +159,16 @@ export async function runAgentRecovery(options) {
       evidence.push(entry)
       await writeFile(join(reportDirectory, 'recovery-runs.json'), JSON.stringify(evidence, null, 2), { mode: 0o600 })
       if (scenario.id === 'cancel') {
-        // A retry's technical detail can be folded in the timeline. Its
-        // native event proves that the provider is waiting; the user's
-        // visible Stop control remains the sole cancellation action.
-        await waitFor(async () => {
-          const events = await fetchJson(actor, 'GET', `/v1/runs/${submitted.run_id}/events?format=json`)
-          return events.data.some((event) => event.type === 'inqtrix.agent.activity'
-            && event.data?.retry?.failed_attempt === 1
-            && event.data.retry.delay_seconds >= 10)
-        }, 8_000, 'provider retry before cancellation')
+        // A throttled request reports capacity wait until the next attempt starts.
+        await actor.page.getByTestId('agent-run-status')
+          .getByRole('status').filter({ hasText: 'Wartet auf Anbieterkapazität' })
+          .waitFor({ state: 'visible', timeout: 8_000 })
         cancellationStarted = performance.now()
         await actor.page.locator('.agent-composer-actions').getByRole('button', { name: 'Stoppen', exact: true }).click()
       }
       const summary = await terminal(submitted.run_id)
       if (cancellationStarted !== undefined) entry.cancel_terminal_ms = Math.round(performance.now() - cancellationStarted)
-      const events = await fetchJson(actor, 'GET', `/v1/runs/${submitted.run_id}/events?format=json`)
+      const events = await fetchRunEvents(actor, submitted.run_id)
       await writeFile(join(reportDirectory, `events-${scenario.id}.json`), JSON.stringify(events, null, 2), { mode: 0o600 })
       if (scenario.id === 'arguments') {
         assert(events.data.some((event) => event.type === 'inqtrix.agent.todo.updated'
@@ -214,12 +213,8 @@ export async function runAgentRecovery(options) {
         await writeFile(join(reportDirectory, 'archive-originals.json'), JSON.stringify(originals, null, 2), { mode: 0o600 })
       }
       if (scenario.id === 'conversation-originals') {
-        const used = events.data.filter((event) => event.type === 'inqtrix.agent.tool.finished').map((event) => event.data.tool)
-        assert(used.includes('search_context') && used.includes('read_context'),
-          'The real model did not search and read conversation originals.')
         const answer = await fetchJson(actor, 'GET', `/v1/runs/${submitted.run_id}/result`)
-        assert(/EU/.test(answer.answer) && /180/.test(answer.answer) && /1[.,\s]?250/.test(answer.answer),
-          'The retrieved original requirements are incomplete or incorrect.')
+        verifyConversationOriginal(originalRunId, summary.snapshot?.execution, events.data, answer.answer)
         await writeFile(join(reportDirectory, 'conversation-answer.json'), JSON.stringify(answer), { mode: 0o600 })
       }
       if (scenario.id === 'normal-memo') {
@@ -236,19 +231,12 @@ export async function runAgentRecovery(options) {
       if (scenario.code) assert(summary.error?.type === scenario.code, `${scenario.id} has the wrong error type.`)
       const surface = actor.page.getByTestId('agent-timeline-panel')
       if (scenario.id === 'archive-window' || scenario.id === 'archive-catalogue') {
-        await surface.getByRole('button', { name: /^\d+ Schritte$/ }).click()
+        await surface.getByRole('button', { name: /^Verlauf · \d+ Schritte$/ }).click()
         await surface.getByRole('button').filter({ hasText: scenario.id === 'archive-window'
           ? 'Archivierter Text ab Zeichen 77.915' : 'Archivübersicht fortsetzen' })
           .waitFor({ state: 'visible', timeout: 10_000 })
       }
-      if (scenario.status === 'completed') {
-        await surface.getByTestId('agent-answer').last().waitFor({ state: 'visible', timeout: 30_000 })
-        await waitFor(async () => (await surface.getByTestId('agent-answer').last().innerText())
-          .toLowerCase().includes(scenario.text.toLowerCase()), 30_000, 'completed answer content')
-      } else {
-        await surface.getByText(new RegExp(scenario.text, 'i')).first()
-          .waitFor({ state: 'visible', timeout: 30_000 })
-      }
+      await verifyResult(surface, scenario)
       // A backend terminal state and an answer can precede the browser's
       // terminal event. Require the owning live-status/Stop controls to settle
       // before any navigation, so reload cannot conceal broken completion.
@@ -261,8 +249,7 @@ export async function runAgentRecovery(options) {
       // to obtain a passing live failure/recovery display above.
       await openSession(session, title)
       if (scenario.code) {
-        await actor.page.getByTestId('agent-timeline-panel').getByText(new RegExp(scenario.text, 'i')).first()
-          .waitFor({ state: 'visible', timeout: 30_000 })
+        await verifyResult(surface, scenario)
       }
       Object.assign(entry, {
         status: summary.status, error_type: summary.error?.type ?? null,
@@ -334,7 +321,8 @@ export async function runAgentRecovery(options) {
   async function submit(session, title, marker, question) {
     await openSession(session, title)
     assert(await actor.page.locator('[data-source="web"]').getAttribute('aria-pressed') === String(Boolean(session.verificationWebEnabled)), 'The test session did not apply its intended source policy.')
-    await actor.page.getByRole('button', { name: 'Ausführung', exact: true }).click()
+    await actor.page.getByTestId('agent-composer-input').getByRole('textbox').focus()
+    await actor.page.getByRole('button', { name: /^Berechtigung/ }).click()
     await actor.page.getByRole('menuitem').filter({ hasText: 'Zwischenfreigaben' }).first().click()
     await actor.page.keyboard.press('Escape')
     await actor.page.getByTestId('agent-composer-input').locator('[contenteditable="true"]')
@@ -390,7 +378,7 @@ export async function runAgentRecovery(options) {
       reader = await fixtures.loginActor(testerEmail, userPassword, `Recovery-${name}`, 'user')
       await reader.page.goto('/', { waitUntil: 'domcontentloaded' })
       await reader.page.getByRole('button', { name: 'Agent Desk', exact: true }).click()
-      for (const id of ['context', 'archive-window', 'archive-catalogue', 'cancel', 'output-limit']) {
+      for (const id of ['context', 'archive-window', 'archive-catalogue', 'cancel', 'arguments-exhausted', 'output-limit']) {
         const scenario = CASES.find((item) => item.id === id)
         const entry = evidence.find((item) => item.case === id)
         const title = `${runKey} ${scenario.marker}`
@@ -400,17 +388,16 @@ export async function runAgentRecovery(options) {
           .getByText(title, { exact: true }).click()
         await reader.page.getByRole('heading', { name: title, exact: true }).waitFor({ state: 'visible' })
         const surface = reader.page.getByTestId('agent-timeline-panel')
-        const content = scenario.status === 'completed'
-          ? surface.getByTestId('agent-answer').last()
-          : surface.getByText(new RegExp(scenario.text, 'i')).first()
-        await content.waitFor({ state: 'visible', timeout: 30_000 })
-        assert((await content.innerText()).toLowerCase().includes(scenario.text.toLowerCase()),
-          `${name} did not render the persisted ${id} result.`)
+        await verifyResult(surface, scenario)
+        if (id === 'arguments-exhausted') {
+          // Each rejected attempt before the last contributes one recovery step.
+          await surface.getByRole('button', { name: 'Verlauf · 2 Schritte', exact: true })
+            .waitFor({ state: 'visible' })
+        }
         await reader.page.screenshot({ fullPage: true, path: join(screenshotDirectory, `${name}-${id}.png`) })
       }
       await reader.page.setViewportSize({ width: 390, height: 844 })
-      const warning = reader.page.getByTestId('agent-timeline-panel')
-        .getByText(/maximale Ausgabegröße/).first()
+      const warning = reader.page.getByTestId('agent-run-end').getByText(/maximale Ausgabegröße/)
       let layout
       await waitFor(async () => {
         const viewport = await reader.page.evaluate(() => ({
@@ -422,7 +409,8 @@ export async function runAgentRecovery(options) {
         return viewport.width === 390 && viewport.scrollWidth <= 391
           && box && box.x >= 0 && box.x + box.width <= 391
       }, 5_000, `${name} narrow warning layout`)
-      const details = reader.page.getByRole('button', { name: '2 Schritte', exact: true })
+      // A rejected output limit has no recovery steps.
+      const details = reader.page.getByTestId('agent-timeline-panel').getByRole('button', { name: 'Verlauf', exact: true })
       await details.press('Enter')
       await waitFor(async () => await details.getAttribute('aria-expanded') === 'true',
         3_000, `${name} keyboard-opened details`)
@@ -441,6 +429,36 @@ export async function runAgentRecovery(options) {
       try { if (reader) await fixtures.logoutActor(reader) } finally { await otherBrowser.close() }
     }
   }
+}
+
+export function verifyConversationOriginal(originalRunId, execution, events, answer) {
+  assert(toolSucceeded(events, 'read_context'), 'Missing successful read_context call.')
+  // The shortened question names its original, so the reader can open it directly.
+  const source = execution?.source_coverage?.find((row) => {
+    if (row.kind !== 'conversation_source') return false
+    const [kind, run, local, version] = sourceReference(row.source_id)
+    return kind === 'question' && run === originalRunId && local === '' && version === 'request'
+  })
+  assert(source && source.total > 0 && source.read_units === source.total && source.version === 'request',
+    'The model did not read the entire original question.')
+  const reading = judgeCompleteReading(execution, { kind: source.kind, id: source.source_id, label: 'original question' })
+  assert(reading.status === 'passed', reading.problem)
+  const text = answer.replace(/[*_]/g, '')
+  assert(/\bEU\b/.test(text) && /\b180\s*(?:ms|Millisekunden)\b/i.test(text)
+    && /\b1[.,\s]?250\s*(?:EUR(?:O)?\b|€)/i.test(text),
+    'The retrieved original requirements are incomplete or incorrect.')
+}
+
+async function verifyResult(surface, scenario) {
+  const message = `The browser did not render the ${scenario.id} result.`
+  if (scenario.status === 'completed') {
+    await verifyPublishedAnswer(surface, scenario.text, message)
+    return
+  }
+  // A collapsed step may repeat the reason before the visible terminal message.
+  const content = surface.getByTestId('agent-run-end').getByText(new RegExp(scenario.text, 'i'))
+  await content.waitFor({ state: 'visible', timeout: 30_000 })
+  assert((await content.innerText()).toLowerCase().includes(scenario.text.toLowerCase()), message)
 }
 
 async function waitFor(probe, timeout, label, intervalMs = 250) {

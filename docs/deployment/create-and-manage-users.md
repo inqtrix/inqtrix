@@ -264,8 +264,8 @@ as provisioned, the most common cause is the attribute mapping: the SCIM
 `externalId` must carry the same immutable id that the API gateway sends as
 the subject. With Microsoft Entra ID that is the `objectId`, which the token
 carries as `oid` (`INQTRIX_GATEWAY_SUBJECT_CLAIM=oid`), so map `objectId` to
-`externalId` (not live tested). A wrong mapping never creates a second account; it shows as
-`not_provisioned`.
+`externalId`. Verify the mapping with a test account. A mismatch returns
+`not_provisioned` without creating another account.
 
 Profile values follow the latest source. A sign-in whose assertion carries an
 email or a name overwrites that value; one that carries none leaves the stored
@@ -464,8 +464,8 @@ on the endpoints below. The SCIM client is the provisioning service of your
 identity system, which sends one request for every person it creates,
 changes, deactivates or deletes. Not every identity system has one. Microsoft
 Entra ID provisions through an enterprise application (attribute mapping in
-[How accounts appear](#how-accounts-appear)); no identity system's SCIM
-client is live tested. The local acceptance setup with Keycloak contains no
+[How accounts appear](#how-accounts-appear)). Verify provisioning with
+your identity system's SCIM client. The local Keycloak example has no
 SCIM client: SCIM requests reach it straight at the web gateway port. Without
 a SCIM client, leave SCIM off: accounts then appear at the first sign-in, and
 an admin disable removes access at once.
@@ -761,7 +761,9 @@ In mode `gateway` a token counts only while its owner is bound under the
 identity source, and two bounds limit it: `INQTRIX_GATEWAY_PAT_MAX_TTL_DAYS`
 (default 90, applied to existing tokens too) and
 `INQTRIX_GATEWAY_PAT_INACTIVE_DAYS` (off by default); see
-[Revoking access](auth-modes.md#revoking-access).
+[Revoking access](auth-modes.md#revoking-access). The same two bounds limit
+tokens in mode `oidc`; mode `local` has neither, because an admin disable
+ends local tokens at once.
 
 ## Related docs
 

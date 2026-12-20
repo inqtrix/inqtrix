@@ -401,6 +401,55 @@ def test_artifact_routes_serve_conflict_matrix_and_export(monkeypatch):
         assert bad_target.status_code == 400
 
 
+def test_markdown_and_editor_export_bind_the_same_visible_revision(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    client = make_sharing_client(monkeypatch)
+    with client:
+        run_id = _parked_agent_run(client)
+        control = client.agent_control
+        asyncio.run(control.store.upsert_artifact(
+            run_id=run_id, kind="memo", session_id="sess-1", title="Memo", status="ready",
+            content_markdown="Read [K2] and [W1].", payload={}, updated_by="agent", artifact_id="art_copy",
+            refs=[{"label": "W1", "url": "https://example.org/test", "title": "Public"},
+                  {"label": "K2", "document_id": "doc", "revision_id": "v", "title": "Notes", "page_number": 7}],
+        ))
+        path = f"/v1/runs/{run_id}/artifacts/art_copy/export"
+        owner = {SUB_HEADER: OWNER}
+        editor = control._editor_persistence
+        knowledge = AsyncMock()
+        knowledge.citation_documents.return_value = {"doc": "v"}
+        monkeypatch.setattr(control, "_knowledge", knowledge)
+        body = {"target": "markdown", "expected_revision": 1, "language": "de"}
+        with monkeypatch.context() as patch:
+            patch.setattr(control, "_editor_persistence", None)
+            for value in (True, None, "1", 0):
+                assert client.post(path, headers=owner, json={**body, "expected_revision": value}).status_code == 400
+            assert client.post(path, headers=owner, json={"target": "markdown"}).status_code == 400
+            copied = client.post(path, headers=owner, json=body)
+            assert copied.status_code == 200 and copied.json()["revision"] == 1
+        text = copied.json()["content_markdown"]
+        assert "Read [1, S. 7] and [2]." in text
+        assert "*Notes*" in text and "[Public](https://example.org/test)" in text
+        assert text.count("## Quellen") == 1
+        for target in ("markdown", "editor_document"):
+            mismatch = client.post(path, headers=owner, json={**body, "target": target, "expected_revision": 2})
+            assert mismatch.status_code == 409 and mismatch.json()["error"]["current_revision"] == 1
+        saved = client.post(path, headers=owner, json={**body, "target": "editor_document"})
+        assert saved.status_code == 201
+        assert asyncio.run(editor.store.get_document(saved.json()["id"])).content_markdown == text
+        assert client.post(path, headers={SUB_HEADER: STRANGER}, json=body).status_code == 404
+        accept_via_http(client, grant_via_http(client, run_id, permission="view")["id"])
+        for visible in ({}, {"doc": "different"}):
+            knowledge.citation_documents.return_value = visible
+            hidden = client.post(path, headers={SUB_HEADER: RECIPIENT}, json=body)
+            assert hidden.status_code == 200
+            assert "Notes" not in hidden.text and "Quelle nicht verfügbar" in hidden.json()["content_markdown"]
+            assert str(knowledge.citation_documents.await_args.kwargs["visible_to"].principal.user_id) == RECIPIENT
+        knowledge.citation_documents.side_effect = RuntimeError("unavailable")
+        assert client.post(path, headers=owner, json=body).status_code == 502
+
+
 def test_artifact_export_body_may_be_left_out_but_must_be_an_object(monkeypatch):
     """Every export field is optional: no body exports, a broken one is refused."""
     client = make_sharing_client(monkeypatch)

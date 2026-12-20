@@ -1,4 +1,4 @@
-import { AtSign, Download, FileDown, FileText, MoreHorizontal, Share2, Trash2 } from '@/components/icons'
+import { AtSign, Copy, Download, FileDown, FileText, MoreHorizontal, Share2, Trash2 } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -33,6 +33,8 @@ export function ResearchMore({
   actions,
   className,
   entry,
+  copyBlocked,
+  onCopy,
   onOpen,
   run,
 }: {
@@ -40,6 +42,8 @@ export function ResearchMore({
   className?: string
   entry: ResearchEntry
   /** On a card or a row: the menu opens the research as well. */
+  copyBlocked?: boolean
+  onCopy?: () => void
   onOpen?: () => void
   run: ResearchRunRecord | null
 }) {
@@ -80,6 +84,12 @@ export function ResearchMore({
             {earlier ? <DropdownMenuSeparator /> : null}
           </>
         ) : null}
+        {onCopy && (
+          <DropdownMenuItem disabled={copyBlocked} onSelect={onCopy}>
+            <Copy aria-hidden className="text-muted-foreground" />
+            {t.agent.canvas.copyMarkdown}
+          </DropdownMenuItem>
+        )}
         {earlier ? (
           <>
             <DropdownMenuItem disabled={!hasReport || !run} onSelect={() => run && actions.onExport(run, 'markdown')}>

@@ -31,7 +31,8 @@ from inqtrix.harness.contracts.workflows import (
     ChildRequest,
     ChildStatus,
 )
-from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT, ClarificationNotFound, ClarificationRecord
+from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT, ClarificationRecord
+from inqtrix.harness.testing import PROBE_EVENT
 from tests.harness.dispatch_probe import ProbeEvents, invocation, segment
 
 PARENT_RULES = PolicySnapshot(
@@ -228,11 +229,9 @@ class _Rounds:
         self.calls.append("ensure")
         return self.rounds.setdefault(clarification.clarification_id, clarification)
 
-    async def get(self, clarification_id: str) -> ClarificationRecord:
-        self.calls.append("get")
-        if clarification_id not in self.rounds:
-            raise ClarificationNotFound(clarification_id)
-        return self.rounds[clarification_id]
+    async def question_rounds(self):
+        self.calls.append("rounds")
+        return tuple(self.rounds.values())
 
 
 ROUND = {
@@ -268,7 +267,7 @@ def test_a_question_asks_its_round_once_and_waits_until_it_is_answered():
         {"kind": CLARIFICATION_INTERRUPT, "id": "clr_round"},
     )
     assert again.status is InvocationStatus.DEFERRED
-    assert port.calls == ["get", "ensure", "get", "get"]
+    assert port.calls == ["rounds", "ensure", "rounds", "rounds"]
     assert port.rounds["clr_round"].run_id == "run_1"
     assert events.emitted == [(
         CLARIFICATION_REQUESTED_EVENT,
@@ -281,6 +280,21 @@ def test_a_question_asks_its_round_once_and_waits_until_it_is_answered():
         "clr_round", "answered", "Nur EU", "EU",
     )
     assert output.questions == ROUND["questions"]
+
+
+def test_the_events_before_a_question_are_written_before_its_round():
+    events = ProbeEvents()
+    events.emit(PROBE_EVENT, {"probe": 1})
+
+    class _Watching(_Rounds):
+        async def ensure_clarification(self, clarification):
+            self.flushed_at_ensure = events.flushed
+            return await super().ensure_clarification(clarification)
+
+    port = _Watching()
+    _ask(port, events)
+
+    assert port.flushed_at_ensure == 1
 
 
 def test_a_question_without_an_interaction_port_fails_visibly():

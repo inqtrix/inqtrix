@@ -115,7 +115,12 @@ def _explicit_failures() -> set[str]:
 
 
 def _run_codes() -> set[str]:
-    return _classifier_codes() | _caller_fallbacks() | _explicit_failures()
+    from inqtrix.execution_failures import classify_execution_failure
+    from inqtrix.harness.contracts.budget import BudgetMeter
+    from inqtrix.harness.contracts.errors import BudgetExhausted
+
+    budget = {classify_execution_failure(BudgetExhausted(meter, 10, 11)) for meter in BudgetMeter}
+    return _classifier_codes() | _caller_fallbacks() | _explicit_failures() | budget
 
 
 def _desk_tables() -> dict[str, set[str]]:
@@ -134,7 +139,7 @@ def test_the_scan_finds_the_codes_it_must_find() -> None:
     # is derived above.
     assert {
         "rate_limited", "provider_timeout", "server_error", "model_capacity",
-        "knowledge_scope_missing", "answer_publication_conflict", "token_budget_exceeded",
+        "knowledge_scope_missing", "answer_publication_conflict", "budget_exhausted",
         "max_retries_exceeded", "execution_lost", "queued_timeout", "server_restarted",
     } <= codes
 
@@ -142,5 +147,6 @@ def test_the_scan_finds_the_codes_it_must_find() -> None:
 def test_every_failure_code_has_a_text_in_both_desk_languages() -> None:
     codes = _run_codes()
     for language, table in _desk_tables().items():
+        assert "token_budget_exceeded" in table, f"{language}: stored token stop has no text"
         missing = sorted(codes - table)
         assert not missing, f"{language}: failure codes without a desk text: {missing}"

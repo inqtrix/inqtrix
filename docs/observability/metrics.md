@@ -57,6 +57,9 @@ session labels, and HTTP paths are the matched route *template*
 
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
+| `inqtrix_run_queue_waiting` | gauge | `lane` | Queued runs by lane, including deferred work. The snapshot is shared with the queue depth gauge. |
+| `inqtrix_provider_capacity_wait_seconds` | histogram | `class` | Actual provider waits, including interrupted waits. Admission without waiting adds no sample. |
+| `inqtrix_provider_throttles_total` | counter | `provider` | Temporary provider throttles before retry, independent of grouped warnings. Custom adapters share the label `other`. |
 | `inqtrix_run_queue_depth` | gauge | — | Native runs waiting in the queue (`status=queued`). Read from the run store at scrape time. |
 | `inqtrix_run_active` | gauge | — | Native runs currently executing (`status=running`). |
 | `inqtrix_run_capacity` | gauge | — | In-process concurrent run capacity. Emitted **only** for the in-memory run store; with the durable (Postgres + worker) backend the worker fleet owns the slots, so this series is absent. |
@@ -66,6 +69,7 @@ session labels, and HTTP paths are the matched route *template*
 | `inqtrix_gateway_rejections_total` | counter | `outcome` | Rejected sign-ins of mode `gateway` by outcome class; counts every rejection, while the WARNING about them is throttled. |
 | `inqtrix_jwks_refresh_failures_total` | counter | `cache` | Failed refreshes of a signing key set (`oidc` or `gateway`); the known keys stay in use. |
 | `inqtrix_checkpoint_types_blocked_total` | counter | `kind` | Agent checkpoint values left as raw data because their type is not allowed (`type` for a class, `method` for a method call the payload asked for). Any value above zero means a forgotten type or an altered checkpoint; the names are in the WARNING only. |
+| `inqtrix_narration_references_dropped_total` | counter | `kind` | References a transcript line of an agent run named (`invocation`, `phase` or `entity`) that the run does not know; the line goes out without them. Any value above zero means a site names a wrong key; the keys are in the WARNING only. |
 
 Pair the gauges (`queue_depth` vs `active`/`capacity`) with
 `inqtrix_run_admission_rejected_total` to tell "saturated" apart from
@@ -96,8 +100,11 @@ use (add a model card) or override traffic worth investigating.
 | `inqtrix_search_requests_total` / `inqtrix_search_request_duration_seconds` | counter / histogram | `provider`, `engine`, (`outcome`) | Web-search provider calls. |
 | `inqtrix_retrieval_duration_seconds` | histogram | `step` | Knowledge retrieval stages (`hybrid_search`, `rerank`). |
 | `inqtrix_run_duration_seconds` | histogram | `mode`, `outcome` | Worker execution **segments** per run mode — parked runs resume as fresh segments, so one deep run contributes several samples. Outcomes: `completed`, `failed`, `cancelled`, `parked`. Fenced-out attempts are not recorded (the winning attempt records the segment). Edge case: a park that the store resolves as an immediately-cancelled run still counts as `parked` — the segment did run up to the park attempt. |
-| `inqtrix_run_queue_wait_seconds` | histogram | — | Time from enqueue to worker claim, native **runs only** and only for first deliveries — redelivered messages keep their original enqueue timestamp and would fold the prior attempt's runtime into the wait. |
+| `inqtrix_run_queue_wait_seconds` | histogram | — | Native runs only. Time from the latest durable enqueue until a worker accepts the segment. Includes personal admission waits. Taking over a running segment records no additional queue time. |
+| `inqtrix_event_flush_events` / `inqtrix_event_flush_lock_wait_seconds` | histogram | — | The events one flush of a run's event bundle writes, and the time that flush waited for the run's path lock. The basis for judging the flush thresholds and the tree lock. |
 | `inqtrix_stream_concurrent_viewers` | histogram | `job_kind` | Concurrent live event subscribers on ONE entity, observed each time a viewer joins (buckets 1–13). Deliberately carries no entity ids: the distribution alone answers whether multiple viewers per run occur at all — the evidence gate for a shared event poller. A histogram whose mass sits entirely at `le=1` means every viewer watches alone. |
+| `inqtrix_live_publish_failures_total` | counter | — | Writes to the Valkey of the live channel that it did not take: wakes, progress and answer frames. The log warns once per outage; this counts every write the outage cost, so a dashboard sees how long viewers in other processes went without progress and live answer text. |
+| `inqtrix_answer_forwarding_delay_seconds` | histogram | — | For each live answer frame an API process hands to a viewer, the time since the frame's first text reached the answer writer: the bundling at the writer (up to 0.1 s), the live channel, and any wait for the stored events the frame follows (buckets up to 5 s). The frames a stream gets when it connects, from the start of the attempt, are not counted. The worker stamps when the text reached the writer and the API process measures against its own clock, so the value assumes the clocks of the hosts agree; a skew shifts it, and a delay below zero counts as zero. |
 | `inqtrix_worker_jobs_total` | counter | `loop`, `outcome` | Worker job terminations per loop (`runs`, `indexing`, `uploads`) and outcome (`terminal`, `parked`, `fenced`, `finalization_failed`); the uploads loop currently emits only `finalization_failed`. |
 | `inqtrix_indexing_documents_total` | counter | `outcome` | Documents finishing an indexing pass (`completed`, `failed` — pauses/cancellations are not failures and stay uncounted). |
 | `inqtrix_indexing_pauses_total` | counter | `status`, `source`, `kind` | Indexing jobs that paused (`paused_dependency`, `paused_validation`). `source` and `kind` are derived from the pause's error type into bounded sets: `contextualization`, `embedding`, `vector_store`, `quota`, `validation`, `other` and `circuit_open`, `rate_limited`, `timeout`, `unavailable`, `error`, `other`. |

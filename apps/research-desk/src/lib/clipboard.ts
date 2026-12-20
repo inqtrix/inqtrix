@@ -10,8 +10,19 @@
  * support. Callers receive an honest boolean and must surface a visible
  * failure state instead of staying silent.
  */
-export async function copyTextToClipboard(text: string): Promise<boolean> {
+export async function copyTextToClipboard(content: string | Promise<string>): Promise<boolean> {
   const clipboard = navigator.clipboard
+  if (typeof content !== 'string' && clipboard?.write && typeof ClipboardItem !== 'undefined') {
+    const blob = content.then(text => new Blob([text], { type: 'text/plain' }))
+    try {
+      await clipboard.write([new ClipboardItem({ 'text/plain': blob })])
+      return true
+    } catch {
+      // A refused write may still have the async text or selection route.
+      await blob
+    }
+  }
+  const text = typeof content === 'string' ? content : await content
   if (clipboard?.writeText) {
     try {
       await clipboard.writeText(text)

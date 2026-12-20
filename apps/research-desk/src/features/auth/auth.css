@@ -1,5 +1,5 @@
 @layer components {
-  /* Auth-only action tokens preserve neutral --primary consumers such as incognito. */
+  /* Auth-only action tokens leave the neutral --primary of every other consumer untouched. */
   .inqtrix-auth-lock {
     --auth-action: var(--brand);
     --auth-action-foreground: var(--brand-foreground);

@@ -239,7 +239,7 @@ async def test_last_choices_start_without_a_pick_and_round_trip(service) -> None
         # A Stufe is no report profile, and a report profile is no Stufe:
         # the two fields keep their own vocabularies.
         ("last_research_profile", "gruendlich", "unknown last report profile"),
-        ("last_agent_tier", "standard", "unknown last agent tier"),
+        ("last_agent_tier", "turbo", "unknown last agent tier"),
         ("last_agent_tier", "compact", "unknown last agent tier"),
     ],
 )
@@ -258,14 +258,14 @@ async def test_last_choice_domains_follow_the_profile_and_tier_tables(service) -
     would refuse a save for a value the composer offers the day one of them
     grows.
     """
-    from inqtrix.agents.tier_policy import AGENT_TIERS
+    from inqtrix.harness.contracts.tiers import TierId
     from inqtrix.report_profiles import ReportProfile
 
     for profile in ReportProfile:
         await _save(service, USER, last_research_profile=profile.value)
         stored = await service.get_preferences(user_id=USER)
         assert stored.last_research_profile == profile.value
-    for tier in AGENT_TIERS:
+    for tier in TierId:
         await _save(service, USER, last_agent_tier=tier)
         stored = await service.get_preferences(user_id=USER)
         assert stored.last_agent_tier == tier

@@ -23,6 +23,7 @@ from inqtrix.auth.permissions import (
     share_permissions_satisfying,
 )
 from inqtrix.storage.identity_orm import (
+    active_account,
     audit_log,
     resource_shares,
     users,
@@ -207,6 +208,7 @@ async def lock_active_users(
     *,
     tenant_id: str,
     user_ids: Sequence[uuid.UUID],
+    exclude_erasing: bool = False,
 ) -> bool:
     """Share-lock canonical users in UUID order and require all to be active.
 
@@ -226,7 +228,7 @@ async def lock_active_users(
             .where(
                 users.c.tenant_id == tenant_id,
                 users.c.id.in_(expected),
-                users.c.disabled_at.is_(None),
+                active_account() if exclude_erasing else users.c.disabled_at.is_(None),
             )
             .order_by(users.c.id)
             .with_for_update(read=True)

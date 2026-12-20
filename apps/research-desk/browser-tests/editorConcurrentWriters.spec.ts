@@ -179,6 +179,9 @@ test('deleting a conflict copy from its bar deletes that copy only', async ({ pa
   await noticeAtOriginal(page).getByRole('button', { exact: true, name: 'Kopie öffnen' }).click()
 
   await barAtCopy(page).getByRole('button', { exact: true, name: 'Kopie löschen' }).click()
+  const confirmation = page.getByRole('dialog', { name: 'Dokument löschen?' })
+  await confirmation.getByRole('button', { name: 'Löschen', exact: true }).click()
+  await expect(confirmation).toHaveCount(0)
 
   await expect(page.getByTestId('tree-item')).toHaveCount(1)
   await expect.poll(() => server.requestsOf('DELETE')).toEqual([`DELETE /v1/editor/documents/${copy.id}`])

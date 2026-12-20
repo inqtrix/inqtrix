@@ -60,6 +60,9 @@ per five minutes. The timestamp is operator forensics ("is this token
 still in use?"), not an audit log — per-request writes would turn
 every verification into a hot-row update."""
 
+DAY_SECONDS = 86_400.0
+"""Seconds in a day: the unit of every token lifetime and bound set in days."""
+
 _UNAUTHORIZED_DETAIL = {
     "error": {
         "message": "Invalid access token",
@@ -598,7 +601,7 @@ class PatService:
             secret_hmac=hash_pat_secret(self._pepper, secret),
             created_at=now,
             expires_at=(
-                now + ttl_days * 86_400.0 if ttl_days is not None else None
+                now + ttl_days * DAY_SECONDS if ttl_days is not None else None
             ),
             last_used_at=None,
             revoked_at=None,

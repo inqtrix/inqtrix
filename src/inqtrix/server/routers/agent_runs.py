@@ -539,9 +539,9 @@ def build_router(container: "AppContainer") -> APIRouter:
         principal: Principal = Depends(principal_dep),
         visible_to: UserContext | None = Depends(user_context_dep),
     ):
-        """Copy the artifact into a NEW editor document (copy-out).
+        """Return portable Markdown or copy it to a new editor document.
 
-        Deliberately NOT idempotent: each call creates a fresh document
+        Each editor export creates a fresh document
         owned by the caller. A view share suffices — exporting reads the
         run and writes only into the caller's own namespace.
         """
@@ -554,12 +554,18 @@ def build_router(container: "AppContainer") -> APIRouter:
         if error is not None:
             return error
         target = body.get("target", "editor_document")
-        if target != "editor_document":
+        if target not in ("markdown", "editor_document"):
             return error_response(
                 400,
-                "target must be 'editor_document'.",
+                "target must be 'editor_document' or 'markdown'.",
                 "invalid_request_error",
             )
+        expected = body.get("expected_revision")
+        if (target == "markdown" or "expected_revision" in body) and (type(expected) is not int or expected < 1):
+            return error_response(400, "A positive expected_revision is required.", "invalid_request_error")
+        language = body.get("language", "en")
+        if language not in ("de", "en"):
+            return error_response(400, "Unsupported export language.", "invalid_request_error")
         title = body.get("title")
         if title is not None and not isinstance(title, str):
             return error_response(
@@ -573,16 +579,21 @@ def build_router(container: "AppContainer") -> APIRouter:
                 "invalid_request_error",
             )
         try:
+            if target == "markdown":
+                artifact, markdown = await service.export_markdown(
+                    run_id=run_id, artifact_id=artifact_id, expected_revision=expected,
+                    visible_to=visible_to, language=language,
+                )
+                return JSONResponse(
+                    status_code=200,
+                    content={"revision": artifact.revision, "content_markdown": markdown},
+                )
             workspace_id = await workspace_id_for_write(req, principal, users, body)
-        except HTTPException as exc:
-            return JSONResponse(status_code=exc.status_code, content=exc.detail)
-        caller_user_id = (
-            principal.user_id
-            if principal.kind in ("oidc_session", "pat")
-            else None
-        )
-        try:
+            caller_user_id = principal.user_id if principal.kind in ("oidc_session", "pat") else None
             document = await service.export_artifact(
+                expected_revision=expected,
+                visible_to=visible_to,
+                language=language,
                 run_id=run_id,
                 artifact_id=artifact_id,
                 title=title,
@@ -593,6 +604,14 @@ def build_router(container: "AppContainer") -> APIRouter:
             )
         except ArtifactNotFound:
             return error_response(404, "Artifact not found", "not_found")
+        except HTTPException as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.detail)
+        except ArtifactRevisionConflict as exc:
+            return error_response(
+                409, "The artifact has changed in the meantime.", "conflict", current_revision=exc.current_revision,
+            )
+        except ArtifactLocked:
+            return error_response(409, "The artifact is not ready.", "conflict")
         except AgentControlUnavailable as exc:
             return error_response(502, str(exc), "server_error")
         except IntegrityError:

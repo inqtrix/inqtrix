@@ -32,16 +32,33 @@ def test_mixed_valid_and_unknown_citations_keep_only_the_valid_subset() -> None:
     assert [reference["label"] for reference in projected] == ["K2"]
 
 
+def test_citation_labels_take_precedence_over_link_destinations() -> None:
+    other = {"label": "W2", "url": "https://example.test/one#details"}
+    ledger = [*LEDGER, other]
+    web, document = LEDGER
+    assert _result_references("[K2] and [W1](https://example.test/one)", ledger) == LEDGER
+    assert _result_references("[K2] and [site](https://example.test/one)", ledger) == [document]
+    assert _result_references("[K2] and [site](https://elsewhere.test)", ledger) == [document]
+    assert _result_references("[W1](https://example.test/one)", ledger) == [web]
+    assert _result_references("[K2](https://example.test/one)", ledger) == [document]
+    assert _result_references("[K2] and `[code](https://example.test/one)`", ledger) == [document]
+    assert _result_references("[W9] and [site](https://example.test/one)", ledger) == []
+    assert _result_references("[site](https://example.test/one)", LEDGER) == [web]
+
+
 class _Deps:
     def __init__(self, user_text: str = "") -> None:
+        from inqtrix.providers.gateway import ModelGateway
+
         self.llm = object()
         self.model = "model"
         self.reasoning_effort = None
+        self.model_gateway = ModelGateway(self.llm, models=None, platform=None, timeout_seconds=30)
+        self.model_route = self.model_gateway.route("agent_kernel")
         self.timeout = 30.0
         self.question = "What does GPT-5.6 Sol cost?"
         self.answer_language = resolve_answer_language(self.question)
         self._user_text = user_text
-        self.usage: list[tuple[int, int]] = []
         self.events: list[tuple[str, dict[str, Any]]] = []
 
     def user_text(self) -> str:
@@ -50,9 +67,6 @@ class _Deps:
 
     def check_abort(self) -> None:
         return
-
-    def book_usage(self, prompt: int, completion: int) -> None:
-        self.usage.append((prompt, completion))
 
     def emit(self, event_type: str, payload: dict[str, Any]) -> None:
         self.events.append((event_type, payload))
@@ -79,7 +93,6 @@ def test_bounded_repair_is_used_before_reference_projection(monkeypatch) -> None
     )
 
     assert answer == "Korrigierte Aussage [W1]."
-    assert deps.usage == [(11, 3)]
     assert [reference["label"] for reference in _result_references(answer, LEDGER)] == [
         "W1"
     ]
@@ -111,7 +124,6 @@ def test_failed_repair_marks_unknown_label_and_preserves_valid_citation(
     assert "[W1]" in answer
     assert "[W9]" not in answer
     assert "[unsupported: W9]" in answer
-    assert deps.usage == [(7, 2)]
     assert [reference["label"] for reference in _result_references(answer, LEDGER)] == [
         "W1"
     ]
@@ -149,7 +161,6 @@ def test_final_answer_repairs_registered_internal_ids_without_unknown_labels(mon
     assert answer == "Supported [W1]."
     assert len(calls) == 1
     assert calls[0]["internal_reference_ids"] == ["opaque-evidence-key"]
-    assert deps.usage == [(7, 2)]
 
 
 def test_failed_internal_id_repair_does_not_publish_the_unclean_final_answer(monkeypatch):
@@ -161,7 +172,6 @@ def test_failed_internal_id_repair_does_not_publish_the_unclean_final_answer(mon
     monkeypatch.setattr("inqtrix.agents.report_quality.validate_and_repair_citations", fail)
     with pytest.raises(CitationValidationFailed):
         _validate_kernel_answer_citations(deps, "Supported [W1]. opaque-evidence-key", ledger)
-    assert deps.usage == [(7, 2)]
 
 
 def test_internal_id_repair_provider_failure_cannot_publish_the_original(monkeypatch):
@@ -173,7 +183,6 @@ def test_internal_id_repair_provider_failure_cannot_publish_the_original(monkeyp
     monkeypatch.setattr("inqtrix.agents.report_quality.validate_and_repair_citations", fail)
     with pytest.raises(CitationValidationFailed, match="Internal reference metadata"):
         _validate_kernel_answer_citations(deps, "Supported [W1]. opaque-evidence-key", ledger)
-    assert deps.usage == []
 
 
 def test_an_id_from_an_earlier_user_turn_is_not_a_leak(monkeypatch) -> None:
@@ -203,11 +212,12 @@ def test_an_id_from_an_earlier_user_turn_is_not_a_leak(monkeypatch) -> None:
             ),),
         ),
     )
+    extra, history = _request_user_text(request)
     deps = KernelDeps(
         run_id="run_resumed", control=None, platform=None, llm=None,
         model=None, reasoning_effort=None, timeout=1,
         question=request.question,
-        request_user_text=_request_user_text(request),
+        request_user_text=extra, saved_user_words=history,
     )
     # Hydration never ran on this segment; the request still carries it.
     assert deps.session_history == ""

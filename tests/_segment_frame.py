@@ -64,12 +64,11 @@ class TimelineBody:
         timeline: list[str],
         *,
         raises: BaseException | None = None,
-        usage: Any = None,
         close_thread: Any = None,
     ) -> None:
         self.timeline = timeline
+        self.metered = True
         self.raises = raises
-        self.usage = usage or (lambda: dict(USAGE))
         self.close_thread = close_thread or self._close_thread
 
     async def _close_thread(self) -> None:
@@ -81,16 +80,24 @@ class TimelineBody:
     async def _outcome_record(self, final: str) -> None:
         self.timeline.append(f"outcome:{final}")
 
-    def leave_closing(self, context: Any) -> None:
+    async def leave_closing(self, context: Any) -> None:
         closing = context.segment.closing
-        closing.usage = self.usage
+        from inqtrix.harness.contracts.budget import BudgetPurpose, current_budget_guard
+
+        if self.metered:
+            guard = current_budget_guard()
+            ticket = await guard.reserve_call(
+                purpose=BudgetPurpose.ANSWER, provider="local", model="test",
+                est_input_tokens=USAGE["prompt_tokens"], max_output_tokens=USAGE["completion_tokens"],
+            )
+            guard.settle_call(ticket, input_tokens=USAGE["prompt_tokens"], output_tokens=USAGE["completion_tokens"], sent=True)
         closing.open_calls = self._open_calls
         closing.outcome_record = self._outcome_record
         closing.close_thread = self.close_thread
 
     async def run(self, _request: Any, *, runtime: Any, context: Any) -> RunResult:
         del runtime
-        self.leave_closing(context)
+        await self.leave_closing(context)
         if self.raises is not None:
             raise self.raises
         return RunResult(answer="Fertig.", raw={"answer": "Fertig.", "usage": {}, "result_state": {}})
@@ -119,7 +126,7 @@ class ModelCallBody(TimelineBody):
 
     async def run(self, _request: Any, *, runtime: Any, context: Any) -> RunResult:
         del runtime
-        self.leave_closing(context)
+        await self.leave_closing(context)
         if self.lane_work is not None:
             await aio.run_legacy_segment(self.lane_work)
         self.started.set()
@@ -153,6 +160,7 @@ def segment() -> SegmentBinding:
 
 
 async def execute(handle: TimelineHandle, body: TimelineBody, *, quota: TimelineQuota | None = None) -> None:
+    body.metered = quota is not None
     await execute_run_request(
         handle,
         workflow=workflow_of(body),

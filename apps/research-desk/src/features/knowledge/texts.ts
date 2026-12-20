@@ -44,6 +44,14 @@ const de = {
     viewerVerified: 'belegt',
     viewerVerifiedTooltip: 'Zitat wörtlich in der Quelle verifiziert',
     viewerNoMatches: 'Textstelle nicht gefunden — das Dokument wird ohne Hervorhebung angezeigt.',
+    // The phases of a knowledge run, each in its three tenses: to come, running, done.
+    phases: {
+      contextualize: { upcoming: 'Frage präzisieren', running: 'Präzisiert die Frage', done: 'Frage präzisiert' },
+      decompose: { upcoming: 'Frage zerlegen', running: 'Zerlegt die Frage', done: 'Frage zerlegt' },
+      retrieve: { upcoming: 'Wissen durchsuchen', running: 'Durchsucht das Wissen', done: 'Wissen durchsucht' },
+      gate: { upcoming: 'Belege prüfen', running: 'Prüft die Belege', done: 'Belege geprüft' },
+      answer: { upcoming: 'Antwort schreiben', running: 'Schreibt die Antwort', done: 'Antwort geschrieben' },
+    },
   },
 } as const
 
@@ -88,6 +96,14 @@ const en = {
     viewerVerified: 'verified',
     viewerVerifiedTooltip: 'Quote verified verbatim in the source',
     viewerNoMatches: 'Passage not found — showing the document without highlighting.',
+    // The phases of a knowledge run, each in its three tenses: to come, running, done.
+    phases: {
+      contextualize: { upcoming: 'Refine the question', running: 'Refining the question', done: 'Question refined' },
+      decompose: { upcoming: 'Split the question', running: 'Splitting the question', done: 'Question split' },
+      retrieve: { upcoming: 'Search the knowledge', running: 'Searching the knowledge', done: 'Knowledge searched' },
+      gate: { upcoming: 'Check the evidence', running: 'Checking the evidence', done: 'Evidence checked' },
+      answer: { upcoming: 'Write the answer', running: 'Writing the answer', done: 'Answer written' },
+    },
   },
 } as const
 

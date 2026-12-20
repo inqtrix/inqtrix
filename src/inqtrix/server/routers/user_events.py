@@ -15,8 +15,10 @@ from inqtrix.auth.principal_generation import PrincipalChangedError
 from inqtrix.services.request_parsing import error_response
 
 if TYPE_CHECKING:
+    import uuid
+
     from inqtrix.server.container import AppContainer
-    from inqtrix.user_events import UserInvalidation
+    from inqtrix.user_events import UserEventStore, UserInvalidation
 
 _KEEPALIVE_SECONDS = 5.0
 """How often a quiet stream proves itself alive to the browser and to proxies."""
@@ -46,13 +48,54 @@ def _sse_frame(
     return "\n".join(lines) + "\n\n"
 
 
-def _invalidation_frame(event: "UserInvalidation") -> str:
+def _named(payload: dict[str, Any], stream: str | None) -> dict[str, Any]:
+    """*payload* naming the subscription of a bundled stream it belongs to, when it has one."""
+    return payload if stream is None else {**payload, "stream": stream}
+
+
+def _invalidation_frame(event: "UserInvalidation", *, stream: str | None = None) -> str:
     payload: dict[str, Any] = {"scope": event.scope}
     if event.resource_type is not None:
         payload["resource_type"] = event.resource_type
     if event.resource_id is not None:
         payload["resource_id"] = event.resource_id
-    return _sse_frame("invalidate", payload, event_id=event.id)
+    return _sse_frame("invalidate", _named(payload, stream), event_id=event.id)
+
+
+def ready_frame(user_id: "uuid.UUID", cursor: int, *, stream: str | None = None) -> str:
+    """The first frame of a user's invalidations: whose they are, and the cursor they start after."""
+    return _sse_frame("ready", _named({"user_id": str(user_id), "cursor": str(cursor)}, stream))
+
+
+async def read_invalidation_frames(
+    store: "UserEventStore",
+    *,
+    tenant_id: str,
+    user_id: "uuid.UUID",
+    cursor: int,
+    stream: str | None = None,
+) -> tuple[list[str], int]:
+    """One page of the user's invalidations after *cursor* as frames, and the cursor after them.
+
+    A cursor that no longer fits gives one ``reset`` frame and moves to the store's current cursor.
+    With *stream* every frame names it, as the bundled event stream sends them.
+    """
+    page = await store.page_after(tenant_id=tenant_id, target_user_id=user_id, cursor=cursor)
+    frames: list[str] = []
+    if page.reset_required:
+        frames.append(_sse_frame("reset", _named({}, stream)))
+        cursor = page.current_cursor
+    for event in page.events:
+        frames.append(_invalidation_frame(event, stream=stream))
+        cursor = event.id
+    return frames, cursor
+
+
+def next_check() -> float:
+    """When a quiet stream reads its page again, on the monotonic clock; the user's own stream checks its
+    credential then too. Only a read finds a cursor that no longer fits: the wake-up compares ids and stays
+    silent when they became smaller."""
+    return time.monotonic() + random.uniform(*_CHECK_WINDOW_SECONDS)
 
 
 def build_router(container: "AppContainer") -> APIRouter:
@@ -111,38 +154,27 @@ def build_router(container: "AppContainer") -> APIRouter:
                 and current.tenant_id == tenant_id
             )
 
-        def _next_check() -> float:
-            return time.monotonic() + random.uniform(*_CHECK_WINDOW_SECONDS)
-
         async def _events():
             nonlocal cursor
             if not await _still_authorized():
                 return
-            check_at = _next_check()
-            yield _sse_frame(
-                "ready",
-                {"user_id": str(expected_user_id), "cursor": str(cursor)},
-            )
+            check_at = next_check()
+            yield ready_frame(expected_user_id, cursor)
             read_page = True
             while True:
                 if await request.is_disconnected():
                     return
                 if read_page:
-                    page = await store.page_after(
+                    frames, cursor = await read_invalidation_frames(
+                        store,
                         tenant_id=tenant_id,
-                        target_user_id=expected_user_id,
+                        user_id=expected_user_id,
                         cursor=cursor,
                     )
-                    if page.reset_required:
+                    for frame in frames:
                         if not await _still_authorized():
                             return
-                        yield _sse_frame("reset", {})
-                        cursor = page.current_cursor
-                    for event in page.events:
-                        if not await _still_authorized():
-                            return
-                        yield _invalidation_frame(event)
-                        cursor = event.id
+                        yield frame
                 read_page = await store.wait_for_change(
                     tenant_id=tenant_id,
                     target_user_id=expected_user_id,
@@ -154,9 +186,7 @@ def build_router(container: "AppContainer") -> APIRouter:
                 if time.monotonic() >= check_at:
                     if not await _still_authorized():
                         return
-                    check_at = _next_check()
-                    # Only a read finds a cursor that no longer fits: the wake-up
-                    # compares ids and stays silent when they became smaller.
+                    check_at = next_check()
                     read_page = True
                 yield ": keepalive\n\n"
 

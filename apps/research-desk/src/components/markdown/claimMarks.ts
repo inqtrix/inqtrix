@@ -94,6 +94,7 @@ function collectWords(
   words: Word[],
 ) {
   for (const child of node.children ?? []) {
+    if (child.type === 'element' && child.tagName === 'a' && isCitationHref(child.properties?.href)) continue
     parents.set(child, node)
     if (child.type === 'text') {
       for (const match of (child.value ?? '').matchAll(WORD)) {

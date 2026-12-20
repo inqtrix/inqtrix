@@ -163,25 +163,6 @@ describe('agent activity presentation', () => {
     }, de)).toBe('Veraltetes Task-Budget wird ignoriert')
   })
 
-  it('renders operation result metrics without relabelling them as sources', () => {
-    expect(activityDisplayText({
-      detail: 'Welche Marktprognosen widersprechen sich?',
-      kind: 'searching',
-      metrics: { result_count: 4 },
-      operationCode: 'web_instant',
-    }, de)).toContain('4 Ergebnisse')
-  })
-
-  it('counts a single result, reference and claim in the singular', () => {
-    // A plural-only count would read
-    // "Projektwissen-Suche · 1/1 · 1 Ergebnisse".
-    const search = { detail: '', kind: 'searching', operationCode: 'knowledge_search', status: 'completed', current: 1, total: 1 } as const
-    expect(activityDisplayText({ ...search, metrics: { result_count: 1, reference_count: 1, claim_count: 1 } }, de))
-      .toBe('Projektwissen-Suche · 1/1 · 1 Ergebnis · 1 Beleg · 1 Aussage')
-    expect(activityDisplayText({ ...search, metrics: { result_count: 2, reference_count: 0, claim_count: 3 } }, de))
-      .toBe('Projektwissen-Suche · 1/1 · 2 Ergebnisse · 0 Belege · 3 Aussagen')
-  })
-
   it('says a failed reading failed instead of calling it finished', () => {
     const reading = { kind: 'reading', operationCode: 'document_analysis', detail: 'KI-Verordnung', total: 32 } as const
     const unread = activityDisplayText({ ...reading, current: 0, status: 'failed' }, de)

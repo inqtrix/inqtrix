@@ -119,6 +119,22 @@ for (const [style, shown, edited] of [
   })
 }
 
+test('the conversation uses the compact paragraph and list rhythm in both readers', async ({ page }) => {
+  for (const surface of ['renderer-chat', 'editor-embedded']) {
+    await page.goto(`${FIXTURE}?surface=${surface}`)
+    const body = page.locator('.chat-markdown')
+    await expect(body.locator('p').first()).toBeVisible()
+    expect.soft(await body.locator('p').first().evaluate((el) => getComputedStyle(el).marginBottom)).toBe('8px')
+    // Compare the line-height ratio. WebKit serialises a 20.3px line
+    // as 20.299999px at this font size.
+    const ratio = await body.locator('li').first().evaluate((el) => {
+      const style = getComputedStyle(el)
+      return Number.parseFloat(style.lineHeight) / Number.parseFloat(style.fontSize)
+    })
+    expect.soft(ratio.toFixed(5)).toBe('1.45000')
+  }
+})
+
 test('the two styles are two: they set the same text differently', async ({ page }) => {
   // Without this the comparisons above could hold for one style used twice.
   await page.setViewportSize({ height: 900, width: 1440 })

@@ -2,7 +2,7 @@
 
 The OpenAI-compatible chat endpoint remains request/response oriented.
 This module backs the native ``/v1/runs`` surface: it accepts research
-jobs, caps active provider work, keeps a bounded FIFO queue, and exposes
+jobs, caps active provider work, keeps a bounded run queue, and exposes
 short-lived event buffers for browser UIs.
 """
 
@@ -17,9 +17,10 @@ import uuid
 from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
-from queue import Queue
 from functools import partial
 from typing import Any, Callable
+
+from collections import Counter
 
 from inqtrix import aio
 from inqtrix.auth.log_redaction import log_authorization_denial
@@ -32,16 +33,27 @@ from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.auth.shares import ShareFacts
 from inqtrix.constants import RUN_INCOGNITO_RETENTION_SECONDS
 from inqtrix.exceptions import RunAccessDenied, RunCleanupFailed, RunNotFound
+from inqtrix.constants import DEFAULT_LANE_WEIGHTS
+from inqtrix.harness.contracts.capacity import TierLane
+from inqtrix.runs.admission import LaneSchedule, lane_for
 from inqtrix.harness.contracts.errors import AuthorizationRevoked
-from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT
+from inqtrix.harness.contracts.events import BUDGET_UPDATED_EVENT, TOOL_ATTEMPT_EVENT
+from inqtrix.harness.contracts.segments import ProgressRoute
 from inqtrix.observability.context import bind_log_context
 from inqtrix.observability.incognito import incognito_request
 from inqtrix.observability.otel import run_execute_span
 from inqtrix.observability.propagation import inject_traceparent
 from inqtrix.execution_failures import terminate_native_run
 from inqtrix.pagination import keyset_page
+from inqtrix.runs.event_tail import TailHub, TailKey, TailSubscription, ring_rows_after
+from inqtrix.runs.live_channel import Wake
+from inqtrix.project.agent_sessions_ports import Followup
+from inqtrix.harness.contracts.budget import BudgetExtension, BudgetAccount, BudgetView, RootBudget
+from inqtrix.harness.contracts.ports import BudgetTransitions
+from inqtrix.quota.models import RunQuota
 from inqtrix.runs.ports import InProcessCheckpointCleanup, RunStoreMetrics
 from inqtrix.runs.records import (
+    HUMAN_WAIT_STATUSES,
     IMPORTED_RUN_CONTRACT,
     RunActive,
     RunHandle,
@@ -51,32 +63,40 @@ from inqtrix.runs.records import (
     RunRecord,
     RunSessionActive,
     RunStatus,
-    RunSubscription,
     RunWork,
     TERMINAL_RUN_STATUSES,
     WAITING_RUN_STATUSES,
 )
 from inqtrix.runs.shared import (
+    snapshot_with_budget,
     ADMIN_CANCEL_REASON,
     BINDING_ASKED_STATUS,
+    EVENT_PAGE_LIMIT,
     binding_overview_payload,
     inline_on_loop,
     on_transition_lane,
     clipped_question,
     access_annotation,
-    build_child_progress_payload,
     build_run_summary,
+    child_link_of,
+    event_catalog,
+    snapshot_after_events,
     expand_run_event,
+    plan_child_progress,
+    row_schema_version,
     run_elapsed_seconds,
-    run_segment_id,
-    should_project_child_event,
+    run_list_summary,
     status_value,
+    stored_event,
+    terminal_audit_outcome,
 )
 from inqtrix.runtime_logging import new_run_id
 from inqtrix.settings import ServerSettings
 from inqtrix.urls import sanitize_error
 from inqtrix.harness.contracts.events import (
     CHILD_PROGRESS_EVENT,
+    EventOutcome,
+    PendingEvent,
     RUN_CANCELLED_EVENT,
     RUN_CANCEL_REQUESTED_EVENT,
     RUN_COMPLETED_EVENT,
@@ -96,7 +116,7 @@ class RunStore:
 
     Args:
         max_concurrent: Maximum number of actively executing research jobs.
-            Additional accepted jobs stay in the FIFO queue.
+            Additional accepted jobs wait for weighted dispatch.
         max_queue_size: Maximum number of waiting jobs. Active jobs do not
             count against this number.
         completed_ttl_seconds: How long terminal records remain queryable
@@ -121,10 +141,12 @@ class RunStore:
         event_buffer_size: int,
         waiting_ttl_seconds: float = 7 * 24 * 3600.0,
         max_concurrent_per_user: int | None = None,
+        lane_weights: tuple[int, int, int] = DEFAULT_LANE_WEIGHTS,
         audit_service_starts: bool = True,
         incognito_ttl_seconds: int = RUN_INCOGNITO_RETENTION_SECONDS,
     ) -> None:
         self._audit_service_starts = bool(audit_service_starts)
+        self.budget_transitions: BudgetTransitions | None = None
         self._max_concurrent = _require_minimum(
             "max_concurrent", max_concurrent, minimum=1
         )
@@ -150,6 +172,8 @@ class RunStore:
                 "max_concurrent_per_user", max_concurrent_per_user, minimum=1
             )
         self._max_concurrent_per_user = max_concurrent_per_user
+        self._schedule = LaneSchedule(lane_weights)
+        self.budget_accounts: dict[str, BudgetAccount] = {}
         self._records: dict[str, RunRecord] = {}
         self._pending: deque[str] = deque()
         self._running_count = 0
@@ -159,9 +183,20 @@ class RunStore:
         self._resource_access_guard: Callable[..., Any] | None = None
         self._restrict_share_workspaces = False
         self._authority: MemoryAuthorityCoordinator | None = None
-        self._session_retention: Callable[..., bool] | None = None
+        self._agent_sessions = None
         self._checkpoint_cleanup: InProcessCheckpointCleanup | None = None
         self._segments: set[asyncio.Task[None]] = set()
+        self._tail = TailHub(self._tail_events, job_kind="Native run")
+
+    @property
+    def budget_lock(self):
+        """Serialize segment writes with the run's submission and terminal transition."""
+        return self._lock
+
+    @property
+    def tail(self) -> TailHub:
+        """The tail that feeds the live viewers of this store's runs."""
+        return self._tail
 
     def bind_checkpoint_cleanup(self, cleanup: InProcessCheckpointCleanup) -> None:
         """Bind execution-cache cleanup before deleting its authorized run anchor.
@@ -171,12 +206,13 @@ class RunStore:
         """
         self._checkpoint_cleanup = cleanup
 
-    def bind_session_retention(self, predicate: Callable[..., bool]) -> None:
-        """Use the saved-session registry as the conversation retention authority."""
-        self._session_retention = predicate
+    def bind_agent_sessions(self, sessions: Any, document: Callable[..., Any] | None) -> None:
+        self._agent_sessions = sessions
+        sessions.bind_inputs(self._lock, self._records.get, self._authority, document)
 
     async def aclose(self) -> None:
-        """Ask every running body to stop, and wait until each has ended."""
+        """End the live streams, ask every running body to stop, and wait until each has ended."""
+        await self._tail.aclose()
         with self._lock:
             for record in self._records.values():
                 if record.status == RunStatus.RUNNING:
@@ -268,6 +304,7 @@ class RunStore:
             completed_ttl_seconds=settings.run_completed_ttl_seconds,
             event_buffer_size=settings.run_event_buffer_size,
             max_concurrent_per_user=settings.run_max_concurrent_per_user,
+            lane_weights=settings.run_lane_weights,
             audit_service_starts=audit_service_starts,
             incognito_ttl_seconds=settings.run_incognito_retention_seconds,
         )
@@ -289,8 +326,13 @@ class RunStore:
         kind: str = "standard",
         parent_run_id: str | None = None,
         root_run_id: str | None = None,
+        expected_parent_attempt: int | None = None,
         session_id: str | None = None,
         origin_key: str | None = None,
+        child_batch_size: int = 1,
+        root_budget: RootBudget | None = None,
+        run_quota: RunQuota | None = None,
+        followup: Followup | None = None,
     ) -> dict[str, Any]:
         """Create a queued run and dispatch it if capacity is available.
 
@@ -307,6 +349,9 @@ class RunStore:
                 every historical caller byte-identical).
             parent_run_id: Spawning agent run for ``agent_child`` rows.
             root_run_id: Tree root for child rows.
+            expected_parent_attempt: Accepted for :class:`RunStorePort`
+                parity; in-process execution has no claim another worker
+                could take over, so the parent's attempt is not checked.
             session_id: Saved Agent or Knowledge session grouping.
 
         Returns:
@@ -315,6 +360,13 @@ class RunStore:
         Raises:
             RunQueueFull: When the waiting queue is already full.
         """
+        if followup is not None and (
+            self._agent_sessions is None or not followup.matches(
+                kind, mode, parent_run_id, session_id, created_by_tenant_id or "default", created_by_user_id, workspace_id,
+            )
+        ):
+            raise RunSessionActive(str(session_id))
+        del expected_parent_attempt
         stored_request_payload = deepcopy(request_payload or {})
         # Carry the submitter's trace context in the run row (W3C
         # traceparent) so a later worker segment parents its execution
@@ -385,6 +437,7 @@ class RunStore:
                 execution_actor_user_id = root.execution_actor_user_id
                 execution_scopes = root.execution_scopes
                 workspace_id = root.workspace_id
+                session_id = root.session_id
             elif self._authority is not None:
                 authority_stack.enter_context(
                     self._authority.creation_guard(
@@ -393,11 +446,9 @@ class RunStore:
                     )
                 )
             if kind == "agent" and parent_run_id is None and session_id:
-                active_statuses = {
-                    RunStatus.QUEUED,
-                    RunStatus.RUNNING,
-                    *WAITING_RUN_STATUSES,
-                }
+                if self._agent_sessions is not None and not self._agent_sessions.can_start(session_id, followup):
+                    raise RunSessionActive(session_id)
+                active_statuses = {RunStatus.QUEUED, RunStatus.RUNNING, *WAITING_RUN_STATUSES}
                 if any(
                     record.kind == "agent"
                     and record.parent_run_id is None
@@ -413,32 +464,13 @@ class RunStore:
                 raise RunQueueFull("native run queue is full")
             if (
                 self._max_concurrent_per_user is not None
+                and parent_run_id is None
                 and execution_actor_user_id is not None
             ):
-                # Fairness bound UNDER the global cap: a recount over the
-                # (TTL-bounded) records, leak-free by construction and
-                # EXACT here (the whole submit holds self._lock, so two
-                # submits by one canonical actor serialize — unlike the
-                # Postgres path,
-                # which is an approximate bound under READ COMMITTED).
-                #
-                # What is COUNTED: QUEUED+RUNNING standard runs and agent
-                # CHILDREN — the runs that actually occupy an execution
-                # slot. EXCLUDED: WAITING runs (parked, slot-free) AND
-                # agent PARENTS (kind='agent'), which park almost
-                # immediately and would otherwise contend against their
-                # OWN children for the user's budget (self-starvation).
-                # So one agent tree costs the user its children, not the
-                # orchestrator on top.
-                #
-                # Scope is the effective actor UUID only: run storage is
-                # single-tenant today; the row tenant remains the RLS boundary.
+                # The submit lock serializes the count with queue insertion.
                 in_flight = sum(
-                    1
+                    record.occupies_user_slot(execution_actor_user_id)
                     for record in self._records.values()
-                    if record.execution_actor_user_id == execution_actor_user_id
-                    and record.kind != "agent"
-                    and record.status in (RunStatus.QUEUED, RunStatus.RUNNING)
                 )
                 if in_flight >= self._max_concurrent_per_user:
                     raise RunPerUserLimit("per-user in-flight run cap reached")
@@ -468,7 +500,19 @@ class RunStore:
                 parent_task_id=parent_task_id or None,
                 parent_task_attempt=(parent_task_attempt or None),
             )
+            if run_quota is not None:
+                if run_quota.charge_local is None:
+                    raise TypeError("In-process run admission requires the in-process quota store.")
+                run_quota.charge_local(run_quota, followup.charge_id if followup else None)
+            if self._agent_sessions is not None and kind == "agent" and not parent_run_id and session_id:
+                self._agent_sessions.root_started(session_id, followup, run_id)
             record.events = deque(maxlen=self._event_buffer_size)
+            if root_budget is not None:
+                self.budget_accounts[run_id] = root_budget.account(run_id)
+            elif kind == "agent_child" and self.budget_transitions is not None:
+                self.budget_accounts.update(self.budget_transitions.open_child(
+                    self.budget_accounts, parent_run_id, run_id, child_batch_size,
+                ))
             self._records[run_id] = record
             self._pending.append(run_id)
             self._emit_locked(
@@ -835,7 +879,8 @@ class RunStore:
                 id_of=lambda item: item[0].run_id,
             )
             summaries = [
-                self._summary_locked(record, shared=shared) for record, shared in page
+                run_list_summary(self._summary_locked(record, shared=shared))
+                for record, shared in page
             ]
             return summaries, next_cursor
 
@@ -843,7 +888,7 @@ class RunStore:
         """In-process queue load under the store lock (see the port)."""
         with self._lock:
             return RunStoreMetrics(
-                queued=len(self._pending),
+                by_lane=dict(Counter(self._lane_of(rid) for rid in self._pending)),
                 active=self._running_count,
                 capacity=self._max_concurrent,
             )
@@ -986,8 +1031,10 @@ class RunStore:
         """Cancel one run tree and return ids touched under the store lock."""
         with self._lock:
             self._cleanup_locked()
-            record, shared = self._record_locked(
-                run_id,
+            record = self._raw_record_locked(run_id)
+            # No grant names a child: it stops under the grant on its canonical root.
+            _root, shared = self._record_locked(
+                record.root_run_id or record.run_id,
                 workspace_id=workspace_id,
                 visible_to=visible_to,
             )
@@ -1118,35 +1165,32 @@ class RunStore:
         if record.status == RunStatus.QUEUED:
             self._remove_pending_locked(record.run_id)
             record.cancel_event.set()
-            self._mark_terminal_locked(record, RunStatus.CANCELLED)
+            reason = reason_override or "cancelled_before_start"
+            self._mark_terminal_locked(record, RunStatus.CANCELLED, reason=reason)
             self._emit_locked(
                 record,
                 RUN_CANCELLED_EVENT,
-                {
-                    "status": "cancelled",
-                    "reason": reason_override or "cancelled_before_start",
-                },
+                {"status": "cancelled", "reason": reason},
             )
             record.work = None
             return self._summary_locked(record)
         if record.status in WAITING_RUN_STATUSES:
             # Nothing is executing — the wait resolves immediately.
             record.cancel_event.set()
-            self._mark_terminal_locked(record, RunStatus.CANCELLED)
+            reason = reason_override or "cancelled_while_waiting"
+            self._mark_terminal_locked(record, RunStatus.CANCELLED, reason=reason)
             record.waiting_since = None
             self._emit_locked(
                 record,
                 RUN_CANCELLED_EVENT,
-                {
-                    "status": "cancelled",
-                    "reason": reason_override or "cancelled_while_waiting",
-                },
+                {"status": "cancelled", "reason": reason},
             )
             record.work = None
             return self._summary_locked(record)
         if record.status == RunStatus.RUNNING:
             record.cancel_event.set()
             record.cancel_reason = reason_override or "client_requested_cancel"
+            # The request crosses into the parent's log, as the run's end does.
             self._emit_locked(
                 record,
                 RUN_CANCEL_REQUESTED_EVENT,
@@ -1154,6 +1198,11 @@ class RunStore:
             )
             return self._summary_locked(record)
         return self._summary_locked(record)
+
+    def _removable_locked(self, record: RunRecord) -> bool:
+        """A terminal parent can still be waiting for a cancelling child's final charge."""
+        account = self.budget_accounts.get(record.run_id)
+        return record.status in TERMINAL_RUN_STATUSES and not (account and account.children_carved)
 
     def delete(
         self,
@@ -1195,7 +1244,7 @@ class RunStore:
                     resource_id=run_id,
                 )
                 raise RunNotFound(run_id)
-            if record.status not in TERMINAL_RUN_STATUSES:
+            if not self._removable_locked(record):
                 raise RunActive(run_id)
             try:
                 authority = (
@@ -1224,7 +1273,10 @@ class RunStore:
                             resource_id=run_id,
                             scope="runs",
                         )
+                    if self._agent_sessions is not None and record.kind == "agent" and record.session_id:
+                        self._agent_sessions.root_deleted(record)
                     del self._records[run_id]
+                    self.budget_accounts.pop(run_id, None)
             except AuthorizationRevoked as exc:
                 raise RunNotFound(run_id) from exc
 
@@ -1235,12 +1287,15 @@ class RunStore:
         workspace_id: str | None = None,
         visible_to: "UserContext | None" = None,
         stream: bool = True,
-    ) -> RunSubscription:
-        """Subscribe to a run's event stream, replaying buffered events.
+        after: int = 0,
+        limit: int = EVENT_PAGE_LIMIT,
+    ) -> TailSubscription:
+        """Subscribe to a run's event stream, replaying the buffered events after *after*.
 
-        ``stream=False`` is the one-shot replay read (JSON polling
-        fallback): same visibility check and replay, but the queue is
-        never registered — ``close()`` then finds nothing to detach.
+        A stream of a running run joins the store's tail on the running loop, in the locked step
+        that reads its replay, and gets its live frames from there; off a loop it gets the replay
+        only. ``stream=False`` is the one-shot replay read (JSON polling fallback): same visibility
+        check, at most *limit* events, no viewer.
         """
         with self._lock:
             self._cleanup_locked()
@@ -1249,26 +1304,35 @@ class RunStore:
                 workspace_id=workspace_id,
                 visible_to=visible_to,
             )
-            queue: Queue = Queue()
-            if stream:
-                record.subscribers.append(queue)
-            return RunSubscription(
-                run_id=run_id,
-                queue=queue,
-                replay=list(record.events),
-                store=self,
+            ended = record.status in TERMINAL_RUN_STATUSES
+            viewer = (
+                self._tail.join(_tail_key(record), head=record.event_seq)
+                if stream and not ended and aio.running_loop() is not None
+                else None
+            )
+            replay = [event for event in record.events if event["sequence"] > after]
+            has_more = not stream and len(replay) > limit
+            return TailSubscription(
+                run_id,
+                after=after,
+                replay=replay[:limit] if has_more else replay,
+                terminal=ended and not has_more,
+                has_more=has_more,
+                viewer=viewer,
             )
 
-    def unsubscribe(self, run_id: str, queue: Queue) -> None:
-        """Remove a queue from the subscriber list if it is still present."""
+    async def _tail_events(
+        self, tenant_id: str, run_id: str, after: int, limit: int
+    ) -> list[dict[str, Any]]:
+        """The buffered events of a watched run after *after*, at most *limit* (the store's tail reads here).
+
+        Raises:
+            TailOverrun: The run's ring rolled over events the tail had not read yet.
+        """
+        del tenant_id
         with self._lock:
             record = self._records.get(run_id)
-            if record is None:
-                return
-            try:
-                record.subscribers.remove(queue)
-            except ValueError:
-                return
+            return [] if record is None else ring_rows_after(record.events, after, limit)
 
     def emit(
         self,
@@ -1291,20 +1355,41 @@ class RunStore:
                 ignored (see :meth:`mark_waiting` — the in-process store
                 has no claim/reclaim to fence).
         """
+        outcomes = self.flush_events(
+            run_id, [PendingEvent(event_type, payload or {})], fence_attempt
+        )
+        return outcomes[0] is EventOutcome.LANDED
+
+    def flush_events(
+        self,
+        run_id: str,
+        events: Sequence[PendingEvent],
+        fence_attempt: int | None = None,
+        *, landed: Callable[[int], None] | None = None,
+    ) -> list[EventOutcome]:
+        """Write *events* to the run's log under the lock; one outcome per event.
+
+        Like the durable store's: *fence_attempt* is ignored here, *landed* learns the run's newest sequence.
+        """
+        del fence_attempt
+        if not events:
+            return []
         with self._lock:
             record = self._raw_record_locked(run_id)
             if record.status in TERMINAL_RUN_STATUSES:
                 log.warning(
-                    "Event %s for run %s discarded: the run is already terminal (%s), "
+                    "Events %s for run %s discarded: the run is already terminal (%s), "
                     "and its event log ends with the terminal event.",
-                    event_type,
+                    ", ".join(event.event_type for event in events),
                     run_id,
                     record.status.value,
                 )
-                return False
+                return [EventOutcome.DROPPED_TERMINAL] * len(events)
             with self._execution_authority_context_locked(record):
-                self._emit_locked(record, event_type, payload or {})
-            return True
+                self._append_events_locked(record, events)
+            if landed is not None:
+                landed(record.event_seq)
+            return [EventOutcome.LANDED] * len(events)
 
     def complete(
         self,
@@ -1313,6 +1398,7 @@ class RunStore:
         *,
         snapshot: dict[str, Any] | None = None,
         fence_attempt: int | None = None,
+        full_answer: bool = False,
     ) -> None:
         """Store the final result and mark the run completed.
 
@@ -1326,9 +1412,9 @@ class RunStore:
                 return
             with self._execution_authority_context_locked(record):
                 if snapshot:
-                    record.snapshot = dict(snapshot)
+                    record.snapshot = snapshot_with_budget(record.snapshot, snapshot)
                 record.result = dict(result)
-                self._mark_terminal_locked(record, RunStatus.COMPLETED)
+                self._mark_terminal_locked(record, RunStatus.COMPLETED, full_answer=full_answer)
                 metrics = (
                     result.get("metrics")
                     if isinstance(result.get("metrics"), dict)
@@ -1351,6 +1437,8 @@ class RunStore:
         message: str,
         *,
         error_type: str = "server_error",
+        meter: str | None = None,
+        detail_code: str = "",
         fence_attempt: int | None = None,
     ) -> None:
         """Mark a run failed with a sanitized error payload.
@@ -1364,11 +1452,11 @@ class RunStore:
             if record.status in TERMINAL_RUN_STATUSES:
                 return
             if error_type == AuthorizationRevoked.code:
-                self._fail_record_locked(record, message, error_type)
+                self._fail_record_locked(record, message, error_type, meter, detail_code)
                 return
             try:
                 with self._execution_authority_context_locked(record):
-                    self._fail_record_locked(record, message, error_type)
+                    self._fail_record_locked(record, message, error_type, meter, detail_code)
             except AuthorizationRevoked:
                 self._fail_record_locked(
                     record,
@@ -1393,13 +1481,14 @@ class RunStore:
             record = self._raw_record_locked(run_id)
             if record.status in TERMINAL_RUN_STATUSES:
                 return
-            self._mark_terminal_locked(record, RunStatus.CANCELLED)
+            reason = record.cancel_reason or reason
+            self._mark_terminal_locked(record, RunStatus.CANCELLED, reason=reason)
             self._emit_locked(
                 record,
                 RUN_CANCELLED_EVENT,
                 {
                     "status": "cancelled",
-                    "reason": record.cancel_reason or reason,
+                    "reason": reason,
                     "snapshot": record.snapshot,
                 },
             )
@@ -1412,12 +1501,16 @@ class RunStore:
         record: RunRecord,
         message: str,
         error_type: str,
+        meter: str | None = None,
+        detail_code: str = "",
     ) -> None:
         """Apply one trusted failed terminal transition under the run lock."""
         record.result = None
         record.error = {
             "message": sanitize_error(message),
             "type": error_type,
+            **({"meter": meter} if meter else {}),
+            **({"code": detail_code} if detail_code else {}),
         }
         self._mark_terminal_locked(record, RunStatus.FAILED)
         self._emit_locked(
@@ -1437,6 +1530,16 @@ class RunStore:
             record, cascade_reason="parent_failed", ended="failed"
         )
 
+    def _human_wait_locked(
+        self, record: RunRecord, status: RunStatus, now: float, *, entering: bool, budget_extension: BudgetExtension | None = None,
+    ) -> None:
+        if self.budget_transitions is None or status not in HUMAN_WAIT_STATUSES:
+            return
+        account = self.budget_accounts.get(record.run_id)
+        if account is not None:
+            root = self.budget_accounts[account.root_run_id]
+            self.budget_accounts[root.run_id] = self.budget_transitions.human_wait(root, entering, now, budget_extension)
+
     def mark_waiting(
         self,
         run_id: str,
@@ -1454,6 +1557,9 @@ class RunStore:
         ALREADY terminal at park time (the last one finished while this
         run was still unwinding towards the park), the run flips straight
         back to QUEUED instead of waiting for a wake-up that fired.
+
+        A pending stop returns False. The caller settles the segment
+        before completing the cancellation.
 
         Args:
             fence_attempt: Accepted for :class:`RunStorePort` parity with
@@ -1473,24 +1579,11 @@ class RunStore:
                     f"run {run_id} cannot wait from status {record.status.value}"
                 )
             if record.cancel_event.is_set():
-                # A cancel is already pending: parking would leave a
-                # cancelled assignment sitting in a waiting status until
-                # its TTL. Resolve the cancel now instead, with the
-                # request's reason; the closure returns normally either way.
-                self._mark_terminal_locked(record, RunStatus.CANCELLED)
-                self._emit_locked(
-                    record,
-                    RUN_CANCELLED_EVENT,
-                    {
-                        "status": "cancelled",
-                        "reason": record.cancel_reason or "cancelled_while_waiting",
-                        "snapshot": record.snapshot,
-                    },
-                )
                 return False
             with self._execution_authority_context_locked(record):
                 now = time.time()
-                self._close_active_interval_locked(record, now)
+                record.close_active_interval(now)
+                self._human_wait_locked(record, waiting, now, entering=True)
                 record.status = waiting
                 record.waiting_since = now
                 record.park_in_flight = True
@@ -1515,6 +1608,7 @@ class RunStore:
         actor_user_id: uuid.UUID | None = None,
         execution_scopes: frozenset[str] = frozenset(),
         control_write: Any = None,
+        budget_extension: BudgetExtension | None = None,
     ) -> dict[str, Any]:
         """Move a waiting run back to QUEUED and dispatch it.
 
@@ -1568,11 +1662,9 @@ class RunStore:
                         record.execution_scopes = frozenset(execution_scopes)
                     previous_status = record.status
                     now = time.time()
-                    self._close_waiting_interval_locked(record, now)
-                    self._begin_segment_locked(
-                        record,
-                        reason=self._resume_reason(previous_status),
-                    )
+                    self._human_wait_locked(record, previous_status, now, entering=False, budget_extension=budget_extension)
+                    record.close_waiting_interval(now)
+                    record.begin_segment(reason=self._resume_reason(previous_status))
                     record.status = RunStatus.QUEUED
                     record.queued_since = now
                     if record.park_in_flight:
@@ -1592,6 +1684,7 @@ class RunStore:
                             "segment_id": record.current_segment_id,
                             "segment_ordinal": record.segment_count,
                         },
+                        project=False,
                     )
                     self._dispatch_locked()
                     return self._summary_locked(record)
@@ -1733,9 +1826,12 @@ class RunStore:
         actor_user_id: "uuid.UUID | None" = None,
         segment_id: str | None = None,
         segment_attempt: int = 0,
+        progress_route: ProgressRoute | None = None,
+        previous_budget: dict[str, Any] | None = None,
     ) -> None:
         handle = RunHandle(
-            self, run_id, cancel_event, segment_id=segment_id, segment_attempt=segment_attempt
+            self, run_id, cancel_event, segment_id=segment_id, segment_attempt=segment_attempt,
+            progress_route=progress_route, previous_budget=previous_budget,
         )
         crashed = False
         # The in-process pendant to the queue worker's binding: every log
@@ -1843,29 +1939,50 @@ class RunStore:
                 self._running_count = max(0, self._running_count - 1)
                 self._dispatch_locked()
 
+    def _lane_of(self, rid: str) -> TierLane:
+        record = self._records[rid]
+        account = self.budget_accounts.get(rid)
+        return lane_for(
+            account.tier if account else record.mode,
+            continuing=record.parent_run_id is not None or record.started_at is not None,
+        )
+
     def _dispatch_locked(self) -> None:
+        limit = self._max_concurrent_per_user
+        active = Counter(
+            item.execution_actor_user_id for item in self._records.values()
+            if item.status == RunStatus.RUNNING and item.parent_run_id is None
+        ) if limit and self._pending and self._running_count + len(self._pending) > limit else Counter()
+
+        def eligible(rid: str) -> TierLane | None:
+            record = self._records[rid]
+            actor = record.execution_actor_user_id
+            if limit and actor is not None and record.parent_run_id is None and active[actor] >= limit:
+                return None
+            return self._lane_of(rid)
+
         while self._running_count < self._max_concurrent and self._pending:
-            run_id = self._pending.popleft()
-            record = self._records.get(run_id)
-            if (
-                record is None
-                or record.status != RunStatus.QUEUED
-                or record.work is None
-            ):
+            run_id = self._schedule.pop(self._pending, eligible)
+            if run_id is None:
+                return
+            record = self._records[run_id]
+            if record.status != RunStatus.QUEUED or record.work is None:
                 continue
+            if record.parent_run_id is None:
+                active[record.execution_actor_user_id] += 1
             initial_start = record.started_at is None
             now = time.time()
             if initial_start:
                 record.queued_since = None
             else:
-                self._close_queued_interval_locked(record, now)
+                record.close_queued_interval(now)
             if initial_start:
                 record.started_at = now
-                self._begin_segment_locked(record, reason="initial")
+                record.begin_segment(reason="initial")
             elif record.current_segment_id is None:
                 # Defensive compatibility for an older in-memory record that
                 # was created before execution segments were introduced.
-                self._begin_segment_locked(record, reason="resume")
+                record.begin_segment(reason="resume")
             record.status = RunStatus.RUNNING
             record.active_started_at = now
             self._running_count += 1
@@ -1894,7 +2011,9 @@ class RunStore:
                     record.created_by_tenant_id,
                     record.created_by_user_id,
                     segment_id=record.current_segment_id,
+                    previous_budget=record.snapshot.get("budget"),
                     segment_attempt=record.segment_count,
+                    progress_route=record.progress_route(self._records, _tail_key(record).tenant_id),
                 ),
                 self._segments,
                 name=f"inqtrix-run-{run_id}",
@@ -1934,7 +2053,7 @@ class RunStore:
                     reason,
                 )
                 record.cancel_event.set()
-                self._mark_terminal_locked(record, RunStatus.CANCELLED)
+                self._mark_terminal_locked(record, RunStatus.CANCELLED, reason=reason)
                 record.waiting_since = None
                 record.work = None
                 self._emit_locked(
@@ -1952,14 +2071,14 @@ class RunStore:
         expired = [
             run_id
             for run_id, record in self._records.items()
-            if record.status in TERMINAL_RUN_STATUSES
+            if self._removable_locked(record)
             and record.finished_monotonic is not None
             and (now - record.finished_monotonic) > self._retention_seconds(record)
-            and not record.subscribers
+            and not self._tail.viewers(run_id)
             and not (
                 record.kind in {"agent", "agent_child"} and record.session_id
-                and self._session_retention is not None
-                and self._session_retention(
+                and self._agent_sessions is not None
+                and self._agent_sessions.retains_run_context(
                     session_id=record.session_id,
                     tenant_id=record.created_by_tenant_id or "default",
                     owner_user_id=record.created_by_user_id,
@@ -1985,6 +2104,7 @@ class RunStore:
                     scope="runs",
                 )
             del self._records[run_id]
+            self.budget_accounts.pop(run_id, None)
 
     def _record_locked(
         self,
@@ -2072,24 +2192,41 @@ class RunStore:
             log.warning("Native run id collision detected; retrying allocation.")
         raise RuntimeError("could not allocate a unique native run id")
 
-    def _mark_terminal_locked(self, record: RunRecord, status: RunStatus | str) -> None:
+    def _mark_terminal_locked(
+        self, record: RunRecord, status: RunStatus | str, *, reason: str | None = None, full_answer: bool = False,
+    ) -> None:
+        """End *record*; *reason* is the reason a cancelled run ends with."""
         now = time.time()
-        self._close_current_interval_locked(record, now)
+        self._human_wait_locked(record, record.status, now, entering=False)
+        record.close_current_interval(now)
         record.status = _coerce_status(status)
         record.finished_at = now
         record.finished_monotonic = time.monotonic()
-        self._append_terminal_audit_locked(record)
+        if self._agent_sessions is not None and record.kind == "agent" and not record.parent_run_id and record.session_id:
+            self._agent_sessions.root_ended(record, full_answer=full_answer)
+        if self.budget_transitions is not None and record.run_id in self.budget_accounts:
+            changes = self.budget_transitions.end_run(
+                self.budget_accounts, record.run_id,
+                lambda rid: self._records[rid].status in TERMINAL_RUN_STATUSES,
+            )
+            self.budget_accounts.update(changes)
+            for rid, account in changes.items():
+                parent = self._records[rid]
+                if parent.status not in TERMINAL_RUN_STATUSES:
+                    view = BudgetView.after_child(account, parent.snapshot.get("budget"), now=now)
+                    self._emit_locked(parent, BUDGET_UPDATED_EVENT, view.model_dump(mode="json"))
+        self._append_terminal_audit_locked(record, reason)
         # Every terminal transition of an agent child funnels through
         # here (complete/fail/cancel/TTL alike), so this is THE choke
         # point for waking a parent parked on its children.
         if record.kind == "agent_child" and record.parent_run_id:
             self._wake_parent_if_children_done_locked(record.parent_run_id)
 
-    def _append_terminal_audit_locked(self, record: RunRecord) -> None:
+    def _append_terminal_audit_locked(self, record: RunRecord, reason: str | None) -> None:
         """Dienststart-Index terminal row (memory twin of the Postgres
         in-transaction write): metadata + correlation only. Callers set
         result/error BEFORE the terminal transition, so both are
-        readable here."""
+        readable here; a cancelled run's *reason* decides its outcome."""
         if not self._audit_service_starts or self._authority is None:
             return
         action = {
@@ -2135,11 +2272,7 @@ class RunStore:
                 resource_type="run",
                 resource_id=record.run_id,
                 detail=detail,
-                outcome=(
-                    "success"
-                    if record.status is RunStatus.COMPLETED
-                    else "failure"
-                ),
+                outcome=terminal_audit_outcome(record.status.value, reason),
                 correlation=correlation,
                 workspace_id=workspace_uuid,
             )
@@ -2170,10 +2303,10 @@ class RunStore:
             for sibling in self._records.values()
         ):
             return
-        parent.status = RunStatus.QUEUED
         now = time.time()
-        self._close_waiting_interval_locked(parent, now)
-        self._begin_segment_locked(parent, reason="children")
+        parent.close_waiting_interval(now)
+        parent.status = RunStatus.QUEUED
+        parent.begin_segment(reason="children")
         parent.queued_since = now
         if parent.park_in_flight:
             parent.resume_requested = True
@@ -2189,6 +2322,7 @@ class RunStore:
                 "segment_id": parent.current_segment_id,
                 "segment_ordinal": parent.segment_count,
             },
+            project=False,
         )
         self._dispatch_locked()
 
@@ -2201,38 +2335,6 @@ class RunStore:
         if status is RunStatus.WAITING_FOR_CHILDREN:
             return "children"
         return "resume"
-
-    @staticmethod
-    def _begin_segment_locked(record: RunRecord, *, reason: str) -> None:
-        record.segment_count += 1
-        record.current_segment_id = run_segment_id(record.run_id, record.segment_count)
-        record.current_segment_reason = reason
-
-    @staticmethod
-    def _close_active_interval_locked(record: RunRecord, now: float) -> None:
-        if record.active_started_at is not None:
-            record.active_seconds += max(0.0, now - record.active_started_at)
-            record.active_started_at = None
-
-    @staticmethod
-    def _close_waiting_interval_locked(record: RunRecord, now: float) -> None:
-        if record.waiting_since is not None:
-            record.waiting_seconds += max(0.0, now - record.waiting_since)
-            record.waiting_since = None
-
-    @staticmethod
-    def _close_queued_interval_locked(record: RunRecord, now: float) -> None:
-        if record.queued_since is not None:
-            record.queued_seconds += max(0.0, now - record.queued_since)
-            record.queued_since = None
-
-    def _close_current_interval_locked(self, record: RunRecord, now: float) -> None:
-        if record.status is RunStatus.RUNNING:
-            self._close_active_interval_locked(record, now)
-        elif record.status in WAITING_RUN_STATUSES:
-            self._close_waiting_interval_locked(record, now)
-        elif record.status is RunStatus.QUEUED:
-            self._close_queued_interval_locked(record, now)
 
     def _queue_position_locked(self, run_id: str) -> int | None:
         try:
@@ -2263,63 +2365,71 @@ class RunStore:
         record: RunRecord,
         event_type: str,
         payload: dict[str, Any],
+        *,
+        project: bool = True,
     ) -> None:
-        new_snapshot, events = expand_run_event(
-            event_type, payload, status=record.status.value
-        )
-        if new_snapshot is not None:
-            record.snapshot = new_snapshot
-        for expanded_type, clean_payload in events:
-            self._append_event_locked(record, expanded_type, clean_payload)
-        self._project_child_progress_locked(
-            record,
-            event_type=event_type,
-            payload=payload,
+        """One event of a state transition; the state transitions that do not project say so."""
+        self._append_events_locked(
+            record, [PendingEvent(event_type, payload)], project=project
         )
 
-    def _project_child_progress_locked(
+    def _append_events_locked(
         self,
-        child: RunRecord,
+        record: RunRecord,
+        events: Sequence[PendingEvent],
         *,
-        event_type: str,
-        payload: dict[str, Any],
+        project: bool = True,
     ) -> None:
-        """Append a bounded child status projection to its parent stream."""
-        if (
-            child.kind != "agent_child"
-            or not child.parent_run_id
-            or not child.parent_task_id
-            or not should_project_child_event(
-                event_type, payload, work_profile=child.work_profile
-            )
-        ):
+        """Write *events* to the run's log, then project them into its parent's (the twin of ``append_events``)."""
+        status = record.status.value
+        stored_snapshot = dict(record.snapshot or {})
+        rows: list[tuple[str, dict[str, Any], PendingEvent]] = []
+        sources: list[tuple[PendingEvent, dict[str, Any] | None]] = []
+        for event in events:
+            carried, expanded = expand_run_event(event.event_type, event.payload)
+            sources.append((event, carried))
+            rows.extend((event_type, clean, event) for event_type, clean in expanded)
+        last_snapshot = snapshot_after_events(stored_snapshot, sources)
+        if last_snapshot is not None:
+            record.snapshot = last_snapshot
+        for event_type, clean, source in rows:
+            self._append_event_locked(record, event_type, clean, source)
+        if not project:
             return
-        parent = self._records.get(child.parent_run_id)
+        link = child_link_of(
+            run_id=record.run_id,
+            kind=record.kind,
+            parent_run_id=record.parent_run_id,
+            request_payload={
+                "question": record.request_payload.get("question"),
+                "body": {
+                    "mode": record.mode,
+                    "parent_task_id": record.parent_task_id,
+                    "parent_task_attempt": record.parent_task_attempt,
+                    "work_profile": record.work_profile,
+                }
+            },
+        )
+        if link is None:
+            return
+        parent = self._records.get(link.parent_run_id)
         if parent is None or parent.status in TERMINAL_RUN_STATUSES:
             return
-        projected = build_child_progress_payload(
-            child_run_id=child.run_id,
-            parent_task_id=child.parent_task_id,
-            run_status=child.status.value,
-            event_type=event_type,
-            payload=payload,
-            snapshot=child.snapshot,
-            attempt=child.parent_task_attempt,
+        planned = plan_child_progress(
+            link, catalog=event_catalog(), status=status, attempt=None, snapshot=stored_snapshot, sources=sources
         )
-        _, events = expand_run_event(
-            CHILD_PROGRESS_EVENT,
-            projected,
-            status=parent.status.value,
-        )
-        for projected_type, clean_payload in events:
-            self._append_event_locked(parent, projected_type, clean_payload)
+        for payload, source in planned:
+            for event_type, clean in expand_run_event(CHILD_PROGRESS_EVENT, payload)[1]:
+                self._append_event_locked(parent, event_type, clean, source)
 
     def _append_event_locked(
         self,
         record: RunRecord,
         event_type: str,
         clean_payload: dict[str, Any],
+        source: PendingEvent,
     ) -> None:
+        """Append one row to the run's ring; it takes the queue time, segment, attempt and call of *source*."""
         if event_type == TOOL_ATTEMPT_EVENT:
             # Durable capture outside the bounded replay ring, like the trace id.
             record.attempt_markers.append(dict(clean_payload))
@@ -2330,16 +2440,20 @@ class RunStore:
             if value:
                 record.trace_id = value
         record.event_seq += 1
-        event = {
-            "type": event_type,
-            "run_id": record.run_id,
-            "sequence": record.event_seq,
-            "created_at": time.time(),
-            "data": clean_payload,
-        }
+        event = stored_event(
+            event_type=event_type,
+            run_id=record.run_id,
+            sequence=record.event_seq,
+            created_at=source.created_at,
+            schema_version=row_schema_version(event_catalog(), event_type),
+            segment_id=source.segment_id,
+            attempt=source.attempt,
+            invocation_id=source.invocation_id,
+            data=clean_payload,
+        )
         record.events.append(event)
-        for subscriber in list(record.subscribers):
-            subscriber.put(event)
+        # Writers run on worker threads as well as on the loop: the tail hears it on its own loop.
+        self._tail.wake(Wake(*_tail_key(record), record.event_seq))
 
     # A control write runs its caller's callback under the identity guard, so it stays
     # off the loop; the rest is memory work of its own.
@@ -2371,6 +2485,7 @@ class RunStore:
     adelete = inline_on_loop(delete)
     asubscribe = inline_on_loop(subscribe)
     aemit = inline_on_loop(emit)
+    aflush_events = inline_on_loop(flush_events)
     acomplete = inline_on_loop(complete)
     afail = inline_on_loop(fail)
     amark_cancelled = inline_on_loop(mark_cancelled)
@@ -2388,6 +2503,11 @@ def _require_minimum(name: str, value: int, *, minimum: int) -> int:
     if coerced < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {coerced}")
     return coerced
+
+
+def _tail_key(record: RunRecord) -> TailKey:
+    """The tail of a run, under the tenant of its creator: the one tenant a memory run has."""
+    return TailKey(record.created_by_tenant_id or "default", record.run_id)
 
 
 def _workspace_matches(record: RunRecord, workspace_id: str | None) -> bool:

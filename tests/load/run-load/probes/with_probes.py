@@ -2,10 +2,13 @@
 
 The load stack has to answer questions the application has no instrument for:
 how long the event loop stalls, how long a request waits for a pooled connection
-and how full each pool gets, and how long a checkpoint write takes and waits for
-the saver's pool. These probes answer them from the outside. The application is not
-changed and does not know about them; `compose.run-load.yaml` starts the process
-through this file instead of its console script.
+and how full each pool gets, how long a checkpoint write takes and waits for
+the saver's pool, how many live wakes the API hears over Valkey, what its
+tails and frame gates read to serve the live streams, and how many statements
+and rows a worker spends renewing the leases of its jobs. These probes
+answer them from the outside. The application is not changed and does not know
+about them; `compose.run-load.yaml` starts the process through this file instead of
+its console script.
 
     python with_probes.py api
     python with_probes.py worker
@@ -19,11 +22,13 @@ from __future__ import annotations
 import asyncio
 import bisect
 import collections
+import hashlib
 import json
 import os
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
@@ -131,11 +136,51 @@ class PoolProbe:
         return {"kind": self.name, "size": self.size, "max_overflow": self.max_overflow, "in_use": self.in_use, "abandoned": self.abandoned, "peak_in_use": self.peak, "timeouts": self.timeouts, "wait": self.wait.summary()}
 
 
+def event_flush_reading() -> dict[str, Any] | None:
+    """What the process's two event-flush histograms add up to: the events written and the lock wait, per flush."""
+    from inqtrix.observability.metrics_defs import active_metrics
+
+    metrics = active_metrics()
+    if metrics is None:
+        return None
+    reading: dict[str, Any] = {}
+    for key, histogram in (("events", metrics.event_flush_events), ("lock_wait", metrics.event_flush_lock_wait)):
+        totals = {"sum": 0.0, "count": 0.0}
+        for family in histogram.collect():
+            for sample in family.samples:
+                for part in totals:
+                    if sample.name.endswith("_" + part):
+                        totals[part] = sample.value
+        reading[key] = totals
+    return reading
+
+
+def answer_forwarding_reading() -> dict[str, Any] | None:
+    """What the process's histogram of the answer forwarding delay holds: its count, its sum and the count up to each
+    bucket's bound, so that two readings can be subtracted and the percentiles between them estimated."""
+    from inqtrix.observability.metrics_defs import active_metrics
+
+    metrics = active_metrics()
+    if metrics is None:
+        return None
+    reading: dict[str, Any] = {"buckets": {}, "count": 0.0, "sum": 0.0}
+    for family in metrics.answer_forwarding_delay.collect():
+        for sample in family.samples:
+            if sample.name.endswith("_bucket"):
+                reading["buckets"][sample.labels["le"]] = sample.value
+            elif sample.name.endswith("_count"):
+                reading["count"] = sample.value
+            elif sample.name.endswith("_sum"):
+                reading["sum"] = sample.value
+    return reading
+
+
 class Probes:
     """Everything one process measures."""
 
     def __init__(self, process: str) -> None:
         self.process = process
+        self.capacity: dict[str, dict[str, Any]] | None = None
         self.loop_lag = LagHistogram()
         self.pools: dict[int, PoolProbe] = {}
         self.null_pool_connects = 0
@@ -146,6 +191,12 @@ class Probes:
         self.statements = 0
         self.lanes: dict[str, dict[str, int]] = {}
         self.heartbeat_late = Durations()
+        self.live_wakes_heard = 0
+        self.live_reads: dict[str, dict[str, int]] = {}
+        self.gate_reads = 0
+        self.lease_renewal = {"statements": 0, "rows": 0, "renewed": 0}
+        self.max_consecutive_skips = 0
+        self.lease_renewal_time = Durations()
 
     def record_lanes(self) -> None:
         """The peaks of each thread lane: a full lane leaves the loop healthy."""
@@ -164,11 +215,22 @@ class Probes:
         return {
             "process": self.process,
             "loop_lag": self.loop_lag.summary(),
+            "event_flush": event_flush_reading(),
+            "answer_forwarding": answer_forwarding_reading(),
             "lanes": self.lanes,
             "pools": [probe.summary() for probe in self.pools.values()],
             "null_pool_connects": self.null_pool_connects,
             "statements": self.statements,
             "heartbeat_late": self.heartbeat_late.summary(),
+            "live_wakes_heard": self.live_wakes_heard,
+            "live_reads": {kind: dict(counts) for kind, counts in list(self.live_reads.items())},
+            "gate_reads": self.gate_reads,
+            "lease_renewal": {
+                **self.lease_renewal,
+                "skipped": self.lease_renewal["rows"] - self.lease_renewal["renewed"],
+                "max_consecutive_skips": self.max_consecutive_skips,
+                "duration": self.lease_renewal_time.summary(),
+            },
             "saver": {
                 "instances": self.savers,
                 "put": self.checkpoint_put.summary(),
@@ -242,45 +304,46 @@ def install_statement_probe(probes: Probes) -> Callable[..., None]:
 
 
 def install_saver_probes(probes: Probes) -> None:
-    """Count the checkpoint savers, time their writes, and watch their connection pools.
+    """Time the pooled saver's entire write, including checkout and claim validation.
 
-    The saver writes on the process loop. A kernel thread's sync write waits for
-    that same coroutine, so timing the async methods covers both callers. With
-    its pool the saver takes no lock; the pool's queue is the wait to watch.
+    A connection-bound library writer lives for only one transaction. Count
+    each pooled saver once, even if its owner opens it more than once.
     """
-    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+    from functools import wraps
+    from weakref import WeakSet
+
     from psycopg_pool import AsyncConnectionPool
+    from inqtrix.runs.checkpointing import CheckpointerHandle
 
-    original_init = AsyncPostgresSaver.__init__
-    original_aput = AsyncPostgresSaver.aput
-    original_aput_writes = AsyncPostgresSaver.aput_writes
+    original_open = CheckpointerHandle.aopen
     original_pool_init = AsyncConnectionPool.__init__
+    observed = WeakSet()
 
-    def counted_init(self: Any, *args: Any, **kwargs: Any) -> None:
-        original_init(self, *args, **kwargs)
-        probes.savers += 1
+    def timed(method, durations):
+        @wraps(method)
+        async def write(*args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return await method(*args, **kwargs)
+            finally:
+                durations.add((time.perf_counter() - started) * 1000)
+        return write
 
-    async def timed_aput(self: Any, *args: Any, **kwargs: Any) -> Any:
-        started = time.perf_counter()
-        try:
-            return await original_aput(self, *args, **kwargs)
-        finally:
-            probes.checkpoint_put.add((time.perf_counter() - started) * 1000)
-
-    async def timed_aput_writes(self: Any, *args: Any, **kwargs: Any) -> Any:
-        started = time.perf_counter()
-        try:
-            return await original_aput_writes(self, *args, **kwargs)
-        finally:
-            probes.checkpoint_put_writes.add((time.perf_counter() - started) * 1000)
+    async def watched_open(self: Any, *args: Any, **kwargs: Any) -> None:
+        await original_open(self, *args, **kwargs)
+        if self.durable:
+            saver = self.saver()
+            if saver not in observed:
+                observed.add(saver)
+                probes.savers += 1
+                saver.aput = timed(saver.aput, probes.checkpoint_put)
+                saver.aput_writes = timed(saver.aput_writes, probes.checkpoint_put_writes)
 
     def watched_pool_init(self: Any, *args: Any, **kwargs: Any) -> None:
         original_pool_init(self, *args, **kwargs)
         probes.psycopg_pools.append(self)
 
-    AsyncPostgresSaver.__init__ = counted_init
-    AsyncPostgresSaver.aput = timed_aput
-    AsyncPostgresSaver.aput_writes = timed_aput_writes
+    CheckpointerHandle.aopen = watched_open
     AsyncConnectionPool.__init__ = watched_pool_init
 
 
@@ -342,6 +405,143 @@ def install_heartbeat_probe(probes: Probes) -> None:
     BaseWorkerLoop._heartbeat_message_ids = timed
 
 
+def install_lease_probe(probes: Probes) -> None:
+    """Count what a worker spends renewing the leases of its jobs, and time each renewal.
+
+    A loop renews every beat in one statement per tenant: the rows it asks for are the jobs it holds, the rows it
+    gets back the leases it renewed. A row another transaction holds is skipped, never waited for, and comes again
+    next beat. A loop without a job sends no statement.
+    """
+    from inqtrix.runs.durable_store import DurableJobStoreBase
+
+    from weakref import WeakKeyDictionary
+
+    skipped = WeakKeyDictionary()
+    original = DurableJobStoreBase._renew_leases_db
+
+    async def counted(self: Any, tenant_id: str, attempts: Any, **kwargs: Any) -> Any:
+        by_tenant = skipped.setdefault(self, {})
+        if not attempts:
+            by_tenant.pop(tenant_id, None)
+            return await original(self, tenant_id, attempts, **kwargs)
+        started = time.perf_counter()
+        renewed = await original(self, tenant_id, attempts, **kwargs)
+        probes.lease_renewal_time.add((time.perf_counter() - started) * 1000)
+        probes.lease_renewal["statements"] += 1
+        probes.lease_renewal["rows"] += len(attempts)
+        probes.lease_renewal["renewed"] += len(renewed)
+        # Only the previous beat of each store is needed. No identifiers leave the probe.
+        previous = by_tenant.get(tenant_id, {})
+        missed = {
+            (job, attempt): previous.get((job, attempt), 0) + 1
+            for job, attempt in attempts.items() if job not in renewed
+        }
+        by_tenant[tenant_id] = missed
+        probes.max_consecutive_skips = max(probes.max_consecutive_skips, max(missed.values(), default=0))
+        return renewed
+
+    DurableJobStoreBase._renew_leases_db = counted
+
+
+def install_live_channel_probe(probes: Probes) -> None:
+    """Count the wakes the API's reader hears over the Valkey of the job queue: after a restart of it they come back."""
+    from inqtrix.runs.live_channel_valkey import ValkeyLiveChannel
+
+    original = ValkeyLiveChannel._hand_out
+
+    def counted(self: Any, wake: Any) -> None:
+        probes.live_wakes_heard += 1
+        original(self, wake)
+
+    ValkeyLiveChannel._hand_out = counted
+
+
+def install_live_read_probe(probes: Probes) -> None:
+    """Count what the API reads to serve its live streams, the two kinds of read apart.
+
+    A tail reads the new events of its run once per wake, however many viewers it has: per tail kind
+    the probe counts its reads, the wakes that reached one of its tails, and the viewers that joined.
+    The frame gate reads the viewer's authorization generation once per decision: at the first frame
+    after each quarter of a second and at each keepalive.
+    """
+    from inqtrix.auth.permissions import AuthorizationService
+    from inqtrix.runs.event_tail import TailHub
+
+    original_init = TailHub.__init__
+    original_join = TailHub.join
+    original_woken = TailHub._woken
+    original_generation = AuthorizationService.authorization_generation
+
+    def counts(kind: str) -> dict[str, int]:
+        return probes.live_reads.setdefault(kind, {"joins": 0, "reads": 0, "wakes": 0})
+
+    def counted_init(self: Any, read: Any, *, job_kind: str) -> None:
+        async def counted_read(*args: Any) -> Any:
+            counts(job_kind)["reads"] += 1
+            return await read(*args)
+
+        original_init(self, counted_read, job_kind=job_kind)
+
+    def counted_join(self: Any, *args: Any, **kwargs: Any) -> Any:
+        viewer = original_join(self, *args, **kwargs)
+        counts(self._job_kind)["joins"] += 1
+        return viewer
+
+    def counted_woken(self: Any, tail: Any, sequence: int) -> None:
+        counts(self._job_kind)["wakes"] += 1
+        original_woken(self, tail, sequence)
+
+    async def counted_generation(self: Any, **kwargs: Any) -> Any:
+        probes.gate_reads += 1
+        return await original_generation(self, **kwargs)
+
+    TailHub.__init__ = counted_init
+    TailHub.join = counted_join
+    TailHub._woken = counted_woken
+    AuthorizationService.authorization_generation = counted_generation
+
+
+def install_capacity_probe(probes: Probes) -> None:
+    """Join admissions to a root only inside a dedicated comparison window."""
+    from inqtrix.harness.contracts.budget import current_budget_report
+    from inqtrix.providers import attempts
+
+    original = attempts._admission
+    after = attempts._after_attempt
+
+    def sample() -> dict[str, Any] | None:
+        if probes.capacity is None:
+            return None
+        report = current_budget_report()
+        if report is None:
+            return None
+        root = hashlib.sha256(report.latest.root_run_id.encode()).hexdigest()
+        return probes.capacity.setdefault(root, {"waits": [], "attempts": 0})
+
+    def count_attempt(tickets: Any, outcome: Any) -> None:
+        after(tickets, outcome)
+        # A pre-acceptance 429 still used the transport.
+        if (row := sample()) is not None:
+            row["attempts"] += 1
+
+    @contextmanager
+    def measured(key: Any, cls: Any):
+        row = sample()
+        if row is None:
+            with original(key, cls) as waiting:
+                yield waiting
+            return
+        observer = attempts.AttemptCount()
+        try:
+            with attempts.bind_attempt_observer(observer), original(key, cls) as waiting:
+                yield waiting
+        finally:
+            row["waits"].append(observer.capacity_seconds * 1000)
+
+    attempts._admission = measured
+    attempts._after_attempt = count_attempt
+
+
 def lower_the_stall_threshold(milliseconds: float) -> None:
     """Diagnosis only: let the watchdog name what holds the loop for this long."""
     from inqtrix import aio
@@ -359,7 +559,18 @@ def serve_probes(probes: Probes, port: int = PORT) -> ThreadingHTTPServer:
             if self.path != "/probes":
                 self.send_error(404)
                 return
-            body = json.dumps(probes.snapshot()).encode()
+            self.reply(probes.snapshot())
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path not in ("/capacity/start", "/capacity/end"):
+                self.send_error(404)
+                return
+            previous = probes.capacity
+            probes.capacity = {} if self.path == "/capacity/start" else None
+            self.reply(previous if self.path == "/capacity/end" else {})
+
+        def reply(self, values: Any) -> None:
+            body = json.dumps(values).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -388,10 +599,14 @@ def main() -> None:
     serve_probes(probes)
     if process == "api":
         install_loop_probe(probes)
+        install_live_channel_probe(probes)
+        install_live_read_probe(probes)
         from inqtrix.__main__ import main as run
     else:
+        install_capacity_probe(probes)
         install_worker_loop_probe(probes)
         install_heartbeat_probe(probes)
+        install_lease_probe(probes)
         from inqtrix.worker.__main__ import main as run
     run()
 

@@ -34,7 +34,7 @@ from inqtrix.harness.contracts.ports import (
     PlanRecord,
     PlanTaskRecord,
 )
-from inqtrix.harness.contracts.ports import ClarificationRecord
+from inqtrix.harness.contracts.ports import ClarificationNotFound, ClarificationRecord, RunAttemptFenced
 from inqtrix.harness.contracts.ports import ArtifactNotFound, ArtifactRevisionConflict
 from inqtrix.agents.context_archive import (
     ArchiveCursorError,
@@ -49,6 +49,7 @@ from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.runs.postgres_store import PostgresRunStore
 from inqtrix.exceptions import RunNotFound
 from inqtrix.runs.records import RunActive
+from inqtrix.runs.shared import answer_artifact_id
 from inqtrix.services.agent_control_service import (
     AgentControlService,
 )
@@ -574,6 +575,84 @@ async def test_clarification_answer_resumes(service, run_store):
 
 
 @pytest.mark.asyncio
+async def test_two_waiting_children_accept_only_their_own_question_once(service, run_store):
+    """Exercise stored child interactions independently of the available delegation profiles."""
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from inqtrix.harness.contracts.events import CLARIFICATION_REQUESTED_EVENT
+    from inqtrix.server.routers.agent_runs import build_router
+
+    owner = _scoped(OWNER_USER_ID)
+    caller = owner
+    app = FastAPI()
+    app.include_router(build_router(SimpleNamespace(
+        run_store=run_store, agent_control_service=service, auth_provider=None,
+        principal_dependency=lambda: caller.principal, user_context_dependency=lambda: caller,
+    )))
+    parent = await _parked_agent_run(run_store, owner_user_id=OWNER_USER_ID)
+
+    async def ask(handle):
+        rid = handle.run_id
+        rows = await service.list_clarifications(rid)
+        if rows:
+            [row] = rows
+            await handle.complete({"answer": row.answer})
+            return
+        question = await service.store.create_clarification(
+            ClarificationRecord(run_id=rid, clarification_id=f"clr_{rid}", question="Which region?")
+        )
+        await handle.aemit(CLARIFICATION_REQUESTED_EVENT, {"clarification_id": question.clarification_id})
+        await handle.wait("waiting_for_input")
+
+    async def child(key):
+        run = await run_store.asubmit(
+            mode="research", workflow_contract=1, question=key, stack_name="default", work=ask,
+            request_payload={"question": key, "body": {"mode": "research", "origin_key": key}},
+            kind="agent_child", parent_run_id=parent, root_run_id=parent,
+            created_by_user_id=OWNER_USER_ID, created_by_tenant_id="default",
+        )
+        await _wait_for_status(run_store, "waiting_for_input", run["run_id"], visible_to=owner)
+        return run["run_id"]
+
+    first, second = await asyncio.gather(child("north"), child("south"))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for rid in (first, second):
+            page = await run_store.asubscribe(rid, after=0, visible_to=owner, stream=False)
+            replay = [page.link(event) for event in page.replay]
+            assert not page.has_more
+            assert [e["prev_sequence"] for e in replay] == list(range(len(replay)))
+            [row] = (await client.get(f"/v1/runs/{rid}/clarifications")).json()["data"]
+            assert (row["status"], row["clarification_id"]) == ("pending", f"clr_{rid}")
+            assert [e["data"]["clarification_id"] for e in replay if e["type"] == CLARIFICATION_REQUESTED_EVENT] == [
+                row["clarification_id"]
+            ]
+            assert [e["sequence"] for e in replay] == list(range(1, len(replay) + 1))
+
+        async def answer(run, target, text):
+            path = f"/v1/runs/{run}/clarifications/clr_{target}"
+            return (await client.post(path, json={"answer": text})).status_code
+
+        caller = _scoped(EDITOR_USER_ID)
+        assert await answer(first, first, "North") == 404
+        caller = owner
+        assert await answer(second, first, "North") == 404
+        for rid, text in ((first, "North"), (second, "South")):
+            assert (await run_store.aget(rid, visible_to=owner))["status"] == "waiting_for_input"
+            assert await answer(rid, rid, text) == 200
+            await _wait_for_status(run_store, "completed", rid, visible_to=owner)
+            assert await answer(rid, rid, text) == 200
+            assert await answer(rid, rid, "Other") == 409
+            other = second if rid == first else first
+            assert await answer(rid, other, text) == 404
+            [saved] = await service.list_clarifications(rid)
+            assert (saved.answer, saved.answered_by_user_id) == (text, OWNER_USER_ID)
+            assert (await run_store.aget(rid, visible_to=owner))["timing"]["resume_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_artifact_matrix_and_revisions(service, run_store, control_store):
     run_id = await _parked_agent_run(run_store)
     await control_store.upsert_artifact(
@@ -1083,7 +1162,26 @@ async def test_multi_deliverable_and_atomic_batch_cas(run_store, control_store):
         updated_by="agent",
         artifact_id="art_pg_two",
     )
-    rows = await control_store.list_session_artifacts("sess-pg")
+    from sqlalchemy import event
+
+    statements = []
+
+    def record_columns(_conn, _cursor, statement, _parameters, _context, _many):
+        if "FROM run_artifacts" in statement:
+            statements.append(statement)
+
+    engine = control_store._session_factory.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", record_columns)
+    try:
+        rows = await control_store.list_session_artifacts("sess-pg")
+    finally:
+        event.remove(engine, "before_cursor_execute", record_columns)
+    [query] = statements
+    assert "content_markdown" not in query
+    assert all(not row.content_markdown for row in rows)
+    assert [(row.artifact_id, row.refs, row.payload) for row in rows] == [
+        (item.artifact_id, item.refs, item.payload) for item in (first, second)
+    ]
     assert {row.artifact_id for row in rows if row.kind == "deliverable"} == {
         first.artifact_id,
         second.artifact_id,
@@ -1234,6 +1332,34 @@ async def test_terminal_run_settles_control_rows_postgres(
     assert settled.decided_at is not None
 
     assert await control_store.settle_terminal_control_rows(run_id) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_after_a_sweep_a_run_its_waiting_ttl_ended_keeps_no_open_approval(
+    run_store, control_store, service
+):
+    """No ended run keeps an open approval after a sweep, whichever way it ended; a parked run keeps its own."""
+    from sqlalchemy import update
+
+    from inqtrix.storage.runs_orm import runs
+
+    timed_out = await _parked_agent_run(run_store)
+    parked = await _parked_agent_run(run_store, session_id="sess-pg-still-waiting")
+    expired = await control_store.create_approval(_approval(timed_out))
+    waiting = await control_store.create_approval(_approval(parked))
+    async with run_store._session("default") as session:
+        await session.execute(
+            update(runs).where(runs.c.run_id == timed_out).values(waiting_since=time.time() - 8 * 86_400)
+        )
+
+    # The two steps of the run store's sweep, in the container's order.
+    await run_store.asweep()
+    await service.reconcile_ended_runs()
+
+    assert (await run_store.aget(timed_out))["status"] == "cancelled"
+    assert (await control_store.get_approval(timed_out, expired.approval_id)).status == "rejected"
+    assert (await control_store.get_approval(parked, waiting.approval_id)).status == "pending"
+    assert await control_store.runs_with_open_control_rows() == [parked]
 
 
 @pytest.mark.asyncio
@@ -1483,7 +1609,7 @@ async def test_private_checkpoint_originals_use_owner_reader_and_hide_product_ro
     metadata = await control_store.list_source_artifacts([run_id])
     assert len(metadata) == len(rows) and all(row.content_markdown == "" for row in metadata)
     sessions = PostgresAgentSessionStore(engine=build_engine(TEST_DATABASE_URL), app_role=APP_ROLE)
-    source = AgentSourceService(host=HOST, sessions=AgentSessionsService(store=sessions, run_store=run_store),
+    source = AgentSourceService(sessions=AgentSessionsService(store=sessions, run_store=run_store),
                                run_store=run_store, control=control_store)
     owner = _scoped(OWNER_USER_ID)
     context = HOST.open(principal=owner.principal, visible_to=owner, run_id=run_id)
@@ -1544,6 +1670,7 @@ async def test_saved_conversation_retains_originals_and_aggregate_delete_removes
             await session.execute(update(runs).where(runs.c.run_id.in_([run_id, ordinary["run_id"]]))
                                   .values(finished_at=time.time() - 400))
     await backdate()
+    await run_store.asweep()
     assert (await run_store.aget(run_id))["run_id"] == run_id
     with pytest.raises(RunNotFound):
         await run_store.aget(ordinary["run_id"])
@@ -1768,3 +1895,282 @@ async def test_the_kernel_reads_the_readings_of_an_older_mission_plan(run_store)
         True, ["source:" + KernelDeps.reference_id({"document_id": "kd_2", "chunk_index": 4})],
     )
     assert context["unavailable_origins"] == []
+
+
+async def _running_agent_run(run_store: PostgresRunStore, release: threading.Event) -> tuple[str, int]:
+    """An agent run whose body holds it in ``running`` until *release*; with the attempt that owns it."""
+
+    def held(handle: Any) -> None:
+        release.wait(timeout=10.0)
+        handle.complete({"answer": "done"})
+
+    summary = await run_store.asubmit(
+        mode="research",
+        workflow_contract=1,
+        question="Agentenauftrag",
+        stack_name="default",
+        work=on_lane(held),
+        request_payload={"question": "x", "body": {"mode": "research"}},
+        kind="agent",
+    )
+    run_id = summary["run_id"]
+    await _wait_for_status(run_store, "running", run_id)
+    async with run_store._session("default") as session:
+        attempt = await session.scalar(text("SELECT attempt FROM runs WHERE run_id = :run_id"), {"run_id": run_id})
+    return run_id, int(attempt)
+
+
+def _round(run_id: str, clarification_id: str = "clr_fence", question: str = "Zeitraum?") -> ClarificationRecord:
+    return ClarificationRecord(clarification_id=clarification_id, run_id=run_id, question=question)
+
+
+@pytest.mark.asyncio
+async def test_two_racing_creates_of_one_round_store_one_row_and_both_return_it(run_store, control_store):
+    """The loser of the insert reads the winner's row back instead of failing on the key."""
+    run_id = await _parked_agent_run(run_store)
+    for index in range(6):
+        clarification_id = f"clr_race_{index}"
+        results = await asyncio.gather(
+            control_store.create_clarification(_round(run_id, clarification_id, "Erste?")),
+            control_store.create_clarification(_round(run_id, clarification_id, "Zweite?")),
+            return_exceptions=True,
+        )
+        assert not [r for r in results if isinstance(r, Exception)], f"round {index}: {results}"
+        assert results[0] == results[1]
+        stored = [c for c in await control_store.list_clarifications(run_id) if c.clarification_id == clarification_id]
+        assert stored == [results[0]]
+
+
+@pytest.mark.asyncio
+async def test_a_round_id_of_another_run_is_not_found_not_returned(run_store, control_store):
+    first = await _parked_agent_run(run_store, session_id="sess-own-a")
+    second = await _parked_agent_run(run_store, session_id="sess-own-b")
+    await control_store.create_clarification(_round(first))
+
+    with pytest.raises(ClarificationNotFound):
+        await control_store.create_clarification(_round(second))
+
+    assert await control_store.list_clarifications(second) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["other attempt", "stop requested"])
+async def test_a_superseded_attempt_stores_no_round(run_store, control_store, fault):
+    """The row lock decides: only the attempt that owns a running, not stopping run may ask."""
+    release = threading.Event()
+    run_id, attempt = await _running_agent_run(run_store, release)
+    try:
+        # The owning attempt asks.
+        stored = await control_store.create_clarification(_round(run_id, "clr_owner"), expected_run_attempt=attempt)
+        assert stored.clarification_id == "clr_owner"
+        if fault == "stop requested":
+            async with run_store._session("default") as session:
+                await session.execute(
+                    text("UPDATE runs SET cancel_requested = true WHERE run_id = :run_id"), {"run_id": run_id}
+                )
+            expected = attempt
+        else:
+            expected = attempt + 1
+
+        with pytest.raises(RunAttemptFenced):
+            await control_store.create_clarification(_round(run_id, "clr_late"), expected_run_attempt=expected)
+
+        assert [c.clarification_id for c in await control_store.list_clarifications(run_id)] == ["clr_owner"]
+    finally:
+        release.set()
+
+
+# -- the answer's draft and the text a stop cut off ---------------------- #
+
+
+def _answer(run_id: str, status: str, content: str) -> dict[str, Any]:
+    """One write of the run's answer artifact, as the kernel and the publisher make it."""
+    return dict(
+        run_id=run_id, kind="answer", session_id=None, title="Antwort", status=status,
+        content_markdown=content, payload={}, refs=[], updated_by="agent",
+        artifact_id=answer_artifact_id(run_id),
+    )
+
+
+async def _request_stop(run_store: PostgresRunStore, run_id: str) -> None:
+    """The run row as a user's stop leaves it."""
+    async with run_store._session("default") as session:
+        await session.execute(
+            text("UPDATE runs SET cancel_requested = true WHERE run_id = :run_id"), {"run_id": run_id}
+        )
+
+
+async def _set_attempt(run_store: PostgresRunStore, run_id: str, attempt: int) -> None:
+    """The run row as a takeover by *attempt* leaves it."""
+    async with run_store._session("default") as session:
+        await session.execute(
+            text("UPDATE runs SET attempt = :attempt WHERE run_id = :run_id"), {"run_id": run_id, "attempt": attempt}
+        )
+
+
+async def _keep(control_store: PostgresAgentControlStore, run_id: str, attempt: int, text_so_far: str = "Der Satz bric"):
+    return await control_store.keep_interrupted_answer(
+        run_id=run_id, artifact_id=answer_artifact_id(run_id), title="Antwort",
+        content_markdown=text_so_far, expected_run_attempt=attempt,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_draft_is_a_revision_of_the_answer(service, run_store, control_store):
+    """The draft is a revision of the answer: ``draft``, while the row stays
+    ``writing`` and so locked during the review. The publication stages its
+    empty ``writing`` revision and finalizes ``ready``; the draft keeps its
+    own text beside them."""
+    run_id = await _parked_agent_run(run_store)
+    artifact_id = answer_artifact_id(run_id)
+
+    draft = await control_store.upsert_artifact(
+        **_answer(run_id, "writing", "Erste Antwort."), expected_revision=0, revision_status="draft",
+    )
+    with pytest.raises(ArtifactLocked):
+        await service.user_update_artifact(
+            run_id=run_id, artifact_id=artifact_id, content_markdown="# x", expected_revision=1, principal=None,
+        )
+    staged = await control_store.upsert_artifact(**_answer(run_id, "writing", ""), expected_revision=draft.revision)
+    await control_store.upsert_artifact(
+        **_answer(run_id, "ready", "## Lage\n\nErste Antwort."), expected_revision=staged.revision,
+    )
+
+    _artifact, revisions = await control_store.get_artifact(run_id, artifact_id)
+    kept, _ = await control_store.get_artifact(run_id, artifact_id, revision=draft.revision)
+    assert (draft.revision, draft.status) == (1, "writing")
+    assert [(row.revision, row.status) for row in revisions] == [(3, "ready"), (2, "writing"), (1, "draft")]
+    assert kept.content_markdown == "Erste Antwort."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("staged", [False, True], ids=["nothing-written", "publication-staged"])
+async def test_the_stop_path_writes_its_revision_while_cancel_is_requested(run_store, control_store, staged):
+    """A requested stop refuses every write of the run but its own: the text
+    the stop cut off stands as the answer's ``interrupted`` revision, created
+    where nothing was written yet, and the write releases the row, so a reader
+    at the run's end reads that text."""
+    release = threading.Event()
+    run_id, attempt = await _running_agent_run(run_store, release)
+    try:
+        if staged:
+            await control_store.upsert_artifact(
+                **_answer(run_id, "writing", ""), expected_revision=0, expected_run_attempt=attempt,
+            )
+        await _request_stop(run_store, run_id)
+        with pytest.raises(RunAttemptFenced):
+            await control_store.upsert_artifact(
+                **_answer(run_id, "writing", ""), expected_revision=int(staged), expected_run_attempt=attempt,
+            )
+
+        kept = await _keep(control_store, run_id, attempt)
+
+        artifact, revisions = await control_store.get_artifact(run_id, answer_artifact_id(run_id))
+        assert kept is not None
+        assert (kept.revision, kept.status, kept.content_markdown) == (1 + staged, "ready", "Der Satz bric")
+        assert artifact.status == "ready"
+        assert [(row.revision, row.status) for row in revisions] == (
+            [(2, "interrupted"), (1, "writing")] if staged else [(1, "interrupted")]
+        )
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_the_stop_path_write_is_refused_after_a_takeover(run_store, control_store):
+    """The stop's own write still belongs to its attempt: after a newer
+    attempt took the run over, the old one keeps nothing."""
+    release = threading.Event()
+    run_id, attempt = await _running_agent_run(run_store, release)
+    try:
+        await _request_stop(run_store, run_id)
+        await _set_attempt(run_store, run_id, attempt + 1)
+
+        with pytest.raises(RunAttemptFenced):
+            await _keep(control_store, run_id, attempt)
+
+        with pytest.raises(ArtifactNotFound):
+            await control_store.get_artifact(run_id, answer_artifact_id(run_id))
+    finally:
+        # The held body ends under the attempt that started it.
+        await _set_attempt(run_store, run_id, attempt)
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_the_stop_path_write_is_refused_after_the_end(run_store, control_store):
+    """Once the run has ended, its stop path writes nothing any more."""
+    release = threading.Event()
+    run_id, attempt = await _running_agent_run(run_store, release)
+    release.set()
+    await _wait_for_status(run_store, "completed", run_id)
+
+    with pytest.raises(RunAttemptFenced):
+        await _keep(control_store, run_id, attempt)
+
+    with pytest.raises(ArtifactNotFound):
+        await control_store.get_artifact(run_id, answer_artifact_id(run_id))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", ["draft", "ready"])
+async def test_the_stop_path_writes_nothing_over_a_draft_or_ready_revision(run_store, control_store, complete):
+    """A complete answer wins over the partial text: the draft the review
+    started from, also one the publication staged over, or the published
+    answer stands, and the stop path writes nothing."""
+    release = threading.Event()
+    run_id, attempt = await _running_agent_run(run_store, release)
+    try:
+        if complete == "draft":
+            await control_store.upsert_artifact(
+                **_answer(run_id, "writing", "Entwurf."), expected_revision=0, revision_status="draft",
+                expected_run_attempt=attempt,
+            )
+            await control_store.upsert_artifact(
+                **_answer(run_id, "writing", ""), expected_revision=1, expected_run_attempt=attempt,
+            )
+        else:
+            await control_store.upsert_artifact(
+                **_answer(run_id, "writing", ""), expected_revision=0, expected_run_attempt=attempt,
+            )
+            await control_store.upsert_artifact(
+                **_answer(run_id, "ready", "Antwort."), expected_revision=1, expected_run_attempt=attempt,
+            )
+        before, history = await control_store.get_artifact(run_id, answer_artifact_id(run_id))
+        await _request_stop(run_store, run_id)
+
+        kept = await _keep(control_store, run_id, attempt, "Teil")
+
+        after, revisions = await control_store.get_artifact(run_id, answer_artifact_id(run_id))
+        assert (kept, after.revision, after.content_markdown, revisions) == (
+            None, before.revision, before.content_markdown, history,
+        )
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_a_draft_the_run_never_published_is_no_finished_answer(run_store, control_store):
+    """A run that ends after its draft without publishing it leaves the
+    draft as an ``interrupted`` revision: the reconcile at its end releases
+    the row, and the source inventory of later runs takes no text whose
+    revision is not ``ready``. A published answer stays a source."""
+    stopped = await _parked_agent_run(run_store, session_id="sess-pg-stopped")
+    published = await _parked_agent_run(run_store, session_id="sess-pg-published")
+    await control_store.upsert_artifact(
+        **_answer(stopped, "writing", "Entwurf."), expected_revision=0, revision_status="draft",
+    )
+    await control_store.upsert_artifact(
+        **_answer(published, "writing", "Entwurf."), expected_revision=0, revision_status="draft",
+    )
+    await control_store.upsert_artifact(**_answer(published, "writing", ""), expected_revision=1)
+    await control_store.upsert_artifact(**_answer(published, "ready", "Antwort."), expected_revision=2)
+
+    settled = await control_store.settle_terminal_control_rows(stopped)
+
+    row, revisions = await control_store.get_artifact(stopped, answer_artifact_id(stopped))
+    sources = await control_store.list_source_artifacts([stopped, published])
+    assert (settled, row.status, [(r.revision, r.status) for r in revisions]) == (
+        (1, 0), "ready", [(1, "interrupted")],
+    )
+    assert [source.artifact_id for source in sources] == [answer_artifact_id(published)]

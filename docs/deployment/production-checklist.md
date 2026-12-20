@@ -38,15 +38,20 @@ Over HTTPS, leave secure cookies ON — that is the default. **Never** set
 `INQTRIX_OIDC_INSECURE_DEV_COOKIES=true` in production; it drops the `Secure`
 flag and the `__Host-` prefix and exists only for `http://localhost` dev.
 
-Serve the app to browsers over HTTP/2 when people work in several tabs. Over
-HTTP/1.1 a browser opens at most six connections to one origin, and all its
-tabs share them. Each open tab holds a long-lived event stream, and one more
-for every running run or indexing job it shows, so three tabs with a running
-run can hold all six. Every further request from that browser, page loads
-included, then waits until a stream ends or the request times out. Over
-HTTP/2 the streams share one connection, and the limit becomes the number of
-concurrent streams the ingress allows on it, which the HTTP/2 standard
-recommends to be at least 100. Browsers
+Serve the app to browsers over HTTPS. Over HTTP/1.1 a browser opens at most
+six connections to one origin, and all its tabs share them. In a secure
+context (HTTPS, or `localhost`) the tabs of one signed-in user share one
+long-lived event stream, `GET /v1/events/stream`, held by one of the tabs, so
+any number of tabs and running runs holds one connection. Over plain HTTP on
+another host the browser offers no Web Locks, and the desk says once in the
+browser console that every tab keeps its own streams: one for the tab, and
+one more for every running run or indexing job it shows, so three tabs with a
+running run can hold all six. Every further request from that browser, page
+loads included, then waits until a stream ends or the request times out; the
+same holds for API-key and anonymous sign-ins, which keep their streams per
+tab too. Over HTTP/2 the streams share one connection, and the limit becomes
+the number of concurrent streams the ingress allows on it, which the HTTP/2
+standard recommends to be at least 100. Browsers
 speak HTTP/2 only over TLS, and the bundled Python gateway and the nginx edge
 speak HTTP/1.1, also when the gateway terminates TLS itself, so HTTP/2 comes
 from the ingress or load balancer in front of them.

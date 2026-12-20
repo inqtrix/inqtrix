@@ -17,12 +17,10 @@ pytest.importorskip("langchain")
 
 from langchain_core.messages import HumanMessage
 
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
-from inqtrix.agents.kernel.middleware import (
-    SUFFICIENCY_NUDGE_FLAG,
-    KernelSufficiencyMiddleware,
-)
-from inqtrix.providers.base import LLMProvider
+from inqtrix.agents.kernel.deps import KernelDeps
+from inqtrix.harness.runtime.middleware.sufficiency import SUFFICIENCY_NUDGE_FLAG, KernelSufficiencyMiddleware
+from inqtrix.providers.gateway import ModelGateway
+from inqtrix.providers.base import LLMProvider, StructuredLLMResponse
 from inqtrix.settings import AgentPlatformSettings
 from tests._process_loop import run_on_configured_loop
 from tests.agents._agent_helpers import record_events
@@ -63,6 +61,8 @@ class StructuredJudgeLLM(LLMProvider):
         *,
         schema: dict[str, Any],
         schema_name: str,
+        schema_description: str = "",
+        max_output_tokens: int | None = None,
         system: str | None = None,
         model: str | None = None,
         timeout: float | None = None,
@@ -74,7 +74,7 @@ class StructuredJudgeLLM(LLMProvider):
         )
         if self._error is not None:
             raise self._error
-        return SimpleNamespace(
+        return StructuredLLMResponse(
             parsed=dict(self._parsed), prompt_tokens=7, completion_tokens=3
         )
 
@@ -83,8 +83,7 @@ def make_deps(
     llm: LLMProvider,
     *,
     web_uses: int = 3,
-    depth: str = "normal",
-    tier: str = "",
+    tier: str = "standard",
     gate: bool = True,
     events: list[tuple[str, dict[str, Any]]] | None = None,
 ) -> KernelDeps:
@@ -100,8 +99,8 @@ def make_deps(
         reasoning_effort=None,
         timeout=5.0,
     )
+    deps.model_gateway = ModelGateway(llm, models=None, platform=platform, timeout_seconds=5)
     deps.tool_use_counts = {"web": web_uses, "knowledge": 0}
-    deps.depth = depth
     deps.tier = tier
     deps.question = "Wie ist die aktuelle Lage?"
     deps.evidence_refs = {
@@ -117,19 +116,17 @@ def make_deps(
     return deps
 
 
-@pytest.fixture(autouse=True)
-def _clear_deps():
-    yield
-    set_kernel_deps(None)
-
-
 def _state(messages: list[Any] | None = None) -> dict[str, Any]:
     return {"messages": list(messages or [])}
 
 
-def _judged(state: dict[str, Any]) -> dict[str, Any] | None:
-    """The gate's hook as the graph awaits it; the judge runs on the transition lane."""
-    return run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model(state, None))
+def _judged(state: dict[str, Any], deps: KernelDeps) -> dict[str, Any] | None:
+    """The gate's hook as the graph awaits it, in the segment of *deps*."""
+    from langgraph.runtime import Runtime
+
+    return run_on_configured_loop(
+        KernelSufficiencyMiddleware().abefore_model(state, Runtime(context=deps.segment_context()))
+    )
 
 
 def _nudge_message(state_uses: int) -> HumanMessage:
@@ -139,13 +136,14 @@ def _nudge_message(state_uses: int) -> HumanMessage:
     )
 
 
-def test_gate_nudges_when_covered():
+def test_gate_nudges_when_covered(standalone_provider_calls):
+    from tests.contract._app import metered_llm
+
     events: list[tuple[str, dict[str, Any]]] = []
     llm = StructuredJudgeLLM({"coverage": "covered", "missing": []})
-    deps = make_deps(llm, events=events)
-    set_kernel_deps(deps)
+    deps = make_deps(metered_llm(llm), events=events)
 
-    update = _judged(_state())
+    update = _judged(_state(), deps)
 
     assert update is not None
     (message,) = update["messages"]
@@ -169,17 +167,16 @@ def test_gate_nudges_when_covered():
     assert any(
         kind == "inqtrix.node.model_resolution" for kind, _ in events
     )
-    # ...and its tokens are booked into the segment accumulator.
-    assert deps.usage == {"prompt_tokens": 7, "completion_tokens": 3}
+    assert standalone_provider_calls.measured == [(7, 3)]
 
 
 def test_gate_names_gaps_when_partial():
     llm = StructuredJudgeLLM(
         {"coverage": "partial", "missing": ["Preisstand 2026"]}
     )
-    set_kernel_deps(make_deps(llm))
+    deps = make_deps(llm)
 
-    update = _judged(_state())
+    update = _judged(_state(), deps)
 
     assert update is not None
     (message,) = update["messages"]
@@ -190,55 +187,55 @@ def test_gate_names_gaps_when_partial():
 def test_gate_is_free_below_threshold():
     """Simple runs never pay a judge call — the cheapness guarantee."""
     llm = StructuredJudgeLLM()
-    set_kernel_deps(make_deps(llm, web_uses=2))
+    deps = make_deps(llm, web_uses=2)
 
-    assert _judged(_state()) is None
+    assert _judged(_state(), deps) is None
     assert llm.structured_calls == []
 
     # Deep raises the threshold: 3 uses stay below the deep minimum.
     deep_llm = StructuredJudgeLLM()
-    set_kernel_deps(make_deps(deep_llm, web_uses=3, depth="deep"))
-    assert _judged(_state()) is None
+    deps = make_deps(deep_llm, web_uses=3, tier="tief")
+    assert _judged(_state(), deps) is None
     assert deep_llm.structured_calls == []
 
 
 def test_gate_latches_on_state_and_caps_judgements():
     llm = StructuredJudgeLLM()
-    set_kernel_deps(make_deps(llm, web_uses=3))
+    deps = make_deps(llm, web_uses=3)
 
     # Same evidence state already judged (a park/resume replay or a
     # turn without new source evidence) -> no second call.
     latched = _state([_nudge_message(3)])
     assert (
-        _judged(latched) is None
+        _judged(latched, deps) is None
     )
     assert llm.structured_calls == []
 
     # New evidence beyond the latched state -> judged again...
-    set_kernel_deps(make_deps(llm, web_uses=4))
-    update = _judged(latched)
+    deps = make_deps(llm, web_uses=4)
+    update = _judged(latched, deps)
     assert update is not None
     assert len(llm.structured_calls) == 1
 
     # ...but never beyond the run-wide cap, whatever the state says.
     capped_llm = StructuredJudgeLLM()
-    set_kernel_deps(make_deps(capped_llm, web_uses=9))
+    deps = make_deps(capped_llm, web_uses=9)
     capped = _state([_nudge_message(3), _nudge_message(5)])
     assert (
-        _judged(capped) is None
+        _judged(capped, deps) is None
     )
     assert capped_llm.structured_calls == []
 
 
 def test_gate_skips_schnell_and_disabled():
     schnell_llm = StructuredJudgeLLM()
-    set_kernel_deps(make_deps(schnell_llm, tier="schnell"))
-    assert _judged(_state()) is None
+    deps = make_deps(schnell_llm, tier="schnell")
+    assert _judged(_state(), deps) is None
     assert schnell_llm.structured_calls == []
 
     off_llm = StructuredJudgeLLM()
-    set_kernel_deps(make_deps(off_llm, gate=False))
-    assert _judged(_state()) is None
+    deps = make_deps(off_llm, gate=False)
+    assert _judged(_state(), deps) is None
     assert off_llm.structured_calls == []
 
 
@@ -250,18 +247,17 @@ def test_unvalidated_judgement_emits_event_without_nudge(monkeypatch):
 
     events: list[tuple[str, dict[str, Any]]] = []
     llm = StructuredJudgeLLM()
-    set_kernel_deps(make_deps(llm, events=events))
-    monkeypatch.setattr(
-        cognition,
-        "judge_kernel_sufficiency",
-        lambda deps: StructuredOutcome(
+    deps = make_deps(llm, events=events)
+    async def invalid(deps):
+        return StructuredOutcome(
             value=None,
             usage={"prompt_tokens": 2, "completion_tokens": 1},
             marker="prompt_json_invalid",
-        ),
-    )
+        )
 
-    assert _judged(_state()) is None
+    monkeypatch.setattr(cognition, "judge_kernel_sufficiency", invalid)
+
+    assert _judged(_state(), deps) is None
     judged = [payload for kind, payload in events if kind == JUDGED_EVENT]
     assert judged == [
         {"marker": "prompt_json_invalid", "nudge": False, "tool_uses": 3}
@@ -273,9 +269,9 @@ def test_provider_crash_degrades_loudly_but_nonfatally():
     the run (mirrors the deep-review degradation contract)."""
     events: list[tuple[str, dict[str, Any]]] = []
     llm = StructuredJudgeLLM(error=RuntimeError("Provider explodierte"))
-    set_kernel_deps(make_deps(llm, events=events))
+    deps = make_deps(llm, events=events)
 
-    assert _judged(_state()) is None
+    assert _judged(_state(), deps) is None
     judged = [payload for kind, payload in events if kind == JUDGED_EVENT]
     assert judged == [{"marker": "error", "nudge": False, "tool_uses": 3}]
 
@@ -427,3 +423,27 @@ def test_kernel_run_judges_after_three_searches():
         assert judged[0]["nudge"] is True
         assert judged[0]["coverage"] == "covered"
         assert judged[0]["tool_uses"] == 3
+
+
+def test_the_note_before_the_next_turn_is_the_products_advice():
+    """The middleware reads the earlier judgements and places the product's advice, nothing of its own."""
+    from langgraph.runtime import Runtime
+
+    from inqtrix.harness.contracts.segments import SufficiencyAdvice
+
+    asked: list[list[int]] = []
+
+    class Product:
+        async def judge_sufficiency(self, judged):
+            asked.append(list(judged))
+            return SufficiencyAdvice(text="ADVICE", tool_uses=5)
+
+    runtime = Runtime(context=SimpleNamespace(product=Product()))
+    state = _state([_nudge_message(2), HumanMessage(content="Weiter.")])
+
+    update = run_on_configured_loop(KernelSufficiencyMiddleware().abefore_model(state, runtime))
+
+    [note] = update["messages"]
+    assert note.content == "ADVICE"
+    assert note.additional_kwargs[SUFFICIENCY_NUDGE_FLAG] == 5
+    assert asked == [[2]]

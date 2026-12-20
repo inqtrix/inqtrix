@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  cancelResearchRun,
   getAgentRunArtifact,
   listAgentRunApprovals,
   listAgentRunArtifacts,
@@ -22,6 +23,7 @@ vi.mock('react', async (original) => ({
 }))
 vi.mock('@/api/inqtrixClient', async (original) => ({
   ...await original<typeof import('@/api/inqtrixClient')>(),
+  cancelResearchRun: vi.fn(),
   getAgentRunArtifact: vi.fn(),
   listAgentRunApprovals: vi.fn(),
   listAgentRunArtifacts: vi.fn(),
@@ -48,6 +50,7 @@ const staleRun = (overrides: Partial<ResearchRunSummary>): AgentRunRecord => {
 const staleIndex = { stale: true } as unknown as AgentSessionArtifactIndex
 
 beforeEach(() => {
+  vi.mocked(cancelResearchRun).mockReset().mockResolvedValue({} as never)
   vi.mocked(getAgentRunArtifact).mockReset().mockResolvedValue({ artifact_id: 'artifact-1' } as never)
   vi.mocked(listAgentRunApprovals).mockReset().mockResolvedValue([] as never)
   vi.mocked(listAgentRunArtifacts).mockReset().mockResolvedValue([] as never)
@@ -173,5 +176,70 @@ describe('a session the server does not hold', () => {
     expect(dispatch).toHaveBeenCalledWith(
       expect.objectContaining({ sessionId: 'session-a', type: 'setAgentSessionArtifacts' }),
     )
+  })
+})
+
+describe('the stop of one child', () => {
+  const control = (access: ResearchRunSummary['access'], dispatch = vi.fn()) => useAgentControlApi({
+    apiKey: 'key-1',
+    dispatch,
+    enabled: true,
+    onEditorDocumentsChanged: vi.fn(),
+    runs: {
+      'run-parent': agentRunFromSummary(summary({ access, run_id: 'run-parent', status: 'waiting_for_children' })),
+    },
+    selectedSessionId: null,
+    workspaceId: 'workspace-owner',
+  })
+
+  it('asks the server to stop the child, never its parent, and marks the request on the parent', async () => {
+    const dispatch = vi.fn()
+    await control({ mode: 'owner' }, dispatch).cancelChildRun('run-parent', 'run-child')
+    expect(vi.mocked(cancelResearchRun).mock.calls).toEqual([
+      ['run-child', { apiKey: 'key-1', workspaceId: 'workspace-owner' }],
+    ])
+    expect(dispatch).toHaveBeenCalledWith({
+      childRunId: 'run-child',
+      runId: 'run-parent',
+      type: 'markAgentChildCancelRequested',
+    })
+  })
+
+  it('stops no child of a run shared for viewing', async () => {
+    const dispatch = vi.fn()
+    await expect(
+      control({ mode: 'shared', permission: 'view' }, dispatch).cancelChildRun('run-parent', 'run-child'),
+    ).rejects.toThrow()
+    expect(cancelResearchRun).not.toHaveBeenCalled()
+    expect(dispatch).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'markAgentChildCancelRequested' }),
+    )
+  })
+})
+
+describe('the draft of a reviewed answer', () => {
+  it('reads its text from the revision its event names', async () => {
+    // The event of the second version carries no text; the run hook reads
+    // the draft's revision and hands its text to the run.
+    vi.mocked(getAgentRunArtifact).mockResolvedValue({ content_markdown: 'Erste Antwort.' } as never)
+    const run = agentRunFromSummary(summary({ run_id: 'run-draft', session_id: 'session-a', status: 'running' }))
+    run.answerDraftRevision = {
+      artifactId: 'art-answer', createdAt: 1, draftId: 'drf-answer', referenceLabels: [], revision: 1,
+    }
+    const dispatch = vi.fn()
+    useAgentControlApi({
+      apiKey: undefined,
+      dispatch,
+      enabled: true,
+      onEditorDocumentsChanged: vi.fn(),
+      runs: { 'run-draft': run },
+      selectedSessionId: 'session-a',
+      workspaceId: 'workspace-owner',
+    })
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledWith({
+      markdown: 'Erste Antwort.', revision: 1, runId: 'run-draft', type: 'setAgentAnswerDraftText',
+    }))
+    expect(vi.mocked(getAgentRunArtifact).mock.calls.map((call) => call.slice(0, 3)))
+      .toEqual([['run-draft', 'art-answer', 1]])
   })
 })

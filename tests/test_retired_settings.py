@@ -204,7 +204,7 @@ def test_the_mode_in_the_env_file_decides_too(monkeypatch: pytest.MonkeyPatch, t
 _KERNEL_LIMITS = "the agent kernel's limits (INQTRIX_AGENT_KERNEL_*)"
 _MISSION_LIMITS = {
     "INQTRIX_AGENT_MAX_PARALLEL_CHILDREN": (
-        "RUN_MAX_CONCURRENT_PER_USER (child runs of a kernel batch count against it)"
+        "RUN_MAX_CONCURRENT_PER_USER (queued and running root runs per user)"
     ),
     "INQTRIX_AGENT_DISCOVERY_MAX_TOOL_CALLS": _KERNEL_LIMITS,
     "INQTRIX_AGENT_MAX_PLAN_TASKS": _KERNEL_LIMITS,
@@ -214,7 +214,7 @@ _MISSION_LIMITS = {
     "INQTRIX_AGENT_SYNTHESIS_SECTION_REGISTER_BUDGET": _KERNEL_LIMITS,
     "INQTRIX_AGENT_MISSION_TIME_BUDGET_SECONDS": _KERNEL_LIMITS,
     "INQTRIX_AGENT_ALLOW_WEB_DISCOVERY_PREVIEW": (
-        "the run's Stufe (agent_tier) and permission mode, which decide its web research"
+        "the run's tier and permission mode, which decide its web research"
     ),
 }
 """Limits of the retired mission engine with the replacement each names. No
@@ -222,7 +222,7 @@ engine reads them any more, so ignoring one undoes no choice."""
 
 _MISSION_CHOICES = {
     "INQTRIX_AGENT_MAX_CLARIFICATION_ROUNDS": (
-        "the run's Stufe (agent_tier), which decides its clarification rounds"
+        "the run's tier, which decides its clarification rounds"
     ),
     "INQTRIX_AGENT_DEFAULT_MODE": "no setting (agent_kernel is the only agent mode)",
 }
@@ -283,3 +283,16 @@ def test_a_deliberate_mission_choice_stops_the_start_with_its_replacement(
         "The service does not start until it is removed."
     )
     assert SECRET_VALUE not in message
+
+
+@pytest.mark.parametrize("suffix", [
+    "MAX_TOOL_CALLS", "MAX_TOOL_CALLS_DEEP", "MAX_TOOL_CALLS_EXTENSION_CEILING",
+    "MAX_TOOL_CALLS_EXTENSION_CEILING_DEEP",
+    "MAX_ITERATIONS", "MAX_ITERATIONS_DEEP", "MAX_ITERATIONS_EXTENSION_CEILING",
+    "MAX_ITERATIONS_EXTENSION_CEILING_DEEP", "SUFFICIENCY_MIN_TOOL_CALLS", "SUFFICIENCY_MIN_TOOL_CALLS_DEEP",
+])
+def test_internal_graph_and_judge_bounds_are_retired(suffix):
+    key = f"INQTRIX_AGENT_KERNEL_{suffix}"
+    retired, = [item for item in settings_module.RETIRED_SETTINGS if item.name == key]
+    assert retired.outcome == "warn"
+    assert key not in {field.alias for field in settings_module.AgentPlatformSettings.model_fields.values()}

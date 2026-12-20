@@ -14,7 +14,7 @@ from collections import defaultdict
 
 from inqtrix.usage.grouping import (
     USAGE_GROUP_DEFAULT,
-    normalize_usage_group_by,
+    usage_bucket_keys,
 )
 from typing import Sequence
 
@@ -54,14 +54,15 @@ class MemoryUsageStore:
 
         ``group_by`` is a tuple against the whitelist
         ``user_id | model | feature | operation | run_id``. The default pairs
-        model with operation because pricing needs exactly that pair: the
-        price catalogue is chosen by operation, the rate by model.
+        model with operation. Pricing groups retain the measurement status,
+        tariff and the distinction between absent and reported tool counts.
 
         ``run_id``/``user_id`` narrow the set to one run or one person —
         answering "what did this cost" without a second reader.
         """
-        keys = normalize_usage_group_by(group_by)
-        totals: dict[tuple[str, ...], dict[str, int]] = defaultdict(
+        keys = usage_bucket_keys(group_by)
+        pricing = "search_tool" in keys
+        totals: dict[tuple[tuple[str, ...], bool], dict[str, int]] = defaultdict(
             lambda: {"input_tokens": 0, "output_tokens": 0, "request_count": 0}
         )
         with self._lock:
@@ -80,13 +81,16 @@ class MemoryUsageStore:
                     "" if getattr(row, name) is None else str(getattr(row, name))
                     for name in keys
                 )
-                bucket = totals[key]
+                measured = pricing and row.search_tool_calls is not None
+                bucket = totals[key, measured]
+                if measured:
+                    bucket["search_tool_calls"] = bucket.get("search_tool_calls", 0) + row.search_tool_calls
                 bucket["input_tokens"] += row.input_tokens
                 bucket["output_tokens"] += row.output_tokens
                 bucket["request_count"] += row.request_count
         return [
-            {**dict(zip(keys, key)), **values}
-            for key, values in sorted(totals.items())
+            {**dict(zip(keys, key)), **({"search_tool_calls": None} if pricing else {}), **values}
+            for (key, _), values in sorted(totals.items())
         ]
 
     # Test helper — deliberately sync and read-only.

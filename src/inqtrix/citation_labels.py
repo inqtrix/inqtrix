@@ -89,6 +89,24 @@ _MARKER = re.compile(r"[ \t]*[^\W\d_]+[ \t]*:")
 """A platform marker opens with a word and a colon: ``[unbelegt: K2]``."""
 
 
+@lru_cache(maxsize=None)
+def _open_citation(families: str) -> re.Pattern[str]:
+    label = rf"[{re.escape(families)}][0-9]*"
+    separator = r"[ \t]*[,;][ \t]*"
+    return re.compile(rf"(?<!\\)\[[ \t]*(?:{label}(?:{separator}(?:{label})?)*)?\Z")
+
+
+def open_citation_tail(text: str, families: str = DELEGATED_FAMILIES) -> int:
+    """The length of the end of *text* that may still become a citation of *families*; 0 where none.
+
+    An opened bracket with what may begin a label or a group of labels in it (``[``, ``[W``,
+    ``[K1, W``), never a closed one or an escaped bracket. A reader of text that arrives in parts
+    holds such an end back until the bracket closes or turns out to be prose.
+    """
+    match = _open_citation(families).search(text)
+    return len(text) - match.start() if match else 0
+
+
 def citation_pattern(families: str = AGENT_FAMILIES) -> re.Pattern[str]:
     """The single-label citation bracket of *families*; group 1 is the label.
 

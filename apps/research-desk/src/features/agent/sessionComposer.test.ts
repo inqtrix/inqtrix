@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   agentComposerAvailability,
-  carryCollectionsToNewSession,
+  carryToNewSession,
   collectionIdsForSession,
   startExclusive,
   withSessionCollectionIds,
@@ -72,14 +72,22 @@ describe('collection chips of an agent session', () => {
 
   it('hands the chips of an unsaved first question to the session it creates', () => {
     const unsaved = withSessionCollectionIds({}, null, ['col-1'])
-    const carried = carryCollectionsToNewSession(unsaved, null, 'session-new')
+    const carried = carryToNewSession(unsaved, null, 'session-new')
     expect(collectionIdsForSession(carried, 'session-new')).toEqual(['col-1'])
     expect(collectionIdsForSession(carried, null)).toEqual([])
     // An existing session keeps its own chips.
     const existing = withSessionCollectionIds(unsaved, 'session-old', ['col-2'])
     expect(collectionIdsForSession(
-      carryCollectionsToNewSession(existing, null, 'session-old'),
+      carryToNewSession(existing, null, 'session-old'),
       'session-old',
     )).toEqual(['col-2'])
   })
+})
+
+it('moves a permission only with its first question and preserves an existing conversation', () => {
+  const current = { '': 'autonomous', saved: 'balanced' }
+  const assigned = carryToNewSession(current, null, 'created')
+  expect(assigned).toEqual({ created: 'autonomous', saved: 'balanced' })
+  expect(carryToNewSession(current, null, 'saved')).toEqual(current)
+  expect(carryToNewSession(assigned, 'created', 'saved')).toEqual(assigned)
 })

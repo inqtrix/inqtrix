@@ -3,10 +3,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { translations } from '../../i18n/translations'
 import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
 import { operationName, registerOperationDescriptors } from './presentation/operationDescriptors'
-import { CHILD_PROGRESS_PROJECTED_KEYS } from './childProgress'
+import { childRowKeys } from './eventCatalog.fixture'
 import { reviewChangedLines } from './answerDraft'
 import { demoDeepLane, demoRunSummary } from './demo'
-import { applyAgentRunEvent } from './events'
+import { applyRunEnvelope } from './events'
 import { agentRunFromSummary } from './model'
 import type { ResearchRunEvent } from '@/features/researchRuns/types'
 
@@ -19,7 +19,7 @@ function lane() {
   let seq = 0
   const summary = demoRunSummary(
     'RA-demo-parity', 'session-parity', 'Was ist neu bei KI diese Woche?', 'balanced',
-    'running', 'deep', 'auto', undefined, undefined, 'tief',
+    'running', 'auto', undefined, undefined, 'tief',
   )
   return { steps: demoDeepLane('RA-demo-parity', () => (seq += 1), summary), summary }
 }
@@ -44,16 +44,28 @@ describe('demo deep lane parity', () => {
     const kinds = events.map((event) => event.type)
     const drafts = events.filter((event) => event.type === 'inqtrix.answer.draft')
     const review = events.findIndex((event) => event.data.narration_id === 'kernel_deep_review')
-    const answers = steps
-      .flatMap((step) => step.actions)
+    const actions = steps.flatMap((step) => step.actions)
+    // The draft's text is a revision of the answer: the demo hands it to the
+    // run as the run hook does once it has read that revision.
+    const texts = actions.flatMap((action) => (action.type === 'setAgentAnswerDraftText' ? [action] : []))
+    const published = actions
       .flatMap((action) => (action.type === 'setAgentRunArtifactDetail' && action.artifact.kind === 'answer'
-        ? [action.artifact.content_markdown ?? '']
+        ? [action.artifact]
         : []))
+      .at(-1)
     expect([
-      drafts.length,
+      drafts.map((event) => [event.schema_version, event.data.revision, event.data.markdown]),
+      texts.map((action) => action.revision),
       kinds.indexOf('inqtrix.answer.draft') < review,
-      [...reviewChangedLines(String(drafts[0]?.data.markdown), answers.at(-1) ?? '')],
-    ]).toEqual([1, true, [1]])
+      published?.revisions.map((row) => [row.revision, row.status]),
+      [...reviewChangedLines(texts[0]?.markdown ?? '', published?.content_markdown ?? '')],
+    ]).toEqual([
+      [[2, 1, undefined]],
+      [1],
+      true,
+      [[1, 'draft'], [2, 'writing'], [3, 'ready']],
+      [1],
+    ])
   })
 
   it('writes its report into the canvas before the review, and delegates no mission', () => {
@@ -78,16 +90,18 @@ describe('demo deep lane parity', () => {
   it('uses only projected child.progress keys for its review role', () => {
     const { steps } = lane()
     const child = eventsOf(steps).filter((event) => event.type === 'inqtrix.agent.child.progress')
-    // The role's phases and its settled steps: name and count, never content.
+    // The role's snapshot, its settled steps and the end of its answer turn: name and count, never content.
     expect(child.map((event) => [event.data.event_type, event.data.tool ?? null])).toEqual([
-      ['inqtrix.agent.phase.changed', null],
+      ['inqtrix.run.snapshot', null],
       ['inqtrix.agent.tool.finished', 'read_evidence'],
       ['inqtrix.agent.tool.finished', 'read_project_document'],
+      ['inqtrix.budget.updated', null],
       ['inqtrix.agent.phase.changed', null],
     ])
     for (const event of child) {
+      const crossing = childRowKeys(String(event.data.event_type))
       for (const key of Object.keys(event.data)) {
-        expect(CHILD_PROGRESS_PROJECTED_KEYS.has(key), `stray demo key ${key}`).toBe(true)
+        expect(crossing.has(key), `stray demo key ${key}`).toBe(true)
       }
     }
   })
@@ -101,7 +115,7 @@ describe('demo deep lane parity', () => {
     // One row, started once and finished once, under the role's origin key.
     expect(rows).toEqual([['started', 'role-review'], ['finished', 'role-review']])
     let record = agentRunFromSummary(summary)
-    for (const event of events) record = applyAgentRunEvent(record, event)
+    for (const event of events) record = applyRunEnvelope(record, event)
     expect(record.children['RA-demo-parity-review'].taskId).toBe('role-review')
     const row = record.stepLog.find((item) => item.activityKey === 'tool:role-review')
     expect(row?.status).toBe('completed')

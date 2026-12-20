@@ -42,7 +42,11 @@ def build_router(container: "AppContainer") -> APIRouter:
         )
         if error is not None:
             return error
-        return await system_runtime_payload_checked(container)
+        from inqtrix.observability.capacity import capacity_monitor
+
+        payload = await system_runtime_payload_checked(container)
+        payload["capacity_events"] = await capacity_monitor().history()
+        return payload
 
     @router.get("/v1/admin/system/run-bindings")
     async def run_bindings(request: Request):

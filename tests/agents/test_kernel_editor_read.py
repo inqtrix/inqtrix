@@ -12,32 +12,30 @@ from typing import Any
 
 import pytest
 
-from inqtrix.agents.kernel.deps import set_kernel_deps
 from inqtrix.agents.work_profiles import resolve_work_profile
 from tests._catalog import bound_kernel_tools, catalog
-from tests.agents.test_kernel_editor_collaboration import HOST, _ModeDocuments, _tool_deps
+from tests.agents.test_kernel_editor_collaboration import _ModeDocuments, _tool_deps
 
 pytest.importorskip("langchain")
 
 
-def _invoke(name: str, arguments: dict[str, Any], call_id: str = "call_editor") -> Any:
-    tool = next(tool for tool in bound_kernel_tools() if tool.name == name)
+def _invoke(deps, name: str, arguments: dict[str, Any], call_id: str = "call_editor") -> Any:
+    tool = next(tool for tool in bound_kernel_tools(deps) if tool.name == name)
     return tool.invoke({"type": "tool_call", "name": name, "args": arguments, "id": call_id})
 
 
 @pytest.fixture
 def deps():
-    deps = _tool_deps(catalog(host=HOST, editor_documents=_ModeDocuments()))
+    deps = _tool_deps(catalog(editor_documents=_ModeDocuments()))
     yield deps
-    set_kernel_deps(None)
 
 
 def test_a_run_with_a_target_document_reads_and_searches_only_that_target(deps) -> None:
     deps.target_document_id = "ed_md"
 
-    read = _invoke("read_editor_document", {"document_id": "ed_collab"})
-    search = _invoke("search_editor_document", {"document_id": "ed_collab", "query": "Kennwert"}, "call_search")
-    target = _invoke("read_editor_document", {"document_id": "ed_md"}, "call_target")
+    read = _invoke(deps, "read_editor_document", {"document_id": "ed_collab"})
+    search = _invoke(deps, "search_editor_document", {"document_id": "ed_collab", "query": "Kennwert"}, "call_search")
+    target = _invoke(deps, "read_editor_document", {"document_id": "ed_md"}, "call_target")
 
     wrong = (
         "Tool error (editor.wrong_target): this assignment targets the editor document ed_md — "
@@ -50,8 +48,8 @@ def test_a_run_with_a_target_document_reads_and_searches_only_that_target(deps) 
 
 
 def test_a_search_text_outside_its_length_fails_with_its_old_words(deps) -> None:
-    short = _invoke("search_editor_document", {"document_id": "ed_collab", "query": " a "}, "call_short")
-    long = _invoke("search_editor_document", {"document_id": "ed_collab", "query": "x" * 301}, "call_long")
+    short = _invoke(deps, "search_editor_document", {"document_id": "ed_collab", "query": " a "}, "call_short")
+    long = _invoke(deps, "search_editor_document", {"document_id": "ed_collab", "query": "x" * 301}, "call_long")
 
     assert (short.status, short.content) == (
         "error", "Tool error (editor.search_query_invalid): the search text needs at least 2 characters.",
@@ -65,7 +63,7 @@ def test_a_search_text_outside_its_length_fails_with_its_old_words(deps) -> None
 def test_a_role_run_reads_no_editor_document_outside_its_handover(deps) -> None:
     deps.work_profile = resolve_work_profile("review")
 
-    read = _invoke("read_editor_document", {"document_id": "ed_collab"})
+    read = _invoke(deps, "read_editor_document", {"document_id": "ed_collab"})
 
     assert read.content.startswith("Tool blocked: This source is not part of your handover.")
     assert read.status == "error"

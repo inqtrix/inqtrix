@@ -1,28 +1,29 @@
 import { useMemo, useRef, useState, useEffect } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import type { FormEvent } from 'react'
+import type { FormEvent, ReactNode } from 'react'
 import type { JSONContent } from '@tiptap/core'
 
 import {
   BookOpen,
-  BrainCircuit,
   Database,
   FileText,
   Globe2,
-  Layers,
+  ListChecks,
   Library,
   MessageSquareText,
   PenLine,
   Trash2,
   Plus,
-  Gauge,
   Search,
-  SendHorizontal,
+  ArrowUp,
+  Square,
   Shield,
   ShieldCheck,
   Sparkles,
-  WandSparkles,
-  Workflow,
+  ChevronLeft,
+  ChevronRight,
+  Clock3,
+  SlidersHorizontal,
   X,
 } from '@/components/icons'
 import { Button } from '@/components/ui/button'
@@ -30,6 +31,7 @@ import { Chip } from '@/components/ui/chip'
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -44,9 +46,9 @@ import {
 } from '@/components/ui/option-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { composerIconButtonClassName } from '@/features/composer/ComposerIconButton'
-import { ComposerStopButton } from '@/features/composer/ComposerStopButton'
 import {
   AgentInlineInput,
+  docKeepingPills,
   type AgentInlineInputHandle,
   type CommandPillSpec,
 } from '@/features/composer/AgentInlineInput'
@@ -60,22 +62,21 @@ import {
   detectCollectionMention,
   type CollectionMentionState,
 } from '@/features/composer/collectionMention'
-import { QuotaMeter } from '@/features/quota/QuotaMeter'
 import { ModelTierPicker } from '@/features/researchRuns/ModelTierPicker'
 import { lastEditorNote, slashSkillHint, type SlashSkill } from '@/features/skills/skillLibrary'
 import type {
   AgentTierCapability,
-  AgentTierId,
+  TierId,
   ChatModelOption,
   ChatModelTier,
   ModelCatalogEntry,
   NodeModelResolution,
 } from '@/features/researchRuns/types'
-import { effortLevelLabel } from '@/lib/modelCard'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { countLabel } from '@/i18n/plural'
 import { cn } from '@/lib/utils'
-import { AgentStatusMenu } from './AgentStatusMenu'
+import { TierPicker } from './TierPicker'
+import { AgentPermissionDetails, AgentStatusMenu } from './AgentStatusMenu'
 import type { AgentOverview } from './agentStatusOverview'
 import {
   COMPOSER_COMMAND_OPTIONS,
@@ -112,12 +113,11 @@ import {
   type AgentSourcePolicy,
 } from './executionPolicy'
 import type { AgentRunRecord } from './model'
-import { ComposerDisclosureHint } from '@/features/composer/ComposerDisclosureHint'
 import { SourceToggle } from './SourceToggle'
 import {
   autonomyModeLabel,
-  engineModeLabel,
   responseFormLabel,
+  engineModeLabel,
   runSetupSummary,
   tierLabel,
 } from './runSetupLabels'
@@ -153,10 +153,8 @@ export type AgentModelPickerProps = {
   defaultModel: NodeModelResolution | null
   selectedTier: ChatModelTier | null
   selectedModel: string | null
-  selectedEffort: string | null
   onTierChange: (tier: ChatModelTier | null) => void
   onModelChange: (model: string | null) => void
-  onEffortChange: (effort: string | null) => void
 }
 
 export type AgentComposerSubmit = {
@@ -173,34 +171,28 @@ export type AgentComposerSubmit = {
   /** What this message asks the server for: attached chips, every visible
    * collection (session switch), or no knowledge at all. */
   knowledgeScope: AgentKnowledgeScope
-  /** The session switch as this message leaves it (a trailing `/wissen`
+  /** The session switch as this message leaves it (a trailing `/knowledge`
    * switches it on) — the value a session created by this message keeps. */
   knowledgeSwitch: AgentKnowledgeSwitch | undefined
   /** Output form: 'auto' lets the agent decide, 'chat' forces
    * the inline answer, 'canvas' the memo document. */
   responseForm: 'auto' | 'chat' | 'canvas'
-  /** Thoroughness: 'deep' = budgets + verification pass. */
-  depth: 'normal' | 'deep'
-  /** Selected Stufe; null on servers without the tiers capability (the
-   * legacy depth toggle applies then). */
-  tier: AgentTierId | null
+  tier: TierId | null
 }
 
 export type AgentResponseForm = AgentComposerSubmit['responseForm']
 
-export const AGENT_RESPONSE_FORMS: readonly AgentResponseForm[] = [
-  'auto',
-  'chat',
-  'canvas',
-]
-
-/**
- * The Agent Desk composer: context attachments above the textarea, a source
- * dock for persistent availability, one flat execution capsule, and the
- * independent run overview beside quota/send. The draft is caller-owned so it
- * survives view switches; `running` gates only the send, never drafting.
- */
+/** The desk owns the draft across view switches. The active question or
+ * run determines where a send goes, independently of the visible controls. */
 export function AgentComposer({
+  starting = false,
+  inputNotice,
+  delivery,
+  canFollowup = false,
+  onFollowupChange,
+  questionOpen = false,
+  sendBlocked = false,
+  sendLabel,
   answerMode = false,
   autonomy,
   autonomyModes,
@@ -215,18 +207,15 @@ export function AgentComposer({
   draftQuestion,
   focusRequest = 0,
   onDraftDocChange,
-  depthMode = 'normal',
-  depthSelectable = false,
+  tierTitle,
   tierMode = null,
   tiers = null,
   onTierModeChange,
-  kernelSelectable = false,
   memoryEnabled = false,
   modelPicker = null,
   notice,
   submitError = null,
   onAutonomyChange,
-  onDepthModeChange,
   onDraftQuestionChange,
   onEditCanvasComment,
   onRemoveCanvasComment,
@@ -238,6 +227,7 @@ export function AgentComposer({
   onSelectedSkillIdsChange,
   onSourcePolicyChange,
   overview = null,
+  checkpoint,
   reportOptions = [],
   reportCatalog = [],
   reportIds = [],
@@ -263,8 +253,14 @@ export function AgentComposer({
   maxAttachedSkills = 3,
   slashSkills = [],
 }: {
-  /** A clarification is pending: the send answers it (ONE input locus)
-   * instead of starting a new run, and the placeholder says so. */
+  /** A blocked draft or an unavailable receipt store needs a visible reason. */
+  inputNotice?: ReactNode
+  delivery?: 'next_step' | 'next_turn'
+  canFollowup?: boolean
+  onFollowupChange?: (selected: boolean) => void
+  questionOpen?: boolean
+  sendBlocked?: boolean
+  sendLabel?: string
   answerMode?: boolean
   autonomy: string
   /** From `capabilities.agent.autonomy_modes` — never hardcoded. */
@@ -326,22 +322,13 @@ export function AgentComposer({
   focusRequest?: number
   /** Every edit of the document, for the desk to hold. */
   onDraftDocChange?: (doc: JSONContent) => void
-  /** Thoroughness; caller-owned like `autonomy`. */
-  depthMode?: 'normal' | 'deep'
-  /** True only when the server publishes `agent.depth_modes` with
-   * 'deep' — the toggle hides otherwise (feature detection). */
-  depthSelectable?: boolean
-  /** Effective Stufe; only meaningful when `tiers` is published. */
-  tierMode?: AgentTierId | null
-  /** Published Stufen ladder (`capabilities.agent.tiers`); non-empty
-   * replaces the legacy depth toggle with the Stufe control. */
+  tierTitle?: string
+  tierMode?: TierId | null
   tiers?: AgentTierCapability[] | null
-  onTierModeChange?: (tier: AgentTierId | null) => void
-  /** True only when the server registered the kernel
-   * (`features.agent_kernel`) — the engine row hides otherwise. */
-  kernelSelectable?: boolean
+  onTierModeChange?: (tier: TierId | null) => void
   /** Account preference `enable_agent_memory`, shown in the run overview. */
   memoryEnabled?: boolean
+  starting?: boolean
   /** Model/effort override picker; null hides it (no catalog/health). */
   modelPicker?: AgentModelPickerProps | null
   /** Loud availability note (agent feature off / server missing). */
@@ -350,7 +337,6 @@ export function AgentComposer({
    * as an alert beside the draft, which stays for a retry. */
   submitError?: string | null
   onAutonomyChange: (autonomy: string) => void
-  onDepthModeChange?: (mode: 'normal' | 'deep') => void
   onDraftQuestionChange: (draft: string) => void
   onRemoveCanvasComment?: (id: string) => void
   onSelectedCollectionIdsChange: (ids: string[]) => void
@@ -360,9 +346,10 @@ export function AgentComposer({
   onSourcePolicyChange: (policy: AgentSourcePolicy) => void
   onStop: () => void
   onSubmit: (submit: AgentComposerSubmit) => boolean | Promise<boolean>
-  /** Server-fact summary for the run overview; null hides the menu
+  /** Server-fact summary for the run overview; null hides its entry
    * (older server without the agent capabilities block). */
   overview?: AgentOverview | null
+  checkpoint?: (close: () => void) => ReactNode
   /** Output-form override; caller-owned like `autonomy`. */
   responseForm?: AgentResponseForm
   running?: boolean
@@ -370,14 +357,14 @@ export function AgentComposer({
   selectedDocumentId?: string | null
   /** Attached skill ids (chips); caller-owned like `autonomy`. */
   selectedSkillIds?: string[]
-  /** Accepted run facts for the read-only overview. The source dock still
+  /** Active run facts for the read-only overview. The source dock still
    * reflects the next message's composer state. */
   statusExecution?: AgentExecutionSnapshot | null
   /** The accepted run's delegated children, for the overview's count of
    * the web searches a research ran. */
   statusChildRuns?: AgentRunRecord['children']
   sourcePolicy: AgentSourcePolicy
-  /** The session knowledge switch; absent until `/wissen` switched it on. */
+  /** The session knowledge switch; absent until `/knowledge` switched it on. */
   knowledgeSwitch?: AgentKnowledgeSwitch
   onKnowledgeSwitchChange?: (next: AgentKnowledgeSwitch) => void
   /** Deployment availability, separate from the session's choice. */
@@ -396,10 +383,12 @@ export function AgentComposer({
 }) {
   const { locale, t } = useLocale()
   const inputRef = useRef<AgentInlineInputHandle | null>(null)
-  const [question, setQuestion] = useState(draftQuestion)
+  const question = draftQuestion
   const [mention, setMention] = useState<CollectionMentionState | null>(null)
   const [mentionScope, setMentionScope] = useState<AgentContextCategoryId | null>(null)
   const [mentionIndex, setMentionIndex] = useState(0)
+  const [editingCheckpoint, setEditingCheckpoint] = useState(false)
+  const [showOverview, setShowOverview] = useState(false)
   const [slash, setSlash] = useState<SkillSlashState | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
@@ -408,19 +397,21 @@ export function AgentComposer({
   // programmatic clear) may replace the text and close the menus — the
   // echo of our own keystroke must not, or the @- and /-menus die
   // between events (visible as flicker, fatal for programmatic input).
-  const questionRef = useRef(draftQuestion)
+  const questionRef = useRef(draftDoc ? draftQuestion : '')
   useEffect(() => {
     if (draftQuestion === questionRef.current) return
     questionRef.current = draftQuestion
-    setQuestion(draftQuestion)
     inputRef.current?.setText(draftQuestion)
     setMention(null)
     setSlash(null)
   }, [draftQuestion])
   useEffect(() => {
-    questionRef.current = question
-    onDraftQuestionChange(question)
-  }, [question, onDraftQuestionChange])
+    if (questionOpen) {
+      setMention(null)
+      setMentionScope(null)
+      setSlash(null)
+    }
+  }, [questionOpen])
   useEffect(() => {
     if (focusRequest > 0) inputRef.current?.focus()
   }, [focusRequest])
@@ -477,9 +468,10 @@ export function AgentComposer({
       ruleLimit,
       rules: ruleOptions,
       rulesAttachable: Boolean(onSelectedRuleIdsChange),
-    }),
+    }).filter(({ id }) => !delivery || id === 'canvas' || (delivery === 'next_turn' && id === 'collection')),
     [
       answerMode,
+      delivery,
       collections,
       documents,
       onReportIdsChange,
@@ -647,7 +639,11 @@ export function AgentComposer({
 
   const slashCandidates = useMemo(() => {
     if (!slash) return []
-    const canAttachMore = selectedSkillIds.length < maxAttachedSkills
+    if (questionOpen) return []
+    if (delivery === 'next_step') {
+      return canFollowup && 'followup'.includes(slash.query) ? [{ kind: 'followup' as const }] : []
+    }
+    const canAttachMore = !delivery && selectedSkillIds.length < maxAttachedSkills
     const skillMatches = canAttachMore
       ? slashSkills
         .filter(
@@ -658,7 +654,7 @@ export function AgentComposer({
         .map((skill) => ({ kind: 'skill' as const, skill }))
       : []
     // A source command is offered only while it would change something:
-    // `/web` while the web is off, `/wissen` while the session's knowledge
+    // `/web` while the web is off, `/knowledge` while the session's knowledge
     // switch is not on yet and no chip pins the scope already. Depth is the
     // tier's job — no second web control here.
     const commandMatches = COMPOSER_COMMAND_OPTIONS.filter((command) => {
@@ -666,10 +662,9 @@ export function AgentComposer({
       if (command.id === 'web') {
         return sourceAvailability.web && sourcePolicy.web !== 'available'
       }
-      // `/canvas` is offered while it would change something, exactly like
-      // the two source commands: the form is not pinned to canvas yet.
-      if (command.id === 'canvas') {
-        return Boolean(onResponseFormChange) && responseForm !== 'canvas'
+      // Only offer formats different from the one already selected.
+      if (command.id === 'canvas' || command.id === 'chat') {
+        return Boolean(onResponseFormChange) && responseForm !== command.id
       }
       return (
         sourceAvailability.knowledge
@@ -679,6 +674,9 @@ export function AgentComposer({
     }).map((command) => ({ kind: 'command' as const, command }))
     return [...commandMatches, ...skillMatches]
   }, [
+    canFollowup,
+    delivery,
+    questionOpen,
     knowledgeSwitch,
     maxAttachedSkills,
     onResponseFormChange,
@@ -692,7 +690,14 @@ export function AgentComposer({
     sourcePolicy.web,
   ])
   const slashOptions: MentionMenuOption[] = slashCandidates.map((candidate) =>
-    candidate.kind === 'skill'
+    candidate.kind === 'followup' ? {
+      group: t.agent.composer.slashCommands,
+      icon: Clock3,
+      isCategory: false,
+      primary: '/followup',
+      secondary: t.agent.inputs.orderHelp,
+      tone: 'brand',
+    } : candidate.kind === 'skill'
       ? {
         group: t.skills.title,
         icon: Sparkles,
@@ -705,13 +710,12 @@ export function AgentComposer({
         group: t.agent.composer.slashCommands,
         icon: commandIcon(candidate.command.id),
         isCategory: false,
-        primary: commandLabel(candidate.command.id, t),
+        primary: `/${candidate.command.token}`,
         secondary: commandHint(candidate.command.id, t),
         tone: 'brand',
       })
 
-  // answerMode overrides the running gate: a parked run WAITS for this
-  // input — the send answers the clarification instead of racing a run.
+  // A parked question and messages to the active root use distinct send actions.
   // Attached comments make the submission self-sufficient — the
   // backend instructs the model to address every comment, so an empty
   // input may send. The visible default question below keeps the
@@ -729,12 +733,17 @@ export function AgentComposer({
     notes: skillNotes,
     unavailable: unavailableKey ? unavailableKey.split('|') : [],
   }), [skillNotes, unavailableKey])
+  const showStop = running && !question.trim()
+  const actionLabel = showStop ? t.agent.composer.stop : sendLabel ?? t.agent.composer.submit
   const canSubmit =
     !disabled
     && !submitting
-    && (answerMode || !running)
+    && !sendBlocked
+    && !slash
+    && (answerMode || !running || !!delivery)
     && unavailablePills.length === 0
-    && (question.trim().length > 0 || canvasComments.length > 0)
+    && (question.trim().length > 0 || (!running && canvasComments.length > 0))
+  const hint = delivery === 'next_step' && !questionOpen
   const placeholder = answerMode
     ? t.agent.timeline.answerPlaceholder
     : canvasComments.length > 0
@@ -747,6 +756,11 @@ export function AgentComposer({
   // document position but no characters, so absolute string indices into the
   // whole value would be wrong the moment one exists.
   function updateMenusFromCaret() {
+    if (questionOpen) {
+      setMention(null)
+      setSlash(null)
+      return
+    }
     const before = inputRef.current?.textBeforeCaret() ?? ''
     const nextMention = detectCollectionMention(before, before.length)
     setMention(nextMention)
@@ -757,7 +771,7 @@ export function AgentComposer({
 
   function handleQuestionChange(text: string) {
     questionRef.current = text
-    setQuestion(text)
+    onDraftQuestionChange(text)
   }
 
   function selectMentionOption(index: number) {
@@ -814,7 +828,12 @@ export function AgentComposer({
     if (!candidate || !slash) return
     // The typed token is `/` plus the filter — removed caret-relative.
     const tokenLength = slash.query.length + 1
-    if (candidate.kind === 'skill') {
+    if (candidate.kind === 'followup') {
+      // Only a menu selection arms delivery. A pasted or restored node cannot do it.
+      if (!canFollowup || !inputRef.current) return
+      inputRef.current.replaceTokenWithPill(tokenLength, followupPill)
+      onFollowupChange?.(true)
+    } else if (candidate.kind === 'skill') {
       // The pill replaces the token IN PLACE; the switch state follows from
       // the document (see `onPillsEdited`), so there is exactly one path.
       inputRef.current?.replaceTokenWithPill(tokenLength, {
@@ -846,10 +865,10 @@ export function AgentComposer({
     setSlash(null)
   }
 
-  /** The pills the document must carry — derived from the switches, so the
-   * run-setup menu, a restored draft and the `/`-command all land in the same
-   * place without a second piece of state. */
+  /** The target and settings own the selection. The pills reflect them. */
+  const followupPill: CommandPillSpec = { kind: 'followup', id: 'followup', label: t.agent.inputs.followupChip }
   const commandPills: CommandPillSpec[] = [
+    ...(delivery === 'next_turn' ? [followupPill] : []),
     ...(knowledgeSwitch === 'all'
       ? [{ id: '', kind: 'knowledge' as const, label: t.agent.composer.knowledgeChip }]
       : []),
@@ -900,7 +919,11 @@ export function AgentComposer({
     if (hasKnowledge !== (knowledgeSwitch === 'all')) {
       onKnowledgeSwitchChange?.(hasKnowledge ? 'all' : 'off')
     }
-    const form = pills.find((pill) => pill.kind === 'responseForm')
+    if (delivery === 'next_turn' && !pills.some((pill) => pill.kind === 'followup')) {
+      onFollowupChange?.(false)
+    }
+    const forms = pills.filter((pill) => pill.kind === 'responseForm')
+    const form = forms.find((pill) => pill.id !== responseForm) ?? forms[0]
     const nextForm = (form?.id ?? 'auto') as AgentResponseForm
     if (nextForm !== responseForm) onResponseFormChange?.(nextForm)
     const skillIds = pills
@@ -933,7 +956,11 @@ export function AgentComposer({
   /** Runs inside the editor's `handleKeyDown`, so it takes a NATIVE event and
    * returns whether the key was consumed — TipTap must not also apply it. */
   function handleKeyDown(event: KeyboardEvent): boolean {
-    if (slash && slashCandidates.length > 0) {
+    if (event.isComposing) return false
+    // Holding Enter to choose an option must not also send the resulting draft.
+    if (event.key === 'Enter' && event.repeat && !event.shiftKey) return true
+    if (slash && !questionOpen) {
+      if (!slashCandidates.length && event.key !== 'Escape') return event.key === 'Enter'
       if (event.key === 'ArrowDown') {
         setMentionIndex((current) => (current + 1) % slashCandidates.length)
         return true
@@ -945,16 +972,15 @@ export function AgentComposer({
         )
         return true
       }
-      // Enter always takes the highlighted entry — also when the user
-      // typed the full token: the menu is open, its hint says "↵ select".
+      // Selecting a completion and sending the message are separate keystrokes.
       if (event.key === 'Tab' || event.key === 'Enter') {
         selectSlashOption(mentionIndex)
         return true
       }
-    }
-    if (slash && event.key === 'Escape') {
-      setSlash(null)
-      return true
+      if (event.key === 'Escape') {
+        setSlash(null)
+        return true
+      }
     }
     if (mention && mentionScope && event.key === 'Backspace' && mention.query === '') {
       leaveMentionScope()
@@ -1002,7 +1028,6 @@ export function AgentComposer({
       && !event.ctrlKey
       && !event.metaKey
       && !event.shiftKey
-      && !event.isComposing
     ) {
       void submit()
       return true
@@ -1022,9 +1047,9 @@ export function AgentComposer({
     const keptByAnswer = pillKindsKeptByAnswer(answerMode)
     const quote = (label: string) => t.agent.composer.documentQuote.replace('{label}', () => label)
     const written = inputRef.current?.textWithPillLabels(keptByAnswer, quote) ?? question
-    const trailing = extractTrailingComposerCommand(written)
+    const trailing = answerMode || hint ? null : extractTrailingComposerCommand(written)
     // A trailing `/web` switches the session's web search on (kept on
-    // afterwards, like the icon); `/wissen` switches the session's
+    // afterwards, like the icon); `/knowledge` switches the session's
     // knowledge on the same way — every visible collection, until the
     // knowledge glyph switches it off again. Chips keep pinning.
     // The token applies whatever the manifest said about availability: a
@@ -1060,7 +1085,6 @@ export function AgentComposer({
         autonomy,
         collectionIds: selectedCollectionIds,
         knowledgeSwitch: submitSwitch,
-        depth: depthMode,
         tier: tierMode,
         // Resolved against the current options — a selection whose document
         // vanished (deleted / sync toggled off) must not submit a stale id.
@@ -1075,8 +1099,13 @@ export function AgentComposer({
         },
       })
       if (!accepted) return
-      setQuestion('')
-      inputRef.current?.clear(pillKindsKeptAfterSend(answerMode))
+      questionRef.current = ''
+      onDraftQuestionChange('')
+      const keep = pillKindsKeptAfterSend(answerMode)
+      if (inputRef.current) inputRef.current.clear(keep)
+      // The submitted editor may already be unmounted. Settle the very
+      // same document in its owner without waiting for another mount.
+      else if (draftDoc) onDraftDocChange?.(docKeepingPills(draftDoc, keep))
       setMention(null)
       setSlash(null)
     } finally {
@@ -1090,7 +1119,14 @@ export function AgentComposer({
   }
 
   return (
-    <form className="agent-composer-container mx-auto max-w-5xl" onSubmit={handleSubmit}>
+    <form
+      className="agent-composer-container mx-auto w-full max-w-5xl shrink-0"
+      data-answer={questionOpen || undefined}
+      data-hint={hint || undefined}
+      data-resting={!starting && !running && !disabled && !question && !notice && !submitError
+        && !canvasComments.length && !selectedCollections.length && !commandPills.length || undefined}
+      onSubmit={handleSubmit}
+    >
       {/* Stacked pending canvas comments: an own card ABOVE
           the composer frame — the editor attach panel's design language
           (frame, header, entrance animation) with the agent's rows
@@ -1161,8 +1197,8 @@ export function AgentComposer({
           </motion.div>
         ) : null}
       </AnimatePresence>
-        <div className="relative overflow-visible rounded-xl border border-border bg-card px-2.5 py-2 shadow-float transition-[border-color,box-shadow] duration-150 focus-within:border-brand/60 focus-within:ring-2 focus-within:ring-brand/15">
-        {mention && (
+        <div className="agent-composer-body relative overflow-visible border border-border bg-card shadow-float focus-within:border-brand/50 focus-within:ring-2 focus-within:ring-brand/10">
+        {mention && !questionOpen && (
           <MentionMenu
             activeIndex={mentionIndex}
             labels={{
@@ -1194,8 +1230,9 @@ export function AgentComposer({
           />
         )}
 
-        {slash && (
+        {slash && !questionOpen && (
           <MentionMenu
+            commands
             activeIndex={mentionIndex}
             labels={{
               backHint: t.chat.mentionBackHint,
@@ -1234,6 +1271,10 @@ export function AgentComposer({
           />
         )}
 
+        {inputNotice}
+        {hint && canSubmit && (
+          <p className="mb-1 px-2 t-hint text-muted-foreground">{t.agent.inputs.hintHelp}</p>
+        )}
         {notice && (
           <div className="mb-1.5 rounded-md border border-warning/25 bg-warning-subtle px-2 py-1 t-meta-sm font-semibold text-warning">
             {notice}
@@ -1267,7 +1308,6 @@ export function AgentComposer({
               <Chip
                 active
                 aria-label={`${t.knowledge.removeCollection}: ${collection.title}`}
-                dot="bg-brand"
                 key={collection.id}
                 onClick={() =>
                   onSelectedCollectionIdsChange(
@@ -1275,6 +1315,7 @@ export function AgentComposer({
                   )}
                 title={t.knowledge.removeCollection}
               >
+                <Database aria-hidden="true" className="icon-sm shrink-0" />
                 <span className="max-w-48 truncate">{collection.title}</span>
                 <X aria-hidden="true" className="size-3 shrink-0" />
               </Chip>
@@ -1284,7 +1325,8 @@ export function AgentComposer({
 
         <CommandPillStateContext.Provider value={pillState}>
           <AgentInlineInput
-            ariaLabel={placeholder}
+            ariaLabel={hint ? t.agent.inputs.hintPlaceholder
+              : delivery === 'next_turn' ? t.agent.inputs.followupChip : placeholder}
             disabled={disabled}
             initialDoc={draftDoc}
             onBlur={() => {
@@ -1297,13 +1339,14 @@ export function AgentComposer({
             onPillsEdited={handlePillsEdited}
             onTextChange={handleQuestionChange}
             pills={commandPills}
-            placeholder={placeholder}
+            placeholder={hint ? t.agent.inputs.hintPlaceholder
+              : placeholder === t.agent.composer.placeholder ? t.agent.composer.prompt : placeholder}
             ref={inputRef}
           />
         </CommandPillStateContext.Provider>
 
-        <div className="agent-composer-footer mt-1.5 flex items-center justify-between gap-2 border-t border-border/70 pt-1.5">
-          <div className="agent-composer-primary flex min-w-0 flex-1 items-center gap-1.5">
+        <div className="agent-composer-footer flex items-center justify-between gap-2">
+          <div className="agent-composer-primary flex shrink-0 items-center gap-1">
             <DropdownMenu modal={false}>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -1340,7 +1383,7 @@ export function AgentComposer({
                         <DropdownMenuSubTrigger className={optionSubTriggerClassName}>
                           <Icon aria-hidden="true" className="icon-sm text-muted-foreground" />
                           <span className="min-w-0 flex-1 truncate">{categoryLabel(id)}</span>
-                          <span className="t-hint tabular-nums text-muted-foreground/70">
+                          <span className="t-hint tabular-nums text-muted-foreground">
                             {pickableCount(category)}
                           </span>
                         </DropdownMenuSubTrigger>
@@ -1442,9 +1485,9 @@ export function AgentComposer({
               })()}
               {(() => {
                 // The knowledge switch shows only once the session asked for
-                // project knowledge (`/wissen`), and never beside a chip — a
+                // project knowledge (`/knowledge`), and never beside a chip — a
                 // chip pins the scope itself. On = every visible collection,
-                // off = struck-through glyph; a click toggles, `/wissen`
+                // off = struck-through glyph; a click toggles, `/knowledge`
                 // switches on. While the server reports the store
                 // unavailable the glyph greys out with the reason and can
                 // only be switched off.
@@ -1456,7 +1499,7 @@ export function AgentComposer({
                 // The capsule in the input row IS the on-state control, so
                 // the glyph would be a second place showing the same switch.
                 // It stays for OFF and UNAVAILABLE: without it there is no
-                // way back on except typing `/wissen`.
+                // way back on except typing `/knowledge`.
                 if (state === 'hidden' || state === 'on') return null
                 const reason = sourceAvailability.knowledgeReason === 'store_unreachable'
                   ? t.agent.composer.sourceReasonStoreUnreachable
@@ -1486,10 +1529,63 @@ export function AgentComposer({
               })()}
             </div>
 
+            <DropdownMenu modal={false}>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  aria-label={`${t.agent.composer.autonomy}: ${autonomyModeLabel(autonomy, t)}`}
+                  className={cn(composerIconButtonClassName, autonomy === 'autonomous' && 'text-brand')}
+                  disabled={disabled}
+                  size="sm"
+                  title={`${t.agent.composer.autonomy}: ${autonomyModeLabel(autonomy, t)}`}
+                  type="button"
+                  variant="ghost"
+                >
+                  {autonomy === 'autonomous' ? <ShieldCheck /> : <Shield />}
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className={cn(optionMenuContentClassName, 'w-80 overflow-y-auto')} side="top" sideOffset={8}>
+                <OptionMenuHeader count={autonomyModes.length} title={t.agent.composer.autonomy} value={autonomyModeLabel(autonomy, t)} />
+                {autonomyModes.map((mode) => (
+                  <OptionMenuItem
+                    active={autonomy === mode}
+                    description={autonomyModeHint(mode, t)}
+                    wrapDescription
+                    icon={mode === 'autonomous' ? ShieldCheck : Shield}
+                    keepOpen
+                    key={mode}
+                    label={autonomyModeLabel(mode, t)}
+                    onSelect={() => onAutonomyChange(mode)}
+                  />
+                ))}
+                {overview?.approvals && (
+                  <AgentPermissionDetails approvals={overview.approvals} />
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+          <div className="agent-composer-actions flex min-w-0 items-center gap-1">
             <div className="agent-execution-capsule relative flex min-w-0 shrink items-center gap-0.5 overflow-visible">
-              <DropdownMenu modal={false}>
+              {modelPicker && (
+                <ModelTierPicker
+                  defaultModel={modelPicker.defaultModel}
+                  disabled={disabled}
+                  modelCatalog={modelPicker.catalog}
+                  onChange={modelPicker.onTierChange}
+                  onModelChange={modelPicker.onModelChange}
+                  options={modelPicker.options}
+                  optionsStatus={modelPicker.optionsStatus}
+                  selectedModel={modelPicker.selectedModel}
+                  selectedTier={modelPicker.selectedTier}
+                  serverDefaultDescription={t.agent.composer.modelAutoDescription}
+                  pickerTitle={t.agent.composer.modelPickerTitle}
+                  serverDefaultLabel={t.agent.composer.modelAuto}
+                  triggerVariant="agent-capsule"
+                />
+              )}
+              <DropdownMenu modal={false} onOpenChange={() => setShowOverview(false)}>
                 <DropdownMenuTrigger asChild>
                   <Button
+                    title={runSetupSummary({ autonomy, responseForm, tierMode }, t)}
                     aria-label={t.agent.composer.runSetup}
                     className="agent-run-setup-trigger min-w-0 shrink gap-1.5 text-xs font-semibold text-muted-foreground [&_svg]:size-3.5 hover:bg-accent/70 hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground"
                     disabled={disabled}
@@ -1497,252 +1593,97 @@ export function AgentComposer({
                     type="button"
                     variant="ghost"
                   >
-                    <Workflow aria-hidden="true" className="agent-route-icon icon-sm shrink-0" />
+                    <SlidersHorizontal aria-hidden="true" className="agent-route-icon icon-sm shrink-0" />
                     <span className="agent-run-setup-label min-w-0 truncate">
-                      {/* No response form here: the capsule in the input row
-                          already names it, right next to this button. The
-                          menu header below keeps it — it is only visible
-                          while the menu is open, where the chip is not. */}
-                      {runSetupSummary({ autonomy, tierMode }, t)}
+                      {tierMode ? tierLabel(tierMode, t) : t.agent.composer.runSetup}
                     </span>
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent
-                  align="start"
-                  className={cn(
-                    optionMenuContentClassName,
-                    'w-96 max-w-[calc(100vw-2rem)]',
-                  )}
+                  align="end"
+                  className={cn(optionMenuContentClassName, 'w-80 max-w-[calc(100vw-2rem)] overflow-y-auto')}
                   side="top"
                   sideOffset={8}
                 >
-                  <OptionMenuHeader
-                    count={0}
-                    title={t.agent.composer.runSetup}
-                    value={runSetupSummary({ autonomy, responseForm, tierMode }, t)}
-                  />
-                  <div className="py-1">
-                    <p className="px-2.5 pb-1 pt-1.5 t-caption text-muted-foreground/65">
-                      {t.agent.composer.autonomy}
-                    </p>
-                    {autonomyModes.map((mode) => (
-                      <OptionMenuItem
-                        active={autonomy === mode}
-                        description={autonomyModeHint(mode, t)}
-                        descriptionLines={2}
-                        icon={mode === 'autonomous' ? ShieldCheck : Shield}
-                        keepOpen
-                        key={mode}
-                        label={autonomyModeLabel(mode, t)}
-                        onSelect={() => onAutonomyChange(mode)}
-                      />
-                    ))}
-                    {kernelSelectable ? (
-                      <>
-                        <DropdownMenuSeparator className="mx-0 my-1" />
-                        <p className="px-2.5 pb-1 pt-1.5 t-caption text-muted-foreground/65">
-                          {t.agent.composer.engine}
-                        </p>
-                        {/* The one engine: shown, not chosen. Text, not a menu
-                            item: a focus stop that does nothing would be a
-                            dead end for a keyboard. */}
-                        <div className="flex items-center gap-2.5 px-2.5 py-1.5" data-run-setup-engine>
-                          <BrainCircuit aria-hidden="true" className="icon-md shrink-0 text-brand" />
-                          <span className="min-w-0 flex-1 text-left">
-                            <span className="block truncate t-list text-foreground">
-                              {engineModeLabel(t)}
-                            </span>
-                            <span className="block line-clamp-2 t-meta-sm text-muted-foreground">
-                              {t.agent.composer.engineKernelHint}
-                            </span>
-                          </span>
-                        </div>
-                      </>
-                    ) : null}
-                    {onResponseFormChange ? (
-                      <>
-                        <DropdownMenuSeparator className="mx-0 my-1" />
-                        {/* Submenu (opens to the side): every option inline
-                            makes the main menu taller than a laptop viewport,
-                            and the current value is legible on the row
-                            without scrolling. */}
-                        <DropdownMenuSub>
-                          <DropdownMenuSubTrigger className={optionSubTriggerClassName}>
-                            {(() => {
-                              const Icon = responseFormIcon(responseForm)
-                              return <Icon aria-hidden="true" className="icon-sm text-muted-foreground" />
-                            })()}
-                            <span className="min-w-0 flex-1 truncate">
-                              {t.agent.composer.responseForm}
-                            </span>
-                            <span className="t-hint text-muted-foreground/70">
-                              {responseFormLabel(responseForm, t)}
-                            </span>
-                          </DropdownMenuSubTrigger>
-                          <DropdownMenuSubContent
-                            className={cn(optionMenuContentClassName, 'w-80')}
-                            sideOffset={6}
-                          >
-                            <p className="px-2.5 pb-1 pt-1.5 t-caption text-muted-foreground/65">
-                              {t.agent.composer.responseForm}
-                            </p>
-                            {AGENT_RESPONSE_FORMS.map((form) => (
-                              <OptionMenuItem
-                                active={responseForm === form}
-                                description={responseFormHint(form, t)}
-                                descriptionLines={2}
-                                icon={responseFormIcon(form)}
-                                keepOpen
-                                key={form}
-                                label={responseFormLabel(form, t)}
-                                onSelect={() => onResponseFormChange(form)}
-                              />
-                            ))}
-                          </DropdownMenuSubContent>
-                        </DropdownMenuSub>
-                      </>
-                    ) : null}
-                    {tiers && tiers.length > 0 && onTierModeChange ? (
-                      <>
-                        <DropdownMenuSeparator className="mx-0 my-1" />
-                        <DropdownMenuSub>
-                          <DropdownMenuSubTrigger className={optionSubTriggerClassName}>
-                            {(() => {
-                              const Icon = tierIcon(tierMode ?? 'gruendlich')
-                              return <Icon aria-hidden="true" className="icon-sm text-muted-foreground" />
-                            })()}
-                            <span className="min-w-0 flex-1 truncate">
-                              {t.agent.composer.tierTitle}
-                            </span>
-                            <span className="t-hint text-muted-foreground/70">
-                              {tierMode ? tierLabel(tierMode, t) : ''}
-                            </span>
-                          </DropdownMenuSubTrigger>
-                          <DropdownMenuSubContent
-                            className={cn(optionMenuContentClassName, 'w-80')}
-                            sideOffset={6}
-                          >
-                            <p className="px-2.5 pb-1 pt-1.5 t-caption text-muted-foreground/65">
-                              {t.agent.composer.tierTitle}
-                            </p>
-                            {/* No extra "no tier" entry: the composer always
-                                submits the effective Stufe (a pick on this
-                                page, else the user's last pick, else the
-                                published default), so the active mark IS the
-                                honest state. */}
-                            {tiers.map((tier) => (
-                              <OptionMenuItem
-                                active={tierMode === tier.id}
-                                description={`${tierHint(tier.id, t)} · ${t.agent.composer.tierLatencyHint}`}
-                                descriptionLines={2}
-                                icon={tierIcon(tier.id)}
-                                keepOpen
-                                key={tier.id}
-                                label={tierLabel(tier.id, t)}
-                                onSelect={() => onTierModeChange(tier.id)}
-                              />
-                            ))}
-                          </DropdownMenuSubContent>
-                        </DropdownMenuSub>
-                      </>
-                    ) : depthSelectable && onDepthModeChange ? (
-                      <>
-                        <DropdownMenuSeparator className="mx-0 my-1" />
-                        <p className="px-2.5 pb-1 pt-1.5 t-caption text-muted-foreground/65">
-                          {t.agent.overview.rowDepth}
-                        </p>
-                        <OptionMenuItem
-                          active={depthMode === 'normal'}
-                          description={t.agent.composer.depthNormalHint}
-                          descriptionLines={2}
-                          icon={Gauge}
-                          keepOpen
-                          label={t.agent.overview.depthNormal}
-                          onSelect={() => onDepthModeChange('normal')}
-                        />
-                        <OptionMenuItem
-                          active={depthMode === 'deep'}
-                          description={`${t.agent.composer.deepHint} ${t.agent.composer.deepTags}`}
-                          descriptionLines={2}
-                          icon={Layers}
-                          keepOpen
-                          label={t.agent.composer.deep}
-                          onSelect={() => onDepthModeChange('deep')}
-                        />
-                      </>
-                    ) : null}
-                  </div>
+                  {!showOverview && (
+                    <>
+                      <div data-run-setup-engine>
+                        <OptionMenuHeader count={tiers?.length ?? 0} title={tierTitle ?? t.agent.composer.tierTitle} value={engineModeLabel(t)} />
+                      </div>
+                      <div className="py-1">
+                        {tiers && onTierModeChange && (
+                          <TierPicker tiers={tiers} selected={tierMode} onChange={onTierModeChange} />
+                        )}
+                      </div>
+                    </>
+                  )}
+                  {overview && (
+                    <DropdownMenuItem
+                      aria-expanded={showOverview}
+                      className="gap-2 border-t border-border px-2.5 py-2"
+                      onSelect={(event) => {
+                        event.preventDefault()
+                        setShowOverview(!showOverview)
+                      }}
+                    >
+                      {showOverview ? (
+                        <><ChevronLeft />{t.chat.mentionBackHint}</>
+                      ) : (
+                        <><ListChecks />{t.agent.overview.title}<ChevronRight className="ml-auto" /></>
+                      )}
+                    </DropdownMenuItem>
+                  )}
+                  {showOverview && overview && (
+                    <AgentStatusMenu
+                      tiers={tiers}
+                      autonomyLabel={autonomyModeLabel(autonomy, t)}
+                      childRuns={statusChildRuns}
+                      memoryEnabled={memoryEnabled}
+                      modelValue={agentModelOverviewValue(modelPicker, t)}
+                      overview={overview}
+                      responseFormValue={responseFormLabel(responseForm, t)}
+                      responseForm={responseForm}
+                      tier={tierMode}
+                      execution={statusExecution}
+                      sourcePolicy={sourcePolicy}
+                    />
+                  )}
+                  {showOverview && checkpoint && (
+                    <DropdownMenuItem
+                      className="gap-2 border-t border-border px-2.5 py-2"
+                      onSelect={() => setEditingCheckpoint(true)}
+                    >
+                      <Clock3 />{t.agent.overview.checkpoint}<ChevronRight className="ml-auto" />
+                    </DropdownMenuItem>
+                  )}
                 </DropdownMenuContent>
               </DropdownMenu>
+              {editingCheckpoint && checkpoint?.(() => setEditingCheckpoint(false))}
 
-              {modelPicker && (
-                <ModelTierPicker
-                  defaultModel={modelPicker.defaultModel}
-                  disabled={disabled}
-                  modelCatalog={modelPicker.catalog}
-                  onChange={modelPicker.onTierChange}
-                  onEffortChange={modelPicker.onEffortChange}
-                  onModelChange={modelPicker.onModelChange}
-                  options={modelPicker.options}
-                  optionsStatus={modelPicker.optionsStatus}
-                  selectedEffort={modelPicker.selectedEffort}
-                  selectedModel={modelPicker.selectedModel}
-                  selectedTier={modelPicker.selectedTier}
-                  serverDefaultDescription={t.agent.composer.modelAutoDescription}
-                  pickerTitle={t.agent.composer.modelPickerTitle}
-                  serverDefaultLabel={t.agent.composer.modelAuto}
-                  triggerPrefix={`${t.agent.composer.model}: `}
-                  triggerVariant="agent-capsule"
-                />
-              )}
               <span aria-hidden="true" className="agent-execution-rail" />
             </div>
-          </div>
-
-          <div className="agent-composer-actions flex shrink-0 items-center gap-1.5">
-            <span className="agent-composer-quota contents">
-              <QuotaMeter disabled={disabled} />
-            </span>
-            {overview && (
-              <AgentStatusMenu
-                autonomyHint={autonomyModeHint(autonomy, t)}
-                depthDeep={tierMode ? tierMode === 'tief' : depthMode === 'deep'}
-                autonomyLabel={autonomyModeLabel(autonomy, t)}
-                childRuns={statusChildRuns}
-                disabled={disabled}
-                memoryEnabled={memoryEnabled}
-                modelValue={agentModelOverviewValue(modelPicker, t)}
-                overview={overview}
-                responseFormValue={responseFormLabel(responseForm, t)}
-                responseForm={responseForm}
-                tier={tierMode}
-                execution={statusExecution}
-                sourcePolicy={sourcePolicy}
-              />
-            )}
-            {running && !answerMode ? (
-              <ComposerStopButton label={t.agent.composer.stop} onClick={onStop} />
-            ) : (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    aria-label={t.agent.composer.submit}
-                    className="shrink-0"
-                    data-testid="agent-submit"
-                    disabled={!canSubmit}
-                    size="icon"
-                    type="submit"
-                  >
-                    <SendHorizontal className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{t.agent.composer.submit}</TooltipContent>
-              </Tooltip>
-            )}
+            <Tooltip key={showStop ? 'stop' : 'send'}>
+              <TooltipTrigger asChild>
+                <Button
+                  aria-label={actionLabel}
+                  className={cn(
+                    'shrink-0 rounded-full disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100',
+                    showStop && 'bg-destructive/10 text-destructive hover:bg-destructive/20',
+                  )}
+                  data-testid={showStop ? undefined : 'agent-submit'}
+                  disabled={!showStop && !canSubmit}
+                  onClick={showStop ? onStop : undefined}
+                  size="icon"
+                  type={showStop ? 'button' : 'submit'}
+                >
+                  {showStop ? <Square className="icon-sm" weight="fill" /> : <ArrowUp className="icon-md" />}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{actionLabel}</TooltipContent>
+            </Tooltip>
           </div>
         </div>
       </div>
-      <ComposerDisclosureHint />
     </form>
   )
 }
@@ -1751,46 +1692,18 @@ export function AgentComposer({
 const optionSubTriggerClassName =
   'mx-1 gap-2 rounded-md px-2 py-1.5 text-sm text-foreground [&_svg]:size-3.5 focus:bg-accent data-[state=open]:bg-accent'
 
-/** One table for the three direct commands — icon, name and hint. The
- * `/canvas` row deliberately reuses the response form's own icon and label,
- * so the menu entry and the run-setup row read as the same thing. */
 function commandIcon(id: ComposerCommandId) {
   if (id === 'web') return Globe2
-  if (id === 'canvas') return responseFormIcon('canvas')
+  if (id === 'canvas') return FileText
+  if (id === 'chat') return MessageSquareText
   return Database
 }
 
-function commandLabel(
-  id: ComposerCommandId,
-  t: ReturnType<typeof useLocale>['t'],
-): string {
-  if (id === 'web') return t.agent.composer.commandWeb
-  if (id === 'canvas') return t.agent.composer.commandCanvas
-  return t.agent.composer.commandKnowledge
-}
-
-function commandHint(
-  id: ComposerCommandId,
-  t: ReturnType<typeof useLocale>['t'],
-): string {
+function commandHint(id: ComposerCommandId, t: ReturnType<typeof useLocale>['t']): string {
   if (id === 'web') return t.agent.composer.commandWebHint
   if (id === 'canvas') return t.agent.composer.commandCanvasHint
+  if (id === 'chat') return t.agent.composer.commandChatHint
   return t.agent.composer.commandKnowledgeHint
-}
-
-function responseFormIcon(form: AgentResponseForm) {
-  if (form === 'chat') return MessageSquareText
-  if (form === 'canvas') return FileText
-  return WandSparkles
-}
-
-function responseFormHint(
-  form: AgentResponseForm,
-  t: ReturnType<typeof useLocale>['t'],
-): string {
-  if (form === 'chat') return t.agent.composer.responseFormChatHint
-  if (form === 'canvas') return t.agent.composer.responseFormCanvasHint
-  return t.agent.composer.responseFormAutoHint
 }
 
 function agentModelOverviewValue(
@@ -1803,12 +1716,9 @@ function agentModelOverviewValue(
       (entry) => entry.model_id === picker.selectedModel,
     )?.card
     const name = card?.display_name ?? picker.selectedModel
-    const effort = picker.selectedEffort
-      ? ` \u00b7 ${effortLevelLabel(picker.selectedEffort)}`
-      : ''
     return t.agent.overview.modelOverrideValue.replace(
       '{name}',
-      () => `${name}${effort}`,
+      () => name,
     )
   }
   if (picker.selectedTier) {
@@ -1827,20 +1737,4 @@ function autonomyModeHint(
   if (mode === 'strict') return t.agent.composer.autonomyStrictHint
   if (mode === 'autonomous') return t.agent.composer.autonomyAutonomousHint
   return t.agent.composer.autonomyBalancedHint
-}
-
-/** Stufe hint — the label lives in `runSetupLabels`. */
-function tierHint(
-  tier: AgentTierId,
-  t: ReturnType<typeof useLocale>['t'],
-): string {
-  if (tier === 'schnell') return t.agent.composer.tierSchnellHint
-  if (tier === 'tief') return t.agent.composer.tierTiefHint
-  return t.agent.composer.tierGruendlichHint
-}
-
-function tierIcon(tier: AgentTierId) {
-  if (tier === 'schnell') return Gauge
-  if (tier === 'tief') return Layers
-  return Search
 }

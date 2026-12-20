@@ -162,19 +162,14 @@ PASSAGE_KEEP_WORDS = 25
 :data:`PASSAGE_KEEP_SHARE` of them."""
 
 PASSAGE_KEEP_SHARE = 0.6
-"""The share of a long passage's words its replacement keeps. Measured on the
-review's revisions: a fix kept 0.81 or more of a long passage, while every cut
-to a remnant kept 0.39 or less, replacing paragraphs by one sentence about the
-evidence."""
+"""Minimum ratio of replacement word count to original word count for a long passage."""
 
 OUTPUT_KEEP_WORDS = 100
 """Words from which a whole output's revision is bounded by
 :data:`OUTPUT_KEEP_SHARE`; a smaller output is guarded per edit alone."""
 
 OUTPUT_KEEP_SHARE = 0.75
-"""The share of a long output's words its revision keeps. Measured: the
-review's revisions ended between 0.82 and 1.32 of their draft, while the one
-that deleted section after section kept 0.10."""
+"""Minimum ratio of revised word count to original word count for a long output."""
 
 
 def asks_no_revision(reason: str) -> bool:

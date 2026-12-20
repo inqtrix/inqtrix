@@ -10,14 +10,19 @@ import asyncio
 import os
 import time
 import uuid
+from copy import copy
+
+from inqtrix.harness.contracts.budget import BudgetLimits, RootBudget
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import delete, func, insert, select
 
 from inqtrix import aio
-from inqtrix.harness.testing import conformance
-from inqtrix.runs.harness_ports import ControlArtifactPort, RunEventSinkPort
+from inqtrix.harness.testing import PROBE_EVENT, conformance
+from inqtrix.harness.contracts.events import EventOutcome
+from inqtrix.runs.harness_ports import ControlArtifactPort
+from tests.harness.test_harness_ports import _emitter
 from inqtrix.runs.postgres_store import PostgresRunStore
 from inqtrix.services.interaction_port import ServiceInteractionPort
 from inqtrix.storage.db import build_engine, build_session_factory
@@ -144,8 +149,9 @@ async def test_events_reach_the_running_run_in_order_on_postgres(seed_run):
         max_queue_size=10, completed_ttl_seconds=300, worker_id=WORKER,
     )
     try:
-        port = RunEventSinkPort(store, run_id=run_id, fence_attempt=3)
+        port = _emitter(store, run_id, 3)
         await conformance.check_event_sink(port, lambda: store.aevents_snapshot(run_id))
+        await port.aclose()
     finally:
         await store.aclose()
 
@@ -158,8 +164,9 @@ async def test_an_event_of_a_superseded_attempt_is_dropped_on_postgres(seed_run)
         max_queue_size=10, completed_ttl_seconds=300, worker_id=WORKER,
     )
     try:
-        stale = RunEventSinkPort(store, run_id=run_id, fence_attempt=2)
+        stale = _emitter(store, run_id, 2)
         await conformance.check_event_fence(stale, lambda: store.aevents_snapshot(run_id))
+        await stale.aclose()
     finally:
         await store.aclose()
 
@@ -177,11 +184,13 @@ async def test_a_resumed_segment_reads_only_the_attempt_markers_of_its_run_on_po
     first = {"invocation_id": "call_a", "operation_id": "editor.patch.propose", "args_sha256": "1", "attempt": 1}
     second = {**first, "invocation_id": "call_b"}
     try:
-        port = RunEventSinkPort(store, run_id=run_id, fence_attempt=3)
-        await port.emit(TOOL_ATTEMPT_EVENT, first)
-        await port.emit("inqtrix.agent.activity", {"text": "between"})
-        await port.emit(TOOL_ATTEMPT_EVENT, second)
-        await RunEventSinkPort(store, run_id=other_run, fence_attempt=3).emit(TOOL_ATTEMPT_EVENT, first)
+        port, other = _emitter(store, run_id, 3), _emitter(store, other_run, 3)
+        port.emit(TOOL_ATTEMPT_EVENT, first)
+        port.emit(PROBE_EVENT, {"text": "between"})
+        port.emit(TOOL_ATTEMPT_EVENT, second)
+        other.emit(TOOL_ATTEMPT_EVENT, first)
+        await port.aclose()
+        await other.aclose()
 
         markers = await store.aattempt_markers(run_id)
     finally:
@@ -196,7 +205,9 @@ async def test_a_segment_whose_actor_has_another_tenant_counts_the_markers_of_it
     to another. The markers are read where they are written, or a call that is not idempotent would
     find no attempt before it and run a second time."""
     from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.harness.contracts.errors import AuthorizationRevoked
     from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT
+    from inqtrix.harness.events import EventCatalog
     from inqtrix.services.execution_context import SegmentOpener
     from tests.harness.test_execution_context import ACTOR, REQUEST, _Permissions, _Probe, _run_context
 
@@ -209,10 +220,27 @@ async def test_a_segment_whose_actor_has_another_tenant_counts_the_markers_of_it
     context = _run_context(_Probe())
     context.run_id = run_id
     try:
-        assert await RunEventSinkPort(store, run_id=run_id, fence_attempt=3).emit(TOOL_ATTEMPT_EVENT, marker)
-        opener = SegmentOpener(control_store=MemoryAgentControlStore(), run_store=store, permissions=_Permissions())
-        opened = await opener.aopen(context, REQUEST)
+        port = _emitter(store, run_id, 3)
+        port.emit(TOOL_ATTEMPT_EVENT, marker)
+        assert await port.flush() == [EventOutcome.LANDED]
+        await port.aclose()
+        opener = SegmentOpener(
+            control_store=MemoryAgentControlStore(),
+            run_store=store,
+            permissions=_Permissions(),
+            event_catalog=EventCatalog.build([]),
+        )
+        # The actor cannot open an unrelated session. The seeded run itself
+        # has no session and must still recover its own tool attempts.
+        with pytest.raises(AuthorizationRevoked):
+            await opener.aopen(context, REQUEST)
+        request = copy(REQUEST)
+        request.session_id = ""
+        opened = await opener.aopen(context, request)
+        assert opened.inbox is None
     finally:
+        if context.segment.closing.events is not None:
+            await context.segment.closing.events.aclose()
         await store.aclose()
 
     assert ACTOR.tenant_id != "default"
@@ -254,6 +282,7 @@ async def test_children_keep_the_port_contract_on_postgres():
     )
     started, release, work = held_parent()
     parent = await store.asubmit(
+        root_budget=RootBudget(tier="tief", limits=BudgetLimits()),
         mode="research", workflow_contract=1, question="Eltern", stack_name="default", work=work, kind="agent",
         request_payload={"body": {"mode": "workspace_agent"}},
     )

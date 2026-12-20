@@ -73,7 +73,7 @@ describe('what a capsule contributes to the text', () => {
   // ("gib die Antwort in  und nutze") and the transcript would show a question
   // the user never wrote. The sent text spells the label; the effect itself
   // still travels in the request fields.
-  // Both pills were TYPED as words of the sentence (`/canvas`, `/wissen`),
+  // Both pills were TYPED as words of the sentence (`/canvas`, `/knowledge`),
   // built by the same constructor the `/`-command uses.
   const doc = {
     content: [{

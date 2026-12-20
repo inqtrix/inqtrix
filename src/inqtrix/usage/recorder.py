@@ -1,7 +1,7 @@
 """Buffered, fail-safe usage-ledger writer.
 
-``record_provider_call`` is the ONE feed point, called from the same
-provider wrappers that feed spans and metrics. It reads the ambient
+``record_provider_call`` is the ONE feed point, called once for each
+provider attempt that reached the transport. It reads the ambient
 usage subject (raw booking identity), feature, and run id, assembles a
 :class:`UsageRow`, and hands it to the process recorder. Everything is
 fail-safe: a ledger problem must never touch the provider call it
@@ -240,6 +240,9 @@ def record_provider_call(
     duration_seconds: float,
     input_tokens: int = 0,
     output_tokens: int = 0,
+    usage_status: str | None = None,
+    search_tool: str | None = None,
+    search_tool_calls: int | None = None,
 ) -> None:
     """Assemble and enqueue one ledger row from ambient context.
 
@@ -277,6 +280,9 @@ def record_provider_call(
                 request_count=1,
                 duration_ms=int(max(0.0, duration_seconds) * 1000),
                 outcome=outcome,
+                usage_status=usage_status,
+                search_tool=search_tool,
+                search_tool_calls=search_tool_calls,
                 created_at=time.time(),
             )
         )

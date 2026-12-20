@@ -10,20 +10,25 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from inqtrix.harness.contracts.errors import AuthorizationRevoked
-from inqtrix.exceptions import (
+from inqtrix.harness.contracts.budget import BudgetMeter
+from inqtrix.harness.contracts.errors import (
     AgentCancelled,
     AgentContextArchiveError,
     AgentModelCapacityError,
+    AgentStructuredOutputError,
+    AgentToolArgumentsError,
+    AuthorizationRevoked,
+    BudgetExhausted,
+    CheckpointOrderUnsafe,
+    ModelCapacityReason,
+    StreamInterrupted,
+)
+from inqtrix.exceptions import (
     AgentPolicyDenied,
     AgentProviderTimeout,
     AgentProviderAttemptsExceeded,
     AgentRateLimited,
-    AgentTokenBudgetExceeded,
     AgentTimeout,
-    AgentToolArgumentsError,
-    AgentStructuredOutputError,
-    ModelCapacityReason,
     _ProviderAPIError,
 )
 from inqtrix.urls import sanitize_error
@@ -80,7 +85,7 @@ class RunExecutionFailure(RuntimeError):
 class _RunFailureHandle(Protocol):
     """Minimal terminal surface shared by memory and fenced run handles."""
 
-    async def fail(self, message: str, *, error_type: str = "server_error") -> None:
+    async def fail(self, message: str, *, error_type: str = "server_error", meter: str | None = None, detail_code: str = "") -> None:
         """Persist a failed terminal state."""
 
     async def cancel(self, reason: str = "cancelled") -> None:
@@ -124,12 +129,20 @@ def classify_execution_failure(
     Returns:
         Stable machine-readable failure code.
     """
+    if isinstance(exc, CheckpointOrderUnsafe):
+        return exc.code
     if isinstance(exc, RunExecutionFailure):
         return exc.error_type or fallback
-    if isinstance(exc, AgentTokenBudgetExceeded):
-        return "token_budget_exceeded"
+    if isinstance(exc, BudgetExhausted):
+        return "run_timeout" if exc.meter is BudgetMeter.WALL_SECONDS else exc.code.value
     if isinstance(exc, AgentCancelled):
         return "client_requested_cancel"
+    if isinstance(exc, StreamInterrupted):
+        # A model's stream broke after its answer began, and the turn's retries ran out: the code of what broke it,
+        # and a break without a name of its own is a transport failure.
+        if exc.original is None:
+            return "temporary_transport"
+        return classify_execution_failure(exc.original, fallback="temporary_transport")
     if isinstance(exc, AuthorizationRevoked):
         return AuthorizationRevoked.code
     capability_code = getattr(exc, "code", None)
@@ -250,7 +263,12 @@ async def terminate_native_run(
         await handle.cancel(error_type)
         enrich_current_span({semconv.INQTRIX_OUTCOME: semconv.OUTCOME_CANCELLED})
     else:
-        await handle.fail(sanitize_error(exc), error_type=error_type)
+        if isinstance(exc, BudgetExhausted):
+            await handle.fail(
+                sanitize_error(exc), error_type=error_type, meter=exc.meter.value, detail_code=exc.detail_code,
+            )
+        else:
+            await handle.fail(sanitize_error(exc), error_type=error_type)
         mark_current_span_error(error_type)
         enrich_current_span({semconv.INQTRIX_OUTCOME: semconv.OUTCOME_FAILED})
     return error_type

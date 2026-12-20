@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { selectableRevisions } from './revisions'
+import { translations } from '@/i18n/translations'
+import { revisionLabelKey, selectableRevisions } from './revisions'
 
 const entry = (revision: number, status: string) => ({ revision, status })
 
@@ -25,5 +26,22 @@ describe('selectableRevisions', () => {
   it('offers nothing to pick when only one version remains', () => {
     expect(selectableRevisions([entry(5, 'ready'), entry(4, 'writing')], 5)).toEqual([])
     expect(selectableRevisions(undefined, 1)).toEqual([])
+  })
+
+  it('lists the draft a review started from and the text a stop left, each under its own name', () => {
+    // The published answer of a reviewed run: draft, the publication's empty
+    // start, the reviewed text; a stopped one keeps its cut text.
+    const reviewed = [entry(3, 'ready'), entry(2, 'writing'), entry(1, 'draft')]
+    expect(selectableRevisions(reviewed, 3).map((e) => [e.revision, revisionLabelKey(e.status)])).toEqual([
+      [3, 'revision'],
+      [1, 'revisionDraft'],
+    ])
+    expect(revisionLabelKey('interrupted')).toBe('revisionInterrupted')
+    const words = translations.de.agent.canvas
+    expect([words.revisionDraft, words.revisionInterrupted, translations.en.agent.canvas.revisionDraft]).toEqual([
+      'Revision {revision} · Entwurf',
+      'Revision {revision} · abgebrochen',
+      'Revision {revision} · draft',
+    ])
   })
 })

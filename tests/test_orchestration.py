@@ -13,12 +13,8 @@ import pytest
 
 from inqtrix.providers.attempts import report_retry
 from inqtrix.evidence import STANDING_TEXT
-from inqtrix.exceptions import (
-    AgentModelCapacityError,
-    AgentRateLimited,
-    AgentTimeout,
-    AnthropicAPIError,
-)
+from inqtrix.exceptions import AgentRateLimited, AgentTimeout, AnthropicAPIError
+from inqtrix.harness.contracts.errors import AgentModelCapacityError
 from inqtrix.graph import default_graph_config, run, run_test
 from inqtrix.nodes import (
     _join_rendered_sections,
@@ -43,7 +39,7 @@ from inqtrix.providers.base import LLMResponse, ProviderContext
 from inqtrix.search_result import GroundedSearchResult, GroundedSource, ProviderNotice
 from inqtrix.report_profiles import ReportProfile
 from inqtrix.settings import AgentSettings
-from inqtrix.state import initial_state, track_tokens
+from inqtrix.state import initial_state
 from inqtrix.strategies import StrategyContext, create_default_strategies
 
 
@@ -98,7 +94,7 @@ class _BudgetDirectLLMStub(_DirectLLMStub):
         self, prompt: str, **kwargs: Any
     ) -> LLMResponse:
         response = super().complete_with_metadata(prompt, **kwargs)
-        track_tokens(kwargs["state"], response)
+        assert "state" not in kwargs
         return response
 
 
@@ -168,7 +164,7 @@ def test_run_skip_search_uses_direct_llm_without_graph(
     )
 
     assert result["answer"] == "direct answer"
-    assert result["usage"] == {"prompt_tokens": 0, "completion_tokens": 0}
+    assert result["usage"] == {"prompt_tokens": 2, "completion_tokens": 3}
     assert result["result_state"]["_current_node"] == "direct_llm"
     assert result["result_state"]["done"] is True
 
@@ -253,7 +249,7 @@ def test_direct_llm_answer_escapes_currency_dollars() -> None:
     assert "$E = P \\cdot t$" in result["answer"]
 
 
-def test_direct_llm_enforces_token_budget_after_its_only_model_call() -> None:
+def test_direct_llm_preserves_the_answer_of_an_admitted_call() -> None:
     settings = AgentSettings(skip_search=True)
     providers = ProviderContext(
         llm=_BudgetDirectLLMStub(), search=_SearchStub()
@@ -264,16 +260,14 @@ def test_direct_llm_enforces_token_budget_after_its_only_model_call() -> None:
         providers=providers,
         strategies=create_default_strategies(settings),
         settings=settings,
-        token_budget=1,
     )
 
-    assert result["answer"] == ""
+    assert result["answer"]
     assert result["usage"] == {"prompt_tokens": 2, "completion_tokens": 3}
-    assert result["result_state"]["cancelled"] is True
-    assert result["result_state"]["cancel_reason"] == "token_budget_exceeded"
+    assert not result["result_state"].get("cancelled")
 
 
-def test_research_terminal_boundary_preserves_final_usage_on_budget_stop(
+def test_research_terminal_boundary_preserves_final_usage_and_answer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import inqtrix.graph as graph_module
@@ -300,15 +294,14 @@ def test_research_terminal_boundary_preserves_final_usage_on_budget_stop(
         providers=providers,
         strategies=create_default_strategies(settings),
         settings=settings,
-        token_budget=1,
     )
 
-    assert result["answer"] == ""
+    assert result["answer"] == "finished answer"
     assert result["usage"] == {"prompt_tokens": 7, "completion_tokens": 5}
-    assert result["result_state"]["cancel_reason"] == "token_budget_exceeded"
 
 
-def test_default_graph_config_emits_native_node_events(monkeypatch):
+def test_default_graph_config_sends_no_node_event_of_its_own(monkeypatch):
+    """A node is told by its phase's rows where the host reports the run's phases; it sends nothing itself."""
     import inqtrix.nodes as nodes_module
 
     def fake_classify(state, *, providers, strategies, settings):
@@ -330,11 +323,7 @@ def test_default_graph_config_emits_native_node_events(monkeypatch):
     result = config.nodes["classify"](state)
 
     assert result["_current_node"] == "classify"
-    assert [event_type for event_type, _payload in events] == [
-        "inqtrix.node.started",
-        "inqtrix.node.finished",
-    ]
-    assert events[0][1]["snapshot"]["current_node"] == "classify"
+    assert events == []
 
 
 def test_explicit_recency_survives_classification_fallback() -> None:

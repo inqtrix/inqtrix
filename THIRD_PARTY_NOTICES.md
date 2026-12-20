@@ -52,10 +52,10 @@ and the canonical npm `package-lock.json`.
 | python | `h2` | 4.4.1 | MIT | python package metadata: License-Expression |
 | python | `hpack` | 4.2.0 | MIT | python package metadata: License-Expression |
 | python | `httpcore` | 1.0.9 | BSD-3-Clause | python package metadata: License-Expression |
-| python | `httpcore2` | 2.16.0 | BSD-3-Clause | python package metadata: License-Expression |
+| python | `httpcore2` | 2.18.1 | BSD-3-Clause | python package metadata: License-Expression |
 | python | `httptools` | 0.7.1 | MIT | python package metadata: License-Expression |
 | python | `httpx` | 0.28.1 | BSD License | python package metadata: classifiers |
-| python | `httpx2` | 2.16.0 | BSD-3-Clause | python package metadata: License-Expression |
+| python | `httpx2` | 2.18.1 | BSD-3-Clause | python package metadata: License-Expression |
 | python | `hyperframe` | 6.1.0 | MIT License | python package metadata: classifiers |
 | python | `idna` | 3.20 | BSD-3-Clause | python package metadata: License-Expression |
 | python | `jiter` | 0.19.0 | MIT | python package metadata: License-Expression |
@@ -63,10 +63,10 @@ and the canonical npm `package-lock.json`.
 | python | `joserfc` | 1.7.7 | BSD License | python package metadata: classifiers |
 | python | `jsonpatch` | 1.33 | BSD License | python package metadata: classifiers |
 | python | `jsonpointer` | 3.1.1 | BSD License | python package metadata: classifiers |
-| python | `langchain` | 1.5.2 | MIT License | python package metadata: classifiers |
-| python | `langchain-core` | 1.8.5 | MIT License | python package metadata: classifiers |
+| python | `langchain` | 1.5.3 | MIT License | python package metadata: classifiers |
+| python | `langchain-core` | 1.9.2 | MIT License | python package metadata: classifiers |
 | python | `langchain-protocol` | 0.0.22 | MIT License | python package metadata: classifiers |
-| python | `langgraph` | 1.2.24 | MIT | python package metadata: License-Expression |
+| python | `langgraph` | 1.3.0 | MIT | python package metadata: License-Expression |
 | python | `langgraph-checkpoint` | 4.3.2 | MIT | python package metadata: License-Expression |
 | python | `langgraph-checkpoint-postgres` | 3.2.1 | MIT | python package metadata: License-Expression |
 | python | `langgraph-prebuilt` | 1.1.3 | MIT | python package metadata: License-Expression |
@@ -83,7 +83,7 @@ and the canonical npm `package-lock.json`.
 | python | `mdurl` | 0.1.2 | MIT License | python package metadata: classifiers |
 | python | `numpy` | 2.4.4 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | python package metadata: License-Expression |
 | python | `onnxruntime` | 1.26.0 | MIT License | python package metadata: classifiers |
-| python | `openai` | 3.60.0 | Apache-2.0 | python package metadata: License-Expression |
+| python | `openai` | 3.66.0 | Apache-2.0 | python package metadata: License-Expression |
 | python | `openpyxl` | 3.1.5 | MIT License | python package metadata: classifiers |
 | python | `opentelemetry-api` | 1.45.2 | Apache-2.0 | python package metadata: License-Expression |
 | python | `opentelemetry-exporter-http-transport` | 0.66b2 | Apache-2.0 | python package metadata: License-Expression |
@@ -127,7 +127,7 @@ and the canonical npm `package-lock.json`.
 | python | `six` | 1.17.0 | MIT License | python package metadata: classifiers |
 | python | `sniffio` | 1.3.1 | Apache Software License / MIT License | python package metadata: classifiers |
 | python | `soupsieve` | 3.0.4 | MIT | python package metadata: License-Expression |
-| python | `sqlalchemy` | 2.0.58 | MIT | python package metadata: License |
+| python | `sqlalchemy` | 2.0.59 | MIT | python package metadata: License |
 | python | `starlette` | 1.10.0 | BSD-3-Clause | python package metadata: License-Expression |
 | python | `tenacity` | 9.1.4 | Apache Software License | python package metadata: classifiers |
 | python | `tldextract` | 5.3.2 | BSD-3-Clause | python package metadata: License-Expression |

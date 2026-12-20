@@ -16,6 +16,7 @@ from inqtrix.settings import AgentSettings, ServerSettings
 
 from tests.contract._app import (
     make_contract_client,
+    record_model_attempt,
     minimal_agent_result,
     parse_sse_frames,
 )
@@ -38,6 +39,7 @@ def test_non_streaming_payload_shape(monkeypatch):
     }
 
     def fake_run(*args, **kwargs):
+        record_model_attempt()
         return minimal_agent_result(model_resolution=resolution)
 
     monkeypatch.setattr(web_research_module, "run_web_graph", fake_run)
@@ -491,3 +493,128 @@ def test_an_incognito_flag_that_is_not_a_boolean_is_refused(monkeypatch, value):
             "type": "invalid_request_error",
         }
     }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("selection", "direct"), [
+    ({"mode": "research"}, False),
+    ({"mode": "direct_llm"}, True),
+    ({"agent_overrides": {"skip_search": True}}, True),
+    ({}, False),
+])
+def test_chat_uses_the_resolved_workflow_budget(monkeypatch, selection, direct, stream):
+    from inqtrix import aio
+    from inqtrix.harness.contracts.budget import BudgetMeter, current_budget_guard
+
+    observed = []
+
+    def run(*args, **kwargs):
+        guard = current_budget_guard()
+
+        async def read_limits():
+            return (guard.headroom(BudgetMeter.MODEL_CALLS), guard.headroom(BudgetMeter.SEARCHES))
+
+        observed.append(aio.call_from_thread(read_limits()))
+        return minimal_agent_result()
+
+    monkeypatch.setattr(web_research_module, "run_web_graph", run)
+    with make_contract_client() as client:
+        response = client.post("/v1/chat/completions", json={
+            **selection, "stream": stream, "messages": [{"role": "user", "content": "Question"}],
+        })
+    assert response.status_code == 200 and "Antwort" in response.text
+    assert observed == ([(2, 0)] if direct else [(None, None)])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_configured_cost_ceiling_applies_to_chat(monkeypatch, stream):
+    from inqtrix import aio
+    from inqtrix.harness.contracts.budget import BudgetMeter, current_budget_guard
+
+    available = []
+
+    def run(*args, **kwargs):
+        guard = current_budget_guard()
+
+        async def read():
+            return guard.headroom(BudgetMeter.COST_MICROS)
+
+        available.append(aio.call_from_thread(read()))
+        return minimal_agent_result()
+
+    monkeypatch.setenv("INQTRIX_BUDGET_MAX_COST_MICROS_PER_RUN", "28000")
+    monkeypatch.setattr(web_research_module, "run_web_graph", run)
+    with make_contract_client() as client:
+        response = client.post("/v1/chat/completions", json={
+            "stream": stream, "messages": [{"role": "user", "content": "Question"}],
+        })
+    assert response.status_code == 200 and "Antwort" in response.text
+    assert available == [28000]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_missing_price_is_visible_in_chat(monkeypatch, stream):
+    from tests.contract._app import record_model_attempt
+
+    def run(*args, **kwargs):
+        record_model_attempt()
+        pytest.fail("A model without a list price must not run.")
+
+    monkeypatch.setenv("INQTRIX_BUDGET_MAX_COST_MICROS_PER_RUN", "28000")
+    monkeypatch.setattr(web_research_module, "run_web_graph", run)
+    with make_contract_client() as client:
+        response = client.post("/v1/chat/completions", json={
+            "stream": stream, "messages": [{"role": "user", "content": "Question"}],
+        })
+    assert response.status_code == (200 if stream else 502)
+    assert "price_unknown" in response.text and "budget_exhausted" in response.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_budget_stop_is_never_reported_as_a_disconnect(monkeypatch, stream):
+    def run(*args, **kwargs):
+        from inqtrix.harness.contracts.budget import BudgetMeter
+        from inqtrix.harness.contracts.errors import BudgetExhausted
+
+        raise BudgetExhausted(BudgetMeter.INPUT_TOKENS, 10, 11)
+
+    monkeypatch.setattr(web_research_module, "run_web_graph", run)
+    with make_contract_client() as client:
+        response = client.post("/v1/chat/completions", json={
+            "stream": stream, "messages": [{"role": "user", "content": "Question"}],
+        })
+    if stream:
+        assert response.status_code == 200
+        assert "budget_exhausted" in response.text and "input_tokens" in response.text and "[DONE]" in response.text
+        assert "Antwort mit Quelle" not in response.text
+    else:
+        assert response.status_code == 502
+        assert response.json()["error"]["type"] == "budget_exhausted"
+        assert response.json()["error"]["meter"] == "input_tokens"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_direct_chat_refuses_search_before_the_tool_without_discarding_the_budget_reason(monkeypatch, stream):
+    from inqtrix import aio
+    from inqtrix.harness.contracts.budget import BudgetPurpose, current_budget_guard
+
+    def request(*args, **kwargs):
+        guard = current_budget_guard()
+        aio.call_from_thread(guard.reserve_call(
+            purpose=BudgetPurpose.SEARCH, provider="local", model="test", est_input_tokens=1, max_output_tokens=1,
+        ))
+        pytest.fail("A direct request cannot spend a search.")
+
+    monkeypatch.setattr(web_research_module, "run_web_graph", request)
+    with make_contract_client() as client:
+        response = client.post("/v1/chat/completions", json={
+            "stream": stream, "mode": "direct_llm", "messages": [{"role": "user", "content": "Question"}],
+        })
+    if stream:
+        assert response.status_code == 200 and "[DONE]" in response.text
+        assert '"finish_reason": "error"' in response.text
+        assert '"meter": "searches"' in response.text and '"type": "budget_exhausted"' in response.text
+    else:
+        assert response.status_code == 502
+        assert response.json()["error"]["meter"] == "searches"
+        assert response.json()["error"]["type"] == "budget_exhausted"

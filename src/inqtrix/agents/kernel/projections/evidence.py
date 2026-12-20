@@ -6,12 +6,12 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from inqtrix.agents.kernel.deps import kernel_deps, named_tools
+from inqtrix.agents.kernel.deps import KernelDeps, named_tools
 from inqtrix.agents.kernel.projections.common import _fail_call, _coverage_artifact, _window_coverage
-from inqtrix.untrusted_content import untrusted_fence as _untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence as _untrusted_fence
 
 
-def evidence_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
+def evidence_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
     """The selection a read names and the other runs its evidence comes from; or why it is not readable.
 
     The kernel resolves the selection against its own ledger; the evidence
@@ -22,7 +22,7 @@ def evidence_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, o
     reference_id = str(args.get("reference_id") or "").strip()
     query_id = str(args.get("query_id") or "").strip()
     try:
-        origins = selection_origins(kernel_deps(), reference_id=reference_id, query_id=query_id)
+        origins = selection_origins(deps, reference_id=reference_id, query_id=query_id)
     except ValueError as exc:
         return f"Evidence selection not readable: {exc}"
     return {
@@ -34,14 +34,14 @@ def evidence_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, o
     }
 
 
-async def evidence_read_text(output: Any) -> tuple[str, Mapping[str, object]]:
+async def evidence_read_text(deps: KernelDeps, output: Any) -> tuple[str, Mapping[str, object]]:
     """What the model reads of one window of the run's evidence, and the coverage it records.
 
     What the store read is handed to the run first, so that every label the
     text shows exists; the window is then rendered from what the run holds.
 
     Raises:
-        ToolException: The selection or the window is not readable; the call fails in its words.
+        ToolCallFailed: The selection or the window is not readable; the call fails in its words.
     """
     from inqtrix.agents.kernel.evidence_read import (
         evidence_read_window,
@@ -51,7 +51,7 @@ async def evidence_read_text(output: Any) -> tuple[str, Mapping[str, object]]:
     reference_id, query_id = output.reference_id, output.query_id
     try:
         result = await read_registered_evidence(
-            kernel_deps(), reference_id=reference_id, query_id=query_id,
+            deps, reference_id=reference_id, query_id=query_id,
             ledgers=output.ledgers, unavailable=output.unavailable,
         )
         page = evidence_read_window(result, offset=output.offset, content_hash=output.content_hash)
@@ -80,7 +80,7 @@ async def evidence_read_text(output: Any) -> tuple[str, Mapping[str, object]]:
         )
         continuation = {**selection, "offset": page["next_offset"], "content_hash": page["content_hash"]}
         notes.append(
-            named_tools("Read further parts when needed with {tool:evidence.read} and exactly these arguments: ")
+            named_tools("Read further parts when needed with {tool:evidence.read} and exactly these arguments: ", deps)
             + json.dumps(continuation, ensure_ascii=False)
         )
     elif page["offset"]:

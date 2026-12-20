@@ -17,7 +17,7 @@ from inqtrix.agents.report_requirement import (
     neutralize_frame_label,
 )
 from inqtrix.content.skills import last_editor
-from inqtrix.core.constants import AGENT_TOOL_DIRECTIVES
+from inqtrix.constants import AGENT_TOOL_DIRECTIVES
 from inqtrix.services.skill_service import extract_placeholders
 
 if TYPE_CHECKING:

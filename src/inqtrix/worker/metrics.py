@@ -30,10 +30,8 @@ def start_worker_metrics(settings: Any, database_engine: Any = None) -> bool:
     global _off_while_enabled_warned
     port = int(settings.queue.worker_metrics_port or 0)
     if port <= 0:
-        # Metrics off everywhere is the documented default and stays
-        # silent. Metrics ON while the worker port is 0 is a different
-        # thing: the operator asked for observability, and the process
-        # that runs every job would silently contribute nothing.
+        # With metrics enabled, a disabled worker endpoint leaves job activity
+        # out of monitoring even when the API endpoint is healthy.
         if settings.server.metrics_enabled and not _off_while_enabled_warned:
             _off_while_enabled_warned = True
             log.warning(

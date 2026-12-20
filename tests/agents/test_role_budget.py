@@ -19,7 +19,10 @@ import typing
 
 import pytest
 
-from inqtrix.agents.kernel.algorithm import configured_kernel_limits
+from inqtrix.agents.kernel.algorithm import role_tool_budget
+from inqtrix.agents.presets import TIER_PRESETS
+from inqtrix.harness.contracts.budget import BudgetMeter
+from inqtrix.harness.contracts.tiers import TierId
 from inqtrix.agents.work_profiles import role_source_count
 from inqtrix.harness.contracts.results import HandoverOutput, ReleasedSource, WorkHandover
 from inqtrix.settings import (
@@ -46,18 +49,7 @@ def _handover(*, references: int = 0, released: int = 0, outputs: int = 1) -> Wo
 
 
 def _tool_budget(platform, handover, *, tier: str) -> int:
-    tool_base, ceiling, _, _ = configured_kernel_limits(
-        platform,
-        depth="deep" if tier == "tief" else "normal",
-        tier=tier,
-        handover=handover,
-    )
-    # A role never extends: its ceiling IS its base.
-    assert ceiling == tool_base
-    return tool_base
-
-
-# -- the budget is derived, never copied ------------------------------------ #
+    return role_tool_budget(platform, tier=TierId(tier), handover=handover)
 
 
 def test_a_verifying_role_is_paid_by_its_subject_and_not_by_a_constant():
@@ -120,7 +112,7 @@ def test_a_role_with_few_sources_keeps_todays_allowance():
     """
     platform = AgentPlatformSettings()
     assert _tool_budget(platform, _handover(), tier="tief") == (
-        platform.kernel_max_tool_calls
+        TIER_PRESETS["standard"].limits.limits[BudgetMeter.TOOL_CALLS]
     )
 
 
@@ -135,7 +127,7 @@ def test_a_role_with_many_sources_stops_at_the_reach_of_its_tier():
     """
     platform = AgentPlatformSettings()
     huge = _tool_budget(platform, _handover(references=500), tier="tief")
-    assert huge == platform.kernel_max_tool_calls_extension_ceiling_deep
+    assert huge == TIER_PRESETS["tief"].limits.ceilings[BudgetMeter.TOOL_CALLS]
 
 
 def test_a_gruendlich_run_commissions_a_gruendlich_review():
@@ -151,76 +143,39 @@ def test_a_gruendlich_run_commissions_a_gruendlich_review():
     platform = AgentPlatformSettings()
     big = _handover(references=500)
     assert _tool_budget(platform, big, tier="gruendlich") == (
-        platform.kernel_max_tool_calls_extension_ceiling
+        TIER_PRESETS["gruendlich"].limits.ceilings[BudgetMeter.TOOL_CALLS]
     )
     assert _tool_budget(platform, big, tier="tief") == (
-        platform.kernel_max_tool_calls_extension_ceiling_deep
+        TIER_PRESETS["tief"].limits.ceilings[BudgetMeter.TOOL_CALLS]
     )
     # It moves with the subject, and the small subject still gets the floor.
     assert _tool_budget(platform, _handover(references=21), tier="gruendlich") > (
-        platform.kernel_max_tool_calls
+        TIER_PRESETS["standard"].limits.limits[BudgetMeter.TOOL_CALLS]
     )
     assert _tool_budget(platform, _handover(), tier="gruendlich") == (
-        platform.kernel_max_tool_calls
+        TIER_PRESETS["standard"].limits.limits[BudgetMeter.TOOL_CALLS]
     )
 
 
-def test_the_floor_wins_where_an_operator_configured_a_smaller_tier():
-    """A role that cannot read is worse than a role that reads a little much.
+def test_the_commissioned_ceiling_also_applies_to_small_reviews(monkeypatch):
+    from tests._catalog import set_tool_allowance
 
-    Both bounds are promises, and a configuration in which the deep
-    allowance sits under the normal one makes them contradict. The floor
-    wins, because the other order would leave a role below the budget it
-    had before any of this was derived.
-    """
-    platform = AgentPlatformSettings(
-        INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS=30,
-        INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS_DEEP=10,
-        INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS_EXTENSION_CEILING_DEEP=10,
-    )
-    assert _tool_budget(platform, _handover(references=99), tier="tief") == 30
+    set_tool_allowance(monkeypatch, 10, tier="tief", ceiling=10)
+    assert _tool_budget(AgentPlatformSettings(), _handover(references=99), tier="tief") == 10
 
 
-def test_the_step_budget_stays_priced_from_the_tool_budget():
-    """The role's turns still follow its calls — one pricing rule, not two.
+def test_every_thoroughness_limit_explains_what_it_protects():
+    from inqtrix.settings import THOROUGHNESS_REASONS
 
-    Under the operator's step ceiling the rule is the only thing that sets
-    the number; at and above it, capacity takes over. Both halves are
-    pinned here so a later change cannot quietly replace the rule with a
-    second constant.
-    """
-    from inqtrix.agents.kernel.algorithm import (
-        _ANSWER_TURN_SUPERSTEPS,
-        _SUPERSTEPS_PER_TOOL_TURN,
-    )
-
-    # A ceiling high enough that the pricing rule alone decides.
-    roomy = AgentPlatformSettings(
-        INQTRIX_AGENT_KERNEL_MAX_ITERATIONS_EXTENSION_CEILING_DEEP=10_000,
-    )
-    tool_base, _, step_base, step_ceiling = configured_kernel_limits(
-        roomy, depth="deep", tier="tief", handover=_handover(references=21)
-    )
-    assert step_base == step_ceiling == (
-        _ANSWER_TURN_SUPERSTEPS + _SUPERSTEPS_PER_TOOL_TURN * tool_base
-    )
-
-
-def test_a_run_without_a_handover_keeps_the_operator_ceilings():
-    """The conversational budgets are untouched: they answer another question."""
-    platform = AgentPlatformSettings()
-    assert configured_kernel_limits(platform, depth="normal", tier="gruendlich") == (
-        platform.kernel_max_tool_calls,
-        platform.kernel_max_tool_calls_extension_ceiling,
-        platform.kernel_max_iterations,
-        platform.kernel_max_iterations_extension_ceiling,
-    )
+    assert {key for key, purpose in AGENT_PLATFORM_LIMIT_PURPOSE.items() if purpose == LIMIT_THOROUGHNESS} == {
+        key for key, reason in THOROUGHNESS_REASONS.items() if reason.strip()
+    }
 
 
 # -- the rate is an operator setting, not a number inside the arithmetic ---- #
 
 
-def test_the_rate_and_the_base_are_read_from_the_settings():
+def test_the_rate_and_the_base_are_read_from_the_settings(monkeypatch):
     """Both parts of the formula move when the operator moves them.
 
     The defaults are estimates, so the only defensible place for them is
@@ -228,10 +183,11 @@ def test_the_rate_and_the_base_are_read_from_the_settings():
     arithmetic would freeze an estimate into the product, and nothing here
     would notice.
     """
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
     base = AgentPlatformSettings(
         INQTRIX_AGENT_KERNEL_ROLE_TOOL_CALLS_BASE=0,
         INQTRIX_AGENT_KERNEL_ROLE_TOOL_CALLS_PER_SOURCE=1.0,
-        INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS=1,
     )
     subject = _handover(references=9)  # 1 output + 9 references = 10
     assert _tool_budget(base, subject, tier="tief") == 10
@@ -239,24 +195,23 @@ def test_the_rate_and_the_base_are_read_from_the_settings():
     doubled = AgentPlatformSettings(
         INQTRIX_AGENT_KERNEL_ROLE_TOOL_CALLS_BASE=0,
         INQTRIX_AGENT_KERNEL_ROLE_TOOL_CALLS_PER_SOURCE=2.0,
-        INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS=1,
     )
     assert _tool_budget(doubled, subject, tier="tief") == 20
 
     with_base = AgentPlatformSettings(
         INQTRIX_AGENT_KERNEL_ROLE_TOOL_CALLS_BASE=4,
         INQTRIX_AGENT_KERNEL_ROLE_TOOL_CALLS_PER_SOURCE=1.0,
-        INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS=1,
     )
     assert _tool_budget(with_base, subject, tier="tief") == 14
 
 
-def test_a_fractional_rate_never_buys_less_than_the_reads_it_prices():
+def test_a_fractional_rate_never_buys_less_than_the_reads_it_prices(monkeypatch):
     """Rounding goes up: half a call is a call the role still has to make."""
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
     platform = AgentPlatformSettings(
         INQTRIX_AGENT_KERNEL_ROLE_TOOL_CALLS_BASE=0,
         INQTRIX_AGENT_KERNEL_ROLE_TOOL_CALLS_PER_SOURCE=1.5,
-        INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS=1,
     )
     # 1 output + 2 references = 3 sources -> 4.5 calls, rounded up.
     assert _tool_budget(platform, _handover(references=2), tier="tief") == 5
@@ -369,32 +324,3 @@ def test_a_canvas_this_run_wrote_and_read_back_is_priced_once():
     )
     # 1 output + 4 references + 1 released source that is not the output.
     assert role_source_count(both) == 6
-
-
-def test_the_operator_step_ceiling_binds_a_role_too():
-    """Capacity stays the operator's answer, whatever the subject buys.
-
-    The tool budget follows the subject because thoroughness is what the
-    user chose. Super-steps are a different question: the operator capped
-    them once, for wall clock against the edge timeout that
-    ``kernel_max_iterations_deep`` warns about, and a derived budget that
-    walked past that cap would be deriving capacity.
-
-    This also pulls roles back UNDER that cap. Priced from the old constant
-    a role took 8 + 8x30 = 248 super-steps - already above the 240 an
-    operator allows any conversation to reach. The eight steps are one tool
-    turn, and calls are spent in parallel batches.
-    """
-    from inqtrix.agents.kernel.algorithm import configured_kernel_limits
-
-    platform = AgentPlatformSettings()
-    for references in (0, 21, 500):
-        _, _, steps, ceiling = configured_kernel_limits(
-            platform, depth="deep", tier="tief", handover=_handover(references=references)
-        )
-        assert steps == ceiling <= platform.kernel_max_iterations_extension_ceiling_deep
-
-    _, _, huge_steps, _ = configured_kernel_limits(
-        platform, depth="deep", tier="tief", handover=_handover(references=500)
-    )
-    assert huge_steps == platform.kernel_max_iterations_extension_ceiling_deep

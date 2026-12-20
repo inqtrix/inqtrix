@@ -47,6 +47,11 @@ UPLOAD_RECONCILE_SECONDS = 5.0
 """How often a process without a queue executes what a worker would have been sent."""
 
 
+def upload_stale_age(minimum_seconds: float, heartbeat_seconds: float) -> float:
+    """Give a running upload two heartbeat intervals before reclaiming it."""
+    return max(minimum_seconds, 2 * heartbeat_seconds)
+
+
 class UploadExecutionDeferred(RuntimeError):
     """The operation remains visible and queued for a bounded retry."""
 
@@ -92,11 +97,6 @@ class UploadOperationService:
         self._heartbeat_seconds = max(0.01, heartbeat_seconds)
         self._fault_hook = fault_hook
         self._audit = audit
-
-    def bind_quota_service(self, quota: "QuotaService | None") -> None:
-        """Bind worker-side quota accounting after identity-free composition."""
-
-        self._quota = quota
 
     async def _audit_uploaded(self, record: UploadOperationRecord) -> None:
         """file.uploaded index row — ONE chokepoint for sync AND worker-
@@ -724,7 +724,7 @@ class UploadOperationService:
             [
                 *await self._queued_preparations(),
                 *await self.operations.astale_dispatches(
-                    older_than_seconds=max(1.0, stale_after_seconds)
+                    older_than_seconds=upload_stale_age(max(1.0, stale_after_seconds), self._heartbeat_seconds)
                 ),
             ]
         )

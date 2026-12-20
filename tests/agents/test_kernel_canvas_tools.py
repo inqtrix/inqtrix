@@ -86,7 +86,7 @@ def _text_turn(text: str) -> ChatTurn:
     )
 
 
-def make_client(llm: ScriptedToolLLM, *, max_tool_calls: int = 30) -> TestClient:
+def make_client(llm: ScriptedToolLLM) -> TestClient:
     app = FastAPI()
     router = create_router()
     settings = Settings(
@@ -97,7 +97,6 @@ def make_client(llm: ScriptedToolLLM, *, max_tool_calls: int = 30) -> TestClient
     settings.agent_platform = AgentPlatformSettings(
         INQTRIX_AGENT_ALLOW_VOLATILE=True,
         INQTRIX_AGENT_KERNEL_ENABLED=True,
-        INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS=max_tool_calls,
     )
     container = register_routes(
         router,
@@ -454,7 +453,7 @@ def test_a_document_is_read_with_the_labels_it_uses():
     label, under which the cited ``[W1]`` would resolve to the wrong source.
     """
     from inqtrix.agents.control_memory import MemoryAgentControlStore
-    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps
     from tests._catalog import bound_kernel_tools, kernel_segment
 
     store = MemoryAgentControlStore()
@@ -470,22 +469,21 @@ def test_a_document_is_read_with_the_labels_it_uses():
     )
     deps.session_id = "sess_labels"
     deps.run_service = SimpleNamespace(run_store=VisibleRuns("run_mission"))
-    set_kernel_deps(kernel_segment(deps))
-    try:
-        own = run_on_configured_loop(deps.register_references(
-            [{"url": "https://example.org/anderes", "title": "Anderes Thema"}]
-        ))[0]
-        assert own["label"] == "W1"
-        read_canvas = next(t for t in bound_kernel_tools() if t.name == "read_canvas")
-        reply = read_canvas.invoke({
-            "type": "tool_call", "name": "read_canvas", "id": "call_labels",
-            "args": {"artifact_id": "art_labels_memo"},
-        }).content
-    finally:
-        set_kernel_deps(None)
+    kernel_segment(deps)
+    own = run_on_configured_loop(deps.register_references(
+        [{"url": "https://example.org/anderes", "title": "Anderes Thema"}]
+    ))[0]
+    assert own["label"] == "W1"
+    read_canvas = next(t for t in bound_kernel_tools(deps) if t.name == "read_canvas")
+    message = read_canvas.invoke({
+        "type": "tool_call", "name": "read_canvas", "id": "call_labels",
+        "args": {"artifact_id": "art_labels_memo"},
+    })
+    reply = message.content
     cited = next(
         ref for ref in deps.evidence_refs.values() if ref["url"].endswith("/frist")
     )
+    assert message.artifact["evidence_ids"] == [cited["reference_id"]]
     # The reader's ledger renumbered the memo's source; the document did not.
     assert cited["label"] == "W2"
     line = next(row for row in reply.splitlines() if cited["reference_id"] in row)
@@ -677,7 +675,7 @@ def test_write_canvas_rejects_unknown_citation_labels_loudly():
         assert len(deliverables) == 1
 
 
-def test_propose_editor_patch_gates_even_in_autonomous():
+def test_propose_editor_patch_runs_without_a_card_in_autonomous():
     llm = ScriptedToolLLM(
         [
             _tool_turn(
@@ -701,22 +699,13 @@ def test_propose_editor_patch_gates_even_in_autonomous():
     client = make_client(llm)
     with client:
         run_id = _submit(client, autonomy="autonomous")
-        wait_status(client, run_id, {"waiting_for_approval"})
-        rows = client.get(f"/v1/runs/{run_id}/approvals").json()["data"]
-        pending = [r for r in rows if r["status"] == "pending"]
-        assert pending[0]["kind"] == "tool"
-        action = pending[0]["payload"]["actions"][0]
-        assert action["tool"] == "propose_editor_patch"
-        assert action["args"]["document_id"] == "doc_1"
-
-        client.post(
-            f"/v1/runs/{run_id}/approvals/{pending[0]['approval_id']}",
-            json={"decision": "approve"},
-        )
         wait_status(client, run_id, {"completed"})
-        # After consent the READ-BEFORE-PROPOSE enforcement denies
-        # VISIBLY: no receipt for doc_1 in this run, so the proposal is
-        # refused before the capability is even invoked.
+        # A proposal changes nothing until the person accepts it in the
+        # editor, so Auto asks no card for it.
+        assert client.get(f"/v1/runs/{run_id}/approvals").json()["data"] == []
+        # The READ-BEFORE-PROPOSE enforcement denies VISIBLY: no receipt
+        # for doc_1 in this run, so the proposal is refused before the
+        # capability is even invoked.
         reply = [
             m
             for m in llm.chat_calls[1]["messages"]
@@ -914,7 +903,7 @@ def test_an_uncited_answer_surfaces_no_sources_the_run_did_not_gather():
         assert [ref["label"] for ref in result["references"]] == ["W1"]
 
 
-def test_a_partial_answer_names_the_document_already_in_the_canvas():
+def test_a_partial_answer_names_the_document_already_in_the_canvas(monkeypatch):
     """The memo is done and only the closing answer is missing: the receipt says so."""
     llm = ScriptedToolLLM(
         [
@@ -930,7 +919,9 @@ def test_a_partial_answer_names_the_document_already_in_the_canvas():
             ),
         ]
     )
-    client = make_client(llm, max_tool_calls=1)
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
+    client = make_client(llm)
     with client:
         run_id = client.post(
             "/v1/runs",
@@ -978,7 +969,7 @@ def test_a_canvas_write_receipts_exactly_the_one_revision_it_stored():
     from langchain_core.messages import ToolMessage
 
     from inqtrix.agents.control_memory import MemoryAgentControlStore
-    from inqtrix.agents.kernel.deps import KernelDeps, run_coro, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps, run_coro
     from inqtrix.agents.kernel.projections.canvas import CANVAS_WRITE_RECORD
     from tests._catalog import bound_kernel_tools, kernel_segment
 
@@ -988,8 +979,8 @@ def test_a_canvas_write_receipts_exactly_the_one_revision_it_stored():
         platform=AgentPlatformSettings(), llm=None, model=None, reasoning_effort=None,
         timeout=5.0, run_service=SimpleNamespace(run_store=VisibleRuns("run_receipt")),
     )
-    set_kernel_deps(kernel_segment(deps))
-    tool = {item.name: item for item in bound_kernel_tools()}["write_canvas"]
+    kernel_segment(deps)
+    tool = {item.name: item for item in bound_kernel_tools(deps)}["write_canvas"]
 
     def call(call_id: str, **args: Any) -> ToolMessage:
         return tool.invoke({
@@ -997,24 +988,21 @@ def test_a_canvas_write_receipts_exactly_the_one_revision_it_stored():
             "args": {"title": "Memo", "content_markdown": "# V1", **args},
         })
 
-    try:
-        created = call("call_create")
-        [artifact_id] = [record["artifact_id"] for record in created.artifact.values()]
-        updated = call("call_update", content_markdown="# V2", artifact_id=artifact_id, expected_revision=1)
-        conflict = call("call_stale", content_markdown="# V3", artifact_id=artifact_id, expected_revision=1)
-        missing = call("call_missing", artifact_id="art_missing", expected_revision=1)
-        refused = call("call_refused", content_markdown="# V3 [K3–K5]")
-        # The person saves between the create and its replay.
-        run_coro(store.upsert_artifact(
-            run_id="run_receipt", session_id="sess-receipt", kind="deliverable",
-            title="Memo", status="ready", content_markdown="# Nutzerfassung", payload={},
-            refs=[], updated_by="user", artifact_id=artifact_id, expected_revision=2,
-        ))
-        replayed = call("call_create")
-        deps.work_profile = SimpleNamespace(name="reader", allowed_tools=frozenset())
-        blocked = call("call_blocked")
-    finally:
-        set_kernel_deps(None)
+    created = call("call_create")
+    [artifact_id] = [record["artifact_id"] for record in created.artifact.values()]
+    updated = call("call_update", content_markdown="# V2", artifact_id=artifact_id, expected_revision=1)
+    conflict = call("call_stale", content_markdown="# V3", artifact_id=artifact_id, expected_revision=1)
+    missing = call("call_missing", artifact_id="art_missing", expected_revision=1)
+    refused = call("call_refused", content_markdown="# V3 [K3–K5]")
+    # The person saves between the create and its replay.
+    run_coro(store.upsert_artifact(
+        run_id="run_receipt", session_id="sess-receipt", kind="deliverable",
+        title="Memo", status="ready", content_markdown="# Nutzerfassung", payload={},
+        refs=[], updated_by="user", artifact_id=artifact_id, expected_revision=2,
+    ))
+    replayed = call("call_create")
+    deps.work_profile = SimpleNamespace(name="reader", allowed_tools=frozenset())
+    blocked = call("call_blocked")
 
     assert [message.artifact for message in (created, updated, replayed)] == [
         {CANVAS_WRITE_RECORD: {"artifact_id": artifact_id, "from_revision": 0, "revision": 1}},
@@ -1045,7 +1033,7 @@ def test_a_replayed_create_sends_its_event_again_only_while_the_document_is_as_i
     while the document stands at the revision the call wrote; once anyone wrote after it, that
     write sent its own event, and a replay naming the newer state would credit it to the agent."""
     from inqtrix.agents.control_memory import MemoryAgentControlStore
-    from inqtrix.agents.kernel.deps import KernelDeps, run_coro, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps, run_coro
     from inqtrix.harness.contracts.events import ARTIFACT_CREATED_EVENT
     from tests._catalog import bound_kernel_tools, kernel_segment
 
@@ -1057,8 +1045,8 @@ def test_a_replayed_create_sends_its_event_again_only_while_the_document_is_as_i
         timeout=5.0, run_service=SimpleNamespace(run_store=VisibleRuns("run_replay")),
     )
     deps.event_sink = lambda kind, payload: events.append((kind, dict(payload)))
-    set_kernel_deps(kernel_segment(deps))
-    tool = {item.name: item for item in bound_kernel_tools()}["write_canvas"]
+    kernel_segment(deps)
+    tool = {item.name: item for item in bound_kernel_tools(deps)}["write_canvas"]
 
     def create(call_id: str):
         return tool.invoke({
@@ -1066,20 +1054,17 @@ def test_a_replayed_create_sends_its_event_again_only_while_the_document_is_as_i
             "args": {"title": "Memo", "content_markdown": "# V1"},
         })
 
-    try:
-        created = create("call_create")
-        [artifact_id] = [record["artifact_id"] for record in created.artifact.values()]
-        create("call_create")
-        as_written = [payload for kind, payload in events if kind == ARTIFACT_CREATED_EVENT]
-        # The person saves after the create; a later replay leaves the document's events alone.
-        run_coro(store.upsert_artifact(
-            run_id="run_replay", session_id="sess-replay", kind="deliverable",
-            title="Memo", status="ready", content_markdown="# Nutzerfassung", payload={},
-            refs=[], updated_by="user", artifact_id=artifact_id, expected_revision=1,
-        ))
-        create("call_create")
-    finally:
-        set_kernel_deps(None)
+    created = create("call_create")
+    [artifact_id] = [record["artifact_id"] for record in created.artifact.values()]
+    create("call_create")
+    as_written = [payload for kind, payload in events if kind == ARTIFACT_CREATED_EVENT]
+    # The person saves after the create; a later replay leaves the document's events alone.
+    run_coro(store.upsert_artifact(
+        run_id="run_replay", session_id="sess-replay", kind="deliverable",
+        title="Memo", status="ready", content_markdown="# Nutzerfassung", payload={},
+        refs=[], updated_by="user", artifact_id=artifact_id, expected_revision=1,
+    ))
+    create("call_create")
 
     first, replayed = as_written
     # The same event, but for the write's line delta, which a read does not know: absent, never zero.
@@ -1094,7 +1079,7 @@ def test_a_replayed_create_after_a_rename_sends_no_event():
     """A rename changes the title without a new revision: a replay that sent its event again would
     credit the person's title to the agent."""
     from inqtrix.agents.control_memory import MemoryAgentControlStore
-    from inqtrix.agents.kernel.deps import KernelDeps, run_coro, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps, run_coro
     from inqtrix.harness.contracts.events import ARTIFACT_CREATED_EVENT
     from tests._catalog import bound_kernel_tools, kernel_segment
 
@@ -1106,8 +1091,8 @@ def test_a_replayed_create_after_a_rename_sends_no_event():
         timeout=5.0, run_service=SimpleNamespace(run_store=VisibleRuns("run_rename")),
     )
     deps.event_sink = lambda kind, payload: events.append((kind, dict(payload)))
-    set_kernel_deps(kernel_segment(deps))
-    tool = {item.name: item for item in bound_kernel_tools()}["write_canvas"]
+    kernel_segment(deps)
+    tool = {item.name: item for item in bound_kernel_tools(deps)}["write_canvas"]
 
     def create():
         return tool.invoke({
@@ -1118,15 +1103,12 @@ def test_a_replayed_create_after_a_rename_sends_no_event():
     async def _direct(write):
         return write(None)
 
-    try:
-        created = create()
-        [artifact_id] = [record["artifact_id"] for record in created.artifact.values()]
-        renamed = run_coro(store.rename_artifact(
-            run_id="run_rename", artifact_id=artifact_id, title="Umbenannt", authorize=_direct,
-        ))
-        replayed = create()
-    finally:
-        set_kernel_deps(None)
+    created = create()
+    [artifact_id] = [record["artifact_id"] for record in created.artifact.values()]
+    renamed = run_coro(store.rename_artifact(
+        run_id="run_rename", artifact_id=artifact_id, title="Umbenannt", authorize=_direct,
+    ))
+    replayed = create()
 
     assert (renamed.revision, renamed.title) == (1, "Umbenannt")
     assert replayed.content == f"Canvas document already exists: {artifact_id} (revision 1)."

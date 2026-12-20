@@ -14,3 +14,7 @@ INQTRIX_TOOL_SPEC_VERSION = "inqtrix.tool.spec_version"
 
 INQTRIX_TOOL_GUARD = "inqtrix.tool.guard"
 """The guard that refused the call before it started."""
+
+INQTRIX_PROGRESS_PREFIX = "inqtrix.progress."
+"""What a call or a phase without an event path reports of its progress, on its span: its ``stage``, ``done``,
+``total`` and ``unit``, each fact as ``facts.<fact>``, and its warning codes as ``warnings``."""

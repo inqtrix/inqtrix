@@ -3,9 +3,13 @@ import { expect, type Locator, type Page } from '@playwright/test'
 /**
  * The app without a backend: discovery answers for an anonymous, degraded
  * server, so the demo mode can carry every workspace and nothing reaches a
- * real server.
+ * real server. `capabilities` adds blocks the server publishes beside its
+ * features, such as the limits of its files.
  */
-export async function installBackendFreeDiscoveryRoutes(page: Page): Promise<void> {
+export async function installBackendFreeDiscoveryRoutes(
+  page: Page,
+  capabilities: Record<string, unknown> = {},
+): Promise<void> {
   const jsonResponse = (body: unknown) => ({
     body: JSON.stringify(body),
     contentType: 'application/json',
@@ -42,6 +46,7 @@ export async function installBackendFreeDiscoveryRoutes(page: Page): Promise<voi
       editor_wait_seconds: 630,
       text_wait_seconds: 630,
     },
+    ...capabilities,
   })))
   // Every server lists its stacks, the one source of model data. This one
   // serves the stack the seeded project chose: a stack it did not serve, the
@@ -56,6 +61,15 @@ export async function installBackendFreeDiscoveryRoutes(page: Page): Promise<voi
     next_cursor: null,
   })))
   await installEmptyAgentSessionRoutes(page)
+}
+
+// Server collections restore their deletion jobs even when files are local.
+export async function installEmptyDeletionFeed(page: Page): Promise<void> {
+  await page.route(url => url.pathname === '/v1/assets/deletion-operations', route => (
+    route.request().method() === 'GET'
+      ? route.fulfill({ json: { data: [], next_cursor: null } })
+      : route.fallback()
+  ))
 }
 
 /** The app opens on the Agent Desk, which lists the server's sessions and
@@ -264,6 +278,8 @@ export async function openView(page: Page, label: string): Promise<void> {
     await openArea(page, label)
   }
   await expect(page.locator('[data-frame]')).toHaveAttribute('data-view', view)
+  // The navigation updates before the deferred workspace content.
+  await expect(page.locator('[data-workspace-view]')).toHaveAttribute('data-workspace-view', view)
 }
 
 /** Switches the interface language in the account menu. A choice there keeps

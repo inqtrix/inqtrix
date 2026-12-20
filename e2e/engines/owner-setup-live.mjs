@@ -75,7 +75,11 @@ try {
 
   progress('Frische Ersteinrichtung verankern')
   await page.goto(baseURL, { waitUntil: 'domcontentloaded' })
-  const setupDialog = page.getByRole('dialog', { name: 'Owner-Konto anlegen' })
+  // Account pages open in English until a language is chosen; the engine
+  // chooses German on the setup screen itself.
+  const setupDialog = page.getByRole('dialog', {
+    name: /^(Owner-Konto anlegen|Create the owner account)$/,
+  })
   await setupDialog.waitFor({ state: 'visible', timeout: 30_000 })
   await setupDialog.getByRole('button', { name: 'DE', exact: true }).click()
   await captureScreenshot('01-owner-setup-empty.png')
@@ -99,10 +103,8 @@ try {
   )
 
   await setupDialog.waitFor({ state: 'hidden', timeout: 30_000 })
-  await page.getByRole('button', { exact: true, name: 'Research Desk' })
-    .waitFor({ state: 'visible', timeout: 30_000 })
-  await page.getByRole('button', { exact: true, name: 'Angemeldet' })
-    .waitFor({ state: 'visible', timeout: 30_000 })
+  const accountTrigger = page.locator('[data-account-trigger]:visible')
+  await accountTrigger.waitFor({ state: 'visible', timeout: 30_000 })
   verdicts.pass('auth.owner-setup-visible')
 
   const initialMutation = await initialMutationPromise
@@ -110,41 +112,32 @@ try {
     initialMutation.status() === 200,
     `Initial project mutation returned HTTP ${initialMutation.status()}.`,
   )
-  const syncStatus = page.locator(
-    '[role="status"][aria-label^="Synchronisiert:"]:visible',
-  )
-  await syncStatus.waitFor({ state: 'visible', timeout: 30_000 })
   assert(
-    await page.locator(
-      '[role="status"][aria-label^="Server-Synchronisierung fehlgeschlagen:"]:visible',
-    ).count() === 0,
-    'The state-owning project badge reports a synchronization error.',
+    await visibleCount(page.getByText('Server-Synchronisierung fehlgeschlagen')) === 0,
+    'The frame reports a failed project synchronization.',
   )
   verdicts.pass('auth.initial-server-mutation')
   await captureScreenshot('02-owner-shell-synchronized.png')
 
   progress('Echte-Daten- und Benutzerverwaltung pruefen')
-  await page.getByRole('button', { exact: true, name: 'Einstellungen' }).click()
-  await page.getByRole('heading', { exact: true, name: 'Einstellungen' })
-    .waitFor({ state: 'visible', timeout: 20_000 })
-  const demoSwitch = page.getByRole('switch', { name: 'Demo-Modus' })
+  const settingsWindow = await openFromAccountMenu(/^Einstellungen\b/, /^Einstellungen\b/)
+  await settingsWindow.locator('[data-settings-entry="general"]').click()
+  const demoSwitch = settingsWindow.getByRole('switch', { name: 'Demo-Modus' })
   await demoSwitch.waitFor({ state: 'visible' })
   assert(
     await demoSwitch.getAttribute('aria-checked') === 'false',
     'Demo mode is unexpectedly enabled in the live owner flow.',
   )
-  await page.locator('aside footer')
+  await settingsWindow.locator('[data-settings-data]')
     .getByText('Echte Daten', { exact: true })
     .waitFor({ state: 'visible' })
   await captureScreenshot('03-settings-real-data.png')
+  await page.keyboard.press('Escape')
+  await settingsWindow.waitFor({ state: 'hidden', timeout: 20_000 })
 
-  const settingsNavigation = page.getByRole('navigation', {
-    name: 'Einstellungsbereiche',
-  })
-  await settingsNavigation
-    .getByRole('button', { exact: true, name: 'Benutzer' })
-    .click()
-  await page.getByRole('heading', { exact: true, name: 'Benutzer' })
+  const adminWindow = await openFromAccountMenu('Admin', /^Admin\b/)
+  await adminWindow.locator('[data-settings-entry="admin-users"]').click()
+  await adminWindow.getByRole('heading', { exact: true, level: 2, name: 'Benutzer' })
     .waitFor({ state: 'visible', timeout: 20_000 })
   await page.getByRole('button', { exact: true, name: 'Benutzer anlegen' })
     .click()
@@ -181,11 +174,9 @@ try {
   await captureScreenshot('05-admin-user-table.png')
 
   progress('Pointer-Logout und Sitzungsende pruefen')
-  const profileTrigger = page.getByRole('button', {
-    exact: true,
-    name: 'Angemeldet',
-  })
-  await pointerClick(profileTrigger)
+  await page.keyboard.press('Escape')
+  await adminWindow.waitFor({ state: 'hidden', timeout: 20_000 })
+  await pointerClick(accountTrigger)
   const profileMenu = page.getByRole('menu')
   await profileMenu.waitFor({ state: 'visible' })
   assert(
@@ -210,9 +201,12 @@ try {
   await page.getByRole('heading', { exact: true, name: 'Willkommen bei Inqtrix' })
     .waitFor({ state: 'visible', timeout: 30_000 })
   assert(logoutRequestCount === 1, 'Pointer logout did not send exactly one request.')
+  // The signed-out page keeps the frame behind it, inert; what counts is
+  // that no account trigger a person can reach remains.
   assert(
-    await page.getByRole('button', { exact: true, name: 'Angemeldet' }).count() === 0,
-    'The authenticated profile trigger remains after logout.',
+    await page.locator('[data-account-trigger]').evaluateAll((triggers) => triggers
+      .filter((trigger) => !trigger.closest('[inert], [aria-hidden="true"]')).length) === 0,
+    'An account trigger a person can reach remains after logout.',
   )
   assert(
     await page.getByRole('heading', { exact: true, name: 'Owner-Konto anlegen' }).count() === 0,
@@ -328,6 +322,21 @@ async function pointerClick(locator) {
   assert(box && box.width > 0 && box.height > 0, 'Pointer target has no visible box.')
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+}
+
+/** Opens a window from the account menu: the trigger, the entry, and the
+ * window named, once the menu has gone. */
+async function openFromAccountMenu(entry, windowName) {
+  await pointerClick(page.locator('[data-account-trigger]:visible'))
+  const menu = page.getByRole('menu')
+  await menu.waitFor({ state: 'visible' })
+  await menu.getByRole('menuitem', typeof entry === 'string'
+    ? { exact: true, name: entry }
+    : { name: entry }).click()
+  await menu.waitFor({ state: 'hidden' })
+  const opened = page.getByRole('dialog', { name: windowName })
+  await opened.waitFor({ state: 'visible', timeout: 20_000 })
+  return opened
 }
 
 async function visibleCount(locator) {

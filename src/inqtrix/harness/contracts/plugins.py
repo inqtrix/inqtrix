@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from inqtrix.harness.contracts.context import ExecutionContext
+from inqtrix.harness.contracts.events import EventTypeSpec
+from inqtrix.harness.contracts.tiers import PlanResolver
 from inqtrix.harness.contracts.operations import Invocation, OperationSpec
 
 PLUGIN_CONTRACT_VERSION = 1
@@ -80,6 +82,8 @@ class PluginManifest:
         operations: The operations the plugin contributes.
         guards: The rules the plugin adds to every call of the catalog; they only refuse.
         turn_hooks: The plugin's steps before every model turn, in the order the runtime runs them.
+        events: The run event types the plugin sends, each under its own prefix.
+        plan_resolver: Optional pure translation from the selected tier to a plugin profile.
     """
 
     plugin_id: str
@@ -90,6 +94,8 @@ class PluginManifest:
     operations: tuple[OperationSpec, ...]
     guards: tuple[OperationGuard, ...] = ()
     turn_hooks: tuple[TurnHook, ...] = ()
+    events: tuple[EventTypeSpec, ...] = ()
+    plan_resolver: PlanResolver | None = None
 
 
 @dataclass(frozen=True)

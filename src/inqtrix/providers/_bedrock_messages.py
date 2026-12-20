@@ -8,20 +8,28 @@ bytes). Thinking blocks go back unchanged and in their order with the turn that
 produced them; in the provider state their bytes are base64 text, because a
 checkpoint holds JSON-plain values only.
 
-Source: the botocore 1.42.85 service model of ``bedrock-runtime`` (Converse), the
-Bedrock user guide on Claude's preserved thinking and the Claude API documentation
-on thinking with tools. A live call has not checked these shapes.
+ConverseStream sends the same answer as events: a ``toolUse`` block opens with a
+``contentBlockStart``, each block arrives in ``contentBlockDelta`` parts and ends
+with a ``contentBlockStop``, then ``messageStop`` carries the stop reason and
+``metadata`` the usage. :class:`StreamedTurn` adds the events up to the response
+Converse gives for the same answer.
+
+Source: the botocore 1.42.85 service model of ``bedrock-runtime`` (Converse and
+ConverseStream), the Bedrock user guide on Claude's preserved thinking and the
+Claude API documentation on thinking with tools.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+from dataclasses import dataclass, field
 from typing import Any
 
-from inqtrix.exceptions import AgentStructuredOutputError
+from inqtrix.harness.contracts.errors import AgentStructuredOutputError
 from inqtrix.providers._claude import refuse_cut_tool_calls, refuse_unreadable_tool_inputs, tool_input
-from inqtrix.providers.base import PROVIDER_STATE_FIELD, ChatTurn, ToolCallRequest, is_foreign_state
+from inqtrix.providers.base import ChatTurn, ToolCallRequest, is_foreign_state
+from inqtrix.harness.contracts.model import PROVIDER_STATE_FIELD, ModelDelta, ProviderStateBlock
 
 PROVIDER = "bedrock"
 """How this adapter names itself in a provider state."""
@@ -283,3 +291,109 @@ def chat_turn(
         cache_read_tokens=cache.get("cache_read_tokens"),
         cache_creation_tokens=cache.get("cache_creation_tokens"),
     )), inputs)
+
+
+@dataclass
+class _Block:
+    """One content block of a streamed answer while the model writes it."""
+
+    tool_use: dict[str, str] | None = None
+    pieces: list[str] = field(default_factory=list)
+    reasoning: bool = False
+    signature: str = ""
+    redacted: bytes = b""
+
+    def add(self, delta: dict[str, Any]) -> list[ModelDelta]:
+        """Take the block's next delta: its text and its call's input go out at once, its reasoning stays."""
+        if isinstance(delta.get("text"), str):
+            self.pieces.append(delta["text"])
+            return [ModelDelta(kind="text", text=delta["text"])] if delta["text"] else []
+        if isinstance(delta.get("toolUse"), dict) and self.tool_use is not None:
+            fragment = str(delta["toolUse"].get("input") or "")
+            self.pieces.append(fragment)
+            return [ModelDelta(kind="tool_call", call_id=self.tool_use["toolUseId"], arguments_fragment=fragment)]
+        if isinstance(delta.get("reasoningContent"), dict):
+            part = delta["reasoningContent"]
+            self.reasoning = True
+            self.pieces.append(str(part.get("text") or ""))
+            self.signature += str(part.get("signature") or "")
+            self.redacted += bytes(part.get("redactedContent") or b"")
+        return []
+
+    def converse(self) -> dict[str, Any]:
+        """The complete block as a Converse response holds it; a call's input that is no JSON stays text."""
+        written = "".join(self.pieces)
+        if self.tool_use is not None:
+            try:
+                arguments: Any = json.loads(written) if written else {}
+            except json.JSONDecodeError:
+                arguments = written
+            return {"toolUse": {**self.tool_use, "input": arguments}}
+        if not self.reasoning:
+            return {"text": written}
+        if self.redacted:
+            return {"reasoningContent": {"redactedContent": self.redacted}}
+        text = {"text": written, **({"signature": self.signature} if self.signature else {})}
+        return {"reasoningContent": {"reasoningText": text}}
+
+
+class StreamedTurn:
+    """A ConverseStream answer, event by event, as the parts of a streamed turn.
+
+    Text and tool calls go out as the model writes them; reasoning never goes out as text. Once
+    the answer has a reasoning block, each block goes out complete as a block of the provider
+    state, in the order the model wrote them: a reasoning block as soon as it ends, the blocks
+    before it with it. They add up to the state :func:`chat_turn` keeps for the same answer. The
+    stop reason and the usage stay here for :meth:`response`.
+    """
+
+    def __init__(self, model: str) -> None:
+        self._model = model
+        self._open: dict[int, _Block] = {}
+        self._content: list[dict[str, Any]] = []
+        self._sent = 0
+        self._reasoning = False
+        self.stop_reason: str | None = None
+        self.usage: dict[str, Any] | None = None
+
+    def parts(self, event: dict[str, Any]) -> list[ModelDelta]:
+        """The parts of the turn that *event* brings, in order."""
+        if "contentBlockStart" in event:
+            start = event["contentBlockStart"]
+            use = (start.get("start") or {}).get("toolUse")
+            if not isinstance(use, dict):
+                return []
+            call = {"toolUseId": str(use.get("toolUseId") or ""), "name": str(use.get("name") or "")}
+            self._open[start["contentBlockIndex"]] = _Block(tool_use=call)
+            return [ModelDelta(kind="tool_call", call_id=call["toolUseId"], name=call["name"])]
+        if "contentBlockDelta" in event:
+            delta = event["contentBlockDelta"]
+            return self._open.setdefault(delta["contentBlockIndex"], _Block()).add(delta.get("delta") or {})
+        if "contentBlockStop" in event:
+            block = self._open.pop(event["contentBlockStop"]["contentBlockIndex"], None)
+            return [] if block is None else self._end(block)
+        if "messageStop" in event:
+            self.stop_reason = str(event["messageStop"].get("stopReason") or "")
+        elif "metadata" in event:
+            self.usage = dict(event["metadata"].get("usage") or {})
+        return []
+
+    def _end(self, block: _Block) -> list[ModelDelta]:
+        """The block is complete: in an answer with reasoning it goes out as state, with any held before it."""
+        self._content.append(block.converse())
+        self._reasoning = self._reasoning or block.reasoning
+        if not self._reasoning:
+            return []
+        unsent, self._sent = self._content[self._sent:], len(self._content)
+        return [
+            ModelDelta(kind="block_end", block=ProviderStateBlock(provider=PROVIDER, model=self._model, content=_plain(done)))
+            for done in unsent
+        ]
+
+    def response(self) -> dict[str, Any]:
+        """The Converse response the answer added up to, as :func:`chat_turn` reads it."""
+        return {
+            "output": {"message": {"role": "assistant", "content": list(self._content)}},
+            "stopReason": self.stop_reason or "",
+            "usage": self.usage or {},
+        }

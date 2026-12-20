@@ -2,8 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
 import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
+import type { ResearchRunEvent } from '@/features/researchRuns/types'
 import { translations } from '../../i18n/translations'
-import { childDelegationLine, childProgressLine } from './childProgress'
+import { childDelegationLine, childProgressLine, delegatedChildren } from './childProgress'
+import { PUBLISHED_WORKFLOWS } from './eventCatalog.fixture'
+import { applyRunEnvelope } from './events'
+import { agentRunFromSummary, type AgentRunRecord } from './model'
+import { registerWorkflowPhases } from './presentation/phaseChecklist'
 
 const t = translations.de
 
@@ -12,6 +17,24 @@ beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
 afterEach(() => registerOperationDescriptors([]))
 
 describe('childProgressLine', () => {
+  it('says the phase a child runs in its workflow\'s words, with what its changes of a phase counted', () => {
+    registerWorkflowPhases(PUBLISHED_WORKFLOWS)
+    try {
+      const child = {
+        counts: { claims: 18, queries: 6, rounds: 1, sources: 14 },
+        phase: 'evaluate',
+        runStatus: 'running',
+        snapshot: { current_node: 'evaluate', total_queries: 6 },
+      }
+      expect(childProgressLine(child, t, 'de'))
+        .toBe('Unterauftrag · Bewertet die Funde · 6 Suchanfragen · 14 Quellen · 18 Aussagen')
+      expect(childProgressLine({ ...child, counts: { claims: 0, queries: 1, sources: 1 } }, translations.en, 'en'))
+        .toBe('Subtask · Evaluating the findings · 1 query · 1 source')
+    } finally {
+      registerWorkflowPhases(undefined)
+    }
+  })
+
   it('names the phase a delegated kernel run reports before its first step', () => {
     // The regression: for fifty minutes this returned nothing to render.
     expect(
@@ -134,6 +157,16 @@ describe('childProgressLine', () => {
     ).toBe('Unterauftrag · fehlgeschlagen')
   })
 
+  it('shows the translated failure of a subtask in progress and history', () => {
+    const child = { runStatus: 'failed', errorCode: 'budget_exhausted', error: 'Budget exhausted: input_tokens.' }
+    for (const locale of ['de', 'en'] as const) {
+      const language = translations[locale]
+      const reason = language.agent.timeline.failureCodes.budget_exhausted
+      expect(childProgressLine(child, language, locale)).toContain(reason)
+      expect(childDelegationLine(child, language)).toContain(reason)
+    }
+  })
+
   it('names the reason a child failed when one arrived', () => {
     expect(
       childProgressLine(
@@ -212,5 +245,39 @@ describe('childDelegationLine of a stored mission delegation', () => {
   it('says nothing while the mission has not ended', () => {
     expect(childDelegationLine({ runStatus: 'running', outcome: review }, t)).toBeNull()
     expect(childDelegationLine({}, t)).toBeNull()
+  })
+})
+
+describe('the tree of a delegation', () => {
+  const parent = (): AgentRunRecord => agentRunFromSummary({
+    access: { mode: 'owner' }, run_id: 'run_parent', status: 'waiting_for_children', queue_position: null,
+    question: 'Zwei Stränge', stack: 'default', mode: 'agent_kernel', kind: 'agent', agent_overrides: {},
+    created_at: 1_700_000_000, started_at: 1_700_000_001, finished_at: null, elapsed_seconds: null,
+    snapshot: {}, error: null, events_url: '/v1/runs/run_parent/events',
+  })
+  const row = (sequence: number, childRunId: string, taskId: string): ResearchRunEvent => ({
+    type: 'inqtrix.agent.child.progress',
+    run_id: 'run_parent',
+    sequence,
+    created_at: 1_700_000_100 + sequence,
+    data: {
+      task_id: taskId,
+      child_run_id: childRunId,
+      path: [childRunId],
+      depth: 1,
+      parent_invocation_id: 'call_x',
+      run_status: 'running',
+      event_type: 'inqtrix.run.started',
+    },
+  })
+
+  it('hangs two parallel children at the call their rows name, whatever their task ids say', () => {
+    let record = parent()
+    record = applyRunEnvelope(record, row(1, 'run_child_b', 'other:1'))
+    record = applyRunEnvelope(record, row(2, 'run_child_a', 'other:0'))
+
+    expect(delegatedChildren(record.children, 'tool:call_x').map((child) => child.childRunId))
+      .toEqual(['run_child_a', 'run_child_b'])
+    expect(delegatedChildren(record.children, 'tool:other')).toEqual([])
   })
 })

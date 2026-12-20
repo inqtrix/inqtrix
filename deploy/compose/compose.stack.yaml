@@ -499,7 +499,7 @@ services:
     # INQTRIX_KNOWLEDGE_ENABLED=true, INQTRIX_VECTOR_BACKEND=qdrant,
     # INQTRIX_QDRANT_URL=http://qdrant:6333 in deploy/.env.stack and a
     # non-placeholder INQTRIX_QDRANT_API_KEY in the paired secrets file.
-    image: docker.io/qdrant/qdrant:v1.20.2@sha256:d277592721d2e3b73f9b797b53cf05e6a5bb2134f6d13fdbda4ca51782afbcac
+    image: docker.io/qdrant/qdrant:v1.20.3@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649
     profiles: ["knowledge"]
     environment:
       QDRANT__SERVICE__API_KEY: ${INQTRIX_QDRANT_API_KEY:-}
@@ -532,6 +532,11 @@ services:
     # binaries and INQTRIX_BROKER_IMAGE the image; both default to the pinned
     # Valkey below, and only that default is maintained by this project. The
     # pair also applies to the separate langfuse broker further down.
+    # The broker keeps nothing on disk: no append-only file, no snapshots, and
+    # /data (its working directory) is a tmpfs, so even a SAVE by hand stays
+    # in memory. Postgres is the one durable store; a restart starts the
+    # broker empty, and the workers create its consumer groups again and send
+    # every waiting job anew.
     image: ${INQTRIX_BROKER_IMAGE:-docker.io/valkey/valkey:9.1.0@sha256:4963247afc4cd33c7d3b2d2816b9f7f8eeebab148d29056c2ca4d7cbc966f2d9}
     profiles: ["workers"]
     entrypoint: ["/bin/sh", "-ec"]
@@ -540,13 +545,12 @@ services:
         : "$${INQTRIX_VALKEY_PASSWORD:?INQTRIX_VALKEY_PASSWORD is required for the workers profile}"
         exec ${INQTRIX_BROKER_ENGINE:-valkey}-server \
           --requirepass "$${INQTRIX_VALKEY_PASSWORD}" \
-          --appendonly yes \
-          --appendfsync everysec \
-          --save 3600 1
+          --appendonly no \
+          --save ""
     environment:
       INQTRIX_VALKEY_PASSWORD: ${INQTRIX_VALKEY_PASSWORD:-}
-    volumes:
-      - valkey_data:/data
+    tmpfs:
+      - /data
     healthcheck:
       test:
         ["CMD-SHELL", "REDISCLI_AUTH=\"$${INQTRIX_VALKEY_PASSWORD}\" ${INQTRIX_BROKER_ENGINE:-valkey}-cli ping | grep -q PONG"]
@@ -886,6 +890,5 @@ volumes:
   #     sh -c 'chgrp -R 0 /var/lib/inqtrix/objects && chmod -R g=u /var/lib/inqtrix/objects'
   objectstore:
   qdrant_storage:
-  valkey_data:
   seaweedfs_data:
   dex_data:

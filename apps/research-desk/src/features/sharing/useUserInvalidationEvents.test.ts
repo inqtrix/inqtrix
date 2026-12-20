@@ -346,6 +346,34 @@ describe('createUserIdentityVerifier', () => {
     expect(run.events).toEqual(['confirmed'])
     expect(run.probes()).toBe(1)
   })
+
+  it('probes the session once for a burst of requests inside the window', async () => {
+    const run = harness([sameUser])
+    for (let index = 0; index < 5; index += 1) run.verifier.request()
+    expect(run.timers.every((timer) => timer.delayMs === 75)).toBe(true)
+    expect(run.cancelled).toHaveLength(4)
+    expect(run.probes()).toBe(0)
+    await run.runTimer(4)
+    expect(run.probes()).toBe(1)
+    expect(run.events).toEqual(['confirmed'])
+  })
+
+  it('probes again for a request after the window has ended', async () => {
+    const run = harness([sameUser])
+    run.verifier.request()
+    await run.runTimer(0)
+    run.verifier.request()
+    await run.runTimer(1)
+    expect(run.probes()).toBe(2)
+  })
+
+  it('drops a requested probe on stop', () => {
+    const run = harness([sameUser])
+    run.verifier.request()
+    run.verifier.stop()
+    expect(run.cancelled).toHaveLength(1)
+    expect(run.probes()).toBe(0)
+  })
 })
 
 describe('refreshing only what an event concerns', () => {

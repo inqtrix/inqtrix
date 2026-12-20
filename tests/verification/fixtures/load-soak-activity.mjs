@@ -493,7 +493,7 @@ export async function executeLoadSoakAgentActivity({
   const run = await fetchJson(actor, 'POST', '/v1/runs', {
     data: {
       autonomy: 'autonomous',
-      agent_overrides: { agent_tier: 'schnell' },
+      agent_overrides: { tier: 'schnell' },
       question,
       response_form: 'chat',
       session_id: sessionId,

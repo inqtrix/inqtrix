@@ -170,8 +170,9 @@ shown under
 [Migrate and run against Postgres](#migrate-and-run-against-postgres).
 
 Moving run EXECUTION to separate worker processes additionally needs
-the Valkey job stream (service `valkey` in the compose stack, AOF
-persistence enabled, loopback-only, password mandatory):
+the Valkey job stream (service `valkey` in the compose stack, nothing on
+disk, loopback-only, password mandatory; a restart starts it empty, and
+the workers send every waiting job anew):
 
 ```bash
 export INQTRIX_STORAGE_BACKEND=postgres

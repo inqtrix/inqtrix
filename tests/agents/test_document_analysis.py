@@ -17,15 +17,16 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+from inqtrix.harness.contracts.budget import BudgetMeter
 import pytest
 
-from inqtrix.plugins.documents.sweep import FINDINGS_PER_WINDOW, analyse_documents, window_plan
+from inqtrix.plugins.documents.sweep import FINDINGS_PER_FIELD, analyse_documents, window_plan
+from inqtrix.harness.progress import SpanProgressReporter
 from inqtrix.knowledge.reading import document_complete
 from tests._catalog import call, catalog
 from tests._process_loop import run_on_configured_loop
-from inqtrix.harness.contracts.errors import ErrorCode, OperationError
-from inqtrix.harness.contracts.events import ACTIVITY_EVENT
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled, ErrorCode, OperationError
+from inqtrix.harness.contracts.events import EmittedEvent, EventOutcome
 from inqtrix.auth.identity_memory import MemoryIdentityStore
 from inqtrix.auth.permissions import AuthorizationService
 from inqtrix.knowledge.stores.memory import MemoryKnowledgeStore
@@ -151,10 +152,10 @@ class _Sources:
 
     def __init__(self, service: KnowledgeService, *, max_windows: int, run_budget: int | None,
                  max_parallel: int, invoked: list[tuple[str, int]] | None, invoke_hook: Any) -> None:
-        self.registry = catalog(host=HOST, knowledge=service)
-        self.left = run_budget if run_budget is not None else 10_000
+        self.registry = catalog(knowledge=service)
         self.limits = SimpleNamespace(
-            max_windows=max_windows, max_parallel=max_parallel, answer_language=AnswerLanguage("en", "detected"),
+            max_windows=min(max_windows, run_budget) if run_budget is not None else max_windows,
+            max_parallel=max_parallel, answer_language=AnswerLanguage("en", "detected"),
         )
         self.invoked = invoked
         self.invoke_hook = invoke_hook
@@ -174,11 +175,6 @@ class _Sources:
 
     async def collection_documents(self, ctx: Any) -> int | None:
         return None
-
-    def claim_windows(self, ctx: Any, wanted: int) -> int:
-        granted = min(wanted, self.left)
-        self.left -= granted
-        return granted
 
     def frame(self, ctx: Any) -> Any:
         return self.limits
@@ -200,34 +196,42 @@ class _Model:
         return await self.gateway.complete_structured(route, prompt, **kwargs)
 
 
-class _Rows:
-    """The segment's event port: the analysis's live rows, in order."""
+class _Events:
+    """The segment events in order. Only changes of phase need a durable row."""
 
-    def __init__(self, rows: list[dict[str, Any]] | None) -> None:
-        self.rows = rows if rows is not None else []
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict[str, Any]]] = []
 
-    async def emit(self, event_type: str, data: Any) -> bool:
-        assert event_type == ACTIVITY_EVENT
-        self.rows.append(dict(data))
-        return True
+    def emit(self, event_type: str, data: Any) -> EmittedEvent:
+        self.sent.append((event_type, data))
+        return EmittedEvent()
+
+    async def flush(self) -> list[EventOutcome]:
+        return []
 
 
 def _analyse(service, llm, document_ids, *, objective: str = "Find supplier deadlines.",
              criteria: list[str] | None = None, max_windows: int = 40, run_budget: int | None = None,
              max_parallel: int = 3, cancellation: threading.Event | None = None,
-             invoked: list[tuple[str, int]] | None = None, invoke_hook: Any = None,
-             rows: list[dict[str, Any]] | None = None):
-    """One analysis of *document_ids* in a segment of its own, awaited on a configured loop."""
+             invoked: list[tuple[str, int]] | None = None, invoke_hook: Any = None, progress: Any = None):
+    """One analysis of *document_ids* in a segment of its own, awaited on a configured loop; it sends no event.
+
+    *progress* is the call's reporter; without one the analysis reports to a span reporter, as a call
+    without an event path does.
+    """
     sources = _Sources(service, max_windows=max_windows, run_budget=run_budget, max_parallel=max_parallel,
                        invoked=invoked, invoke_hook=invoke_hook)
+    events = _Events()
     ctx = dataclasses.replace(
-        HOST.reopen(ANON, events=_Rows(rows), cancellation=cancellation or threading.Event()), model=_Model(llm),
+        HOST.reopen(ANON, events=events, cancellation=cancellation or threading.Event()), model=_Model(llm),
     )
-    return run_on_configured_loop(analyse_documents(
-        ctx, sources, call_id="call_test", objective=objective,
+    outcome = run_on_configured_loop(analyse_documents(
+        ctx, sources, progress=progress or SpanProgressReporter(), objective=objective,
         criteria=["Which deadline applies to suppliers?"] if criteria is None else criteria,
         documents=[(document_id, "") for document_id in document_ids],
     ))
+    assert events.sent == [], "the analysis sent events of its own"
+    return outcome
 
 
 def test_window_plan_is_a_pure_function_of_the_length():
@@ -392,9 +396,74 @@ def test_findings_order_is_independent_of_completion_order():
 def test_findings_over_the_window_limit_are_counted():
     service = _service()
     document_id = _document(service, _body(15_000))
-    many = {"findings": [{"quote": _filler(i), "claim": "Routine."} for i in range(1, FINDINGS_PER_WINDOW + 3)]}
+    many = {"findings": [{"quote": _filler(i), "claim": "Routine."} for i in range(1, FINDINGS_PER_FIELD + 3)]}
     [document] = _analyse(service, SweepLLM(extra=lambda _p: many), [document_id]).report.documents
-    assert document.findings == FINDINGS_PER_WINDOW and document.findings_over_limit == 2
+    assert document.findings == FINDINGS_PER_FIELD and document.findings_over_limit == 2
+
+
+@pytest.mark.parametrize(("fields", "numbers", "limit", "saturated"), [
+    (5, [1, 2, 3, 4, 5], 25, False),
+    (5, [1, 1, 1, 1, 1], 25, True),
+    (2, [1, 2, 1, 2, 1, 2], 10, False),
+    (5, [1, 2, 3, 4, 5] * 5 + [1], 25, True),
+    (0, [1] * 6, 5, True),
+])
+def test_window_capacity_is_shared_but_one_full_field_blocks_absence(fields, numbers, limit, saturated):
+    from inqtrix.agents.document_table import table_cells
+
+    class Recording(SweepLLM):
+        def complete_structured(self, prompt, *, schema_name, **kwargs):
+            self.system = kwargs["system"]
+            return super().complete_structured(prompt, schema_name=schema_name, **kwargs)
+
+    service = _service()
+    document_id = _document(service, _body(15_000))
+    passages = [
+        {"quote": _filler(i), "claim": "Routine.", "criteria": [n, n] if fields else []}
+        for i, n in enumerate(numbers, 1)
+    ]
+    model = Recording(extra=lambda _: {"findings": passages})
+    report = _analyse(service, model, [document_id], criteria=[f"Field {n}" for n in range(fields)]).report
+    assert len(model.window_prompts) == 1 and not model.other_calls
+    assert f"at most {limit} passages" in model.system
+    [document] = report.documents
+    assert document.windows_possibly_more == int(saturated)
+    assert document.findings == min(limit, len(numbers))
+    assert document.findings_over_limit == max(0, len(numbers) - limit)
+    if fields and len(numbers) <= limit:
+        assert report.absence_supported is not saturated
+        cells = table_cells(report.model_dump())
+        assert [cell["state"] for cell in cells] == [
+            "passages" if i in numbers else "not_found_in_verified_passages" for i in range(1, fields + 1)
+        ]
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize(("stop", "gap"), [
+    ("length", "extraction_failed"), ("content_filter", "content_refused"), ("stop", ""), ("", ""),
+])
+def test_an_interrupted_window_cannot_prove_absence_even_with_valid_json(native, stop, gap):
+    from inqtrix.providers.base import LLMResponse
+
+    class Answer(SweepLLM):
+        def supports_structured_output(self, *, model=None):
+            return native
+
+        async def acomplete_structured(self, prompt, **kwargs):
+            self.window_prompts.append(prompt)
+            return StructuredLLMResponse(parsed={"findings": []}, finish_reason=stop)
+
+        async def acomplete_with_metadata(self, prompt, **kwargs):
+            self.window_prompts.append(prompt)
+            return LLMResponse(content='{"findings": []}', finish_reason=stop)
+
+    model = Answer()
+    service = _service()
+    report = _analyse(service, model, [_document(service, _body(1000))]).report
+    assert len(model.window_prompts) == 1
+    [document] = report.documents
+    assert [item.reason for item in document.unanalysed] == ([gap] if gap else [])
+    assert report.complete == report.absence_supported == (not gap)
 
 
 def test_a_passage_in_the_window_overlap_is_one_finding():
@@ -536,20 +605,70 @@ def test_window_title_travels_inside_the_fence():
     assert first.count("</untrusted_content>") == 1
 
 
-def test_live_rows_count_against_every_planned_window():
-    """One row per document; a budget stop settles at k of ALL planned windows."""
+def test_a_budget_stop_counts_against_every_planned_window():
+    """A budget stop reads k of ALL planned windows of a document, never k of k."""
     service = _service()
     first = _document(service, _body(60_000), title="Erstes")
     second = _document(service, _body(60_000), title="Zweites")
-    rows: list[dict[str, Any]] = []
-    _analyse(service, SweepLLM(), [first, second], objective="O", criteria=[], run_budget=5, rows=rows)
-    last = {row["document_id"]: row for row in rows}
-    assert [(row["current"], row["total"], row["status"]) for row in last.values()] == [
-        (4, 4, "completed"),
-        (1, 4, "completed"),
+    outcome = _analyse(service, SweepLLM(), [first, second], objective="O", criteria=[], run_budget=5)
+    assert [(document.windows_analysed, document.windows_planned) for document in outcome.report.documents] == [
+        (4, 4),
+        (1, 4),
     ]
-    assert all(row["operation"] == "document_analysis" for row in rows)
-    assert all(row["status"] == "started" for row in rows if row["current"] < 4 and row["document_id"] == first)
+
+
+class _Reports:
+    """A call's progress reporter that keeps every report in order, without what a report left out."""
+
+    def __init__(self) -> None:
+        self.reports: list[dict[str, Any]] = []
+
+    def update(self, **fields: Any) -> None:
+        self.reports.append({name: value for name, value in fields.items() if value is not None and value != ()})
+
+    def warn(self, code: str) -> None:
+        self.reports.append({"warning": code})
+
+
+def test_an_analysis_reports_its_windows_through_its_calls_progress_read_map_verify():
+    """The child hands the analysis its phase reporter. Only changes of phase are durable."""
+    from contextlib import nullcontext
+    from inqtrix.harness.contracts.progress import PROGRESS_TITLE_MAX, ProgressUnit
+    from inqtrix.harness.contracts.results import RunRequest
+    from inqtrix.plugins.documents.manifest import build_manifest, document_workflow
+
+    service = _service()
+    long_title = "Rahmenvertrag Lieferkette " * 6
+    first = _document(service, _body(60_000), title="Erstes")
+    second = _document(service, _body(30_000, {12_000: DEADLINE}), title=long_title)
+    sources = _Sources(service, max_windows=40, run_budget=None, max_parallel=3, invoked=None, invoke_hook=None)
+    events = _Events()
+    ctx = dataclasses.replace(HOST.reopen(ANON, events=events), model=_Model(SweepLLM()))
+    reports = _Reports()
+    async def open_segment(request, context):
+        return dataclasses.replace(ctx, progress=SimpleNamespace(bind=lambda *args, **kwargs: nullcontext(reports)))
+
+    workflow = document_workflow(sources, open_segment)
+    request = RunRequest(
+        question="Find deadlines.", mode=workflow.workflow_id,
+        workflow_input={"document_ids": [first, second], "fields": ["Deadline?"], "windows": 40},
+    )
+    run_on_configured_loop(workflow.runner.run(request, runtime=None, context=None))
+
+    staged = [report for report in reports.reports if "stage" in report]
+    assert [report["stage"] for report in staged] == ["read", "map", "verify"]
+    declared = build_manifest(sources).operations[0].presentation.progress
+    assert [stage.stage_id for stage in declared.stages] == ["read", "map", "verify"]
+    assert staged[0]["unit"] == declared.unit == ProgressUnit.WINDOW
+    refs = [ref for report in reports.reports for ref in report.get("latest", ())]
+    assert [(ref.kind, ref.ref_id) for ref in refs] == [("document", first), ("document", second)]
+    assert refs[0].title == "Erstes"
+    assert len(refs[1].title) == PROGRESS_TITLE_MAX and refs[1].title.endswith("…"), "a long title was not cut visibly"
+    windows = staged[1]["total"]
+    mapped = [report["done"] for report in reports.reports[reports.reports.index(staged[1]) + 1 :] if "done" in report]
+    assert windows == 6 and sorted(mapped) == list(range(1, windows + 1))
+    assert [row["state"] for _, row in events.sent] == ["active", "done"]
+    assert events.sent[-1][1]["count"] == 6
 
 
 def _paragraphs(count: int, placements: dict[int, str] | None = None) -> str:
@@ -688,17 +807,6 @@ def test_more_relevant_passages_are_named_and_forbid_an_absence_claim():
     assert not outcome.report.absence_supported
 
 
-def test_same_titled_documents_keep_separate_live_rows():
-    service = _service()
-    first = _document(service, _body(30_000), title="Vertrag")
-    second = _document(service, _body(30_000), title="Vertrag")
-    rows: list[dict[str, Any]] = []
-    _analyse(service, SweepLLM(), [first, second], objective="O", criteria=[], rows=rows)
-    assert {row["activity_id"] for row in rows} == {
-        f"call_test:document-analysis:{first}", f"call_test:document-analysis:{second}",
-    }
-
-
 def test_a_change_between_reading_and_citing_fails_the_document():
     service = _service()
     document_id = _document(service, _body(45_000, {30_000: DEADLINE}))
@@ -830,7 +938,7 @@ def test_every_reason_the_sweep_emits_has_a_row():
     from inqtrix.knowledge.reading import REASONS
     from inqtrix.plugins.knowledge.operations import CitationStatus
 
-    emitted = {"window_limit", "provider_error", "not_called_after_failure", "content_refused",
+    emitted = {"budget_exhausted", "window_limit", "provider_error", "not_called_after_failure", "content_refused",
                "extraction_failed", "not_read"}
     assert emitted | (set(get_args(CitationStatus)) - {"cited"}) <= set(REASONS)
 
@@ -840,7 +948,7 @@ def test_a_window_that_returns_the_maximum_blocks_absence():
     stand there even when the model did not say so."""
     service = _service()
     document_id = _document(service, _body(15_000))
-    passages = [{"quote": _filler(index), "claim": "Routine."} for index in range(1, FINDINGS_PER_WINDOW + 1)]
+    passages = [{"quote": _filler(index), "claim": "Routine."} for index in range(1, FINDINGS_PER_FIELD + 1)]
     outcome = _analyse(service, SweepLLM(extra=lambda _p: {"findings": passages, "more_relevant": False}),
                        [document_id])
     [document] = outcome.report.documents
@@ -882,13 +990,13 @@ def test_untitled_documents_get_distinct_names():
     }
 
 
-def test_a_document_with_no_analysed_window_settles_failed():
+def test_a_document_with_no_analysed_window_is_not_complete():
     service = _service()
     document_id = _document(service, _body(30_000))
-    rows: list[dict[str, Any]] = []
-    _analyse(service, _WindowOutage(fail_from=1), [document_id], max_parallel=1, rows=rows)
-    final = [row for row in rows if row["status"] != "started"]
-    assert [row["status"] for row in final] == ["failed"]
+    outcome = _analyse(service, _WindowOutage(fail_from=1), [document_id], max_parallel=1)
+    [document] = outcome.report.documents
+    assert document.windows_analysed == 0 and not document_complete(document.model_dump())
+    assert outcome.halted is not None
 
 
 # -- the window call is told the limits the server enforces -------------------- #
@@ -911,7 +1019,7 @@ def test_the_window_frame_states_the_server_limits():
             return super().complete_structured(prompt, schema_name=schema_name, **kwargs)
 
     _analyse(service, Recording(), [document_id])
-    assert captured and "at most 1,200 characters" in captured[0] and f"at most {FINDINGS_PER_WINDOW} passages" in captured[0]
+    assert captured and "at most 1,200 characters" in captured[0] and f"at most {FINDINGS_PER_FIELD} passages" in captured[0]
 
 
 def test_the_quote_schema_repeats_no_limit():
@@ -985,21 +1093,6 @@ def test_a_refusal_is_logged_per_window_without_content(caplog):
     assert line.startswith("Document window 2 of 3 was refused")
 
 
-def test_a_document_failed_while_citing_settles_its_row_as_failed():
-    """The row settles after citing: a version change there fails the
-    document, and the row must say so instead of 'completed'."""
-    service = _service()
-    document_id = _document(service, _body(45_000, {30_000: DEADLINE}))
-
-    def changed_before_cite(capability: str, _payload: dict[str, Any]) -> None:
-        if capability == "knowledge.document.cite":
-            raise OperationError.domain("context.version_changed", "Document changed.", http_status=409)
-
-    rows: list[dict[str, Any]] = []
-    _analyse(service, SweepLLM(), [document_id], invoke_hook=changed_before_cite, rows=rows)
-    assert [row["status"] for row in rows if row["status"] != "started"] == ["failed"]
-
-
 def test_every_limit_is_logged_through_the_blockers(caplog):
     """The warning reads the one table: a page without a text layer was
     silent in the log before."""
@@ -1014,12 +1107,10 @@ def test_every_limit_is_logged_through_the_blockers(caplog):
 
 @pytest.mark.parametrize("parallel", [1, 3])
 def test_a_cancel_inside_a_window_call_propagates(parallel):
-    """A run cancel (or a spent token budget, an AgentCancelled) raised from
-    inside a window call must end the analysis — never be counted as one
-    more failed window."""
-    from inqtrix.exceptions import AgentTokenBudgetExceeded
+    """Cancellation propagates. A budget boundary stops new calls and preserves completed windows."""
+    from inqtrix.harness.contracts.errors import BudgetExhausted
 
-    for error in (AgentCancelled("cancelled mid-call"), AgentTokenBudgetExceeded("budget spent")):
+    for error in (AgentCancelled("cancelled mid-call"), BudgetExhausted(BudgetMeter.INPUT_TOKENS, 100, 101)):
         class Cancelling(SweepLLM):
             def complete_structured(self, prompt, *, schema_name, **kwargs):
                 if schema_name == "WindowExtraction" and "window 2 of" in prompt:
@@ -1028,8 +1119,16 @@ def test_a_cancel_inside_a_window_call_propagates(parallel):
 
         service = _service()
         document_id = _document(service, _body(60_000))
-        with pytest.raises(AgentCancelled):
-            _analyse(service, Cancelling(), [document_id], max_parallel=parallel)
+        if isinstance(error, AgentCancelled):
+            with pytest.raises(AgentCancelled):
+                _analyse(service, Cancelling(), [document_id], max_parallel=parallel)
+        else:
+            outcome = _analyse(service, Cancelling(), [document_id], max_parallel=parallel)
+            assert outcome.halted is error
+            [document] = outcome.report.documents
+            assert 0 < document.windows_analysed < document.windows_planned
+            assert {gap.reason for gap in document.unanalysed} == {"budget_exhausted"}
+            assert not outcome.report.complete and not outcome.report.absence_supported
 
 
 # -- found documents an earlier round already read ----------------------------- #

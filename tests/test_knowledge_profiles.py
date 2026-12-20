@@ -1,10 +1,6 @@
 """Unit tests for the retrieval-profile domain model.
 
-Pins the three contracts the profile feature stands on: the STANDARD
-spec encodes exactly the pre-profile pipeline (byte-stability anchor),
-the operator ceiling clamps every profile visibly (``degraded_stages``
-is never empty when a stage was removed), and the auto heuristics
-route the documented German question shapes.
+The default profile and operator limits are enforced at one resolution point.
 """
 
 from __future__ import annotations
@@ -17,7 +13,6 @@ from inqtrix.knowledge.profiles import (
     KnowledgeProfile,
     KnowledgeStageCeiling,
     build_profile_manifest,
-    choose_auto_profile,
     parse_knowledge_profile,
     resolve_run_plan,
 )
@@ -74,20 +69,17 @@ class TestSpecInvariants:
         ):
             assert PROFILE_SPECS[profile].final_k_factor == 1.0
 
-    def test_auto_has_no_spec_entry(self):
-        """AUTO is a meta profile; resolution must replace it before
-        spec lookup."""
-        assert KnowledgeProfile.AUTO not in PROFILE_SPECS
+    def test_each_published_profile_has_an_execution_spec(self):
+        assert set(KnowledgeProfile) == set(PROFILE_SPECS)
 
 
 class TestResolveRunPlan:
     def test_no_profile_resolves_to_standard_unchanged(self):
         plan = resolve_run_plan(
-            None, question="Was regelt Artikel 5?", ceiling=make_ceiling()
+            None, ceiling=make_ceiling()
         )
         assert plan.profile is KnowledgeProfile.STANDARD
         assert plan.requested_profile is None
-        assert plan.auto_selected is False
         assert plan.rerank is True
         assert plan.rerank_candidate_depth == 40
         assert plan.gate_enabled is True
@@ -101,21 +93,21 @@ class TestResolveRunPlan:
     def test_final_k_factor_propagates_to_the_plan(self):
         ceiling = make_ceiling()
         assert (
-            resolve_run_plan(KnowledgeProfile.TIEF, question="", ceiling=ceiling).final_k_factor
+            resolve_run_plan(KnowledgeProfile.TIEF, ceiling=ceiling).final_k_factor
             == 2.0
         )
         assert (
-            resolve_run_plan(KnowledgeProfile.STANDARD, question="", ceiling=ceiling).final_k_factor
+            resolve_run_plan(KnowledgeProfile.STANDARD, ceiling=ceiling).final_k_factor
             == 1.0
         )
 
     def test_depth_factors_scale_from_the_configured_depth(self):
         ceiling = make_ceiling(rerank_candidate_depth=40)
         gruendlich = resolve_run_plan(
-            KnowledgeProfile.GRUENDLICH, question="", ceiling=ceiling
+            KnowledgeProfile.GRUENDLICH, ceiling=ceiling
         )
         tief = resolve_run_plan(
-            KnowledgeProfile.TIEF, question="", ceiling=ceiling
+            KnowledgeProfile.TIEF, ceiling=ceiling
         )
         assert gruendlich.rerank_candidate_depth == 60
         assert tief.rerank_candidate_depth == 80
@@ -123,7 +115,7 @@ class TestResolveRunPlan:
     def test_depth_clamps_to_the_settings_upper_bound(self):
         ceiling = make_ceiling(rerank_candidate_depth=150)
         plan = resolve_run_plan(
-            KnowledgeProfile.TIEF, question="", ceiling=ceiling
+            KnowledgeProfile.TIEF, ceiling=ceiling
         )
         assert plan.rerank_candidate_depth == RERANK_DEPTH_MAX
 
@@ -134,7 +126,7 @@ class TestResolveRunPlan:
             KnowledgeProfile.GRUENDLICH,
             KnowledgeProfile.TIEF,
         ):
-            plan = resolve_run_plan(profile, question="", ceiling=ceiling)
+            plan = resolve_run_plan(profile, ceiling=ceiling)
             assert plan.gate_enabled is False
             assert plan.gate_rewrite_rounds == 0
             assert "gate" in plan.degraded_stages
@@ -146,14 +138,14 @@ class TestResolveRunPlan:
         """A stage the profile never wanted is not 'degraded'."""
         ceiling = make_ceiling(gate_available=False, reranker_available=False)
         plan = resolve_run_plan(
-            KnowledgeProfile.SCHNELL, question="", ceiling=ceiling
+            KnowledgeProfile.SCHNELL, ceiling=ceiling
         )
         assert plan.degraded_stages == ()
 
     def test_missing_reranker_degrades_visibly(self):
         ceiling = make_ceiling(reranker_available=False)
         plan = resolve_run_plan(
-            KnowledgeProfile.STANDARD, question="", ceiling=ceiling
+            KnowledgeProfile.STANDARD, ceiling=ceiling
         )
         assert plan.rerank is False
         assert "rerank" in plan.degraded_stages
@@ -161,7 +153,7 @@ class TestResolveRunPlan:
     def test_round_cap_below_profile_request_is_visible(self):
         ceiling = make_ceiling(gate_max_rounds=1)
         plan = resolve_run_plan(
-            KnowledgeProfile.GRUENDLICH, question="", ceiling=ceiling
+            KnowledgeProfile.GRUENDLICH, ceiling=ceiling
         )
         assert plan.gate_rewrite_rounds == 1
         assert "gate_rounds" in plan.degraded_stages
@@ -169,7 +161,7 @@ class TestResolveRunPlan:
     def test_tief_rounds_track_a_raised_cap_without_degradation(self):
         ceiling = make_ceiling(gate_max_rounds=5)
         plan = resolve_run_plan(
-            KnowledgeProfile.TIEF, question="", ceiling=ceiling
+            KnowledgeProfile.TIEF, ceiling=ceiling
         )
         assert plan.gate_rewrite_rounds == 5
         assert "gate_rounds" not in plan.degraded_stages
@@ -177,21 +169,10 @@ class TestResolveRunPlan:
     def test_grounding_off_is_listed_on_every_profile(self):
         ceiling = make_ceiling(grounding_available=False)
         plan = resolve_run_plan(
-            KnowledgeProfile.SCHNELL, question="", ceiling=ceiling
+            KnowledgeProfile.SCHNELL, ceiling=ceiling
         )
         assert plan.grounding_enabled is False
         assert "grounding" in plan.degraded_stages
-
-    def test_auto_resolves_and_records_reason(self):
-        plan = resolve_run_plan(
-            KnowledgeProfile.AUTO,
-            question="Was ist TLPT?",
-            ceiling=make_ceiling(),
-        )
-        assert plan.auto_selected is True
-        assert plan.profile is KnowledgeProfile.SCHNELL
-        assert plan.auto_reason == "short_simple"
-        assert plan.requested_profile is KnowledgeProfile.AUTO
 
 
 class TestParse:
@@ -200,74 +181,18 @@ class TestParse:
             parse_knowledge_profile("Gruendlich")
             is KnowledgeProfile.GRUENDLICH
         )
-        assert parse_knowledge_profile(" auto ") is KnowledgeProfile.AUTO
 
-    @pytest.mark.parametrize("raw", ["", "deep", 3, None, "gründlich"])
+    @pytest.mark.parametrize("raw", ["", "deep", "auto", " auto ", 3, None, "gründlich"])
     def test_rejects_unknown_values_naming_the_valid_set(self, raw):
         with pytest.raises(ValueError, match="schnell.*standard.*tief"):
             parse_knowledge_profile(raw)
 
 
-class TestAutoHeuristics:
-    def test_short_lookup_routes_schnell(self):
-        profile, reason = choose_auto_profile(
-            "Wie hoch ist das maximale Zwangsgeld?"
-        )
-        assert profile is KnowledgeProfile.SCHNELL
-        assert reason == "short_simple"
-
-    def test_d20_style_paraphrase_is_not_schnell(self):
-        """The hard-paraphrase class needs the gate — never `schnell`."""
-        profile, _ = choose_auto_profile(
-            "Wie oft muessen Banken Uebungen durchfuehren lassen, bei "
-            "denen beauftragte Hacker einen echten Angriff simulieren?"
-        )
-        assert profile in (
-            KnowledgeProfile.STANDARD,
-            KnowledgeProfile.GRUENDLICH,
-        )
-
-    def test_b30_style_enumeration_routes_gruendlich(self):
-        profile, reason = choose_auto_profile(
-            "Welche Pflichten gelten jeweils fuer Backups, "
-            "Verschluesselung und Aufbewahrung?"
-        )
-        assert profile is KnowledgeProfile.GRUENDLICH
-        assert reason == "strong_enumeration_marker"
-
-    def test_multiple_question_marks_route_gruendlich(self):
-        profile, reason = choose_auto_profile(
-            "Wer meldet den Vorfall? Und in welcher Frist?"
-        )
-        assert profile is KnowledgeProfile.GRUENDLICH
-        assert reason == "multiple_questions"
-
-    def test_plain_compound_und_does_not_escalate(self):
-        """Ordinary German compounds with a single 'und' must not push
-        every question into the expensive profile."""
-        profile, _ = choose_auto_profile(
-            "Welche Anforderungen stellt das Sicherheits- und "
-            "Risikomanagement an die Leitungsebene des Instituts?"
-        )
-        assert profile is KnowledgeProfile.STANDARD
-
-    def test_never_picks_tief(self):
-        monster = (
-            "Vergleiche jeweils die Pflichten und Fristen sowie die "
-            "Meldewege und Zustaendigkeiten? Und die Ausnahmen? " * 5
-        )
-        profile, _ = choose_auto_profile(monster)
-        assert profile is not KnowledgeProfile.TIEF
-
-
 class TestManifest:
-    def test_lists_all_profiles_plus_delegating_auto(self):
+    def test_only_concrete_profiles_are_offered(self):
         entries = build_profile_manifest(make_ceiling())
-        ids = [entry["id"] for entry in entries]
-        assert ids == ["schnell", "standard", "gruendlich", "tief", "auto"]
-        auto = entries[-1]
-        assert auto["delegates_to"] == ["schnell", "standard", "gruendlich"]
-        assert "tief" not in auto["delegates_to"]
+        assert [entry["id"] for entry in entries] == ["schnell", "standard", "gruendlich", "tief"]
+        assert all("stages" in entry and "delegates_to" not in entry for entry in entries)
 
     def test_degradation_is_shown_per_profile_not_hidden(self):
         entries = build_profile_manifest(

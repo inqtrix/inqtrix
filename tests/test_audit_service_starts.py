@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 
+from inqtrix.harness.contracts.events import USER_CANCEL_REASONS
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import RunStatus
+from inqtrix.runs.shared import (
+    ADMIN_CANCEL_REASON,
+    terminal_audit_outcome,
+)
 from inqtrix.auth.audit_entries import build_audit_entry
 from inqtrix.services.audit_service import AuditService
 from tests._run_bodies import on_lane
@@ -33,8 +39,8 @@ class _RecordingAuthority:
 
 
 def _store(**kwargs) -> tuple[RunStore, _RecordingAuthority]:
+    kwargs.setdefault("max_concurrent", 1)
     store = RunStore(
-        max_concurrent=1,
         max_queue_size=4,
         completed_ttl_seconds=30,
         event_buffer_size=50,
@@ -96,6 +102,130 @@ def test_failed_run_writes_failure_index_row():
     assert len(rows) == 1
     assert rows[0]["outcome"] == "failure"
     assert rows[0]["detail"].get("error_type")
+
+
+def _cancelled_outcomes(authority: _RecordingAuthority, run_id: str) -> list[str]:
+    return [
+        row["outcome"]
+        for row in authority.rows
+        if row["action"] == "run.cancelled" and row["resource_id"] == run_id
+    ]
+
+
+def _until_cancelled(handle) -> None:
+    assert handle.cancel_event.wait(timeout=10)
+    handle.cancel("client_requested_cancel")
+
+
+def test_a_stop_the_user_asked_for_writes_a_success_row():
+    """The stop a user asks for did what was asked, whether the run worked, waited or still queued.
+
+    The action ``run.cancelled`` keeps the stop apart from a completion.
+    """
+    store, authority = _store()
+    release = threading.Event()
+    running = store.submit(
+        mode="research", workflow_contract=1, question="x", stack_name="default",
+        work=on_lane(_until_cancelled),
+    )["run_id"]
+    queued = store.submit(
+        mode="research", workflow_contract=1, question="x", stack_name="default",
+        work=on_lane(lambda handle: release.wait(10)),
+    )["run_id"]
+    try:
+        store.cancel(queued)
+        store.cancel(running)
+        _wait_terminal(store, running)
+    finally:
+        release.set()
+    waiting = store.submit(
+        mode="research", workflow_contract=1, question="x", stack_name="default",
+        work=on_lane(lambda handle: handle.wait(RunStatus.WAITING_FOR_INPUT)),
+    )["run_id"]
+    deadline = time.time() + 10
+    while store._records[waiting].status is not RunStatus.WAITING_FOR_INPUT:
+        assert time.time() < deadline, "the run never parked"
+        time.sleep(0.05)
+    store.cancel(waiting)
+    # The user's choice at a kernel limit question ends the run without a
+    # request: the run reports the choice itself.
+    limited = store.submit(
+        mode="research", workflow_contract=1, question="x", stack_name="default",
+        work=on_lane(lambda handle: handle.cancel("limit_cancelled_by_user")),
+    )["run_id"]
+    _wait_terminal(store, limited)
+
+    for run_id in (running, queued, waiting, limited):
+        assert _cancelled_outcomes(authority, run_id) == ["success"]
+
+
+def test_the_stops_a_user_asks_for_are_these_and_no_others():
+    """The reasons of a stop the user asked for; every reason an end of the system carries stays a failure."""
+    assert USER_CANCEL_REASONS == {
+        "client_requested_cancel",
+        "cancelled_before_start",
+        "cancelled_while_waiting",
+        "limit_cancelled_by_user",
+    }
+    for reason in USER_CANCEL_REASONS:
+        assert terminal_audit_outcome("cancelled", reason) == "success"
+    for reason in (
+        ADMIN_CANCEL_REASON,
+        "parent_cancelled",
+        "parent_failed",
+        "approval_timeout",
+        "children_timeout",
+        "session_deleting",
+        "workflow_contract_changed",
+        "workflow_retired",
+        None,
+    ):
+        assert terminal_audit_outcome("cancelled", reason) == "failure"
+    assert terminal_audit_outcome("completed", None) == "success"
+    assert terminal_audit_outcome("failed", "client_requested_cancel") == "failure"
+
+
+def test_an_end_the_system_made_stays_a_failure_row():
+    """A cascade and an expired wait are no stop the user asked for: the request's reason decides.
+
+    The child's engine reports the generic ``client_requested_cancel`` for any stop it observes; the
+    reason of the request (``parent_failed``) is what the row reads.
+    """
+    store, authority = _store(max_concurrent=2, waiting_ttl_seconds=0.2)
+    child_ids: list[str] = []
+
+    def failing_parent(handle) -> None:
+        child_ids.append(store.submit(
+            mode="research", workflow_contract=1, question="x", stack_name="default",
+            work=on_lane(_until_cancelled), kind="agent_child",
+            parent_run_id=handle.run_id, root_run_id=handle.run_id,
+        )["run_id"])
+        deadline = time.time() + 10
+        while store._records[child_ids[0]].status is not RunStatus.RUNNING:
+            assert time.time() < deadline, "the child never ran"
+            time.sleep(0.05)
+        raise RuntimeError("boom")
+
+    store.submit(
+        mode="research", workflow_contract=1, question="x", stack_name="default",
+        work=on_lane(failing_parent), kind="agent",
+    )
+    waiting = store.submit(
+        mode="research", workflow_contract=1, question="x", stack_name="default",
+        work=on_lane(lambda handle: handle.wait(RunStatus.WAITING_FOR_INPUT)),
+    )["run_id"]
+    deadline = time.time() + 10
+    while not child_ids:
+        assert time.time() < deadline, "the parent never started its child"
+        time.sleep(0.05)
+    _wait_terminal(store, child_ids[0])
+    # The waiting TTL fires on the next touch of the store.
+    while store.get(waiting)["status"] != "cancelled":
+        assert time.time() < deadline, "the wait never expired"
+        time.sleep(0.05)
+
+    assert _cancelled_outcomes(authority, child_ids[0]) == ["failure"]
+    assert _cancelled_outcomes(authority, waiting) == ["failure"]
 
 
 def test_toggle_disables_index_rows():

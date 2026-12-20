@@ -25,7 +25,7 @@ from inqtrix.agents.control_memory import MemoryAgentControlStore
 from inqtrix.harness.contracts.ports import ArtifactRevisionConflict
 from inqtrix.agents.kernel import algorithm as kernel_algorithm
 from inqtrix.agents.kernel import review_pass
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.i18n import t
 
 from tests.agents.test_kernel_deep_mode import (
@@ -115,21 +115,18 @@ def test_a_waived_run_records_its_review_as_waived():
     language of the run's question."""
     client = make_client(StructuredScriptedLLM([_text_turn("Kurz und knapp.")], []))
     with client:
-        records = _records(client, _finished(client, {"agent_tier": "schnell"}))
+        records = _records(client, _finished(client, {"tier": "schnell"}))
     assert [(r["review"], r["revision"], r["round"], r["summary"]) for r in records] == [
         ("waived", "none", 0, "Ohne Prüfung (Stufe)"),
     ]
 
 
-def test_a_request_without_a_stufe_records_no_waiver():
-    """A request without a Stufe skips the review by its legacy depth rule:
-    no Stufe waived it, so the record never names one and reads the review
-    as not run. The server's own words; a reword must be caught here."""
+def test_default_tier_records_a_waiver():
     client = make_client(StructuredScriptedLLM([_text_turn("Direkte Antwort.")], []))
     with client:
         records = _records(client, _finished(client, {}))
     assert [(r["review"], r["revision"], r["round"], r["summary"]) for r in records] == [
-        ("not_run", "none", 0, "Ohne Prüfung beendet"),
+        ("waived", "none", 0, "Ohne Prüfung (Stufe)"),
     ]
 
 
@@ -181,13 +178,13 @@ class _RepairCancelledLLM(StructuredScriptedLLM):
 
 def _model_boundary_cancel(monkeypatch) -> tuple[Any, Any]:
     client = make_client(_CancelledTurnLLM([], []))
-    return client, lambda: _finished(client, {"agent_tier": "schnell"})
+    return client, lambda: _finished(client, {"tier": "schnell"})
 
 
 def _token_budget(monkeypatch) -> tuple[Any, Any]:
-    # The first segment books 52 tokens and parks; the resumed one stops at
-    # its first model boundary on the 30-token cap.
-    client = make_kernel_client(SkeletonLLM([_ask_turn(), _answer_turn()]), max_tokens_per_run=30)
+    from tests.agents.test_kernel_walking_skeleton import MeteredToolLLM
+
+    client = make_kernel_client(MeteredToolLLM([_ask_turn(), _answer_turn()]), max_tokens_per_run=90)
     return client, lambda: _answered(client)
 
 
@@ -195,7 +192,7 @@ def _revision_cancelled(monkeypatch) -> tuple[Any, Any]:
     client = make_client(_RevisionCancelledLLM(
         [_text_turn("Erste Antwort.")], [_verdict(FINDING, complete=False)],
     ))
-    return client, lambda: _finished(client, {"agent_tier": "gruendlich"})
+    return client, lambda: _finished(client, {"tier": "gruendlich"})
 
 
 def _recheck_cancelled(monkeypatch) -> tuple[Any, Any]:
@@ -205,7 +202,7 @@ def _recheck_cancelled(monkeypatch) -> tuple[Any, Any]:
     def run() -> str:
         origin = _seeded_report(client, REPORT)
         llm._turns = [_report_read_turn(origin), _text_turn("Erste Antwort.")]
-        return _finished(client, {"agent_tier": "gruendlich"}, report_ids=[origin])
+        return _finished(client, {"tier": "gruendlich"}, report_ids=[origin])
 
     return client, run
 
@@ -222,7 +219,7 @@ def _archive_fails_after_a_revision(monkeypatch) -> tuple[Any, Any]:
     monkeypatch.setattr(
         client.container.agent_control_service.store, "put_context_archive", archive_down,
     )
-    return client, lambda: _finished(client, {"agent_tier": "gruendlich"})
+    return client, lambda: _finished(client, {"tier": "gruendlich"})
 
 
 def _checkpoint_delete_fails(monkeypatch) -> tuple[Any, Any]:
@@ -233,36 +230,42 @@ def _checkpoint_delete_fails(monkeypatch) -> tuple[Any, Any]:
 
     handle = client.container.registry.workflow("agent_kernel").runner._checkpointer
     monkeypatch.setattr(handle, "adelete_thread_strict", delete_down)
-    return client, lambda: _finished(client, {"agent_tier": "gruendlich"})
+    return client, lambda: _finished(client, {"tier": "gruendlich"})
 
 
 def _graph_error(monkeypatch) -> tuple[Any, Any]:
     # A turn with neither text nor a tool call fails inside the graph.
     client = make_client(StructuredScriptedLLM([_text_turn("")], []))
-    return client, lambda: _finished(client, {"agent_tier": "schnell"})
+    return client, lambda: _finished(client, {"tier": "schnell"})
 
 
 def _no_answer_text(monkeypatch) -> tuple[Any, Any]:
     # The loop ends, but its last AI message holds no text a reader can use.
     client = make_client(StructuredScriptedLLM([_text_turn("Die Lage ist ruhig.")], []))
     monkeypatch.setattr(kernel_algorithm, "_final_answer", lambda messages: "")
-    return client, lambda: _finished(client, {"agent_tier": "schnell"})
+    return client, lambda: _finished(client, {"tier": "schnell"})
 
 
 def _limit_cancel(monkeypatch) -> tuple[Any, Any]:
-    client = make_kernel_client(SkeletonLLM([_two_read_calls_turn()]), max_tool_calls=1)
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
+    client = make_kernel_client(SkeletonLLM([_two_read_calls_turn()]))
     return client, lambda: _answered(client, "cancel")
 
 
 def _limit_partial(monkeypatch) -> tuple[Any, Any]:
-    client = make_kernel_client(SkeletonLLM([_two_read_calls_turn()]), max_tool_calls=1)
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
+    client = make_kernel_client(SkeletonLLM([_two_read_calls_turn()]))
     return client, lambda: _answered(client, "partial")
 
 
 def _limit_archive_fails(monkeypatch) -> tuple[Any, Any]:
     # The park archives nothing (``_answered`` waits for it); the decided
     # choice archives the transcript first, and that write fails.
-    client = make_kernel_client(SkeletonLLM([_two_read_calls_turn()]), max_tool_calls=1)
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
+    client = make_kernel_client(SkeletonLLM([_two_read_calls_turn()]))
 
     async def archive_down(self: Any, **kwargs: Any) -> Any:
         raise RuntimeError("archive store down")
@@ -277,7 +280,7 @@ def _cancel_in_the_draft_check(monkeypatch) -> tuple[Any, Any]:
     client = make_client(_RepairCancelledLLM(
         [_text_turn("Die Lage ist ruhig [K9].")], [_verdict()], at=1,
     ))
-    return client, lambda: _finished(client, {"agent_tier": "gruendlich"})
+    return client, lambda: _finished(client, {"tier": "gruendlich"})
 
 
 def _cancel_after_the_review(monkeypatch) -> tuple[Any, Any]:
@@ -287,7 +290,7 @@ def _cancel_after_the_review(monkeypatch) -> tuple[Any, Any]:
         [_text_turn("Die Lage ist ruhig [K9].")],
         [{"markdown": "Die Lage ist ruhig."}, _verdict()], at=2,
     ))
-    return client, lambda: _finished(client, {"agent_tier": "gruendlich"})
+    return client, lambda: _finished(client, {"tier": "gruendlich"})
 
 
 def _revision_error(monkeypatch) -> tuple[Any, Any]:
@@ -299,7 +302,7 @@ def _revision_error(monkeypatch) -> tuple[Any, Any]:
         raise RuntimeError("edit rule broke")
 
     monkeypatch.setattr(review_pass, "apply_review_edits", broken)
-    return client, lambda: _finished(client, {"agent_tier": "gruendlich"})
+    return client, lambda: _finished(client, {"tier": "gruendlich"})
 
 
 def _reasons(record: dict[str, Any]) -> list[list[str]]:
@@ -359,9 +362,18 @@ def test_a_run_cancelled_in_its_review_keeps_the_draft_it_showed(monkeypatch):
         run_id = start()
         status = client.get(f"/v1/runs/{run_id}").json()["status"]
         events = _events(client, run_id)
+        # The draft's text is the revision of the answer its event names.
+        drafts = [
+            client.get(
+                f"/v1/runs/{run_id}/artifacts/{event['data']['artifact_id']}",
+                params={"revision": event["data"]["revision"]},
+            ).json()["content_markdown"]
+            for event in events
+            if event["type"] == ANSWER_DRAFT_EVENT
+        ]
     assert (
         status,
-        [event["data"]["markdown"] for event in events if event["type"] == ANSWER_DRAFT_EVENT],
+        drafts,
         [event["type"] for event in events if event["type"] == "inqtrix.answer.started"],
     ) == ("cancelled", ["Erste Antwort."], [])
 
@@ -395,7 +407,9 @@ def test_an_owed_review_that_failed_reads_unavailable():
     llm.complete_structured = refuse  # type: ignore[method-assign]
     client = make_client(llm)
     with client:
-        records = _records(client, _finished(client, {"agent_tier": "gruendlich"}))
+        sid = "session-without-verdict"
+        records = _records(client, _finished(client, {"tier": "gruendlich"}, session_id=sid))
+        assert sid not in client.container.agent_sessions_service.store._followup_after
     assert [(r["review"], r["round"]) for r in records] == [("unavailable", 1)]
 
 
@@ -405,7 +419,7 @@ def test_an_inconsistent_verdict_reads_like_the_missions():
         [_text_turn("Die Lage ist ruhig.")], [_verdict(complete=False)],
     ))
     with client:
-        records = _records(client, _finished(client, {"agent_tier": "gruendlich"}))
+        records = _records(client, _finished(client, {"tier": "gruendlich"}))
     assert [r["review"] for r in records] == ["unavailable"]
 
 
@@ -445,10 +459,11 @@ def test_a_write_failure_after_a_held_recheck_names_the_findings(monkeypatch, fa
             _report_read_turn(origin), _canvas_turn(), _text_turn("Chat bleibt unveraendert."),
         ]
         records = _records(client, _finished(
-            client, {"depth": "deep"},
+            client, {"tier": "tief"},
             question="Erstelle und pruefe ein Canvas.", session_id="sess-outcome-write-failure",
             report_ids=[origin],
         ))
+        assert "sess-outcome-write-failure" not in client.container.agent_sessions_service.store._followup_after
     # Settled twice: a hold takes the check and its confirmation.
     assert ([(r["revision"], _reasons(r)) for r in records], settled) == (
         [("discarded", [[reason]])], ["holds", "holds"],
@@ -467,7 +482,7 @@ def test_a_role_run_sends_no_record(monkeypatch):
     llm = StructuredScriptedLLM([_text_turn("Erste Antwort.")], [])
     client = make_client(llm)
     with client:
-        run_id = _finished(client, {"depth": "deep"})
+        run_id = _finished(client, {"tier": "tief"})
         [role] = [
             child for child in client.get(f"/v1/runs/{run_id}/children").json()["data"]
             if child.get("work_profile")
@@ -492,7 +507,8 @@ def test_a_role_run_sends_no_record(monkeypatch):
 def test_kernel_record_lines_pass_the_reader_guard():
     """A finding's prose names a collection the run read; the review's reader
     names leave that id standing, so only the run's reader guard can take it
-    out of the record."""
+    out: of the findings the review sends and of the record alike. The
+    marker is the guard's own word."""
     llm = StructuredScriptedLLM([], [_verdict(
         {**FINDING, "finding": "Die Sammlung kc_guard01 fehlt in der Antwort.",
          "quote": "Diesen Satz gibt es nicht."},
@@ -511,13 +527,13 @@ def test_kernel_record_lines_pass_the_reader_guard():
             client, llm, payload, "Fünf Jahre Garantie [W1].", "sess-outcome-guard",
         )
         events = _events(client, run_id)
-    [detail] = [
-        event["data"]["detail"] for event in events
-        if event["type"] == "inqtrix.agent.activity"
-        and event["data"].get("kind") == "critic_revision_discarded"
-    ]
-    assert "kc_guard01" in detail, "precondition: the id survives the review's reader names"
+    marker = t({"language": "de"}, "agent_reader_identifier_removed")
+    [sent] = [event["data"] for event in events if event["type"] == "inqtrix.agent.review.findings"]
     [record] = [event["data"] for event in events if event["type"] == OUTCOME_EVENT]
+    assert [(entry["finding"], entry["reason"]) for entry in sent["unapplied"]] == [
+        (f"Die Sammlung {marker} fehlt in der Antwort.", "anchor_missing"),
+    ]
     assert [line["text"] for line in record["lines"]] == [
-        detail.replace("kc_guard01", t({"language": "de"}, "agent_reader_identifier_removed")),
+        "Befund nicht angewendet (zitierte Stelle steht nicht im Text): "
+        f"Die Sammlung {marker} fehlt in der Antwort.",
     ]

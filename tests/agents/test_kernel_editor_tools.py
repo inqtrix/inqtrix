@@ -341,7 +341,7 @@ def test_search_query_limits_are_visible() -> None:
 
 
 def test_propose_pins_revision_and_conflicts_after_park_edit() -> None:
-    """The REAL race: the model reads, proposes (ALWAYS-gated park), the
+    """The REAL race: the model reads, proposes (the strict mode's park), the
     user edits while the gate is open, approve resumes — the pinned
     receipt revision must conflict loudly, never anchor blind. The
     resume segment also proves the receipt was REBUILT from the marker
@@ -367,17 +367,19 @@ def test_propose_pins_revision_and_conflicts_after_park_edit() -> None:
     )
     client = make_client(llm)
     with client:
+        from tests.agents.test_kernel_editor_collaboration import _decide, _pending
+
         _seed_document(client, revision=3)
-        run_id = _submit(client)
-        wait_status(client, run_id, {"waiting_for_approval"})
+        run_id = _submit(client, autonomy="strict")
+        # The strict mode reviews the read first, then the proposal.
+        read_card = _pending(client, run_id)
+        assert read_card["payload"]["actions"][0]["tool"] == "read_editor_document"
+        _decide(client, run_id, read_card, {"decision": "approve"})
+        card = _pending(client, run_id)
+        assert card["payload"]["actions"][0]["tool"] == "propose_editor_patch"
         # The user edits the document while the gate is open.
         _seed_document(client, revision=4)
-        rows = client.get(f"/v1/runs/{run_id}/approvals").json()["data"]
-        pending = [r for r in rows if r["status"] == "pending"][0]
-        client.post(
-            f"/v1/runs/{run_id}/approvals/{pending['approval_id']}",
-            json={"decision": "approve"},
-        )
+        _decide(client, run_id, card, {"decision": "approve"})
         wait_status(client, run_id, {"completed"})
         reply = _tool_replies(llm, 2)[-1]
         assert "editor.patch_revision_conflict" in reply
@@ -408,15 +410,10 @@ def test_propose_succeeds_after_read_with_current_revision() -> None:
     client = make_client(llm)
     with client:
         _seed_document(client, revision=3)
+        # Outside the strict mode a proposal asks no card.
         run_id = _submit(client)
-        wait_status(client, run_id, {"waiting_for_approval"})
-        rows = client.get(f"/v1/runs/{run_id}/approvals").json()["data"]
-        pending = [r for r in rows if r["status"] == "pending"][0]
-        client.post(
-            f"/v1/runs/{run_id}/approvals/{pending['approval_id']}",
-            json={"decision": "approve"},
-        )
         wait_status(client, run_id, {"completed"})
+        assert client.get(f"/v1/runs/{run_id}/approvals").json()["data"] == []
         reply = _tool_replies(llm, 2)[-1]
         assert "proposed" in reply
         patches = client.get("/v1/editor/documents/ed_doc/patches").json()[

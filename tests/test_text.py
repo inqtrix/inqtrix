@@ -2,12 +2,10 @@
 
 import pytest
 
+from inqtrix.harness.contracts.shortening import number_spans, shorten_visibly
 from inqtrix.text import (
     is_none_value,
-    iter_bounded_chunks,
     iter_word_chunks,
-    number_spans,
-    shorten_visibly,
 )
 
 
@@ -53,28 +51,6 @@ class TestIterWordChunks:
 
     def test_preserves_newlines(self):
         assert list(iter_word_chunks("A\n\nB")) == ["A\n\n", "B"]
-
-
-class TestIterBoundedChunks:
-    """A finished answer is published in a few byte-bounded chunks."""
-
-    def test_joining_the_chunks_gives_back_the_text(self):
-        text = "Größe und Maß\n\n" + " ".join(f"Wort{i}" for i in range(400))
-        assert "".join(iter_bounded_chunks(text, 64)) == text
-
-    def test_chunks_stay_within_the_bound_and_never_split_a_word(self):
-        text = " ".join(["äöü"] * 50)  # six bytes per word plus a space
-        chunks = list(iter_bounded_chunks(text, 20))
-        assert all(len(chunk.encode("utf-8")) <= 20 for chunk in chunks)
-        assert all(not chunk.startswith(("ö", "ü")) for chunk in chunks)
-        assert len(chunks) == 25
-
-    def test_a_word_longer_than_the_bound_is_a_chunk_of_its_own(self):
-        long_word = "x" * 30
-        assert list(iter_bounded_chunks(f"a {long_word} b", 10)) == ["a ", f"{long_word} ", "b"]
-
-    def test_empty_text_yields_nothing(self):
-        assert list(iter_bounded_chunks("", 10)) == []
 
 
 class TestShortenVisibly:

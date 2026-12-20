@@ -27,6 +27,9 @@ from tests._process_loop import run_on_configured_loop
 class StubStore:
     """Recording stand-in for the durable store's handle surface."""
 
+    lease_seconds = 75.0
+    """The lease a worker's store gives its claims; the indexing loop refuses a store without one."""
+
     def __init__(self) -> None:
         self.calls: list[tuple] = []
         self.terminal_lands = True

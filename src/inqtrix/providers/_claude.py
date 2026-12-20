@@ -15,7 +15,7 @@ import threading
 from collections.abc import Iterable
 from typing import Any
 
-from inqtrix.exceptions import AgentToolArgumentsError
+from inqtrix.harness.contracts.errors import AgentToolArgumentsError
 from inqtrix.model_cards import ClaudeRules, resolve_model_card
 from inqtrix.providers.base import (
     _THINKING_MIN_MAX_TOKENS,

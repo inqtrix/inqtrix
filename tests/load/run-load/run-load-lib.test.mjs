@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { describe, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import * as library from './run-load-lib.mjs'
 
 import {
   HISTOGRAM_BUCKETS,
@@ -41,8 +44,12 @@ import {
   judgeLoadApplied,
   judgeResidue,
   judgeScenarios,
+  judgeValkeyRestart,
   judgeWorkerStop,
+  liveWakesHeard,
   loopLagBetween,
+  eventFlushBetween,
+  eventFlushReadings,
   loopReadings,
   mapLimit,
   netPerUnit,
@@ -72,6 +79,7 @@ import {
   sessionIdFor,
   standInCoverage,
   statementsPerService,
+  streamDropsOf,
   successRatio,
   thinkSeconds,
   unknownDegradedMessages,
@@ -79,13 +87,75 @@ import {
   wiringCheckScript,
   worstLoopLag,
   reloadWaveWidth,
+  faultNamed,
+  VALKEY_RESTART,
+  WORKER_STOP,
 } from './run-load-lib.mjs'
+
+// The parts of the live channel's load picture, taken by name so that each test shows what is missing.
+const {
+  LIVE_PROMISES_STAGE,
+  NO_REFERENCE,
+  STAGE_NAMES,
+  accountStreamPlan,
+  createBundledSubscriptions,
+  hasLivePromises,
+  judgeLivePromises,
+  largestGap,
+  liveReadReadings,
+  liveReadsBetween,
+  loadPicture,
+  parseWakeStreamLength,
+  planRevocationProbe,
+  readyToRevoke,
+  revocationReading,
+  runViewerPlan,
+  setupFingerprint,
+  stageAccounts,
+} = library
+
+// The parts that read a job's lease off the stack, taken by name for the same reason.
+const {
+  LOST_AFTER_QUIET_SECONDS,
+  RUN_CLAIM_EVENTS,
+  VALKEY_LOSS_WORKER_STOP,
+  WORKER_LOG,
+  cutRunRecord,
+  foldWorkerLog,
+  heldRunsOutcomeSql,
+  heldRunsSql,
+  judgeValkeyLossWorkerStop,
+  leaseRenewalBetween,
+  leaseRenewalReadings,
+  lostRuns,
+  runsTableUpdates,
+  stillHeldSql,
+  takeoverSummary,
+} = library
 
 const CONFIG = JSON.parse(
   readFileSync(new URL('./scenarios.json', import.meta.url), 'utf8'),
 )
 const UUID_A = '11111111-1111-4111-8111-111111111111'
 const UUID_B = '22222222-2222-4222-8222-222222222222'
+
+describe('the fingerprint of a setup', () => {
+  test('a new stage or a changed note leaves it, its own stage or a shared setting changes it', () => {
+    const config = {
+      load_matrix: { stream_rate: { source: 'not_built' } },
+      notes: ['one'],
+      seed: 1,
+      stages: { l1: { roots: 50, tabs: 300 }, l2: { roots: 100, tabs: 600 } },
+      transport: { request_timeout_seconds: 30 },
+    }
+    const base = setupFingerprint(config, 'l1')
+    assert.equal(setupFingerprint({ ...config, load_matrix: {}, notes: ['two'] }, 'l1'), base)
+    assert.equal(setupFingerprint({ ...config, stages: { ...config.stages, l3: { roots: 150 } } }, 'l1'), base)
+    assert.notEqual(setupFingerprint({ ...config, stages: { ...config.stages, l1: { roots: 51, tabs: 300 } } }, 'l1'), base)
+    assert.notEqual(setupFingerprint({ ...config, seed: 2 }, 'l1'), base)
+    assert.notEqual(setupFingerprint(config, 'l2'), base)
+  })
+})
 
 describe('reload wave', () => {
   test('a positive whole number asks for a wave of that width', () => {
@@ -105,6 +175,7 @@ describe('connection budget', () => {
     connections_per_container_max: { 'api-1': { max: 15, service: 'api' } },
     plateau: { connections_new_per_minute: 12, seconds: 900 },
     probes: {
+      connection_window_seconds: 1200,
       final: { 'api-1': { checkpointer_pools: [{ pool_max: 4 }], pools: [pool()], service: 'api' } },
       idle_end: { 'api-1': { null_pool_connects: 0 } },
       plateau_end: { 'api-1': { null_pool_connects: 0 } },
@@ -177,6 +248,22 @@ describe('connection budget', () => {
     }))
     assert.equal(rule(judgement, 'one_off_connections:api-1').current, 23)
     assert.equal(rule(judgement, 'one_off_connections:api-1').status, 'failed')
+  })
+
+  test('one-off connections include the interval between paired workloads', () => {
+    const base = report()
+    const at = (seconds, count) => judgeConnectionBudget(report({
+      ramp: { seconds: 400 },
+      plateau: { seconds: 400, connections_new_per_minute: 12 },
+      probes: {
+        ...base.probes, connection_window_seconds: seconds,
+        plateau_end: { 'api-1': { null_pool_connects: count } },
+      },
+    }))
+    assert.equal(rule(at(1400, 23), 'one_off_connections:api-1').status, 'passed')
+    assert.equal(rule(at(1400, 27), 'one_off_connections:api-1').status, 'failed')
+    assert.equal(rule(at(800, 23), 'one_off_connections:api-1').status, 'failed')
+    assert.equal(rule(at(undefined, 0), 'one_off_connections:api-1').status, 'failed')
   })
 
   test('one-off connections beyond one a minute are red', () => {
@@ -441,7 +528,7 @@ describe('requests as the surface sends them', () => {
     assert.deepEqual(
       buildRunRequest({ ...ids, question: 'Q', scenario: scenario('agent_schnell_no_web') }),
       {
-        agent_overrides: { agent_tier: 'schnell' },
+        agent_overrides: { tier: 'schnell' },
         autonomy: 'balanced',
         mode: 'agent_kernel',
         question: 'Q',
@@ -457,7 +544,7 @@ describe('requests as the surface sends them', () => {
 
   test('an agent run with the web makes it available', () => {
     const body = buildRunRequest({ ...ids, question: 'Q', scenario: scenario('agent_gruendlich_web') })
-    assert.deepEqual(body.agent_overrides, { agent_tier: 'gruendlich' })
+    assert.deepEqual(body.agent_overrides, { tier: 'gruendlich' })
     assert.deepEqual(body.source_policy, { knowledge: 'disabled', web: 'available' })
     assert.equal('knowledge_filters' in body, false)
   })
@@ -1029,7 +1116,9 @@ describe('containers and counters from outside', () => {
 
   test('the database reads select counters, never the content of a row', () => {
     for (const sql of [POSTGRES_SAMPLE_SQL, runDataSql([UUID_A, UUID_B])]) {
-      assert.doesNotMatch(sql, /\bquestion\b|\bresult\b|\bsnapshot\b|\brequest_payload\b|\bquery\b/)
+      // The stored size of the snapshot column is a number; the column itself is never selected.
+      const withoutSizes = sql.replaceAll('pg_column_size(snapshot)', '')
+      assert.doesNotMatch(withoutSizes, /\bquestion\b|\bresult\b|\bsnapshot\b|\brequest_payload\b|\bquery\b/)
       assert.doesNotMatch(sql, /select \*/i)
     }
     assert.match(runDataSql([UUID_A]), /octet_length\(e\.data::text\)/)
@@ -1170,6 +1259,37 @@ describe('containers and counters from outside', () => {
         gone: { service: 'api', values: null },
       }), { api: { counts: [1], limits_ms: [10] } })
     })
+  })
+})
+
+describe('event flushes', () => {
+  const reading = (events, lock) => ({
+    events: { sum: events[0], count: events[1] },
+    lock_wait: { sum: lock[0], count: lock[1] },
+  })
+
+  test('reads the flush histograms of the processes that have them', () => {
+    assert.deepEqual(eventFlushReadings({
+      worker: { service: 'worker', values: { event_flush: reading([10, 5], [0.5, 5]) } },
+      api: { service: 'api', values: { event_flush: null } },
+      gone: { service: 'api', values: null },
+    }), { worker: reading([10, 5], [0.5, 5]) })
+  })
+
+  test('takes the events per flush and the lock wait of the window between two readings', () => {
+    const window = eventFlushBetween({ worker: reading([10, 5], [0.5, 5]) }, { worker: reading([70, 25], [1.5, 25]) })
+
+    assert.deepEqual(window, { worker: { flushes: 20, events_per_flush: 3, lock_wait_mean_ms: 50 } })
+  })
+
+  test('a process without flushes in the window, or one that restarted, is left out', () => {
+    assert.deepEqual(eventFlushBetween({ w: reading([1, 1], [0, 1]) }, { w: reading([1, 1], [0, 1]) }), {})
+    assert.deepEqual(eventFlushBetween({ w: reading([9, 9], [0, 9]) }, { w: reading([1, 1], [0, 1]) }), {})
+    assert.deepEqual(eventFlushBetween(undefined, undefined), {})
+  })
+
+  test('the run-data query reads the stored size of the snapshot column', () => {
+    assert.match(runDataSql([UUID_A]), /pg_column_size\(snapshot\)/)
   })
 })
 
@@ -1679,34 +1799,80 @@ describe('a process that restarted inside a window', () => {
   })
 })
 
+// What the workers logged during a disturbance: nothing went wrong with the job streams, and three runs went on
+// through heartbeat silence.
+const QUIET_STREAMS = Object.freeze({
+  group_creations: 0,
+  group_refusals: 0,
+  refused_streams: 0,
+  refused_streams_created_once: 0,
+  round_failures: 0,
+  running_resends: 0,
+  silence_takeovers: 3,
+})
+// A Valkey that came back empty: four job streams lost their group, each was created again once.
+const EMPTIED_STREAMS = Object.freeze({
+  group_creations: 4,
+  group_refusals: 7,
+  refused_streams: 4,
+  refused_streams_created_once: 4,
+  round_failures: 0,
+  running_resends: 0,
+  silence_takeovers: 0,
+})
+
 describe('one stopped worker', () => {
   const stop = (overrides = {}) => judgeWorkerStop({
     activeRootsAtStop: 25,
     failedAfterStop: 0,
+    heldAtStop: 3,
+    heldRuns: { by_takeovers: { 1: 3 }, completed: 3, runs: 3 },
+    lost: 0,
     restarted: true,
     stopped: true,
-    takeovers: 3,
-    unfinished: 0,
+    takeovers: { by_count: { 0: 40, 1: 3 }, most_per_run: 1, runs_taken_over: 3 },
+    workerLog: QUIET_STREAMS,
     ...overrides,
   })
 
-  test('passes when its runs were handed over and none was lost', () => {
+  test('passes when its runs were each taken over once through heartbeat silence and none was lost', () => {
     assert.equal(stop().passed, true)
   })
 
-  for (const [name, overrides, check] of [
-    ['a run lost', { unfinished: 1 }, 'no_run_lost'],
-    ['a run failed after the stop', { failedAfterStop: 1 }, 'no_run_failed_after_the_stop'],
-    ['takeovers it could not read', { takeovers: 'not_measured' }, 'runs_handed_over'],
-    ['no run handed over', { takeovers: 0 }, 'runs_handed_over'],
-    ['nothing in flight at the stop', { activeRootsAtStop: 0 }, 'runs_in_flight_at_the_stop'],
-    ['a worker that never stopped', { stopped: false }, 'worker_stopped'],
-    ['a worker that never came back', { restarted: false }, 'worker_restarted'],
+  for (const [name, overrides, checks] of [
+    ['a run lost', { lost: 1 }, ['no_run_lost']],
+    ['a run failed after the stop', { failedAfterStop: 1 }, ['no_run_failed_after_the_stop']],
+    ['worker logs it could not read', { workerLog: null }, ['runs_handed_over', 'no_running_job_resent']],
+    ['no run handed over', { workerLog: { ...QUIET_STREAMS, silence_takeovers: 0 } }, ['runs_handed_over']],
+    ['a run the reconcile resent instead', { workerLog: { ...QUIET_STREAMS, running_resends: 1 } }, ['no_running_job_resent']],
+    ['nothing in flight at the stop', { activeRootsAtStop: 0 }, ['runs_in_flight_at_the_stop']],
+    [
+      'no run held by the stopped worker',
+      { heldAtStop: 0, heldRuns: { by_takeovers: {}, completed: 0, runs: 0 } },
+      ['runs_held_by_the_stopped_worker'],
+    ],
+    [
+      'a held run nobody took over',
+      { heldRuns: { by_takeovers: { 0: 1, 1: 2 }, completed: 2, runs: 3 } },
+      ['each_held_run_taken_over_once', 'each_held_run_completed'],
+    ],
+    [
+      'a held run taken over twice',
+      {
+        heldRuns: { by_takeovers: { 1: 2, 2: 1 }, completed: 3, runs: 3 },
+        takeovers: { by_count: { 0: 40, 1: 2, 2: 1 }, most_per_run: 2, runs_taken_over: 3 },
+      },
+      ['each_held_run_taken_over_once', 'no_run_taken_over_twice'],
+    ],
+    ['held runs it could not read', { heldRuns: null }, ['each_held_run_taken_over_once', 'each_held_run_completed']],
+    ['takeovers nobody could count', { takeovers: NOT_MEASURED }, ['no_run_taken_over_twice']],
+    ['a worker that never stopped', { stopped: false }, ['worker_stopped']],
+    ['a worker that never came back', { restarted: false }, ['worker_restarted']],
   ]) {
     test(`fails on ${name}`, () => {
       const verdict = stop(overrides)
       assert.equal(verdict.passed, false)
-      assert.deepEqual(verdict.checks.filter((row) => !row.passed).map((row) => row.id), [check])
+      assert.deepEqual(verdict.checks.filter((row) => !row.passed).map((row) => row.id), checks)
     })
   }
 
@@ -1721,7 +1887,453 @@ describe('one stopped worker', () => {
     assert.deepEqual(verdicts(undefined), [])
     assert.deepEqual(verdicts(null), [])
     assert.deepEqual(verdicts(stop()), ['passed'])
-    assert.deepEqual(verdicts(stop({ unfinished: 2 })), ['failed'])
+    assert.deepEqual(verdicts(stop({ lost: 2 })), ['failed'])
+  })
+})
+
+describe('one restarted valkey', () => {
+  const restart = (overrides = {}) => judgeValkeyRestart({
+    apiProcesses: 2,
+    failedAfterStop: 0,
+    liveEventsWhileDown: 140,
+    lost: 0,
+    outageWarnings: 2,
+    restarted: true,
+    returnLines: 2,
+    runStreamDrops: 0,
+    stopped: true,
+    takeovers: { by_count: { 0: 40 }, most_per_run: 0, runs_taken_over: 0 },
+    wakesHeardAfter: 90,
+    workerLog: EMPTIED_STREAMS,
+    ...overrides,
+  })
+
+  test('passes when it came back empty, each group came back once and no running job changed hands', () => {
+    assert.equal(restart().passed, true)
+  })
+
+  for (const [name, overrides, checks] of [
+    ['a valkey that never stopped', { stopped: false }, ['valkey_stopped']],
+    ['a valkey that never came back', { restarted: false }, ['valkey_restarted']],
+    ['streams that delivered nothing while it was down', { liveEventsWhileDown: 0 }, ['streams_delivered_while_down']],
+    ['a run stream that ended', { runStreamDrops: 1 }, ['no_stream_ended']],
+    ['a warning per attempt instead of per outage', { outageWarnings: 7 }, ['one_warning_per_api_process']],
+    ['an API process that never warned', { outageWarnings: 1 }, ['one_warning_per_api_process']],
+    ['warnings it could not read', { outageWarnings: 'not_measured' }, ['one_warning_per_api_process']],
+    ['an API process that never read again', { returnLines: 1 }, ['read_again_in_every_api_process']],
+    ['no wake heard over the channel afterwards', { wakesHeardAfter: 0 }, ['wakes_over_the_channel_again']],
+    ['wakes it could not count', { wakesHeardAfter: 'not_measured' }, ['wakes_over_the_channel_again']],
+    ['a run lost', { lost: 1 }, ['no_run_lost']],
+    ['a run failed after the restart', { failedAfterStop: 1 }, ['no_run_failed_after_the_restart']],
+    [
+      'a valkey that came back with its data',
+      { workerLog: { ...EMPTIED_STREAMS, group_creations: 0, group_refusals: 0, refused_streams: 0, refused_streams_created_once: 0 } },
+      ['valkey_came_back_empty'],
+    ],
+    ['no group created again', { workerLog: { ...EMPTIED_STREAMS, group_creations: 0 } }, ['one_group_creation_per_stream']],
+    ['a group created twice', { workerLog: { ...EMPTIED_STREAMS, group_creations: 5 } }, ['one_group_creation_per_stream']],
+    [
+      'one stream created twice and another not at all',
+      { workerLog: { ...EMPTIED_STREAMS, refused_streams_created_once: 2 } },
+      ['one_group_creation_per_stream'],
+    ],
+    ['a resend of the waiting jobs that failed', { workerLog: { ...EMPTIED_STREAMS, round_failures: 1 } }, ['full_round_without_failure']],
+    ['a running job the reconcile resent', { workerLog: { ...EMPTIED_STREAMS, running_resends: 1 } }, ['no_running_job_resent']],
+    ['a run taken over', { takeovers: { by_count: { 0: 39, 1: 1 }, most_per_run: 1, runs_taken_over: 1 } }, ['no_run_taken_over']],
+    ['takeovers nobody could count', { takeovers: NOT_MEASURED }, ['no_run_taken_over']],
+    [
+      'worker logs nobody could read',
+      { workerLog: null },
+      ['valkey_came_back_empty', 'one_group_creation_per_stream', 'full_round_without_failure', 'no_running_job_resent'],
+    ],
+  ]) {
+    test(`fails on ${name}`, () => {
+      const verdict = restart(overrides)
+      assert.equal(verdict.passed, false)
+      assert.deepEqual(verdict.checks.filter((row) => !row.passed).map((row) => row.id), checks)
+    })
+  }
+
+  test('without an API process nothing says it warned once', () => {
+    assert.equal(restart({ apiProcesses: 0, outageWarnings: 0, returnLines: 0 }).passed, false)
+  })
+
+  test('its scenario exists only where valkey was restarted, and the worker stop keeps its own', () => {
+    const verdicts = (fault) => judgeScenarios({
+      coverage: { passed: true },
+      fault,
+      provisioned: true,
+      successRatioValue: 1,
+      workloadRan: true,
+    }).filter(({ id }) => id === SCENARIO.valkeyRestart || id === SCENARIO.workerStop)
+    assert.deepEqual(verdicts(null), [])
+    assert.deepEqual(verdicts(restart()), [{ id: SCENARIO.valkeyRestart, status: 'passed' }])
+    assert.deepEqual(verdicts(restart({ runStreamDrops: 3 })), [{ id: SCENARIO.valkeyRestart, status: 'failed' }])
+    assert.deepEqual(
+      verdicts(judgeWorkerStop({
+        activeRootsAtStop: 1,
+        failedAfterStop: 0,
+        heldAtStop: 1,
+        heldRuns: { by_takeovers: { 1: 1 }, completed: 1, runs: 1 },
+        lost: 0,
+        restarted: true,
+        stopped: true,
+        takeovers: { by_count: { 0: 9, 1: 1 }, most_per_run: 1, runs_taken_over: 1 },
+        workerLog: { ...QUIET_STREAMS, silence_takeovers: 1 },
+      })),
+      [{ id: SCENARIO.workerStop, status: 'passed' }],
+    )
+  })
+
+  test('a run names its disturbance by the value of INQTRIX_RUN_LOAD_FAULT', () => {
+    assert.equal(faultNamed('valkey-restart'), VALKEY_RESTART)
+    assert.equal(faultNamed(' worker-stop '), WORKER_STOP)
+    assert.equal(faultNamed('valkey-loss-worker-stop'), VALKEY_LOSS_WORKER_STOP)
+    assert.equal(faultNamed('unplug-everything'), null)
+    assert.equal(faultNamed(undefined), null)
+  })
+})
+
+describe('a valkey that lost everything, then a stopped worker', () => {
+  // The resends of the reconcile are the way back for the runs whose entries the restart took.
+  const lostAndStopped = { ...EMPTIED_STREAMS, running_resends: 9, silence_takeovers: 3 }
+  const disturbance = (overrides = {}) => judgeValkeyLossWorkerStop({
+    failedAfterStop: 0,
+    heldAtStop: 12,
+    heldRuns: { by_takeovers: { 1: 12 }, completed: 12, runs: 12 },
+    lost: 0,
+    takeoverSeconds: 214.5,
+    takeovers: { by_count: { 0: 40, 1: 12 }, most_per_run: 1, runs_taken_over: 12 },
+    valkeyRestarted: true,
+    valkeyStopped: true,
+    workerLog: lostAndStopped,
+    workerRestarted: true,
+    workerStopped: true,
+    ...overrides,
+  })
+
+  test('passes when every run of the stopped worker went on elsewhere once, in time, and none was lost', () => {
+    assert.equal(disturbance().passed, true)
+  })
+
+  for (const [name, overrides, checks] of [
+    ['a lost run', { lost: 1 }, ['no_run_lost']],
+    [
+      'a run of the stopped worker that nobody took over',
+      { heldRuns: { by_takeovers: { 0: 1, 1: 11 }, completed: 11, runs: 12 }, takeoverSeconds: NOT_MEASURED },
+      ['each_held_run_taken_over_once', 'each_held_run_completed', 'taken_over_within_the_limit'],
+    ],
+    [
+      'two takeovers of one run',
+      {
+        heldRuns: { by_takeovers: { 1: 11, 2: 1 }, completed: 12, runs: 12 },
+        takeovers: { by_count: { 0: 40, 1: 11, 2: 1 }, most_per_run: 2, runs_taken_over: 12 },
+      },
+      ['each_held_run_taken_over_once', 'no_run_taken_over_twice'],
+    ],
+    ['no group created again', { workerLog: { ...lostAndStopped, group_creations: 0 } }, ['one_group_creation_per_stream']],
+    [
+      'a valkey that came back with its data',
+      { workerLog: { ...lostAndStopped, group_creations: 0, group_refusals: 0, refused_streams: 0, refused_streams_created_once: 0 } },
+      ['valkey_came_back_empty'],
+    ],
+    ['a resend of the waiting jobs that failed', { workerLog: { ...lostAndStopped, round_failures: 2 } }, ['full_round_without_failure']],
+    ['the last takeover after the limit', { takeoverSeconds: 255.5 }, ['taken_over_within_the_limit']],
+    ['a run failed after the stop', { failedAfterStop: 1 }, ['no_run_failed_after_the_stop']],
+    [
+      'no run held by the stopped worker',
+      { heldAtStop: 0, heldRuns: { by_takeovers: {}, completed: 0, runs: 0 }, takeoverSeconds: 0 },
+      ['runs_held_by_the_stopped_worker'],
+    ],
+    [
+      'a disturbance that never reached the worker',
+      { heldAtStop: undefined, heldRuns: null, takeoverSeconds: undefined, workerRestarted: undefined, workerStopped: undefined },
+      [
+        'worker_stopped',
+        'worker_restarted',
+        'runs_held_by_the_stopped_worker',
+        'each_held_run_taken_over_once',
+        'each_held_run_completed',
+        'taken_over_within_the_limit',
+      ],
+    ],
+    ['a valkey that never stopped', { valkeyStopped: false }, ['valkey_stopped']],
+    ['a valkey that never came back', { valkeyRestarted: false }, ['valkey_restarted']],
+    ['a worker that never stopped', { workerStopped: false }, ['worker_stopped']],
+    ['a worker that never came back', { workerRestarted: false }, ['worker_restarted']],
+  ]) {
+    test(`fails on ${name}`, () => {
+      const verdict = disturbance(overrides)
+      assert.equal(verdict.passed, false)
+      assert.deepEqual(verdict.checks.filter((row) => !row.passed).map((row) => row.id), checks)
+    })
+  }
+
+  test('the limit is the lease, the grace of the reconcile and the interval it looks at', () => {
+    assert.equal(VALKEY_LOSS_WORKER_STOP.takeoverLimitSeconds, 75 + 120 + 60)
+    const loop = readFileSync(new URL('../../../src/inqtrix/worker/loop.py', import.meta.url), 'utf8')
+    assert.match(loop, /^_RUNNING_RECONCILE_GRACE_SECONDS = 120\.0$/m)
+    assert.match(loop, /^_RECONCILE_SECONDS = 60\.0$/m)
+  })
+
+  test('its scenario is its own, beside the two it combines', () => {
+    const verdicts = (fault) => judgeScenarios({
+      coverage: { passed: true },
+      fault,
+      provisioned: true,
+      successRatioValue: 1,
+      workloadRan: true,
+    }).filter(({ id }) => [SCENARIO.valkeyLossWorkerStop, SCENARIO.valkeyRestart, SCENARIO.workerStop].includes(id))
+    assert.equal(SCENARIO.valkeyLossWorkerStop, 'run-load.valkey-loss-worker-stop')
+    assert.deepEqual(verdicts(disturbance()), [{ id: SCENARIO.valkeyLossWorkerStop, status: 'passed' }])
+    assert.deepEqual(verdicts(disturbance({ lost: 1 })), [{ id: SCENARIO.valkeyLossWorkerStop, status: 'failed' }])
+    assert.ok(library.FAULTS.includes(VALKEY_LOSS_WORKER_STOP))
+  })
+})
+
+describe('what the workers log about their job streams', () => {
+  // The two lines as the worker loop formats them; the log filter shows the refusal by its type.
+  const REFUSAL = 'Worker %s: %s on %s; creating the consumer group again.'
+  const CREATION = 'Worker %s created the consumer group of %s; it resends every waiting job.'
+  const formatted = (format, ...values) => values.reduce((line, value) => line.replace('%s', value), format)
+  const refused = (worker, stream) => formatted(REFUSAL, worker, 'GroupCommandRefused', stream)
+  const created = (worker, stream) => formatted(CREATION, worker, stream)
+  const plain = (message) => `2026-12-13 10:00:00,000 WARNING inqtrix.worker.loop: ${message}`
+  const structured = (message) => JSON.stringify({ level: 'WARNING', logger: 'inqtrix.worker.loop', message })
+
+  test('counts each creation, each refused stream once, failed resends, resent running jobs and silence takeovers', () => {
+    const lines = [
+      plain(refused('w-a', 'inqtrix:runs:jobs')),
+      structured(refused('w-b', 'inqtrix:runs:jobs')),
+      plain(refused('w-a', 'inqtrix:index:jobs')),
+      plain(created('w-a', 'inqtrix:runs:jobs')),
+      structured(created('w-b', 'inqtrix:index:jobs')),
+      plain('Worker w-b: resending the waiting jobs failed; the reconcile catches up.'),
+      plain('Reconciler: job run_1 holds a lease that ran out at attempt 2; resending its dispatch message so that a worker takes it over.'),
+      plain('Worker w-a is taking over job run_2 after owner heartbeat silence (delivery 2).'),
+      plain('Reconciler: job run_3 is stuck in queued status; resending its dispatch message.'),
+    ]
+    assert.deepEqual(foldWorkerLog(lines), {
+      group_creations: 2,
+      group_refusals: 3,
+      refused_streams: 2,
+      refused_streams_created_once: 2,
+      round_failures: 1,
+      running_resends: 1,
+      silence_takeovers: 1,
+    })
+  })
+
+  test('holds the creations against each refused stream: two on one stream leave the other without', () => {
+    const lines = [
+      plain(refused('w-a', 'inqtrix:runs:jobs')),
+      plain(refused('w-b', 'inqtrix:index:jobs')),
+      plain(created('w-a', 'inqtrix:runs:jobs')),
+      structured(created('w-b', 'inqtrix:runs:jobs')),
+    ]
+    const log = foldWorkerLog(lines)
+    assert.equal(log.group_creations, log.refused_streams)
+    assert.equal(log.refused_streams_created_once, 0)
+  })
+
+  test('a log without any of them counts zero', () => {
+    assert.deepEqual(foldWorkerLog([]), {
+      group_creations: 0,
+      group_refusals: 0,
+      refused_streams: 0,
+      refused_streams_created_once: 0,
+      round_failures: 0,
+      running_resends: 0,
+      silence_takeovers: 0,
+    })
+  })
+
+  test('reads the texts the worker loop writes', () => {
+    const loop = readFileSync(new URL('../../../src/inqtrix/worker/loop.py', import.meta.url), 'utf8')
+    assert.deepEqual(Object.keys(WORKER_LOG).sort(), ['groupCreated', 'groupRefused', 'roundFailed', 'runningResent', 'silenceTakeover'])
+    for (const text of Object.values(WORKER_LOG)) assert.ok(loop.includes(text), text)
+    for (const format of [REFUSAL, CREATION]) assert.ok(loop.includes(`"${format}"`), format)
+  })
+})
+
+describe('runs the end of the decay stopped', () => {
+  const state = (children = []) => ({ ...createRunState('run_cut'), children: new Map(children) })
+  const cut = (overrides = {}) => ({ quiet_seconds: 10, status: 'running', waiting_for_person: false, ...overrides })
+
+  test('notes the status, the silence and whether the run waited for its person, without its id', () => {
+    assert.deepEqual(cutRunRecord({ quietMs: 4_340, state: state(), status: 'waiting_for_approval' }), {
+      quiet_seconds: 4.3,
+      status: 'waiting_for_approval',
+      waiting_for_person: true,
+    })
+    assert.equal(cutRunRecord({ quietMs: 0, state: state(), status: 'running' }).waiting_for_person, false)
+    assert.equal(cutRunRecord({ quietMs: 0, state: state(), status: null }).waiting_for_person, false)
+  })
+
+  test('a run whose child waits at a gate waits for its person too', () => {
+    const waiting = state([['run_child', 'waiting_for_input']])
+    assert.equal(cutRunRecord({ quietMs: 0, state: waiting, status: 'waiting' }).waiting_for_person, true)
+    const going = state([['run_child', 'running']])
+    assert.equal(cutRunRecord({ quietMs: 0, state: going, status: 'waiting' }).waiting_for_person, false)
+  })
+
+  test('only a run that waited for nobody and stayed silent as long as the slowest takeover is lost', () => {
+    assert.equal(LOST_AFTER_QUIET_SECONDS, VALKEY_LOSS_WORKER_STOP.takeoverLimitSeconds)
+    assert.equal(lostRuns([]), 0)
+    assert.equal(lostRuns([cut({ quiet_seconds: LOST_AFTER_QUIET_SECONDS })]), 1)
+    assert.equal(lostRuns([cut({ quiet_seconds: LOST_AFTER_QUIET_SECONDS - 0.1 })]), 0)
+    assert.equal(lostRuns([cut({ quiet_seconds: 900, status: 'waiting_for_approval', waiting_for_person: true })]), 0)
+    assert.equal(lostRuns([cut({ quiet_seconds: 900, status: null }), cut()]), 1)
+  })
+})
+
+describe('takeovers per run', () => {
+  test('a run counts the claims of its attempts that opened no segment', () => {
+    const events = readFileSync(new URL('../../../src/inqtrix/harness/contracts/events.py', import.meta.url), 'utf8')
+    assert.deepEqual(RUN_CLAIM_EVENTS, ['inqtrix.run.started', 'inqtrix.run.resumed'])
+    assert.match(events, /^RUN_STARTED_EVENT = "inqtrix\.run\.started"$/m)
+    assert.match(events, /^RUN_RESUMED_EVENT = "inqtrix\.run\.resumed"$/m)
+    const claims = "(select count(*) from run_events c where c.run_id = s.run_id and c.type in ('inqtrix.run.started', 'inqtrix.run.resumed'))"
+    for (const sql of [runDataSql([UUID_A]), heldRunsOutcomeSql(['run_0123'])]) {
+      assert.ok(sql.includes(`s.attempt - ${claims}`), sql)
+    }
+    assert.match(runDataSql([UUID_A]), /'takeovers_per_run', \(select coalesce\(json_object_agg\(taken, n\), '\{\}'\)/)
+  })
+
+  test('sum up how many runs were taken over and the most any run was', () => {
+    assert.deepEqual(takeoverSummary({ takeovers_per_run: { 0: 230, 1: 12 } }), {
+      by_count: { 0: 230, 1: 12 },
+      most_per_run: 1,
+      runs_taken_over: 12,
+    })
+    assert.deepEqual(takeoverSummary({ takeovers_per_run: { 0: 10, 2: 1 } }), {
+      by_count: { 0: 10, 2: 1 },
+      most_per_run: 2,
+      runs_taken_over: 1,
+    })
+    assert.deepEqual(takeoverSummary({ takeovers_per_run: {} }), { by_count: {}, most_per_run: 0, runs_taken_over: 0 })
+  })
+
+  test('are not measured without the database', () => {
+    assert.equal(takeoverSummary(null), NOT_MEASURED)
+    assert.equal(takeoverSummary({ runs: 3 }), NOT_MEASURED)
+  })
+})
+
+describe('the runs a stopped worker held', () => {
+  test('are found by the host name its worker ids begin with, and nothing else enters the query', () => {
+    assert.equal(
+      heldRunsSql('4f2a9c1b7d3e'),
+      "select json_build_object('holders', coalesce(json_agg(distinct claimed_by), '[]'), 'runs', coalesce(json_agg(run_id), '[]')) "
+      + "from runs where status = 'running' and claimed_by like '4f2a9c1b7d3e-%'",
+    )
+    for (const unsafe of ["x'; drop table runs; --", 'a_b', 'a%', '', '-lead']) {
+      assert.throws(() => heldRunsSql(unsafe), /invalid/, unsafe)
+    }
+  })
+
+  test('are followed by their holders until no running row is left to them', () => {
+    assert.equal(
+      stillHeldSql(['4f2a9c1b7d3e-1-0a1b2c3d', 'worker.local-7-ff00ee11']),
+      "select count(*) from runs where status = 'running' and claimed_by = any('{4f2a9c1b7d3e-1-0a1b2c3d,worker.local-7-ff00ee11}'::text[])",
+    )
+    assert.throws(() => stillHeldSql(["w'1"]), /invalid/)
+  })
+
+  test('are judged by their takeovers and how they ended', () => {
+    const sql = heldRunsOutcomeSql(['run_0123', 'run_4567'])
+    assert.match(sql, /from runs s where s\.run_id = any\('\{run_0123,run_4567\}'::text\[\]\)/)
+    assert.match(sql, /'completed', \(select count\(\*\) from held where status = 'completed'\)/)
+    assert.throws(() => heldRunsOutcomeSql(["run'0"]), /invalid/)
+  })
+})
+
+describe('the renewals of the leases the workers hold', () => {
+  const probe = (service, statements, rows, renewed) => ({
+    service,
+    values: { lease_renewal: { duration: { n: statements }, renewed, rows, skipped: rows - renewed, statements } },
+  })
+
+  test('are read from the probes of the workers alone', () => {
+    assert.deepEqual(leaseRenewalReadings({
+      'stack-api-1': probe('api', 9, 9, 9),
+      'stack-worker-1': probe('worker', 4, 100, 98),
+      'stack-worker-2': { service: 'worker', values: null },
+    }), { 'stack-worker-1': { renewed: 98, rows: 100, statements: 4 } })
+  })
+
+  test('a phase holds the statements and rows per second and the rows skipped', () => {
+    const first = {
+      'stack-worker-1': { renewed: 98, rows: 100, statements: 4 },
+      'stack-worker-2': { renewed: 50, rows: 50, statements: 2 },
+    }
+    const last = {
+      'stack-worker-1': { renewed: 2_095, rows: 2_100, statements: 44 },
+      'stack-worker-2': { renewed: 1_048, rows: 1_050, statements: 42 },
+    }
+    // In 100 s: 80 statements and 3,000 rows, of which another transaction held 5.
+    assert.deepEqual(leaseRenewalBetween(first, last, 100), { rows_per_second: 30, skipped_rows: 5, statements_per_second: 0.8 })
+  })
+
+  test('a worker that started again counts from its new start, and nothing read is not measured', () => {
+    const first = { 'stack-worker-1': { renewed: 500, rows: 500, statements: 50 } }
+    const last = { 'stack-worker-1': { renewed: 19, rows: 20, statements: 2 } }
+    assert.deepEqual(leaseRenewalBetween(first, last, 10), { rows_per_second: 2, skipped_rows: 1, statements_per_second: 0.2 })
+    assert.equal(leaseRenewalBetween({}, last, 10), NOT_MEASURED)
+    assert.equal(leaseRenewalBetween(first, last, 0), NOT_MEASURED)
+  })
+})
+
+describe('the updates of the runs table', () => {
+  test('the sampler reads its update and HOT counters by the table of the application', () => {
+    assert.ok(POSTGRES_SAMPLE_SQL.includes(
+      "'runs_table', (select json_build_object('n_tup_upd', n_tup_upd, 'n_tup_hot_upd', n_tup_hot_upd) "
+      + "from pg_stat_user_tables where relid = to_regclass('public.runs'))",
+    ))
+  })
+
+  test('a phase holds their difference and the share of HOT updates', () => {
+    assert.deepEqual(
+      runsTableUpdates({ n_tup_hot_upd: 100, n_tup_upd: 400 }, { n_tup_hot_upd: 400, n_tup_upd: 1_400 }),
+      { hot_share: 0.3, hot_updates: 300, updates: 1_000 },
+    )
+    assert.deepEqual(
+      runsTableUpdates({ n_tup_hot_upd: 5, n_tup_upd: 5 }, { n_tup_hot_upd: 5, n_tup_upd: 5 }),
+      { hot_share: NOT_MEASURED, hot_updates: 0, updates: 0 },
+    )
+  })
+
+  test('a counter nobody read or that fell says nothing', () => {
+    assert.equal(runsTableUpdates(null, { n_tup_hot_upd: 1, n_tup_upd: 2 }), NOT_MEASURED)
+    assert.equal(runsTableUpdates({ n_tup_hot_upd: 9, n_tup_upd: 9 }, { n_tup_hot_upd: 1, n_tup_upd: 20 }), NOT_MEASURED)
+  })
+})
+
+describe('the wakes heard over the live channel', () => {
+  const reading = (heard, service = 'api') => ({ service, values: { live_wakes_heard: heard } })
+
+  test('add up what each API process heard between two readings', () => {
+    const before = { 'api-1': reading(10), 'api-2': reading(4), 'worker-1': reading(0, 'worker') }
+    const after = { 'api-1': reading(25), 'api-2': reading(9), 'worker-1': reading(0, 'worker') }
+    assert.equal(liveWakesHeard(before, after), 15 + 5)
+  })
+
+  test('count a process that started again from its new start', () => {
+    assert.equal(liveWakesHeard({ 'api-1': reading(500) }, { 'api-1': reading(7) }), 7)
+  })
+
+  test('are not measured where a probe did not answer or no API process was read', () => {
+    assert.equal(liveWakesHeard({ 'api-1': { service: 'api', values: null } }, { 'api-1': reading(3) }), 'not_measured')
+    assert.equal(liveWakesHeard({}, { 'worker-1': reading(3, 'worker') }), 'not_measured')
+  })
+})
+
+describe('stream drops of one kind', () => {
+  test('add up every reason of that kind and nothing of another', () => {
+    const drops = { 'run_events:ended': 2, 'run_events:http_502': 1, 'user_events:ended': 5 }
+    assert.equal(streamDropsOf(drops, 'run_events'), 3)
+    assert.equal(streamDropsOf(drops, 'user_events'), 5)
+    assert.equal(streamDropsOf(undefined, 'run_events'), 0)
   })
 })
 
@@ -1748,6 +2360,17 @@ describe('scenario verdicts', () => {
       [SCENARIO.standIn]: 'passed',
       [SCENARIO.workload]: 'passed',
     })
+  })
+
+  test('only a stage of the new load picture brings the scenario of its promises', () => {
+    assert.equal(SCENARIO.livePromises, 'run-load.live-promises')
+    assert.equal(SCENARIO.livePromises in judged(), false)
+    assert.equal(judged({ livePromises: { status: 'passed' } })[SCENARIO.livePromises], 'passed')
+    assert.equal(judged({ livePromises: { status: 'failed' } })[SCENARIO.livePromises], 'failed')
+    for (const name of ['smoke', 'l05', 'l1', 'l2']) {
+      assert.equal(hasLivePromises(loadPicture(CONFIG.stages[name])), false, name)
+    }
+    assert.equal(hasLivePromises(loadPicture(CONFIG.stages['l1-live'])), true)
   })
 
   test('the workload holds at nine in ten and fails below', () => {
@@ -1964,6 +2587,13 @@ describe('the report', () => {
     stage: 'smoke',
     startedAt: 'start',
     ...overrides,
+  })
+
+  test('the connection window spans both probe readings, including intervening drains', () => {
+    const data = input()
+    data.phases.ramp.end.at = 1050
+    data.phases.plateau.start.at = 1150
+    assert.equal(buildReport(data).probes.connection_window_seconds, 200)
   })
 
   test('holds the idle, ramp and plateau values apart', () => {
@@ -2222,11 +2852,535 @@ describe('the report', () => {
     assert.deepEqual(findForbiddenContent('Erkläre verständlich, wie', needles), ['question plain'])
   })
 
+  test('each phase carries the measuring points of the live channel', () => {
+    const metrics = metricsWith()
+    for (const bytes of [40_000, 60_000]) metrics.recordBytes('runs_list', bytes)
+    metrics.recordLevel('run_viewers', 200)
+    metrics.recordLevel('bundled_streams_per_account', 1)
+    metrics.count('stream_frames', 400)
+    const gauges = createPhaseGauges()
+    gauges.recordContainer({ name: 'stack-api-1', service: 'api' }, { anon_bytes: 1, cpu_usec: 0, threads: 40 }, 1)
+    gauges.recordContainer({ name: 'stack-api-1', service: 'api' }, { anon_bytes: 1, cpu_usec: 0, threads: 44 }, 2)
+    gauges.recordContainer({ name: 'stack-api-2', service: 'api' }, { anon_bytes: 1, cpu_usec: 0, threads: 30 }, 1)
+    gauges.recordContainer({ name: 'stack-worker-1', service: 'worker' }, { anon_bytes: 1, cpu_usec: 0, threads: 90 }, 1)
+    const phases = input().phases
+    phases.plateau = {
+      ...phases.plateau,
+      end: {
+        ...phases.plateau.end,
+        live_reads: { 'stack-api-1': { event_reads: 1_100, gate_reads: 900, wakes: 1_000 } },
+        wake_stream_length: 9_800,
+      },
+      gauges: gauges.summary(),
+      start: { ...phases.plateau.start, live_reads: { 'stack-api-1': { event_reads: 100, gate_reads: 100, wakes: 0 } } },
+    }
+    const picture = loadPicture(CONFIG.stages['l1-live'])
+    const report = buildReport(input({ loadPicture: picture, metrics, phases }))
+    // 1,000 reads in the 100 s of the plateau over 200 viewers; 800 gate reads over 400 frames.
+    assert.deepEqual(report.plateau.live_reads, {
+      event_reads: 1_000,
+      event_reads_per_viewer_second: 0.05,
+      event_reads_per_wake: 1,
+      gate_reads: 800,
+      gate_reads_per_frame: 2,
+      run_viewers_median: 200,
+      wakes_at_a_tail: 1_000,
+    })
+    assert.deepEqual(report.plateau.api_threads_per_process, { max: 44, median: 40 })
+    const bytes = report.plateau.runs_list_bytes
+    assert.equal(bytes.n, 2)
+    assert.equal(bytes.max_bytes, 60_000)
+    assert.ok(bytes.p50_bytes >= 40_000 && bytes.p50_bytes <= 41_600, String(bytes.p50_bytes))
+    assert.equal(report.plateau.wake_stream_length, 9_800)
+    assert.equal(report.plateau.bundled_streams_per_account_max, 1)
+    assert.equal(report.bundled_streams_per_account_max, 1)
+    assert.deepEqual(report.load_picture, picture)
+    assert.equal(report.comparison.event_reads_per_wake, 1)
+    assert.equal(report.comparison.viewers_per_run, 3)
+  })
+
+  test('a measuring point of the live channel nobody could read stays not measured', () => {
+    const report = buildReport(input())
+    assert.equal(report.plateau.live_reads, NOT_MEASURED)
+    assert.equal(report.plateau.wake_stream_length, NOT_MEASURED)
+    assert.equal(report.plateau.bundled_streams_per_account_max, NOT_MEASURED)
+    assert.deepEqual(report.plateau.runs_list_bytes, { n: 0 })
+    assert.equal(report.comparison.event_reads_per_wake, null)
+    assert.equal(report.load_picture, NOT_MEASURED)
+    assert.equal('revocation_probe' in report, false)
+  })
+
+  test('the runs carry their takeovers and each phase the updates of the runs table', () => {
+    const phases = input().phases
+    const withTable = (row, upd, hot) => ({ ...row, pg: { ...row.pg, runs_table: { n_tup_hot_upd: hot, n_tup_upd: upd } } })
+    phases.plateau = { ...phases.plateau, end: withTable(phases.plateau.end, 1_000, 900), start: withTable(phases.plateau.start, 200, 100) }
+    const runData = { ...input().runData, takeovers_per_run: { 0: 11, 1: 1 } }
+    const report = buildReport(input({ phases, runData }))
+    assert.deepEqual(report.plateau.runs_table_updates, { hot_share: 1, hot_updates: 800, updates: 800 })
+    assert.equal(report.idle.runs_table_updates, NOT_MEASURED)
+    assert.deepEqual(report.runs.takeovers, { by_count: { 0: 11, 1: 1 }, most_per_run: 1, runs_taken_over: 1 })
+    assert.equal(buildReport(input()).runs.takeovers, NOT_MEASURED)
+  })
+
+  test('each phase carries the renewals of the leases', () => {
+    const phases = input().phases
+    phases.plateau = {
+      ...phases.plateau,
+      end: { ...phases.plateau.end, lease_renewal: { 'stack-worker-1': { renewed: 1_195, rows: 1_200, statements: 20 } } },
+      start: { ...phases.plateau.start, lease_renewal: { 'stack-worker-1': { renewed: 200, rows: 200, statements: 4 } } },
+    }
+    const report = buildReport(input({ phases }))
+    // The 100 s of the plateau: 16 statements and 1,000 rows, 5 of them skipped.
+    assert.deepEqual(report.plateau.lease_renewal, { rows_per_second: 10, skipped_rows: 5, statements_per_second: 0.16 })
+    assert.equal(report.idle.lease_renewal, NOT_MEASURED)
+  })
+
+  test('the probe reading of a revocation stands in the report as it was taken', () => {
+    const reading = { flowing_end_seconds: 0.3, status: 'measured' }
+    assert.deepEqual(buildReport(input({ revocationProbe: reading })).revocation_probe, reading)
+  })
+
   test('a built report holds none of it', () => {
     const text = JSON.stringify(buildReport(input()))
     const needles = Object.fromEntries(
       Object.entries(CONFIG.questions).map(([key, question]) => [key, question]),
     )
     assert.deepEqual(findForbiddenContent(text, needles), [])
+  })
+})
+
+describe('the load picture of a stage', () => {
+  const picture = (name) => loadPicture(CONFIG.stages[name])
+
+  test('a stage without the new parameters keeps one tab per account and one stream per run', () => {
+    for (const name of ['smoke', 'l05', 'l1', 'l2']) {
+      assert.deepEqual(picture(name), { bundled: false, revocation_probe: false, tabs_per_user: 1, viewers_per_run: 1 })
+      assert.equal(stageAccounts(CONFIG.stages[name]), CONFIG.stages[name].tabs)
+    }
+  })
+
+  test('l1-live is l1 with three viewers per run, three tabs per account, bundling and the revocation probe', () => {
+    const stage = CONFIG.stages['l1-live']
+    for (const [key, value] of Object.entries(CONFIG.stages.l1)) assert.equal(stage[key], value, key)
+    assert.deepEqual(picture('l1-live'), { bundled: true, revocation_probe: true, tabs_per_user: 3, viewers_per_run: 3 })
+    assert.equal(stageAccounts(stage), 100)
+    assert.ok(STAGE_NAMES.includes('l1-live'))
+    assert.equal(LIVE_PROMISES_STAGE, 'l1-live')
+  })
+
+  test('the load matrix says what the viewers and tabs are measured in', () => {
+    const axis = CONFIG.load_matrix.run_viewers_and_tabs
+    assert.equal(axis.source, 'assumption')
+    for (const word of ['viewers_per_run', 'tabs_per_user', 'bundled', 'live_reads']) {
+      assert.match(axis.measured_in, new RegExp(word))
+    }
+  })
+
+  test('a load picture that does not fit is refused with what is wrong in it', () => {
+    const broken = (change) => {
+      const config = structuredClone(CONFIG)
+      change(config.stages['l1-live'], config)
+      return config
+    }
+    assert.throws(() => validateConfig(broken((stage) => { stage.viewers_per_run = 0 })), /viewers_per_run must be a whole number of at least 1/)
+    assert.throws(() => validateConfig(broken((stage) => { stage.viewers_per_run = 1.5 })), /viewers_per_run must be a whole number of at least 1/)
+    assert.throws(() => validateConfig(broken((stage) => { stage.tabs_per_user = 7 })), /tabs must split evenly into tabs_per_user/)
+    assert.throws(() => validateConfig(broken((stage) => { stage.bundled = 'yes' })), /bundled must be true or false/)
+    assert.throws(() => validateConfig(broken((stage) => { stage.revocation_probe = 1 })), /revocation_probe must be true or false/)
+    assert.throws(() => validateConfig(broken((stage) => { stage.roots = 101 })), /roots exceeds its accounts/)
+    assert.throws(() => validateConfig(broken((stage) => { stage.collection_users = 101 })), /collection_users must lie between 1 and its accounts/)
+    assert.throws(
+      () => validateConfig(broken((_stage, config) => { config.stages.l1.viewers_per_run = 2 })),
+      /only the stage l1-live changes the load picture/,
+    )
+  })
+})
+
+describe('the viewers of a run', () => {
+  test('in the old picture a run has its driver alone', () => {
+    assert.deepEqual(runViewerPlan(loadPicture(CONFIG.stages.l1)), ['driver'])
+  })
+
+  test('in l1-live two more viewers and the bundled stream of its owner follow it', () => {
+    assert.deepEqual(runViewerPlan(loadPicture(CONFIG.stages['l1-live'])), ['driver', 'viewer', 'viewer', 'bundled'])
+  })
+})
+
+describe('the streams of an account', () => {
+  test('without bundling each tab holds its own user stream', () => {
+    assert.deepEqual(accountStreamPlan(loadPicture(CONFIG.stages.l1)), { bundled_streams: 0, user_streams: 1 })
+    assert.deepEqual(
+      accountStreamPlan({ ...loadPicture(CONFIG.stages.l1), tabs_per_user: 3 }),
+      { bundled_streams: 0, user_streams: 3 },
+    )
+  })
+
+  test('with bundling an account holds exactly one stream for all its tabs', () => {
+    assert.deepEqual(accountStreamPlan(loadPicture(CONFIG.stages['l1-live'])), { bundled_streams: 1, user_streams: 0 })
+  })
+
+  test('the bundled stream names each subscription with the cursor it resumes after', () => {
+    const subscriptions = createBundledSubscriptions()
+    const frame = (event, data, id = null) => ({ data: JSON.stringify(data), event, id })
+    assert.equal(subscriptions.path(), '/v1/events/stream?user_after=')
+    assert.equal(subscriptions.add('run_a'), true)
+    assert.equal(subscriptions.add('run_a'), false)
+    assert.equal(subscriptions.path(), '/v1/events/stream?user_after=&runs=run_a:0')
+    assert.equal(subscriptions.note(frame('ready', { cursor: '9', stream: 'user', user_id: UUID_A })), 'user')
+    assert.equal(subscriptions.path(), '/v1/events/stream?user_after=9&runs=run_a:0')
+    assert.equal(subscriptions.note(frame('invalidate', { scope: 'runs', stream: 'user' }, '12')), 'user')
+    const event = { run_id: 'run_a', sequence: 7, stream: 'run:run_a', type: 'inqtrix.progress.message' }
+    assert.equal(subscriptions.note(frame(event.type, event)), 'run:run_a')
+    assert.equal(subscriptions.note(frame('inqtrix.stream.live', { run_id: 'run_a', stream: 'run:run_a' })), 'run:run_a')
+    assert.equal(subscriptions.path(), '/v1/events/stream?user_after=12&runs=run_a:7')
+    subscriptions.note(frame('reset', { stream: 'user' }))
+    assert.equal(subscriptions.remove('run_a'), true)
+    assert.equal(subscriptions.path(), '/v1/events/stream?user_after=')
+    assert.equal(subscriptions.note({ data: null, event: null, id: null }), null)
+  })
+})
+
+describe('sizes and levels in the metrics', () => {
+  test('bytes and levels are summarised per phase and for the run', () => {
+    const metrics = createPhasedMetrics(['idle', 'plateau'])
+    metrics.setPhase('plateau')
+    for (const bytes of [1_000, 2_000, 3_000]) metrics.recordBytes('runs_list', bytes)
+    for (const viewers of [4, 6, 5]) metrics.recordLevel('run_viewers', viewers)
+    const plateau = metrics.phaseSummary('plateau')
+    assert.equal(plateau.bytes.runs_list.n, 3)
+    assert.equal(plateau.bytes.runs_list.max_bytes, 3_000)
+    assert.ok(Math.abs(plateau.bytes.runs_list.p50_bytes - 2_000) <= 80, String(plateau.bytes.runs_list.p50_bytes))
+    assert.deepEqual(plateau.levels.run_viewers, { max: 6, median: 5, n: 3 })
+    assert.deepEqual(metrics.phaseSummary('idle').bytes, {})
+    assert.deepEqual(metrics.phaseSummary('idle').levels, {})
+    assert.equal(metrics.totalSummary().levels.run_viewers.max, 6)
+  })
+})
+
+describe('the reads of the live channel', () => {
+  const probe = (reads, wakes, gate, service = 'api') => ({
+    service,
+    values: { gate_reads: gate, live_reads: { 'Native run': { joins: 3, reads, wakes }, 'Durable indexing job': { joins: 1, reads: 50, wakes: 50 } } },
+  })
+
+  test('the reads of the run tails and of the frame gates are taken from the API processes', () => {
+    assert.deepEqual(liveReadReadings({
+      'stack-api-1': probe(10, 8, 30),
+      'stack-api-2': { service: 'api', values: null },
+      'stack-worker-1': probe(99, 99, 99, 'worker'),
+    }), { 'stack-api-1': { event_reads: 10, gate_reads: 30, wakes: 8 } })
+  })
+
+  test('between two readings they add up over the processes, a restarted one from its new start', () => {
+    assert.deepEqual(
+      liveReadsBetween(
+        { a: { event_reads: 10, gate_reads: 30, wakes: 8 }, b: { event_reads: 50, gate_reads: 90, wakes: 40 } },
+        { a: { event_reads: 25, gate_reads: 70, wakes: 20 }, b: { event_reads: 5, gate_reads: 9, wakes: 4 } },
+      ),
+      { event_reads: 20, gate_reads: 49, wakes: 16 },
+    )
+    assert.equal(liveReadsBetween({}, {}), null)
+    assert.equal(liveReadsBetween(undefined, { a: { event_reads: 1, gate_reads: 1, wakes: 1 } }), null)
+  })
+
+  test('the length of the wake stream is read from the broker', () => {
+    assert.equal(parseWakeStreamLength('# Stats\ntotal_commands_processed:5\nlive_wakes_length:120\n'), 120)
+    assert.equal(parseWakeStreamLength('total_commands_processed:5\n'), null)
+  })
+})
+
+describe('the promises of the live channel', () => {
+  const picture = loadPicture(CONFIG.stages['l1-live'])
+  const reference = { event_reads_per_wake: 1.2, threads_per_container_plateau_median: { api: 40 }, viewers_per_run: 1 }
+  const measured = {
+    flowing_end_seconds: 0.4,
+    flowing_largest_gap_seconds: 0.3,
+    flowing_valid: true,
+    keepalive_seconds: 5,
+    quiet_end_seconds: 5.2,
+    quiet_frames_near_revocation: 0,
+    quiet_valid: true,
+    status: 'measured',
+  }
+  const judge = (overrides = {}) => judgeLivePromises({
+    bundledStreamsPerAccount: 1,
+    comparison: { event_reads_per_wake: 1.3, threads_per_container_plateau_median: { api: 42 } },
+    picture,
+    references: [reference],
+    revocation: measured,
+    ...overrides,
+  })
+  const rule = (judgement, id) => judgement.rules.find((row) => row.id === id)
+
+  test('three viewers that read no more per wake than one, one stream per account and a timely revocation hold', () => {
+    const judgement = judge()
+    assert.equal(judgement.status, 'passed')
+    assert.deepEqual(judgement.warnings, [])
+    assert.deepEqual(judgement.rules.map((row) => row.id), [
+      'event_reads_per_wake',
+      'api_threads_do_not_grow_with_viewers',
+      'bundled_streams_per_account',
+      'revocation_ends_flowing_stream',
+      'revocation_ends_quiet_stream',
+    ])
+    assert.equal(rule(judgement, 'event_reads_per_wake').limit, 1.32)
+    assert.equal(rule(judgement, 'revocation_ends_quiet_stream').limit, 6)
+  })
+
+  test('reads per wake above those at one viewer plus a tenth are red', () => {
+    assert.equal(judge({ comparison: { event_reads_per_wake: 1.33 } }).status, 'failed')
+    assert.equal(rule(judge({ comparison: { event_reads_per_wake: 1.32 } }), 'event_reads_per_wake').status, 'passed')
+  })
+
+  test('without a reference at one viewer the reads stand as a warning that names it', () => {
+    for (const references of [[], [{ ...reference, viewers_per_run: 3 }]]) {
+      const judgement = judge({ references })
+      assert.equal(rule(judgement, 'event_reads_per_wake').status, 'warning')
+      assert.equal(rule(judgement, 'event_reads_per_wake').reason, NO_REFERENCE)
+      assert.ok(judgement.warnings.includes('event_reads_per_wake'))
+    }
+  })
+
+  test('reads that were not measured cannot show the promise', () => {
+    assert.equal(rule(judge({ comparison: { event_reads_per_wake: null } }), 'event_reads_per_wake').status, 'failed')
+  })
+
+  test('threads that grow with the viewers stand as a warning', () => {
+    const judgement = judge({ comparison: { event_reads_per_wake: 1.3, threads_per_container_plateau_median: { api: 45 } } })
+    assert.equal(rule(judgement, 'api_threads_do_not_grow_with_viewers').status, 'warning')
+    assert.equal(judgement.status, 'passed')
+  })
+
+  test('a second bundled stream of one account is red, and so is none measured', () => {
+    assert.equal(rule(judge({ bundledStreamsPerAccount: 2 }), 'bundled_streams_per_account').status, 'failed')
+    assert.equal(judge({ bundledStreamsPerAccount: 2 }).status, 'failed')
+    assert.equal(rule(judge({ bundledStreamsPerAccount: NOT_MEASURED }), 'bundled_streams_per_account').status, 'failed')
+  })
+
+  test('a revocation that ends a stream too late is red', () => {
+    const late = (change) => judge({ revocation: { ...measured, ...change } })
+    assert.equal(rule(late({ flowing_end_seconds: 1 }), 'revocation_ends_flowing_stream').status, 'failed')
+    assert.equal(rule(late({ quiet_end_seconds: 6 }), 'revocation_ends_quiet_stream').status, 'passed')
+    assert.equal(rule(late({ quiet_end_seconds: 6.1 }), 'revocation_ends_quiet_stream').status, 'failed')
+    assert.equal(rule(late({ flowing_end_seconds: NOT_MEASURED }), 'revocation_ends_flowing_stream').reason, 'not_ended')
+    assert.equal(late({ flowing_end_seconds: NOT_MEASURED, flowing_valid: false }).status, 'failed')
+  })
+
+  test('a reading the probe could not prove stands as a warning and never as passed', () => {
+    const flow = rule(judge({ revocation: { ...measured, flowing_end_seconds: 3, flowing_valid: false } }), 'revocation_ends_flowing_stream')
+    assert.deepEqual([flow.status, flow.reason], ['warning', 'flow_not_proven'])
+    const quiet = rule(judge({ revocation: { ...measured, quiet_valid: false } }), 'revocation_ends_quiet_stream')
+    assert.deepEqual([quiet.status, quiet.reason], ['warning', 'quiet_stream_had_frames'])
+  })
+
+  test('a probe that could not revoke is red', () => {
+    const judgement = judge({ revocation: { reason: 'sign_out_refused', status: NOT_MEASURED } })
+    assert.equal(rule(judgement, 'revocation_ends_flowing_stream').status, 'failed')
+    assert.equal(rule(judgement, 'revocation_ends_quiet_stream').reason, 'sign_out_refused')
+    assert.equal(rule(judge({ revocation: null }), 'revocation_ends_flowing_stream').status, 'failed')
+  })
+
+  test('the old picture is held to none of it', () => {
+    assert.deepEqual(judgeLivePromises({ comparison: {}, picture: loadPicture(CONFIG.stages.l1), references: [] }).rules, [])
+  })
+})
+
+describe('the revocation probe', () => {
+  test('starts a quarter into the plateau and waits at most another quarter for a flowing run', () => {
+    assert.deepEqual(planRevocationProbe(CONFIG.stages['l1-live']), { start_seconds: 525, wait_seconds: 225 })
+  })
+
+  test('the largest gap counts the edges of its window', () => {
+    assert.equal(largestGap([1_100, 1_400, 1_800], 1_000, 2_000), 400)
+    assert.equal(largestGap([], 1_000, 2_000), 1_000)
+    assert.equal(largestGap([500, 2_500], 1_000, 2_000), 1_000)
+  })
+
+  test('it revokes once the run flows and the quiet stream was silent for a keepalive', () => {
+    const flowing = [9_100, 9_500, 9_900]
+    assert.equal(readyToRevoke({ controlFrames: flowing, now: 10_000, quietFrames: [4_000] }), true)
+    assert.equal(readyToRevoke({ controlFrames: flowing, now: 10_000, quietFrames: [6_000] }), false)
+    assert.equal(readyToRevoke({ controlFrames: flowing, now: 10_000, quietFrames: [] }), false)
+    assert.equal(readyToRevoke({ controlFrames: [9_100, 9_300], now: 10_000, quietFrames: [4_000] }), false)
+  })
+
+  test('a reading times each end from the answer to the revocation and proves the probe', () => {
+    assert.deepEqual(revocationReading({
+      controlFrames: [19_200, 19_600, 20_000, 20_400, 20_800],
+      flowingEndedAt: 20_350,
+      quietEndedAt: 24_900,
+      quietFrames: [12_000],
+      revokedAt: 20_050,
+    }), {
+      flowing_end_seconds: 0.3,
+      flowing_largest_gap_seconds: 0.4,
+      flowing_valid: true,
+      keepalive_seconds: 5,
+      quiet_end_seconds: 4.85,
+      quiet_frames_near_revocation: 0,
+      quiet_valid: true,
+      status: 'measured',
+    })
+  })
+
+  test('a run that paused or a quiet stream that spoke leaves the reading unproven', () => {
+    const frames = [19_200, 19_600, 20_000, 20_400, 20_800]
+    const paused = revocationReading({ controlFrames: [19_200, 19_600], flowingEndedAt: 22_000, quietEndedAt: 24_900, quietFrames: [], revokedAt: 20_050 })
+    assert.equal(paused.flowing_valid, false)
+    const spoke = revocationReading({ controlFrames: frames, flowingEndedAt: 20_350, quietEndedAt: 22_000, quietFrames: [17_000], revokedAt: 20_050 })
+    assert.deepEqual([spoke.quiet_valid, spoke.quiet_frames_near_revocation], [false, 1])
+    const open = revocationReading({ controlFrames: frames, flowingEndedAt: null, quietEndedAt: 20_000, quietFrames: [], revokedAt: 20_050 })
+    assert.deepEqual([open.flowing_end_seconds, open.quiet_end_seconds], [NOT_MEASURED, 0])
+  })
+
+  test('a stream that ended before the sign-out was sent proves nothing about it', () => {
+    const early = revocationReading({
+      controlFrames: [19_200, 19_600, 20_000, 20_400, 20_800],
+      flowingEndedAt: 19_900,
+      quietEndedAt: 19_950,
+      quietFrames: [],
+      revokedAt: 20_050,
+      sentAt: 20_000,
+    })
+    assert.deepEqual([early.flowing_valid, early.quiet_valid], [false, false])
+    assert.deepEqual([early.flowing_end_seconds, early.quiet_end_seconds], [0, 0])
+  })
+})
+
+describe('the engine', () => {
+  test('parses and takes from the library only what it exports', () => {
+    const path = fileURLToPath(new URL('./run-load.mjs', import.meta.url))
+    const checked = spawnSync(process.execPath, ['--check', path], { encoding: 'utf8' })
+    assert.equal(checked.status, 0, checked.stderr)
+    const block = /import \{([^}]+)\} from '\.\/run-load-lib\.mjs'/.exec(readFileSync(path, 'utf8'))[1]
+    const missing = block.split(',').map((name) => name.trim()).filter((name) => name && !(name in library))
+    assert.deepEqual(missing, [])
+  })
+})
+
+describe('the live answer under load', () => {
+  const { answerForwardingBetween, answerForwardingReadings, frameKind } = library
+  const BOUNDS = ['0.025', '0.05', '0.1', '0.2', '0.5', '1.0', '2.0', '5.0', '+Inf']
+  const reading = (count, sum, counts) => ({
+    buckets: Object.fromEntries(BOUNDS.map((bound, index) => [bound, counts[index]])),
+    count,
+    sum,
+  })
+
+  test('reads the forwarding histograms of the processes that have them', () => {
+    const api = reading(3, 0.25, [1, 2, 2, 3, 3, 3, 3, 3, 3])
+    assert.deepEqual(answerForwardingReadings({
+      'api-1': { values: { answer_forwarding: api } },
+      worker: { values: { answer_forwarding: null } },
+      gone: { values: null },
+    }), { 'api-1': api })
+  })
+
+  test('takes the frames, the mean and the bounds of the 50th and 95th percentile of the window', () => {
+    const start = reading(10, 0.5, [4, 8, 10, 10, 10, 10, 10, 10, 10])
+    // 100 frames in the window: 30 up to 25 ms, 60 up to 50 ms, 90 up to 100 ms, 96 up to 200 ms, all up to 500 ms.
+    const end = reading(110, 6.5, [34, 68, 100, 106, 110, 110, 110, 110, 110])
+    assert.deepEqual(answerForwardingBetween({ 'api-1': start }, { 'api-1': end }), {
+      'api-1': { frames: 100, mean_ms: 60, p50_ms: 50, p95_ms: 200 },
+    })
+  })
+
+  test('a percentile beyond the last bound is null; a window without frames, or after a restart, is left out', () => {
+    const none = reading(0, 0, [0, 0, 0, 0, 0, 0, 0, 0, 0])
+    const slow = reading(4, 40, [1, 1, 1, 1, 1, 1, 1, 1, 4])
+    assert.deepEqual(answerForwardingBetween({ a: none }, { a: slow }), {
+      a: { frames: 4, mean_ms: 10000, p50_ms: null, p95_ms: null },
+    })
+    assert.deepEqual(answerForwardingBetween({ a: slow }, { a: slow }), {})
+    assert.deepEqual(answerForwardingBetween({ a: slow }, { a: none }), {})
+    assert.deepEqual(answerForwardingBetween(undefined, undefined), {})
+  })
+
+  test('counts the live answer apart from the events of the run', () => {
+    assert.equal(frameKind({ type: 'inqtrix.answer.delta', data: { delta: 'Ein' } }), 'answer')
+    assert.equal(frameKind({ type: 'inqtrix.stream.gap', scope: 'live' }), 'live_gap')
+    assert.equal(frameKind({ type: 'inqtrix.stream.degraded' }), 'degraded')
+    assert.equal(frameKind({ type: 'inqtrix.stream.gap', scope: 'durable', after: 4 }), 'event')
+    assert.equal(frameKind({ type: 'inqtrix.run.completed', sequence: 9 }), 'event')
+    assert.equal(frameKind({ type: 'inqtrix.operation.progress' }), 'event')
+  })
+})
+
+
+describe('paired provider pressure', () => {
+  test('each fifth offer changes sender only, outside the same weighted comparison group', () => {
+    const plan = library.fairnessPlan(CONFIG)
+    assert.deepEqual(plan, library.fairnessPlan(CONFIG))
+    assert.equal(plan.length, 5 * CONFIG.stages.fairness.blocks)
+    const peers = plan.filter((_, n) => n % 5 !== 4)
+    const others = plan.filter((_, n) => n % 5 === 4)
+    assert.ok(peers.every(({ control, concentrated }) => control === concentrated))
+    const pool = new Set(peers.map(({ control }) => control))
+    assert.ok([...pool].every((index) => peers.filter((row) => row.control === index).length <= 8))
+    assert.ok(others.every(({ control, concentrated }) => !pool.has(control) && !pool.has(concentrated)))
+    assert.equal(new Set(others.map(({ concentrated }) => concentrated)).size, 1)
+    assert.equal(new Set(others.map(({ control }) => control)).size, others.length)
+    assert.ok(plan.every(({ control, concentrated }) => Math.max(control, concentrated) < CONFIG.stages.fairness.tabs))
+    assert.ok(peers.filter(({ control }) => control < 20).length > peers.filter(({ control }) => control >= 100).length)
+    assert.ok(peers.filter(({ id }) => CONFIG.scenarios[id].mode === 'research').length >= 150)
+  })
+
+  test('a waiting parent streams child activity without occupying a running slot', () => {
+    const state = createRunState('parent')
+    const send = (kind, status) => applyRunEvent(state, { run_id: 'parent', type: 'inqtrix.run.' + kind, data: { status } })
+    send('queued', 'queued')
+    assert.equal(state.execution, 'queued')
+    send('started', 'running')
+    assert.equal(state.execution, 'running')
+    send('waiting', 'waiting_for_children')
+    assert.equal(state.execution, 'waiting_for_children')
+    assert.equal(state.parked, null)
+    send('resumed', 'running')
+    assert.equal(state.execution, 'running')
+  })
+
+  test('pooling worker observations retains immediate calls, missing evidence and the offered share', () => {
+    const offers = [
+      { peer: true, mode: 'agent_kernel', tier: 'schnell', digest: 'first', completed: true },
+      { peer: true, mode: 'agent_kernel', tier: 'tief', digest: 'second', completed: true },
+      { peer: false, mode: 'research', digest: 'third', completed: true },
+      { peer: false, refusal: 'concentrated_limit' },
+    ]
+    const workers = [
+      { first: { waits: [0, 0], attempts: 1 } }, { first: { waits: [5], attempts: 1 } }, { third: { waits: [16], attempts: 1 } },
+    ]
+    const stats = { total_calls: 4, calls_per_operation: { search: 4 }, throttled: { wave: 2 } }
+    const result = library.fairnessWindow(offers, workers, {}, stats)
+    assert.equal(result.offered, 4)
+    assert.equal(result.started, 3)
+    assert.equal(result.fifth_started, 1)
+    assert.equal(result.rejected.concentrated_limit, 1)
+    assert.equal(result.missing, 1)
+    assert.equal(result.tief.p95_ms, null)
+    assert.equal(result.fifth.p95_ms, 16)
+    assert.deepEqual(result.schnell, { admissions: 3, attempts: 2, immediate: 2, p95_ms: 5 })
+    assert.deepEqual(result.peers, result.schnell)
+    const combined = library.combinedCoverage(result.coverage, result.coverage)
+    assert.equal(combined.calls_per_operation.search, 8)
+    assert.equal(combined.total_calls, 8)
+    assert.equal(combined.passed, true)
+  })
+
+  test('a missing or zero reference, a failed run and a shift of exactly one fifth cannot pass', () => {
+    const window = {
+      offered: 400, research: 150, completed: 400, started: 400, missing: 0,
+      peak_requests: 60, throttled: { concurrency: 1, wave: 4 }, rejected: {}, coverage: { passed: true },
+      peers: { p95_ms: 10 }, schnell: { p95_ms: 3 }, tief: { p95_ms: 4 },
+    }
+    const judge = (patch, base = window) => library.judgeFairness(base, { ...window, ...patch }, 400, CONFIG.stages.fairness.provider.places)
+    assert.equal(judge({ peers: { p95_ms: 11.9 } }).passed, true)
+    assert.equal(judge({ started: 390, completed: 390, rejected: { concentrated_limit: 10 } }).passed, true)
+    assert.equal(judge({ started: 390, completed: 390, rejected: { per_user_limit: 10 } }).passed, false)
+    for (const patch of [
+      { peak_requests: 59 }, { throttled: { wave: 4 } }, { peers: { p95_ms: 12 } }, { research: 149 }, { completed: 399 }, { throttled: {} },
+      { offered: 399 }, { missing: 1 }, { schnell: { p95_ms: null } }, { tief: { p95_ms: 2 } },
+      { coverage: { passed: false } }, { rejected: { queue_full: 1 } },
+    ]) assert.equal(judge(patch).passed, false, JSON.stringify(patch))
+    assert.equal(judge({}, { ...window, peers: { p95_ms: 0 } }).passed, false)
   })
 })

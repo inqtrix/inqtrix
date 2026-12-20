@@ -108,6 +108,7 @@ from inqtrix.storage.knowledge_orm import (
     knowledge_documents,
     knowledge_index_generations,
 )
+from inqtrix.storage.knowledge_deletion import collection_deleting, document_deleting
 from inqtrix.storage.resource_access import (
     VISIBLE_SHARE_PERMISSION,
     append_resource_effects,
@@ -1366,6 +1367,34 @@ class PostgresKnowledgeStore:
             else None
         )
         return documents, next_cursor
+
+    async def visible_citation_documents(
+        self, ids: set[str], *, actor_user_id: uuid.UUID | None
+    ) -> dict[str, str | None]:
+        """Resolve the revisions that the reader can cite, in one snapshot without bodies."""
+        if not ids:
+            return {}
+        collections = visible_resource_select(
+            resource_table=knowledge_collections,
+            id_column=knowledge_collections.c.id,
+            owner_column=knowledge_collections.c.created_by_user_id,
+            resource_type="knowledge_collection",
+            tenant_id=_DEFAULT_TENANT,
+            actor_user_id=actor_user_id,
+            restrict_to_workspace_members=self._restrict_to_workspace_members,
+            sharing_enabled=self._sharing_enabled,
+        ).subquery()
+        doc = knowledge_documents.c
+        statement = select(doc.id, doc.active_revision_id).where(
+            doc.tenant_id == _DEFAULT_TENANT,
+            doc.id == any_(bindparam("ids", sorted(ids), type_=ARRAY(Text))),
+            doc.lifecycle_status == "active",
+            doc.collection_id.in_(select(collections.c.id)),
+            ~collection_deleting(_DEFAULT_TENANT, doc.collection_id),
+            ~document_deleting(_DEFAULT_TENANT, doc.id),
+        )
+        async with self._session() as session:
+            return {row.id: row.active_revision_id for row in await session.execute(statement)}
 
     async def get_document(self, document_id: str) -> KnowledgeDocument:
         """One document (full text) or :class:`DocumentNotFound`."""

@@ -49,6 +49,7 @@ test('the system is groups of facts: a name at the start of the line, what the s
     'Beobachtbarkeit',
     'Läufe und Versionen',
   ])
+  await expect(fact(page, 'Letzte Kapazitätsmeldung')).toContainText('Warteschlange voll')
   await expect(fact(page, 'LLM-Provider')).toHaveText('LLM-Provideranthropic')
   await expect(fact(page, 'Modell-Auswahl')).toHaveText('Modell-Auswahl3 Modelle')
 

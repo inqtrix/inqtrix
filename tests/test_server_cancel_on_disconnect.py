@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 import inqtrix.research.web_research as web_research_module
 from inqtrix.harness.contracts.results import RunRequest
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.providers.base import ProviderContext
 from inqtrix.search_result import GroundedSearchResult
 from inqtrix.server.app import create_app
@@ -122,11 +122,9 @@ def test_graph_run_returns_cancelled_state_when_cancelled(monkeypatch):
     assert result["result_state"]["cancelled"] is True
 
 
-@pytest.mark.parametrize("budget_cancel", [False, True])
-def test_graph_run_keeps_current_node_usage_when_interrupted(monkeypatch, budget_cancel):
+def test_graph_run_keeps_current_node_usage_when_interrupted(monkeypatch):
     """The real graph copies scalar state; an invoke stub hides that boundary."""
     from inqtrix import graph as graph_module
-    from inqtrix.exceptions import AgentTokenBudgetExceeded
 
     def classify(state, **_kwargs):
         state["total_prompt_tokens"] += 13
@@ -138,8 +136,7 @@ def test_graph_run_keeps_current_node_usage_when_interrupted(monkeypatch, budget
         state["total_prompt_tokens"] += 7
         state["total_completion_tokens"] += 3
         state["round"] = 1
-        exception = AgentTokenBudgetExceeded if budget_cancel else AgentCancelled
-        raise exception("Stop after consumed provider responses")
+        raise AgentCancelled("Stop after consumed provider responses")
 
     monkeypatch.setattr("inqtrix.nodes.classify", classify)
     monkeypatch.setattr("inqtrix.nodes.answer", answer)
@@ -154,9 +151,7 @@ def test_graph_run_keeps_current_node_usage_when_interrupted(monkeypatch, budget
     assert result["usage"] == {"prompt_tokens": 20, "completion_tokens": 5}
     assert result["result_state"]["round"] == 1
     assert result["result_state"]["cancelled"] is True
-    assert result["result_state"]["cancel_reason"] == (
-        "token_budget_exceeded" if budget_cancel else "client_requested_cancel"
-    )
+    assert result["result_state"]["cancel_reason"] == "client_requested_cancel"
 
 
 def test_graph_run_keeps_usage_separate_for_concurrent_interruptions(monkeypatch):
@@ -613,16 +608,15 @@ async def test_non_streaming_cancel_without_disconnect_is_a_server_error():
 
 @pytest.mark.asyncio
 async def test_non_streaming_token_budget_stop_is_typed_with_usage():
-    """The AgentCancelled SUBCLASS keeps its resource meaning and usage."""
-    from inqtrix.exceptions import AgentTokenBudgetExceeded
+    """A refused second request preserves the first call's measured usage for the audit."""
+    from inqtrix.harness.contracts.budget import BudgetMeter
+    from inqtrix.harness.contracts.errors import BudgetExhausted
+    from tests.contract._app import record_model_attempt
 
     class _BudgetStopAlgorithm:
         def run(self, _request, *, runtime, context):
-            del runtime, context
-            raise AgentTokenBudgetExceeded(
-                "Tokenbudget erreicht.",
-                usage={"prompt_tokens": 11, "completion_tokens": 4},
-            )
+            record_model_attempt(11, 4)
+            raise BudgetExhausted(BudgetMeter.OUTPUT_TOKENS, 20, 40)
 
     service = _chat_service_for(_BudgetStopAlgorithm())
     response = await service.complete(
@@ -639,7 +633,8 @@ async def test_non_streaming_token_budget_stop_is_typed_with_usage():
     import json as _json
 
     body = _json.loads(response.body)
-    assert body["error"]["type"] == "token_budget_exceeded"
+    assert body["error"]["type"] == "budget_exhausted"
+    assert body["error"]["meter"] == "output_tokens"
     assert response.inqtrix_usage == {
         "prompt_tokens": 11,
         "completion_tokens": 4,
@@ -650,9 +645,12 @@ async def test_non_streaming_token_budget_stop_is_typed_with_usage():
 async def test_non_streaming_cancelled_graph_result_maps_to_499_with_usage():
     from inqtrix.harness.contracts.results import RunResult
 
+    from tests.contract._app import record_model_attempt
+
     class _GraphCancelledAlgorithm:
         def run(self, _request, *, runtime, context):
             del runtime, context
+            record_model_attempt(7, 3)
             return RunResult(
                 answer="",
                 raw={
@@ -889,3 +887,67 @@ async def test_editor_suggest_route_cancels_on_client_disconnect():
 
     start = next(m for m in sent if m["type"] == "http.response.start")
     assert start["status"] == 499
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["json", "stream", "progress"])
+async def test_chat_transport_shutdown_signals_the_worker_and_releases_the_watcher(transport):
+    from inqtrix.harness.contracts.results import RunResult
+    from inqtrix.server.streaming import guarded_stream
+
+    loop = asyncio.get_running_loop()
+    cancel = threading.Event()
+    release = threading.Event()
+    started = asyncio.Event()
+    booked = asyncio.Event()
+
+    class Runner:
+        def run(self, request, *, runtime, context):
+            loop.call_soon_threadsafe(started.set)
+            if context.progress_queue is not None:
+                context.progress_queue.put(("progress", "Plane Suchanfragen (Runde 1/4)..."))
+            assert release.wait(5)
+            from tests.contract._app import record_model_attempt
+            record_model_attempt(5, 2)
+            return RunResult(answer="finished", raw={"usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+
+    async def receive():
+        await asyncio.Future()
+
+    async def record(principal, dimension, amount):
+        assert amount == 7
+        booked.set()
+
+    options = dict(
+        lanes=_LANES, cancel_event=cancel, quota_service=SimpleNamespace(record=record),
+    )
+    sem = asyncio.Semaphore(1)
+    if transport == "json":
+        pending = asyncio.create_task(_chat_service_for(Runner()).complete(
+            question="Frage", history="", messages=[], resolved=_resolved_stub(),
+            chat_agent_settings=AgentSettings(), semaphore=sem, **options,
+        ))
+    else:
+        stream = guarded_stream(
+            "Frage", "", sem, workflow=workflow_of(Runner()), runtime=None,
+            run_request=RunRequest(mode="research", question="Frage", history=""),
+            providers=None, strategies=None, settings=AgentSettings(),
+            include_progress=transport == "progress", request=SimpleNamespace(receive=receive), **options,
+        )
+        assert "assistant" in await anext(stream)
+        pending = asyncio.create_task(anext(stream))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        if transport == "progress":
+            assert "Plane Suchanfragen" in await pending
+            await stream.aclose()
+        else:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        assert cancel.is_set()
+        assert not sem.locked()
+        assert not any("watch_disconnect" in t.get_coro().__qualname__ for t in asyncio.all_tasks())
+    finally:
+        release.set()
+    await asyncio.wait_for(booked.wait(), 2)

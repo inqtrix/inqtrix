@@ -142,6 +142,31 @@ def test_the_worker_builds_one_engine_for_everything(built) -> None:
     assert not isinstance(built[0].pool, NullPool)
 
 
+@pytest.mark.parametrize("enabled, scoped", [(True, True), (True, False), (False, True)])
+def test_worker_shares_one_usage_meter_but_only_admits_scoped_accounts(built, enabled, scoped):
+    settings = _everything_on()
+    settings.quota.enabled = enabled
+    if not scoped:
+        settings.auth = AuthSettings(mode="none")
+        settings.collaboration.enabled = False
+        settings.editor_guest_links.enabled = False
+    worker = _compose_worker(settings, _DatabaseClaimGuard(
+        database_url=settings.storage.database_url, app_role=settings.storage.app_role,
+        login_policy=settings.storage.runtime_login_policy,
+    ))
+    container = worker.container
+    meter = container.quota_service
+    assert (meter is not None) == enabled
+    assert container.run_service._quota_service is (meter if scoped else None)
+    assert container.asset_deletion_service._quota is meter
+    assert container.upload_operation_service._quota is meter
+    assert container.indexing_service._quota_service is meter
+    assert worker.loops[0]._quota_service is worker.loops[1]._quota_service is meter
+    assert worker.loops[0]._start_followups == container.run_service.start_followups
+    if enabled:
+        assert _bound_engine(meter._store) is worker.database_engine
+
+
 def test_everything_on_without_qdrant_refuses_the_api_and_the_worker() -> None:
     """Postgres keeps the documents while the vectors would stay in the process.
 
@@ -328,6 +353,19 @@ def test_a_composed_worker_carries_what_its_exit_needs(built) -> None:
     assert worker.stores
     for store in worker.stores:
         assert _bound_engine(store) is worker.database_engine
+
+
+def test_a_composed_worker_beats_its_uploads_with_its_loops() -> None:
+    """One setting times every heartbeat: the claim loops' and the one of an upload attempt."""
+    settings = _everything_on()
+    settings.knowledge.qdrant_api_key = ""  # no key over plain HTTP, so the Qdrant client does not warn
+    settings.queue = QueueSettings(valkey_url="redis://127.0.0.1:1/0", worker_heartbeat_seconds=4.0)
+
+    worker = _compose_worker(settings, SimpleNamespace(check=lambda: None))
+
+    beats = {loop._heartbeat_seconds for loop in worker.loops}
+    beats.add(worker.container.upload_operation_service._heartbeat_seconds)
+    assert beats == {4.0}
 
 
 def test_a_disposed_engine_opens_a_new_pool() -> None:

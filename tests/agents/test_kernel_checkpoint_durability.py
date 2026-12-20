@@ -25,7 +25,7 @@ pytest.importorskip("langchain")
 
 from langgraph.checkpoint.memory import InMemorySaver
 
-from inqtrix.agents.checkpointing import checkpoint_serializer
+from inqtrix.runs.checkpointing import checkpoint_serializer
 from inqtrix.search_result import GroundedSearchResult, GroundedSource
 
 from inqtrix.providers.base import ChatTurn, LLMProvider, ToolCallRequest
@@ -159,12 +159,12 @@ def test_tool_step_starts_after_the_model_step_checkpoint_is_stored(monkeypatch)
 
 
 def test_kernel_streams_its_graph_with_sync_durability(monkeypatch):
-    from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
+    from inqtrix.harness.runtime.graph_build import KernelGraphs
 
     seen: list[Any] = []
-    compile_graph = KernelAgentAlgorithm._compiled_graph
+    compile_graph = KernelGraphs.graph
 
-    def spying_compiled_graph(self, *args, **kwargs):
+    def spying_graph(self, *args, **kwargs):
         graph = compile_graph(self, *args, **kwargs)
 
         class StreamSpy:
@@ -177,9 +177,7 @@ def test_kernel_streams_its_graph_with_sync_durability(monkeypatch):
 
         return StreamSpy()
 
-    monkeypatch.setattr(
-        KernelAgentAlgorithm, "_compiled_graph", spying_compiled_graph
-    )
+    monkeypatch.setattr(KernelGraphs, "graph", spying_graph)
     llm = ScriptedToolLLM([_text_turn("Fertig.")])
     client = make_client(llm)
     with client:
@@ -297,6 +295,7 @@ def test_a_crash_right_after_the_canvas_commit_writes_no_second_document(monkeyp
         record = await commit(*args, **kwargs)
         if not saver.committed.is_set():
             # The write is committed; the process ends before anything else.
+            first["account"] = client.container.run_store.budget_accounts[first["context"].run_id]
             saver.ended = True
             saver.committed.set()
             raise SimulatedProcessExit()
@@ -340,13 +339,37 @@ def test_a_crash_right_after_the_canvas_commit_writes_no_second_document(monkeyp
 
         # The process starts again with what its store kept and resumes the run.
         saver.ended = False
-        context = dataclasses.replace(
-            first["context"], event_sink=lambda *_: None, aevent_sink=None, cancel_token=threading.Event()
+        from inqtrix.harness.contracts.segments import SegmentBinding
+
+        prior = first["context"].segment
+        binding = SegmentBinding(
+            segment_id=prior.segment_id, attempt=prior.attempt + 1, fence_attempt=prior.fence_attempt,
+            authority=prior.authority, note_loaded_skills=prior.note_loaded_skills, progress_route=prior.progress_route,
         )
-        # The resumed segment runs on the process loop, as the run worker starts it.
-        result = aio.call_from_thread(run_kernel(
-            first["algorithm"], first["request"], runtime=first["runtime"], context=context
-        ))
+        context = dataclasses.replace(
+            first["context"], event_sink=lambda *_: None, aevent_sink=None,
+            cancel_token=threading.Event(), segment=binding,
+        )
+
+        async def resume():
+            from inqtrix.harness import AccountGuard, InMemoryBudgetLedger
+            from inqtrix.harness.contracts.budget import bind_budget_guard
+
+            # Restart from the account at process exit, before the test server closed the failed request.
+            ledger = InMemoryBudgetLedger({context.run_id: first["account"]})
+            guard = await AccountGuard.start(ledger, context.run_id, binding.segment_id, binding.attempt)
+            try:
+                with bind_budget_guard(guard, subject=context.principal):
+                    return await run_kernel(first["algorithm"], first["request"], runtime=first["runtime"], context=context)
+            finally:
+                await guard.fold()
+                if binding.closing.events is not None:
+                    await binding.closing.events.aclose()
+                if binding.closing.progress is not None:
+                    await binding.closing.progress(True)
+
+        result = aio.call_from_thread(resume())
+        assert binding.closing.events is not prior.closing.events
 
     assert result.answer == "Der Entwurf steht im Canvas."
     # The model was not asked the crashed turn again, and the replayed write

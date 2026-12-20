@@ -12,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from inqtrix.agent import AgentConfig, ProviderContext
-from inqtrix.model_routing import describe_resolution, resolve_effort, resolve_model
+from inqtrix.model_routing import describe_resolution
 from inqtrix.nodes import _resolve_node_llm
 from inqtrix.providers.base import LLMProvider
 from inqtrix.providers.azure import AzureOpenAILLM
@@ -52,13 +52,12 @@ def test_tier_path_unchanged_without_explicit_model() -> None:
     assert describe_resolution("answer", models)["model"] == "reasoner"
 
 
-def test_resolve_wrappers_pass_explicit_model_through() -> None:
-    """The thin wrappers forward requested_model/effort to describe_resolution."""
+def test_explicit_model_and_effort_travel_together() -> None:
     models = ModelSettings(reasoning_model="reasoner")
-    assert resolve_model("direct_chat", models, requested_model="m-x") == "m-x"
-    assert resolve_effort(
+    assert describe_resolution("direct_chat", models, requested_model="m-x")["model"] == "m-x"
+    assert describe_resolution(
         "direct_chat", models, requested_model="m-x", requested_effort="low"
-    ) == "low"
+    )["effort"] == "low"
 
 
 # --------------------------------------------------------------------------- #

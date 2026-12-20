@@ -28,6 +28,7 @@ from inqtrix.agents.reader_surfaces import (
 )
 from inqtrix.i18n import MESSAGES
 from inqtrix.harness.contracts.events import NARRATION_EVENT
+from inqtrix.harness.contracts.narration import NARRATION_TEMPLATES
 
 RUNTIME = pathlib.Path("src/inqtrix")
 
@@ -93,7 +94,7 @@ def _port_parameters() -> dict[str, tuple[str, ...]]:
     argument passed by position is a reader surface the list cannot see:
     ``upsert_artifact(run_id, kind, title)`` would silently drop a title
     from the map, and the test that exists to find unclassified surfaces
-    would pass. ``emit_answer(answer)`` is that case today.
+    would pass. ``stream_answer_text(text)`` is that case today.
 
     Derived, like everything else here: the names come from the ``def``
     in the tree, never from a copy of the signature. Several definitions
@@ -202,9 +203,12 @@ def _spelled_text(expression: ast.AST) -> set[str]:
     What is skipped is skipped structurally, never by how a string
     looks: a ``.get`` key, a subscript, a dict key. What survives has to
     be an :mod:`inqtrix.i18n` key — singular, or the ``_one``/``_other``
-    pair ``t_count`` splits into — or one of the declared reason codes.
+    pair ``t_count`` splits into — a template of a transcript line, which
+    the desk words in the line's language (``NARRATION_TEMPLATES``), or
+    one of the declared reason codes.
     """
     spelled: set[str] = set()
+    keys = (*MESSAGES, *NARRATION_TEMPLATES)
 
     class _Reader(ast.NodeVisitor):
         def visit_Call(self, node: ast.Call) -> None:
@@ -236,7 +240,7 @@ def _spelled_text(expression: ast.AST) -> set[str]:
                     part.value, str
                 ):
                     if not any(
-                        part.value and part.value in key for key in MESSAGES
+                        part.value and part.value in key for key in keys
                     ):
                         self.visit(part)
                 else:
@@ -245,7 +249,7 @@ def _spelled_text(expression: ast.AST) -> set[str]:
         def visit_Constant(self, node: ast.Constant) -> None:
             if not isinstance(node.value, str) or not node.value:
                 return
-            if node.value in MESSAGES or f"{node.value}_one" in MESSAGES:
+            if node.value in keys or f"{node.value}_one" in MESSAGES:
                 return
             if node.value in REASON_CODES:
                 return
@@ -281,6 +285,53 @@ def test_every_reader_surface_says_whose_words_it_carries():
         RUNTIME_TEXT,
         USER_TEXT,
         NOT_READ,
+    }
+
+
+def test_the_title_of_a_progress_reference_is_a_classified_reader_surface():
+    """The one free text a progress frame carries is a reference's title.
+
+    Every place that builds a reference with a title is a surface of its own
+    (``ProgressRef.title``), so a new producer of titles, a search naming its
+    sources say, fails the derivation above until it says whose words they
+    are. Today the analysis names the documents it opened by the titles their
+    users gave them.
+    """
+    assert READER_TEXT_ARGUMENTS["ProgressRef"] == ("title",)
+    titled = {key for key in _reader_surfaces() if ":ProgressRef.title=" in key}
+    assert titled == {"plugins.documents.sweep:ProgressRef.title=title"}
+    assert READER_TEXT_AUTHOR["plugins.documents.sweep:ProgressRef.title=title"] == USER_TEXT
+
+
+def test_the_live_answer_text_is_a_classified_reader_surface():
+    """What the model writes reaches the reader while it writes: each call that hands an answer's text to the
+    answer writer is a surface of its own, its text the model's, and every bundle of it passes the run's reader
+    guard. One hands it a model turn's text, the other the finished answer of a run without model turns."""
+    assert READER_TEXT_ARGUMENTS["stream_answer_text"] == ("text",)
+    live = {key for key in _reader_surfaces() if ":stream_answer_text.text=" in key}
+    assert live == {
+        "harness.runtime.stream:stream_answer_text.text=text",
+        "services.run_service:stream_answer_text.text=piece",
+    }
+    assert {READER_TEXT_AUTHOR[key] for key in live} == {MODEL_TEXT_GUARDED}
+
+
+def test_the_finished_answer_of_a_run_without_model_turns_is_a_classified_reader_surface():
+    """A research, knowledge or direct run sends its finished answer through the answer writer, as the frames of
+    one message: the call that hands the writer the text is a surface of its own, the model's text its algorithm
+    checked. The publication's bracket around it carries the answer's size and no text, so it is no surface."""
+    assert "emit_answer" not in READER_TEXT_ARGUMENTS
+    finished = {key for key in _reader_surfaces() if key.startswith("services.run_service:")}
+    assert finished == {"services.run_service:stream_answer_text.text=piece"}
+    assert READER_TEXT_AUTHOR["services.run_service:stream_answer_text.text=piece"] == MODEL_TEXT_GUARDED
+
+
+def test_the_text_a_stop_kept_is_classified_like_the_answer():
+    """The stop path keeps the guarded live text as the run's interrupted answer, named like the published one."""
+    kept = {key: author for key, author in READER_TEXT_AUTHOR.items() if ":keep_interrupted_answer." in key}
+    assert kept == {
+        "services.agent_answer_publisher:keep_interrupted_answer.title=title": RUNTIME_TEXT,
+        "services.agent_answer_publisher:keep_interrupted_answer.content_markdown=text": MODEL_TEXT_GUARDED,
     }
 
 
@@ -348,12 +399,24 @@ def test_no_reader_surface_writes_text_in_one_fixed_language():
     )
 
 
-def test_the_narration_choke_point_is_the_only_narration_emitter():
-    """Deriving from ``_emit_narration`` is only worth something if it is one.
+GUARDED_EMITTERS = {
+    "emit_narration": ("NARRATION_EVENT", NARRATION_EVENT),
+    "emit_review_findings": ("REVIEW_FINDINGS_EVENT", "inqtrix.agent.review.findings"),
+}
+"""The emitters that guard what they send, each with the one event it sends.
 
-    The enumeration reads narration surfaces off the calls to that helper.
-    A second place emitting ``NARRATION_EVENT`` would be a reader surface
-    the list cannot see, and the guard inside the helper would not run for
+The transcript narration and the review's findings: both carry a model's
+text to a reader, both take the run's guard as a required argument, and
+each is the single sender of its event."""
+
+
+@pytest.mark.parametrize(("constant", "event_type"), GUARDED_EMITTERS.values())
+def test_a_guarded_emitter_is_the_only_sender_of_its_event(constant, event_type):
+    """Deriving from an emitter is only worth something if it is one.
+
+    The enumeration reads these surfaces off the calls to their emitter.
+    A second place sending the emitter's event would be a reader surface
+    the list cannot see, and the guard inside the emitter would not run for
     it either — one hole, counted twice.
 
     The event is looked for in all three spellings it can have, because
@@ -371,18 +434,18 @@ def test_the_narration_choke_point_is_the_only_narration_emitter():
                 continue
             first = node.args[0]
             names = (
-                isinstance(first, ast.Name) and first.id == "NARRATION_EVENT"
+                isinstance(first, ast.Name) and first.id == constant
             ) or (
                 isinstance(first, ast.Attribute)
-                and first.attr == "NARRATION_EVENT"
+                and first.attr == constant
             ) or (
                 isinstance(first, ast.Constant)
-                and first.value == NARRATION_EVENT
+                and first.value == event_type
             )
             if names:
                 emitters.append(f"{path}:{node.lineno}")
     assert len(emitters) == 1, (
-        f"NARRATION_EVENT is emitted from more than one place: {emitters}"
+        f"{constant} is not emitted from exactly one place: {emitters}"
     )
 
 
@@ -436,21 +499,21 @@ def test_the_artifact_port_declares_the_arguments_the_list_reads(argument):
     """The reader-text arguments are the port's arguments, not a guess."""
     import inspect
 
-    from inqtrix.agents.control_ports import AgentControlStore
+    from inqtrix.harness.contracts.control import AgentControlStore
 
     signature = inspect.signature(AgentControlStore.upsert_artifact)
     assert argument in signature.parameters
     assert argument in READER_TEXT_ARGUMENTS["upsert_artifact"]
 
 
-NARRATION_GUARDS = frozenset({
+EMITTER_GUARDS = frozenset({
     # The kernel's own projection, built from the same inputs its canvas
     # write uses.
     "deps.guard_reader_text",
-    # The kernel's again, from a middleware that holds its deps on self.
-    "self.deps.guard_reader_text",
+    # The kernel's again, from the segment's own narrate on its deps.
+    "self.guard_reader_text",
 })
-"""The guards a narration line may be emitted with.
+"""The guards a narration line or the review's findings may be emitted with.
 
 The emitter requires a ``guard`` argument, which stops a caller from
 forgetting one - but not from passing something that guards nothing. An
@@ -460,7 +523,8 @@ signature alone passes with every kernel guard replaced by
 """
 
 
-def test_every_narration_line_is_emitted_with_a_real_guard():
+@pytest.mark.parametrize("emitter", GUARDED_EMITTERS)
+def test_every_guarded_emission_passes_a_real_guard(emitter):
     """A guard argument nobody checks is a shape, not a guarantee.
 
     Naming the permitted expressions here rather than deriving them is
@@ -480,17 +544,17 @@ def test_every_narration_line_is_emitted_with_a_real_guard():
             # THE shared emitter only. A wrapper reaches the reader through
             # this call like everyone else, so checking here covers every
             # path without knowing the wrappers.
-            if name != "emit_narration":
+            if name != emitter:
                 continue
             guards = [kw for kw in node.keywords if kw.arg == "guard"]
-            assert guards, f"{path.name}:{node.lineno} emits a narration line without a guard"
+            assert guards, f"{path.name}:{node.lineno} calls {emitter} without a guard"
             passed.setdefault(ast.unparse(guards[0].value), []).append(
                 f"{path.name}:{node.lineno}"
             )
-    assert passed, "no narration emission found at all"
-    unknown = set(passed) - NARRATION_GUARDS
+    assert passed, f"no {emitter} call found at all"
+    unknown = set(passed) - EMITTER_GUARDS
     assert not unknown, (
-        "a narration line is emitted with something that is not a known guard: "
+        f"{emitter} is called with something that is not a known guard: "
         + "; ".join(f"{expr} at {', '.join(passed[expr])}" for expr in sorted(unknown))
     )
 
@@ -514,7 +578,7 @@ READER_TEXT_GUARDS = frozenset({
 })
 """What counts as checking, by name.
 
-Named rather than derived, for the same reason ``NARRATION_GUARDS`` is:
+Named rather than derived, for the same reason ``EMITTER_GUARDS`` is:
 what makes a call a guard cannot be read off its syntax. The list is
 short and every entry is a binding of the one mechanism in
 ``report_quality`` — the kernel's, the function it binds, and the

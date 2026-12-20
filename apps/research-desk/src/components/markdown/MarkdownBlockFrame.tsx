@@ -12,6 +12,25 @@ import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 
+import type { OverflowEdges } from './overflowEdges'
+
+/** Outside the scroller so a copied figure or table contains no edge hints. */
+export function ScrollEdges({ edges, variant = 'figure' }: {
+  edges: OverflowEdges
+  variant?: 'chat' | 'report' | 'figure'
+}) {
+  return (['start', 'end'] as const).map((edge) => (
+    <span
+      aria-hidden
+      className="inqtrix-scroll-more"
+      data-edge={edge}
+      data-shown={edges[edge] ? '' : undefined}
+      data-variant={variant}
+      key={edge}
+    />
+  ))
+}
+
 export type MarkdownBlockActionStatus = 'error' | 'idle' | 'pending' | 'success'
 
 export type MarkdownBlockAction = {

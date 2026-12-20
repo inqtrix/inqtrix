@@ -10,6 +10,16 @@
  */
 export type RevisionEntry = { revision: number; status: string }
 
+/**
+ * The words a version stands under in the picker: the draft a reviewed
+ * answer started from and the text a stop cut off carry their own name.
+ */
+export function revisionLabelKey(status: string): 'revision' | 'revisionDraft' | 'revisionInterrupted' {
+  if (status === 'draft') return 'revisionDraft'
+  if (status === 'interrupted') return 'revisionInterrupted'
+  return 'revision'
+}
+
 export function selectableRevisions<T extends RevisionEntry>(
   revisions: readonly T[] | undefined,
   current: number,

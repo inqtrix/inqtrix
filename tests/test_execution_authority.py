@@ -17,7 +17,7 @@ from inqtrix.harness.contracts.results import RunRequest, RunResult
 from inqtrix.execution_authority import guard_provider_context, pinned_knowledge_collection_ids
 from inqtrix.harness.contracts.errors import AuthorizationRevoked
 from inqtrix.runs.memory_store import RunStore
-from inqtrix.runs.records import ANSWER_DELTA_MAX_BYTES, RunHandle
+from inqtrix.runs.records import RunHandle
 from inqtrix.services.run_service import execute_run_request
 from inqtrix.providers.base import (
     ChatTurn,
@@ -190,13 +190,11 @@ def test_malformed_persisted_knowledge_scope_fails_loudly(
 
 # --- Safepoint frequency ------------------------------------------------- #
 #
-# Until v0.2.0.5 RunHandle.emit ran a full authority check per EVENT, and
-# emit_answer fans the answer into one event per WORD: a 1500-word answer paid
-# ~1500 checks (actor probe + a row-locking store check + the pinned-dependency
-# probe each) AFTER the answer was already produced. None of it was pinned by a
-# test, and none of it was in the documented safepoint list
-# (docs/architecture/agent-platform.md) — which the surrounding code already
-# implements at its own explicit call sites.
+# Event emission is no safepoint (docs/architecture/agent-platform.md): an
+# authority check per event, or per part of a published answer, would cost an
+# actor probe, a row-locking store check and the pinned-dependency probe each,
+# after the answer was already produced. The checks stand at their own
+# explicit call sites: the admission and the two publication boundaries.
 
 
 def _stub_providers() -> ProviderContext:
@@ -247,7 +245,7 @@ def _running_run() -> tuple[RunStore, str, RunHandle]:
         time.sleep(0.01)
     else:  # pragma: no cover - the store failed to dispatch
         pytest.fail("run did not reach running")
-    _RELEASES.append(release)
+    _RELEASES.append((release, store))
     return store, run_id, RunHandle(store, run_id, CancelSignal())
 
 
@@ -266,16 +264,17 @@ def _segment_checking(check: Callable[[], None]) -> SegmentBinding:
     )
 
 
-_RELEASES: list[threading.Event] = []
+_RELEASES: list[tuple[threading.Event, RunStore]] = []
 
 
 @pytest.fixture(autouse=True)
 def _release_parked_work():
     """Let every parked work closure finish, whatever the test did."""
     yield
-    for event in _RELEASES:
+    while _RELEASES:
+        event, store = _RELEASES.pop()
         event.set()
-    _RELEASES.clear()
+        aio.call_from_thread(store.aclose())
 
 
 def _execute_with_counting_check(answer: str) -> tuple[int, list[dict[str, Any]]]:
@@ -317,40 +316,29 @@ def test_authority_checks_do_not_scale_with_answer_length() -> None:
     )
 
     assert short_checks == long_checks
-    # The deltas DO scale with the answer's size — otherwise the test would
-    # pass on a broken emit_answer that stopped streaming.
-    def _deltas(events: list[dict[str, Any]]) -> int:
-        return sum(
-            1 for e in events if e["type"] == "inqtrix.output_text.delta"
-        )
+    # Both answers WERE published, each with its own size: otherwise the test
+    # would pass on a broken publication that skipped its answer.
+    def _published_bytes(events: list[dict[str, Any]]) -> int:
+        return next(e["data"]["bytes"] for e in events if e["type"] == "inqtrix.answer.ready")
 
-    assert _deltas(long_events) > _deltas(short_events) >= 1
+    assert _published_bytes(long_events) > _published_bytes(short_events) > 0
 
 
-def test_a_finished_answer_is_published_in_byte_bounded_deltas() -> None:
-    """A finished answer is a few deltas, not one per word.
+def test_a_finished_answer_leaves_its_size_and_no_row_of_its_text() -> None:
+    """A finished answer is published as one bracket in the run's log.
 
-    Every delta is a durable event with its own sequence allocation and
-    execution-path check; publishing a finished answer word by word wrote
-    thousands of them and showed the text over twenty seconds although it
-    was complete. The deltas stay contiguous, so a reader rebuilds the exact
-    text, multi-byte characters included.
+    ``inqtrix.answer.started`` and ``inqtrix.answer.ready`` with the answer's
+    UTF-8 size stand next to each other; no row of the log carries the text,
+    which the result keeps whole and the live answer stream sends to viewers.
     """
     answer = " ".join(f"Wort{i} Größe" for i in range(3_000))
-    total = len(answer.encode("utf-8"))
     _checks, events = _execute_with_counting_check(answer)
-    deltas = [e["data"] for e in events if e["type"] == "inqtrix.output_text.delta"]
+    types = [e["type"] for e in events]
 
-    assert len(deltas) <= -(-total // ANSWER_DELTA_MAX_BYTES) + 1
-    offset = 0
-    for delta in deltas:
-        assert delta["offset"] == offset
-        size = len(delta["delta"].encode("utf-8"))
-        assert size <= ANSWER_DELTA_MAX_BYTES
-        offset += size
-    assert "".join(delta["delta"] for delta in deltas) == answer
+    assert types.index("inqtrix.answer.ready") == types.index("inqtrix.answer.started") + 1
+    assert not [e["type"] for e in events if "Wort2999" in str(e["data"])]
     ready = next(e["data"] for e in events if e["type"] == "inqtrix.answer.ready")
-    assert ready["bytes"] == total
+    assert ready["bytes"] == len(answer.encode("utf-8"))
 
 
 def test_event_emission_costs_no_authority_check() -> None:
@@ -363,7 +351,7 @@ def test_event_emission_costs_no_authority_check() -> None:
     assert checks == 3
 
 
-def test_revocation_before_publication_emits_no_answer_delta() -> None:
+def test_revocation_before_publication_publishes_nothing_of_the_answer() -> None:
     # Fail closed at the publication boundary: nothing of a revoked actor's
     # answer reaches the event stream.
     store, run_id, handle = _running_run()
@@ -392,7 +380,7 @@ def test_revocation_before_publication_emits_no_answer_delta() -> None:
         ))
     events = store.subscribe(run_id).replay
     assert not [
-        e for e in events if e["type"] == "inqtrix.output_text.delta"
+        e for e in events if e["type"].startswith("inqtrix.answer.")
     ]
 
 

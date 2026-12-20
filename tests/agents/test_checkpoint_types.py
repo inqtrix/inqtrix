@@ -30,7 +30,7 @@ pytest.importorskip("langchain")
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.base.id import uuid6
 
-from inqtrix.agents.checkpointing import CheckpointerHandle, blocked_checkpoint_types
+from inqtrix.runs.checkpointing import CheckpointerHandle, blocked_checkpoint_types
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
@@ -40,8 +40,9 @@ class ForeignThing:
     value: str
 
 
-def _put_and_load(saver) -> tuple[object, list[tuple[str, str]]]:
-    config = {"configurable": {"thread_id": "foreign", "checkpoint_ns": ""}}
+def _put_and_load(saver, config=None) -> tuple[object, list[tuple[str, str]]]:
+    if config is None:
+        config = {"configurable": {"thread_id": "foreign", "checkpoint_ns": ""}}
     checkpoint = empty_checkpoint()
     version = saver.get_next_version(None, None)
     checkpoint["channel_values"] = {"thing": ForeignThing("x")}
@@ -61,7 +62,7 @@ def test_a_foreign_class_in_a_checkpoint_loads_as_raw_data_and_is_reported(monke
     )
     saver = CheckpointerHandle(database_url=None, max_connections=0).saver()
 
-    with caplog.at_level(logging.WARNING, logger="inqtrix.agents.checkpointing"):
+    with caplog.at_level(logging.WARNING, logger="inqtrix.runs.checkpointing"):
         value, blocked = _put_and_load(saver)
 
     assert not isinstance(value, ForeignThing)
@@ -107,7 +108,7 @@ def test_the_list_holds_with_the_strict_switch_on_too() -> None:
     code = textwrap.dedent(
         """
         import json
-        from inqtrix.agents.checkpointing import CheckpointerHandle
+        from inqtrix.runs.checkpointing import CheckpointerHandle
         from tests.agents.test_checkpoint_types import ForeignThing, _put_and_load
 
         value, blocked = _put_and_load(CheckpointerHandle(database_url=None, max_connections=0).saver())
@@ -172,7 +173,7 @@ def test_a_kernel_run_whose_checkpoint_held_a_foreign_type_stops_before_any_node
             for row in client.get(f"/v1/runs/{run_id}/approvals").json()["data"]
             if row["status"] == "pending"
         ]
-        with caplog.at_level(logging.WARNING, logger="inqtrix.agents.checkpointing"):
+        with caplog.at_level(logging.WARNING, logger="inqtrix.runs.checkpointing"):
             decided = client.post(
                 f"/v1/runs/{run_id}/approvals/{approval['approval_id']}",
                 json={"decision": "approve"},
@@ -182,4 +183,6 @@ def test_a_kernel_run_whose_checkpoint_held_a_foreign_type_stops_before_any_node
 
     assert len(llm.chat_calls) == calls
     assert "outside the allowed list" in caplog.text
+    # The checkpoint stays as it is, for whoever looks at it next.
+    assert saver.get_tuple({"configurable": {"thread_id": run_id, "checkpoint_ns": ""}}) is not None
     assert "stored state" in json.dumps(summary)

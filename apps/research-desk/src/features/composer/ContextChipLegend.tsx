@@ -14,11 +14,27 @@ import { cn } from '@/lib/utils'
  */
 type ChipScope = 'pill' | 'pending'
 
+/** Reasons of a failed chip whose file has no usable prepared source on the server. */
+const SOURCE_MISSING_REASONS: ReadonlySet<string> = new Set(['content_empty', 'server_preparation_missing'])
+
+/** What a failed chip says: an error of its own, the text for a missing prepared source, or the general text. */
+export function failedChipText(
+  chip: { error?: string | null; readinessReason?: string | null },
+  labels: { attachmentFailed: string; attachmentSourceMissing: string },
+): string {
+  if (chip.error) return chip.error
+  return chip.readinessReason && SOURCE_MISSING_REASONS.has(chip.readinessReason)
+    ? labels.attachmentSourceMissing
+    : labels.attachmentFailed
+}
+
 type ContextChipLegendProps = {
   chips: ChatAttachmentChipModel[]
   /** Locale strings kept out of the shared component so it stays surface-agnostic. */
   labels: {
     attachmentFailed: string
+    /** A file whose prepared source on the server is empty or missing. */
+    attachmentSourceMissing: string
     attachmentPending: string
     attachmentRetry: string
     removeContext: string
@@ -191,7 +207,7 @@ export function ContextChipLegend({
             title={[
               chip.title,
               chip.readiness === 'pending' ? labels.attachmentPending : null,
-              chip.readiness === 'failed' ? chip.error ?? labels.attachmentFailed : null,
+              chip.readiness === 'failed' ? failedChipText(chip, labels) : null,
               canReorder ? labels.reorderHint : null,
             ].filter(Boolean).join(' · ')}
           >
@@ -231,7 +247,7 @@ export function ContextChipLegend({
             )}
             {chip.readiness === 'failed' && (
               <span className="max-w-48 shrink truncate t-hint font-medium">
-                {chip.error ?? labels.attachmentFailed}
+                {failedChipText(chip, labels)}
               </span>
             )}
             {chip.readiness === 'failed' && chip.retryAssetIds.length > 0 && onRetry && (

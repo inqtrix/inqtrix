@@ -13,8 +13,9 @@ import pytest
 
 pytest.importorskip("langchain")
 
-from inqtrix.agents import harness  # noqa: E402
+from inqtrix.harness.runtime import graph_build as harness  # noqa: E402
 from inqtrix.agents.prompts import KERNEL_TODO_SYSTEM_PROMPT, KERNEL_TODO_TOOL_DESCRIPTION  # noqa: E402
+from inqtrix.agents.prompts import KERNEL_TODO_TEXTS  # noqa: E402
 
 
 def _planners(monkeypatch, **options: Any) -> list[Any]:
@@ -24,7 +25,7 @@ def _planners(monkeypatch, **options: Any) -> list[Any]:
     built: dict[str, Any] = {}
     monkeypatch.setattr(langchain.agents, "create_agent", lambda model, **kwargs: built.update(kwargs) or object())
 
-    harness.build_kernel_agent(object(), tools=[], system_prompt="", **options)
+    harness.build_kernel_agent(object(), tools=[], system_prompt="", **options, todo_texts=KERNEL_TODO_TEXTS)
 
     return [middleware for middleware in built["middleware"] if isinstance(middleware, TodoListMiddleware)]
 

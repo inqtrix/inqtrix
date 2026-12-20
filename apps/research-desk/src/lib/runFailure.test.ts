@@ -15,8 +15,6 @@ describe('runFailureText', () => {
   })
 
   it('turns the machine code into a sentence that names the consequence', () => {
-    // A user was shown "all_tasks_failed" — a word from inside the
-    // engine, with no hint of what it meant.
     const text = runFailureText('all_tasks_failed', de)
     expect(text).not.toBe('all_tasks_failed')
     expect(text).toContain('kein Ergebnis')
@@ -57,6 +55,12 @@ describe('runFailureText', () => {
       .toBe('Der Auftrag wurde gestoppt, weil ein benötigter Zugriff nicht mehr erlaubt ist.')
     expect(runFailureText(detail, translations.en, 'authorization_revoked'))
       .toBe('The task was stopped because access it needs is no longer permitted.')
+  })
+
+  it('explains why a saved conversation could not continue in both locales', () => {
+    const code = 'checkpoint_order_unsafe'
+    expect(runFailureText('Server detail', de, code)).toContain('Der bisherige Stand bleibt erhalten.')
+    expect(runFailureText('Server detail', translations.en, code)).toContain('The previous state was preserved.')
   })
 
   it('leaves an empty failure empty', () => {

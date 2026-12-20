@@ -12,15 +12,17 @@ Pinned here:
   the live tail;
 - it is transport state: no ``sequence``, and it never appears in the
   persisted buffer (the ``?format=json`` page);
+- it names the event contract version, so a page left open while the
+  server was rolled out learns of a new contract on its next stream;
 - a terminal run's stream (ends right after its replay) has NO marker —
   the existing byte-snapshot in ``test_sse_snapshot.py`` stays valid.
 
 The TestClient does not deliver SSE chunks incrementally (the body
 arrives once the stream ends), so the running-run test synchronises on
-the STORE's subscriber registration instead of on stream reads: a
-helper thread holds the run in RUNNING, waits until the events route has
-attached its queue (``record.subscribers``), and only then releases the
-worker. Everything the subscriber saw before that release is replay by
+the store's tail instead of on stream reads: a helper thread holds the
+run in RUNNING, waits until the events route has joined the run's tail
+(``run_store.tail.viewers``), and only then releases the worker.
+Everything the subscriber saw before that release is replay by
 construction; the terminal tail is live.
 """
 
@@ -30,6 +32,7 @@ import json
 import threading
 
 import inqtrix.research.web_research as web_research_module
+from inqtrix.harness.contracts.events import EVENT_CONTRACT_VERSION
 
 from tests.contract._app import (
     make_contract_client,
@@ -60,17 +63,17 @@ def test_running_stream_emits_one_marker_after_the_replay(monkeypatch):
     with make_contract_client() as client:
         created = client.post("/v1/runs", json={"question": "Läuft?"}).json()
         run_id = created["run_id"]
-        wait_for_run_status(client, run_id, "running")
+        # A queued progress event belongs to replay only once its bundle has landed.
+        wait_for_run_status(client, run_id, "running", current_node="plan")
 
-        # The in-memory store the routes serve from; reaching into
-        # ``record.subscribers`` is what makes the race-free sequencing
-        # possible (see module docstring).
+        # The in-memory store the routes serve from; its tail says when
+        # the stream joined, which makes the race-free sequencing possible
+        # (see module docstring).
         run_store = client.app.state.container.run_store
-        record = run_store._records[run_id]  # noqa: SLF001 - test-only probe
 
         def release_once_subscribed() -> None:
             for _ in range(500):
-                if record.subscribers:
+                if run_store.tail.viewers(run_id):
                     break
                 threading.Event().wait(0.01)
             release.set()
@@ -98,6 +101,7 @@ def test_running_stream_emits_one_marker_after_the_replay(monkeypatch):
         # cursors, but still addressed to the run.
         assert "sequence" not in marker
         assert marker["run_id"] == run_id
+        assert marker["event_contract_version"] == EVENT_CONTRACT_VERSION
 
         # Everything before the marker is the replay; the progress line the
         # worker emitted before the subscription attached must be in it.

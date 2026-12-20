@@ -92,11 +92,11 @@ function readSidebarWidth(): number | null {
  * administration open as windows, from the menu or after a sign-out that
  * failed: the frame names the control the focus returns to when a window
  * closes. */
-export type FrameAccount = Omit<AccountMenuProps, 'onLogout' | 'onOpenAdmin' | 'onOpenSettings' | 'places'> & {
+export type FrameAccount = Omit<AccountMenuProps, 'onLogout' | 'onOpenAdmin' | 'onOpenSettings' | 'onOpenQuota' | 'places'> & {
   onLogout: (returnFocusTo: HTMLElement | null) => void
   /** Left out for whoever does not administer. */
   onOpenAdmin?: (returnFocusTo: HTMLElement | null) => void
-  onOpenSettings: (returnFocusTo: HTMLElement | null) => void
+  onOpenSettings: (returnFocusTo: HTMLElement | null, section?: 'general') => void
 }
 
 /** A working surface's list as the shell draws it in the sidebar, on every
@@ -449,6 +449,7 @@ export function AppFrame({
     ...menu,
     onLogout: logout,
     onOpenAdmin: onOpenAdmin ? openWindow(onOpenAdmin) : undefined,
+    onOpenQuota: openWindow((target) => onOpenSettings(target, 'general')),
     onOpenSettings: openWindow(onOpenSettings),
     places: LIBRARY_PLACES.map((place) => ({
       attention: place.view === 'deep-research' && (research?.items.length ?? 0) > 0 ? t.deepResearch.placeAttention : undefined,
@@ -739,7 +740,7 @@ function SidebarBody({
   return (
     <>
       {mode === 'agent' ? (
-        <nav aria-label={t.frame.areas} className="inqtrix-frame-actions flex shrink-0 flex-col gap-0.5 px-2" data-frame-areas>
+        <nav aria-label={t.frame.areas} className="inqtrix-frame-actions flex shrink-0 flex-col gap-1.5 px-2" data-frame-areas>
           <NavRow busy={newPending} icon={newPending ? LoaderCircle : Plus} label={newLabel} onClick={onNew} />
           {LIBRARY_PLACES.map((place) => (
             <NavRow

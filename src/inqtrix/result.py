@@ -20,6 +20,7 @@ from pydantic import (
     model_validator,
 )
 
+from inqtrix.harness.contracts.tiers import TierId
 from inqtrix.harness.contracts.results import SourcePolicy
 from inqtrix.evidence import (
     pinned_tiers_from_records,
@@ -227,23 +228,10 @@ def reported_usage(
 ) -> tuple[dict[str, Any], str]:
     """The token count a reader is shown, and what that count covers.
 
-    ``usage`` is one SEGMENT's delta, and deliberately so: the quota
-    books it after every segment, and a cumulative value there would be
-    charged again for every earlier segment. An engine that also keeps a
-    running count publishes it as ``usage_total``; only that one is the
-    run.
-
-    The scope travels WITH the number because a run that parks has
-    several segments - roles park their parent, so every deep run does -
-    and the last segment's delta is not the run's spend. A field named
-    for the run that carries a segment is not a rounding error, it is a
-    wrong answer to the question a reader asked.
-
-    Three places show this number - the trace, the wire, and the report
-    metrics - and it lives HERE, at the lowest of the three, so that they
-    cannot answer differently. They did not differ; the expressions were
-    simply spelled twice, which is the state a single edit point exists
-    to prevent rather than the damage it prevents.
+    The trace, export and report metrics share this projection. A managed
+    run reports measured usage across segments and folded children. The
+    result of an execution without a cumulative account covers only its
+    segment. Neither value triggers a quota charge.
     """
     total = result_state.get("usage_total")
     if total:
@@ -372,10 +360,8 @@ class AgentExecution(BaseModel):
         description="Effective response form: auto, chat, or canvas."
     )
     """Effective response form: auto, chat, or canvas."""
-    depth: Literal["normal", "deep"] = Field(
-        description="Effective run depth: normal or deep."
-    )
-    """Effective run depth: normal or deep."""
+    live_text: bool | None = Field(default=None, description="Whether the resolved agent model streams text.")
+    tier: TierId | None = Field(default=None, description="Execution tier, absent in historical snapshots.")
     model: str = Field(
         description="Resolved model id, or an empty string when unresolved."
     )
@@ -2205,6 +2191,11 @@ class ResearchResult(BaseModel):
         ),
     )
     """Exact source list rendered in the final report's ``Referenzen`` appendix, in display order and not capped by :meth:`from_raw`. UI clients should use this for evidence tabs that need to match the report text."""
+    stop_reason: Literal["budget", "deadline"] | None = Field(
+        default=None,
+        description="Why research ended before another search round to preserve the answer allowance.",
+    )
+    """The budget or time boundary that ended exploration, when applicable."""
     top_claims: list[Claim] = Field(
         default_factory=list,
         description=(
@@ -2288,6 +2279,8 @@ class ResearchResult(BaseModel):
 
         if export_options.include_answer:
             payload["answer"] = self.answer
+        if self.stop_reason:
+            payload["stop_reason"] = self.stop_reason
 
         if export_options.include_metrics:
             payload["metrics"] = self.metrics.model_dump()
@@ -2509,6 +2502,9 @@ class ResearchResult(BaseModel):
 
         return cls(
             answer=raw.get("answer", ""),
+            stop_reason=(
+                result_state["_stop_reason"] if result_state.get("_stop_reason") in ("budget", "deadline") else None
+            ),
             metrics=metrics,
             top_sources=top_sources,
             references=references,

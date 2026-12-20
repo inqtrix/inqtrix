@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 import uuid
@@ -12,6 +13,8 @@ import pytest
 import inqtrix.runs.memory_store as runs_module
 from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.exceptions import RunNotFound
+from inqtrix.harness.contracts.segments import ProgressRoute
+from inqtrix.runs import event_tail
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import (
     RunActive,
@@ -382,8 +385,7 @@ def test_delete_removes_terminal_run_for_owner() -> None:
     assert run_id != "local_del_1"
     store.delete(run_id, workspace_id="ws_owner", requester_user_id=OWNER_1)
 
-    # The run is gone from the durable surface, so a reload cannot re-hydrate
-    # it (the regression behind "deleted report comes back").
+    # A reload must not restore a deleted report from durable storage.
     assert store.list(workspace_id="ws_owner") == []
     with pytest.raises(RunNotFound):
         store.get(run_id, workspace_id="ws_owner")
@@ -433,7 +435,7 @@ def test_a_child_report_reads_an_owned_child_with_the_runs_visibility() -> None:
     from types import SimpleNamespace
 
     from inqtrix.agents.control_memory import MemoryAgentControlStore
-    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps
     from inqtrix.agents.kernel.projections.children import _child_report
     from tests._process_loop import run_on_configured_loop
 
@@ -453,14 +455,15 @@ def test_a_child_report_reads_an_owned_child_with_the_runs_visibility() -> None:
     row = store.get(child_id, visible_to=owner)
 
     async def report(visible_to: Any) -> str:
-        set_kernel_deps(
-            KernelDeps(
-                run_id="run_parent", control=MemoryAgentControlStore(), platform=None, llm=None, model="m",
-                reasoning_effort=None,
-                timeout=1, run_service=SimpleNamespace(run_store=store), visible_to=visible_to,
-            )
+        deps = KernelDeps(
+            run_id="run_parent", control=MemoryAgentControlStore(), platform=None, llm=None, model="m",
+            reasoning_effort=None,
+            timeout=1, run_service=SimpleNamespace(run_store=store), visible_to=visible_to,
         )
-        return await _child_report(row, mode="research", condensed=True)
+        ids = []
+        text = await _child_report(deps, row, mode="research", condensed=True, evidence_ids=ids)
+        assert ids == []
+        return text
 
     async def with_and_without_the_owner() -> str:
         # The kernel reads the child report on the process loop.
@@ -999,26 +1002,100 @@ def test_subscribe_replays_buffered_events_and_receives_live_events() -> None:
     run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=on_lane(observable_work))
     _wait_until(lambda: started.is_set())
 
-    subscription = store.subscribe(run["run_id"])
-    try:
-        event_types = [event["type"] for event in subscription.replay]
-        assert "inqtrix.run.queued" in event_types
-        assert "inqtrix.progress.message" in event_types
+    async def replay_and_live() -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any]]:
+        subscription = await store.asubscribe(run["run_id"])
+        try:
+            replayed = list(subscription.replay)
+            # Live emit while the run still executes (a terminal run's log is
+            # closed -- see test_emit_after_terminal_is_dropped_loudly).
+            store.emit(run["run_id"], "inqtrix.debug", {"snapshot": {"round": 1}})
+            live = await subscription.next_frame(1.0)
+            return replayed, live, store.get(run["run_id"])
+        finally:
+            subscription.close()
 
-        # Live emit while the run still executes (a terminal run's log is
-        # closed -- see test_emit_after_terminal_is_dropped_loudly).
-        store.emit(run["run_id"], "inqtrix.debug", {"snapshot": {"round": 1}})
-        snapshot_event: dict[str, Any] = subscription.queue.get(timeout=1)
-        live_event: dict[str, Any] = subscription.queue.get(timeout=1)
-        assert snapshot_event["type"] == "inqtrix.run.snapshot"
-        assert snapshot_event["data"]["snapshot"]["round"] == 1
-        assert live_event["type"] == "inqtrix.debug"
-        assert live_event["data"]["snapshot"]["round"] == 1
-        assert store.get(run["run_id"])["snapshot"]["round"] == 1
+    try:
+        replayed, live_event, summary = asyncio.run(replay_and_live())
     finally:
         release.set()
-        subscription.close()
+    assert "inqtrix.run.queued" in [event["type"] for event in replayed]
+    assert "inqtrix.progress.message" in [event["type"] for event in replayed]
+    # The carrier writes the run's snapshot and carries it itself: no row of its own comes before it.
+    assert live_event is not None and live_event["type"] == "inqtrix.debug"
+    assert live_event["data"]["snapshot"] == {"round": 1}
+    assert live_event["sequence"] == replayed[-1]["sequence"] + 1
+    assert summary["snapshot"] == {"round": 1}
+    assert "inqtrix.run.snapshot" not in [event["type"] for event in replayed]
     _wait_until(lambda: store.get(run["run_id"])["status"] == "completed")
+
+
+def test_the_terminal_event_ends_a_memory_stream_without_the_fallback_poll(monkeypatch) -> None:
+    """The append of the terminal event wakes the tail; the fallback poll never runs here."""
+    monkeypatch.setattr(event_tail, "FALLBACK_POLL_SECONDS", 3600.0)
+    store = _store()
+    started = threading.Event()
+    release = threading.Event()
+
+    def held(handle: RunHandle) -> None:
+        started.set()
+        release.wait(timeout=5)
+        handle.complete({})
+
+    run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=on_lane(held))
+    _wait_until(lambda: started.is_set())
+
+    async def until_the_end() -> list[str]:
+        subscription = await store.asubscribe(run["run_id"])
+        types: list[str] = []
+        try:
+            release.set()
+            while (frame := await subscription.next_frame(5.0)) is not None:
+                types.append(frame["type"])
+                if frame["type"] == "inqtrix.run.completed":
+                    break
+        finally:
+            subscription.close()
+        return types
+
+    try:
+        types = asyncio.run(until_the_end())
+    finally:
+        release.set()
+    assert types[-1:] == ["inqtrix.run.completed"]
+
+
+def test_a_ring_that_rolled_over_before_the_tail_read_it_ends_the_stream_with_a_gap_frame() -> None:
+    """More events than the ring holds between two reads of the tail: the viewer learns it, never skips silently."""
+    store = _store(event_buffer_size=10)
+    started = threading.Event()
+    release = threading.Event()
+
+    def held(handle: RunHandle) -> None:
+        started.set()
+        release.wait(timeout=5)
+        handle.complete({})
+
+    run = store.submit(mode="research", workflow_contract=1, question="q", stack_name="default", work=on_lane(held))
+    _wait_until(lambda: started.is_set())
+
+    async def flood_then_read() -> tuple[int, dict[str, Any] | None, bool]:
+        subscription = await store.asubscribe(run["run_id"])
+        try:
+            # Delivered as the route delivers the replay.
+            joined_at = [subscription.link(event) for event in subscription.replay][-1]["sequence"]
+            # No await in between: the tail reads only after the ring has rolled over.
+            for number in range(15):
+                store.emit(run["run_id"], "inqtrix.progress.message", {"message": f"Zeile {number}"})
+            return joined_at, await subscription.next_frame(5.0), subscription.ended
+        finally:
+            subscription.close()
+
+    try:
+        joined_at, frame, ended = asyncio.run(flood_then_read())
+    finally:
+        release.set()
+    assert frame == {"type": "inqtrix.stream.gap", "run_id": run["run_id"], "scope": "durable", "after": joined_at}
+    assert ended is True
 
 
 def test_format_sse_event_uses_event_type_and_json_payload() -> None:
@@ -1338,6 +1415,39 @@ def test_resume_requires_a_waiting_run() -> None:
         store.resume_run("run_unbekannt")
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_wait_for_a_person_ends_on_both_resume_and_cancel(resume):
+    from inqtrix.harness import BUDGET_TRANSITIONS
+    from inqtrix.harness.contracts.budget import BudgetLimits, RootBudget
+
+    store = _store()
+    store.budget_transitions = BUDGET_TRANSITIONS
+    calls = []
+
+    def work(handle):
+        calls.append(True)
+        if len(calls) == 1:
+            handle.wait("waiting_for_input")
+        else:
+            handle.complete({})
+
+    summary = store.submit(
+        mode="agent_kernel", workflow_contract=1, question="Task", stack_name="default", work=on_lane(work),
+        root_budget=RootBudget(tier="standard", limits=BudgetLimits(hard_wall_seconds=600)),
+    )
+    rid = summary["run_id"]
+    _wait_until(lambda: store.get(rid)["status"] == "waiting_for_input")
+    paused = store.budget_accounts[rid]
+    assert paused.human_waits_open == 1 and paused.human_wait_since is not None
+    if resume:
+        store.resume_run(rid)
+        _wait_until(lambda: store.get(rid)["status"] == "completed")
+    else:
+        store.cancel(rid)
+    assert store.budget_accounts[rid].human_waits_open == 0
+    assert store.budget_accounts[rid].human_wait_since is None
+
+
 def test_cancel_while_waiting_is_immediate_with_visible_reason() -> None:
     store = _store(max_concurrent=1, max_queue_size=2)
 
@@ -1515,6 +1625,41 @@ def test_nested_children_use_canonical_root_and_cancel_recursively() -> None:
         )
 
 
+def test_the_dispatch_names_where_a_runs_progress_goes_its_ancestors_parent_first() -> None:
+    """The handle of each run names its viewers' tenant, every ancestor up to the root, and whether it is incognito."""
+    store = _store(max_concurrent=3, max_queue_size=6)
+    routes: dict[str, Any] = {}
+    release = threading.Event()
+
+    def capture(handle: RunHandle) -> None:
+        routes[handle.run_id] = handle.progress_route
+        release.wait(timeout=2)
+        handle.complete({})
+
+    common = {"mode": "research", "workflow_contract": 1, "stack_name": "default", "work": on_lane(capture)}
+    root = store.submit(question="root", kind="agent", created_by_tenant_id="tenant_a", **common)
+    child = store.submit(question="child", kind="agent_child", parent_run_id=root["run_id"], **common)
+    grandchild = store.submit(
+        question="grandchild",
+        kind="agent_child",
+        parent_run_id=child["run_id"],
+        request_payload={"body": {"incognito": True}},
+        **common,
+    )
+    try:
+        _wait_until(lambda: len(routes) == 3)
+    finally:
+        release.set()
+    for run in (root, child, grandchild):
+        _wait_until(lambda run_id=run["run_id"]: store.get(run_id)["status"] == "completed")
+
+    assert routes == {
+        root["run_id"]: ProgressRoute("tenant_a", (), False),
+        child["run_id"]: ProgressRoute("tenant_a", (root["run_id"],), False),
+        grandchild["run_id"]: ProgressRoute("tenant_a", (child["run_id"], root["run_id"]), True),
+    }
+
+
 def test_origin_key_submit_or_find_is_atomic_in_memory() -> None:
     store = _store(max_concurrent=1, max_queue_size=6)
     release = threading.Event()
@@ -1672,22 +1817,32 @@ def test_waiting_ttl_auto_cancels_with_approval_timeout() -> None:
         subscription.close()
 
 
-def test_replay_after_filters_replay_only_by_sequence() -> None:
-    from inqtrix.runs.shared import replay_after
+def test_the_replay_reads_only_events_after_its_cursor_in_pages() -> None:
+    store = _store(event_buffer_size=50)
 
-    replay = [
-        {"type": "a", "sequence": 1},
-        {"type": "b", "sequence": 2},
-        {"type": "c", "sequence": 3},
-    ]
+    def body(handle: Any) -> None:
+        for index in range(4):
+            handle.emit("inqtrix.progress.message", {"message": f"Zeile {index}"})
+        handle.complete({"answer": "fertig"})
 
-    assert replay_after(replay, None) == replay
-    assert replay_after(replay, 1) == replay[1:]
-    assert replay_after(replay, 3) == []
-    assert replay_after(replay, 99) == []
-    # Events without a sequence must never be dropped silently.
-    unmarked = [{"type": "x"}]
-    assert replay_after(unmarked, 5) == unmarked
+    run_id = store.submit(
+        mode="research", workflow_contract=1, question="Wiedergabe", stack_name="default", work=on_lane(body)
+    )["run_id"]
+    _wait_until(lambda: store.get(run_id)["status"] == "completed", timeout=5)
+    last = store.subscribe(run_id, stream=False).replay[-1]["sequence"]
+
+    first = store.subscribe(run_id, after=3, limit=2, stream=False)
+    rest = store.subscribe(run_id, after=5, stream=False)
+    stream = store.subscribe(run_id, after=3, limit=2)
+    stream.close()
+
+    assert [event["sequence"] for event in first.replay] == [4, 5]
+    assert (first.has_more, first.terminal) == (True, False)
+    assert [event["sequence"] for event in rest.replay] == list(range(6, last + 1))
+    assert (rest.has_more, rest.terminal) == (False, True)
+    # A stream replays every page before its live tail.
+    assert [event["sequence"] for event in stream.replay] == list(range(4, last + 1))
+    assert stream.has_more is False
 
 
 def test_resume_during_park_unwind_defers_to_the_worker() -> None:
@@ -2076,8 +2231,8 @@ def test_child_projection_is_bounded_and_preserves_parent_snapshot() -> None:
     assert queued_count == 1
     store.emit(
         child["run_id"],
-        "inqtrix.output_text.delta",
-        {"delta": "provider output"},
+        "inqtrix.answer.started",
+        {"artifact_id": "art_child", "publication_id": "pub_child", "status": "writing"},
     )
     assert len(projected_events()) == queued_count
     store.emit(
@@ -2213,7 +2368,7 @@ def test_a_park_after_a_stop_request_ends_the_segment_as_a_stop() -> None:
     """A stop that stood before the park cancels the run; the handle must not report a park."""
     import threading
 
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
 
     store = _store(max_concurrent=1, max_queue_size=2)
     stop_requested = threading.Event()
@@ -2225,6 +2380,8 @@ def test_a_park_after_a_stop_request_ends_the_segment_as_a_stop() -> None:
             handle.wait("waiting_for_input")
         except AgentCancelled:
             seen["raised"] = True
+            assert not handle.terminal_landed
+            handle.cancel("client_requested_cancel")
         seen["parked"] = handle.parked
         seen["landed"] = handle.terminal_landed
 
@@ -2244,7 +2401,7 @@ def test_a_park_after_a_stop_request_ends_the_segment_as_a_stop() -> None:
 
 
 def test_a_handle_whose_run_already_ended_writes_no_second_end() -> None:
-    """After a park that a standing stop turned into a cancel, the run service's cancel writes nothing more."""
+    """Once a terminal write landed, another cancellation writes nothing more."""
     import asyncio
 
     from inqtrix.harness.contracts.segments import CancelSignal
@@ -2265,3 +2422,35 @@ def test_a_handle_whose_run_already_ended_writes_no_second_end() -> None:
 
     assert store.cancels == []
     assert handle.terminal_landed is True
+
+
+def test_a_child_takes_its_session_from_the_root_not_from_the_caller() -> None:
+    """The root row owns the lineage, as in the durable store: a caller cannot place a child in another session."""
+    store = _store(max_concurrent=2, max_queue_size=4)
+    release = threading.Event()
+    root = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="auftrag",
+        stack_name="default",
+        work=on_lane(lambda handle: (release.wait(timeout=2), handle.complete({}))),
+        kind="agent",
+        session_id="sess-root",
+    )
+    _wait_until(lambda: store.get(root["run_id"])["status"] == "running")
+
+    child = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="teilaufgabe",
+        stack_name="default",
+        work=lambda handle: handle.complete({}),
+        kind="agent_child",
+        parent_run_id=root["run_id"],
+        root_run_id=root["run_id"],
+        session_id="sess-caller",
+    )
+    release.set()
+
+    assert child["session_id"] == "sess-root"
+    _wait_until(lambda: store.get(root["run_id"])["status"] == "completed")

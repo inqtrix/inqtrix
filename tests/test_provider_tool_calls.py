@@ -14,13 +14,16 @@ from unittest.mock import MagicMock
 import pytest
 
 from inqtrix.providers.azure import AzureOpenAILLM
-from inqtrix.exceptions import AgentStructuredOutputError
+from inqtrix.harness.contracts.errors import AgentStructuredOutputError
 from inqtrix.providers.base import (
     ChatTurn,
     LLMProvider,
     chat_turn_from_openai_response,
 )
 from tests._sdk_doubles import serve_sdk_calls
+
+
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
 
 
 def _tool_call(call_id: str, name: str, arguments: str):
@@ -157,15 +160,15 @@ def test_the_openai_adapter_chat_without_tools_omits_the_parameter():
     assert "tools" not in client.chat.completions.create.call_args.kwargs
 
 
-def test_configured_provider_forwards_tool_calling():
-    """The wrapper must not swallow a custom provider's tool capability.
-
-    Same bug class its ``llm_capabilities`` forward guards against: a
-    wrapped tool-capable provider inheriting the base defaults would
-    read as tool-incapable and fail the kernel registration gate.
-    """
-    from inqtrix.providers.base import ConfiguredLLMProvider
+def test_gateway_resolves_custom_tool_calls_and_preserves_capabilities():
+    from inqtrix.harness.contracts.model import ModelRequest
+    from inqtrix.providers.gateway import ModelGateway
     from inqtrix.settings import ModelSettings
+    from tests._process_loop import run_on_configured_loop
+
+    def send(gateway):
+        request = ModelRequest(route=gateway.route("agent_kernel"), messages=({"role": "user", "content": "Hi"},))
+        return run_on_configured_loop(gateway.invoke(request))
 
     class ToolCapable(LLMProvider):
         def __init__(self):
@@ -193,13 +196,10 @@ def test_configured_provider_forwards_tool_calling():
             )
 
     inner = ToolCapable()
-    wrapped = ConfiguredLLMProvider(
-        inner, ModelSettings(reasoning_model="wrapped-default")
-    )
-    assert wrapped.supports_tool_calls() is True
-    turn = wrapped.chat([{"role": "user", "content": "Hi"}])
+    gateway = ModelGateway(inner, models=ModelSettings(reasoning_model="wrapped-default"), timeout_seconds=30)
+    assert gateway.spi.supports_tool_calls() is True
+    turn = send(gateway)
     assert turn.text == "Hi."
-    # The wrapper defaults the model from its settings, like complete().
     assert inner.chat_calls[0]["model"] == "wrapped-default"
 
     class Plain(LLMProvider):
@@ -209,12 +209,10 @@ def test_configured_provider_forwards_tool_calling():
         def is_available(self) -> bool:
             return True
 
-    plain_wrapped = ConfiguredLLMProvider(
-        Plain(), ModelSettings(reasoning_model="m")
-    )
-    assert plain_wrapped.supports_tool_calls() is False
+    plain = ModelGateway(Plain(), models=ModelSettings(reasoning_model="m"), timeout_seconds=30)
+    assert plain.spi.supports_tool_calls() is False
     with pytest.raises(NotImplementedError):
-        plain_wrapped.chat([{"role": "user", "content": "Hi"}])
+        send(plain)
 
 
 def test_provider_opt_in_defaults_are_loud():
@@ -237,8 +235,7 @@ def test_provider_opt_in_defaults_are_loud():
 def test_capability_questions_survive_every_decorator():
     """A provider that declares no capability answers ``False`` at each layer.
 
-    A provider reaches a caller through up to three decorators
-    (configuration, tracing, execution authority). Every one of them
+    A provider can pass through tracing and execution authority. Every one of them
     forwards the capability question, so a single naive forward turns
     "this adapter never declared tool calling" into an AttributeError
     raised at whoever asked — for the kernel registration gate that
@@ -248,10 +245,8 @@ def test_capability_questions_survive_every_decorator():
     from inqtrix.observability.content import ContentCapturePolicy
     from inqtrix.providers.tracing import TracingLLMProvider
     from inqtrix.providers.base import (
-        ConfiguredLLMProvider,
         reported_capability,
     )
-    from inqtrix.settings import ModelSettings
 
     class UndeclaredLLM:
         """Adapter that implements the prompt surface and nothing else."""
@@ -267,7 +262,6 @@ def test_capability_questions_survive_every_decorator():
     assert reported_capability(inner, "supports_structured_output") is False
 
     layered = [
-        ConfiguredLLMProvider(inner, ModelSettings(reasoning_model="m")),
         TracingLLMProvider(
             inner,
             provider_name="undeclared",
@@ -328,10 +322,8 @@ def test_the_obligation_to_call_a_tool_survives_every_decorator():
     from inqtrix.observability.content import ContentCapturePolicy
     from inqtrix.providers.tracing import TracingLLMProvider
     from inqtrix.providers.base import (
-        ConfiguredLLMProvider,
         UntrustedContentRuleProvider,
     )
-    from inqtrix.settings import ModelSettings
 
     class Recording(LLMProvider):
         def __init__(self):
@@ -361,9 +353,7 @@ def test_the_obligation_to_call_a_tool_survives_every_decorator():
     inner = Recording()
     served = AuthorizationGuardedLLM(
         TracingLLMProvider(
-            UntrustedContentRuleProvider(
-                ConfiguredLLMProvider(inner, ModelSettings(reasoning_model="m"))
-            ),
+            UntrustedContentRuleProvider(inner),
             provider_name="recording",
             policy=ContentCapturePolicy(configured_capture=False, max_attr_bytes=256),
         ),

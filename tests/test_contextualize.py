@@ -11,7 +11,7 @@ import logging
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any
 
 import pytest
@@ -590,7 +590,24 @@ def test_large_documents_are_contextualized_in_batches():
     assert len(result.texts) == len(chunks)
 
 
-def test_a_failing_batch_prevents_mixed_generation_publication():
+@pytest.mark.parametrize("successful_first", [False, True])
+def test_a_failing_batch_prevents_mixed_generation_publication(monkeypatch, successful_first):
+    # Control which actual result the coordinator sees first. A success frees
+    # one slot only if it arrives before the failure has been observed.
+    first_poll = True
+
+    def ordered_wait(futures, *, return_when):
+        nonlocal first_poll
+        assert return_when == FIRST_COMPLETED
+        if not first_poll:
+            return wait(futures, return_when=return_when)
+        first_poll = False
+        done, _ = wait(futures)
+        failure = next(f for f in done if f.exception() is not None)
+        first = next(f for f in done if f.exception() is None) if successful_first else failure
+        return {first}, done - {first}
+
+    monkeypatch.setattr("inqtrix.knowledge.contextualize.wait", ordered_wait)
     llm = BatchScriptedLLM(fail_batches={2})
     contextualizer = LLMChunkContextualizer(llm)
     chunks = [f"Abschnitt {n}." for n in range(120)]
@@ -602,9 +619,10 @@ def test_a_failing_batch_prevents_mixed_generation_publication():
             document_text=document,
             chunks=_exact_slices(document, chunks),
         )
-    # The initial bounded fan-out may already be in flight. The first failure
-    # opens the circuit, so the remaining two batches are never dispatched.
-    assert len(llm.prompts) == 3
+    if successful_first:
+        assert len(llm.prompts) == 4
+    else:
+        assert len(llm.prompts) == 3
 
 
 def test_resume_reuses_only_validated_completed_batch_outputs():
@@ -1166,7 +1184,7 @@ def test_evidence_without_verified_source_fails_closed():
 
 def test_followup_contextualization_reraises_cancellation() -> None:
     """A run cancel is not a provider failure — no fallback may eat it."""
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
     from inqtrix.knowledge.contextualize import (
         contextualize_followup_question,
     )

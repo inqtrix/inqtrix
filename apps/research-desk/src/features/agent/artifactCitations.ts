@@ -127,7 +127,7 @@ export function agentArtifactReferences(
   if (!refs) return []
   return refs.flatMap((ref) => {
     const label = stringField(ref, 'label')
-    if (!label || !isAgentCitationLabel(label)) return []
+    if (!label || !isAgentCitationLabel(label) || ref.cited === false) return []
     const documentId = stringField(ref, 'document_id') || null
     const url = stringField(ref, 'url') || null
     const queryIds = stringArrayField(ref, 'query_ids')
@@ -153,7 +153,7 @@ export function agentArtifactReferences(
       queryId,
       queryIds,
       referenceId: stringField(ref, 'reference_id') || null,
-      revisionId: stringField(ref, 'revision_id') || null,
+      revisionId: stringField(ref, 'revision_id') || stringField(ref, 'version') || null,
       sourceId: stringField(ref, 'source_id') || null,
       sourceRunId: stringField(ref, 'source_run_id') || null,
       sourceRunIds: stringArrayField(ref, 'source_run_ids'),

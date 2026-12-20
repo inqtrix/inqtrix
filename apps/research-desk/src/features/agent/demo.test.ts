@@ -6,6 +6,7 @@ import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
 import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
 import type { ResearchDeskAction } from '@/features/researchDesk/state'
+import { applyAnswerFrame, type LiveAnswer } from '@/features/researchRuns/liveFrames'
 import type { ResearchRunEvent } from '@/features/researchRuns/types'
 import { translations } from '@/i18n/translations'
 import { attachedReportsMax } from './contextCategories'
@@ -21,7 +22,7 @@ import {
   demoRunSummary,
   type AgentDemoActions,
 } from './demo'
-import { CHILD_PROGRESS_PROJECTED_KEYS } from './childProgress'
+import { childRowKeys } from './eventCatalog.fixture'
 import { gateActionRow, gateKnowledgeScope, toolGateHeadline } from './gateSummary'
 import { reportComposedCharsMax, reportRuleIdsMax } from './reportRequirement'
 import { normalizeAgentExecutionSnapshot } from './executionPolicy'
@@ -38,27 +39,27 @@ describe('Agent Desk demo contract twin', () => {
       'Question',
       'balanced',
       'running',
-      'deep',
       'auto',
       { web: 'disabled', knowledge: 'available' },
       { model: 'model-test', effort: 'high', tier: null },
+      'tief',
     )
 
     expect(summary.mode).toBe('agent_kernel')
+    expect(summary.agent_overrides).not.toHaveProperty('effort')
     expect(summary.agent_overrides).toMatchObject({
       autonomy: 'balanced',
-      depth: 'deep',
-      effort: 'high',
+      tier: 'tief',
       model: 'model-test',
       source_policy: { web: 'disabled', knowledge: 'available' },
     })
     expect(normalizeAgentExecutionSnapshot(summary.snapshot)).toMatchObject({
       consentReason: 'permission_policy',
-      depth: 'deep',
+      tier: 'tief',
       effectiveMode: 'agent_kernel',
       model: 'model-test',
       reasoningEffort: 'high',
-      responseForm: 'chat',
+      responseForm: 'auto',
       sourcePolicy: { web: 'disabled', knowledge: 'available' },
       toolUseCounts: { web: 0, knowledge: 0 },
     })
@@ -71,15 +72,16 @@ describe('Agent Desk demo contract twin', () => {
       'Current question',
       'strict',
       'running',
-      'deep',
       'canvas',
       { web: 'disabled', knowledge: 'available' },
+      undefined,
+      'tief',
     )
 
     expect(summary.mode).toBe('agent_kernel')
     expect(normalizeAgentExecutionSnapshot(summary.snapshot)).toMatchObject({
       consentReason: 'permission_policy',
-      depth: 'deep',
+      tier: 'tief',
       effectiveMode: 'agent_kernel',
       responseForm: 'canvas',
       sourcePolicy: { web: 'disabled', knowledge: 'available' },
@@ -110,7 +112,7 @@ describe('Agent Desk demo contract twin', () => {
     const { dispatched, events } = playDemo((demo, sent) => {
       const base = { question: 'Wie ist die Lage?', sessionId: 'session-demo-outcome' }
       demo.submit({ ...base, autonomy: 'autonomous', agentTier: 'gruendlich' })
-      demo.submit({ ...base, autonomy: 'autonomous', depth: 'deep' })
+      demo.submit({ ...base, autonomy: 'autonomous', agentTier: 'tief' })
       demo.submit({ ...base, autonomy: 'autonomous', agentTier: 'tief' })
       demo.submit({ ...base, autonomy: 'balanced', agentTier: 'schnell' })
       vi.advanceTimersByTime(120_000)
@@ -132,6 +134,19 @@ describe('Agent Desk demo contract twin', () => {
       unrecorded,
       behoben: JSON.stringify(dispatched).toLowerCase().includes('behoben'),
     }).toEqual({ completed: 4, unrecorded: [], behoben: false })
+  })
+
+  it('shows the review between the demo answer and its clean verdict', () => {
+    const { events } = playDemo((demo) => {
+      demo.submit({
+        question: 'Wie ist die Lage?', sessionId: 'session-demo-review',
+        autonomy: 'autonomous', agentTier: 'gruendlich',
+      })
+      vi.advanceTimersByTime(120_000)
+    })
+    expect(events.filter((event) => event.data.narration_id === 'kernel_deep_review'
+      || event.type === 'inqtrix.agent.outcome').map((event) => event.data.template_key ?? event.data.review))
+      .toEqual(['kernel_review_running', 'kernel_review_finished', 'completed'])
   })
 
   it('a Stufe that skips the review sends a waived record and enters no review phase', () => {
@@ -223,7 +238,12 @@ describe('the kernel arcs of the demo', () => {
 
   it('ends every run with an answer, and a run that asks for a canvas with its report there', () => {
     const { dispatched, events } = playEveryArc()
-    const runs = [...new Set(events.map((item) => item.run_id))]
+    const runs = [...new Set(events.map((item) => item.stream_run_id ?? item.run_id))]
+    const readers = new Set(events.filter((item) => item.stream_run_id).map((item) => item.run_id))
+    expect(readers.size).toBe(6)
+    for (const id of readers) {
+      expect(events.some((item) => item.data.child_run_id === id && item.data.run_status === 'completed')).toBe(true)
+    }
     const completed = new Set(events.filter((item) => item.type === 'inqtrix.run.completed').map((item) => item.run_id))
     const details = dispatched.flatMap((action) => (
       action.type === 'setAgentRunArtifactDetail' ? [{ runId: action.runId, kind: action.artifact.kind }] : []
@@ -235,6 +255,47 @@ describe('the kernel arcs of the demo', () => {
     // Tief writes its report unless the run asks for the chat; Schnell and
     // Gründlich only on request.
     expect(reported.size).toBe(8)
+    const settled = dispatched.flatMap(action =>
+      action.type === 'upsertAgentRunSummary' && action.summary.status === 'completed' ? [action.summary] : [],
+    )
+    expect(settled.map(summary => summary.run_id).sort()).toEqual([...runs].sort())
+    for (const summary of settled) {
+      expect(normalizeAgentExecutionSnapshot(summary.snapshot)?.responseForm)
+        .toBe(reported.has(summary.run_id) ? 'canvas' : 'chat')
+    }
+  })
+
+  it('writes an answer in the chat live before it publishes it, and a document under its stage', () => {
+    const { dispatched, events } = playEveryArc()
+    const frames = new Map<string, LiveAnswer | undefined>()
+    const order = dispatched.flatMap((action, index) => (
+      action.type === 'appendApiRunEvent' && action.event.type === 'inqtrix.answer.delta'
+        ? [{ index, runId: action.event.run_id }]
+        : []
+    ))
+    for (const event of events.filter((item) => item.type === 'inqtrix.answer.delta')) {
+      frames.set(event.run_id, applyAnswerFrame(frames.get(event.run_id), event.data))
+    }
+    const published = new Map(dispatched.flatMap((action, index) => (
+      action.type === 'setAgentRunArtifactDetail' && action.artifact.kind === 'answer'
+        ? [[action.runId, { index, text: action.artifact.content_markdown }] as const]
+        : []
+    )).reverse())
+    expect(frames.size).toBeGreaterThan(0)
+    for (const [runId, live] of frames) {
+      expect(live?.message?.text).toBe(published.get(runId)?.text)
+      expect(live?.message?.outcome).toBe('answer')
+      // Every frame came before the answer was published.
+      const last = Math.max(...order.filter((item) => item.runId === runId).map((item) => item.index))
+      expect(last).toBeLessThan(published.get(runId)?.index ?? -1)
+    }
+    const documents = new Set(dispatched.flatMap((action) => (
+      action.type === 'setAgentRunArtifactDetail' && action.artifact.kind === 'deliverable' ? [action.runId] : []
+    )))
+    const writingDocument = new Set(events
+      .filter((item) => item.type === 'inqtrix.operation.progress' && item.data.stage === 'writing_document')
+      .map((item) => item.run_id))
+    expect([...documents].filter((runId) => !writingDocument.has(runId) || frames.has(runId))).toEqual([])
   })
 })
 
@@ -427,11 +488,44 @@ describe('the tool gate of the quick web search in the demo', () => {
     expect(events.at(-1)?.type).toBe('inqtrix.run.completed')
   })
 
+  it('reports the web retrieval between the approved start and end only', () => {
+    const retrieval = (decision: Decision | null) => playPastTheClarification(decision).events.filter(
+      (event) => event.type === 'inqtrix.operation.progress' && event.data.stage === 'retrieve',
+    )
+    expect(retrieval(null)).toEqual([])
+    expect(retrieval({ decision: 'reject' })).toEqual([])
+    const { events } = playPastTheClarification({ decision: 'approve' })
+    const start = events.findIndex((event) => event.type === 'inqtrix.agent.tool.started' && event.data.tool === 'web_instant')
+    const callId = events[start].data.tool_call_id
+    const frames = events.filter((event) => event.type === 'inqtrix.operation.progress' && event.data.scope_id === callId)
+    expect(frames).toMatchObject([{ data: { scope: 'invocation', stage: 'retrieve' } }])
+    expect(frames[0].sequence).toBeUndefined()
+    expect(events.indexOf(frames[0])).toBeGreaterThan(start)
+    expect(events.indexOf(frames[0])).toBeLessThan(events.findIndex((event) =>
+      event.type === 'inqtrix.agent.tool.finished' && event.data.tool_call_id === callId))
+  })
+
   it('skips a rejected search and finishes the run without it', () => {
     const { dispatched, events } = playPastTheClarification({ decision: 'reject' })
     expect(approvalsOf(dispatched).filter((item) => item.kind === 'tool').at(-1)?.status).toBe('rejected')
     expect(quickWebTask(events)).toEqual([])
     expect(events.at(-1)?.type).toBe('inqtrix.run.completed')
+  })
+
+  it('dates the web request, wait and resumption when they play and keeps work out of the wait', () => {
+    const { events } = playPastTheClarification({ decision: 'approve' })
+    const gate = events.findIndex((event) => event.data.status === 'waiting_for_approval')
+    expect(events.slice(gate - 1, gate + 3).map((event) => event.type)).toEqual([
+      'inqtrix.agent.approval.requested', 'inqtrix.run.waiting',
+      'inqtrix.run.resumed', 'inqtrix.agent.approval.decided',
+    ])
+    expect(events[gate - 1].data.approval_id).toBe(events[gate + 2].data.approval_id)
+    const resume = events[gate + 1].created_at
+    expect(resume - events[gate].created_at).toBeGreaterThan(29)
+    expect(events.at(-1)!.created_at - resume).toBeGreaterThan(3)
+    const frame = events.find((event) => event.data.stage === 'retrieve')!
+    expect(frame.created_at).toBeUndefined()
+    expect(frame.sequence).toBeUndefined()
   })
 
   it('takes the run up once, before the gate, and not again after the decision', () => {
@@ -488,20 +582,44 @@ describe('the batch of subtasks a deep demo run delegates first', () => {
     })
   }
 
+  it('stops only the chosen reading in a demo and continues the parent', () => {
+    const { events } = playDemo((demo, sent) => {
+      demo.submit({ agentTier: 'tief', autonomy: 'autonomous', question: 'Prüfe.', sessionId: 'session' })
+      while (vi.getTimerCount() > 0) {
+        vi.advanceTimersToNextTimer()
+        const frame = sent.find((a) => a.type === 'appendApiRunEvent' && a.event.stream_run_id)
+        if (frame?.type === 'appendApiRunEvent' && frame.event.stream_run_id) {
+          demo.cancelChild(frame.event.stream_run_id, frame.event.run_id)
+          break
+        }
+      }
+      vi.advanceTimersByTime(120_000)
+    })
+    const frames = events.filter((item) => item.stream_run_id)
+    expect(toolSteps(events, 'analyze_document')).toEqual(['started', 'finished cancelled'])
+    expect(frames).toHaveLength(1)
+    expect(events.filter((e) => e.data.child_run_id === frames[0].run_id).at(-1)?.data.run_status).toBe('cancelled')
+    expect(events.at(-1)?.type).toBe('inqtrix.run.completed')
+  })
+
   it('analyses a whole document between the batch and the report when project knowledge is on', () => {
     const { events } = playDeep('autonomous', null)
     expect(toolSteps(events, 'analyze_document')).toEqual(['started', 'finished success'])
     const started = events.find((item) => item.type === 'inqtrix.agent.tool.started' && item.data.tool === 'analyze_document')
     expect(started?.data.args_preview).toBe(DEMO_ANALYSIS_OBJECTIVE)
-    // One live row for the document, keyed by the call, counting its windows:
-    // three of the rows the server sends (the first and every fifth), then the settled row.
-    const rows = events.filter((item) => item.type === 'inqtrix.agent.activity' && item.data.operation === 'document_analysis')
-    expect(rows.map((item) => [item.data.status, item.data.current, item.data.total])).toEqual([
-      ['started', 1, 32], ['started', 15, 32], ['started', 30, 32], ['completed', 32, 32],
+    // The call's progress, as the server sends it: frames of the call's scope
+    // that count its windows through its stages, never a row of their own.
+    // The run's model turn reports its own scope beside them.
+    const frames = events.filter((item) => item.type === 'inqtrix.operation.progress' && item.data.scope_id !== 'model_turn')
+    expect(frames.map((item) => [item.data.stage, item.data.done, item.data.total, item.data.unit])).toEqual([
+      ['read', 32, 32, 'window'], ['map', 15, 32, 'window'], ['map', 30, 32, 'window'], ['verify', 32, 32, 'window'],
     ])
-    expect(new Set(rows.map((item) => String(item.data.activity_id))))
-      .toEqual(new Set([`${DEMO_ANALYSIS_CALL}:document-analysis:kd-demo-ki-verordnung`]))
-    expect(rows.every((item) => item.data.scope === 'run' && !('task_id' in item.data))).toBe(true)
+    const child = events.find((item) => item.data.parent_invocation_id === DEMO_ANALYSIS_CALL)
+    expect(child?.data.run_status).toBe('running')
+    expect(frames.every((item) => item.data.scope === 'phase' && item.run_id === child?.data.child_run_id
+      && item.stream_run_id === started?.run_id && item.data.operation_id === 'documents.analyze')).toBe(true)
+    expect(frames.every((item) => item.sequence === undefined)).toBe(true)
+    expect(events.filter((item) => item.type === 'inqtrix.agent.activity')).toEqual([])
     const order = events.map((item) => `${item.type}:${String(item.data.tool ?? '')}`)
     expect(order.indexOf('inqtrix.agent.tool.finished:delegate_batch'))
       .toBeLessThan(order.indexOf('inqtrix.agent.tool.started:analyze_document'))
@@ -531,7 +649,7 @@ describe('the batch of subtasks a deep demo run delegates first', () => {
     expect(toolGateHeadline([DEMO_BATCH_ACTION], translations.de)).toBe('Freigabe: Fan-out — 2 parallele Unteraufträge')
     expect(gateKnowledgeScope(gate[0].payload)).toEqual(['EU-Recht'])
     expect(row.items.map((item) => item.replace(/^.*\?/, '').trim())).toEqual([
-      '(knowledge)', '(research) · Bevorzugter Zeitraum der Quellen: letzte 30 Tage',
+      '(Projektwissen)', '(Web-Recherche) · Bevorzugter Zeitraum der Quellen: letzte 30 Tage',
     ])
   })
 
@@ -550,8 +668,9 @@ describe('the batch of subtasks a deep demo run delegates first', () => {
     expect(children.filter((item) => item.data.run_status === 'completed').map((item) => String(item.data.task_id)).sort())
       .toEqual(['demo-batch-1:0', 'demo-batch-1:1'])
     for (const child of children) {
+      const crossing = childRowKeys(String(child.data.event_type))
       for (const key of Object.keys(child.data)) {
-        expect(CHILD_PROGRESS_PROJECTED_KEYS.has(key), `stray demo key ${key}`).toBe(true)
+        expect(crossing.has(key), `stray demo key ${key}`).toBe(true)
       }
     }
     expect(toolSteps(events, 'delegate_batch')).toEqual(['started', 'finished success'])
@@ -562,13 +681,17 @@ describe('the batch of subtasks a deep demo run delegates first', () => {
     expect(events.at(-1)?.type).toBe('inqtrix.run.completed')
   })
 
-  it('says what each subtask found on a line of its own', () => {
+  it('names each subtask that came back on a line of its own, about the batch that started it', () => {
+    // As the server sends it: the template with the assignment's title, no
+    // report of the child (that stays with the child).
     const { events } = playDeep('balanced', { decision: 'approve' })
     const lines = events
       .filter((item) => item.type === 'inqtrix.agent.narration' && String(item.data.narration_id).startsWith('n-child-'))
-      .map((item) => String(item.data.text))
-    expect(lines).toHaveLength(2)
-    expect(lines.map((line) => line.includes(': '))).toEqual([true, true])
+      .map((item) => item.data)
+    expect(lines.map((line) => [line.template_key, line.text, line.related])).toEqual([
+      ['kernel_child_finished', undefined, [{ kind: 'invocation', key: 'demo-batch-1' }]],
+      ['kernel_child_finished', undefined, [{ kind: 'invocation', key: 'demo-batch-1' }]],
+    ])
   })
 
   it('settles a rejected batch as a failed step, starts none of its subtasks and goes on', () => {

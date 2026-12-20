@@ -2,72 +2,76 @@
 
 The principal, the visibility of the actor, the run's guarded search provider and
 the observer of provider retries stay with the host; the frozen context names the
-subjects by their ids only. The kernel binds its segment's values for its model
-loop, and every call through its one call path binds the segment it names, also
-before and after that loop; the call carries the binding onto the event loop. A
-context of another segment is refused: its subjects are not the ones bound here.
-This seam lasts until the plugins get ports of their own.
+subjects by their ids only. The kernel builds one host per segment and its context
+carries it (``ExecutionContext.host``), so a call reads the host of its own segment,
+inside the model loop as before and after it. A context of another segment is
+refused: its subjects are not the ones this host holds. This seam lasts until the
+plugins get ports of their own.
 
 The documents plugin has one: :class:`KernelAnalysisSources` answers its port from
-the same binding.
+the host the calling context carries.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from inqtrix.agents.kernel.deps import KernelDeps, acall_operation, bound_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps, acall_operation
 from inqtrix.agents.run_access import segment_subjects
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled, AuthorizationRevoked, ErrorCode, OperationError
 from inqtrix.harness.contracts.context import ExecutionContext
-from inqtrix.harness.contracts.errors import AuthorizationRevoked, ErrorCode, OperationError
 
 log = logging.getLogger(__name__)
 
 
-def _segment(ctx: ExecutionContext) -> KernelDeps:
-    """The kernel deps bound to *ctx*'s segment; a context of another segment is refused."""
-    deps = bound_kernel_deps()
-    execution = getattr(deps, "execution", None)
-    if execution is None or execution.segment_id != ctx.segment_id or execution.run_id != ctx.run_id:
-        raise RuntimeError(
-            f"No kernel segment is bound to the context of segment {ctx.segment_id}."
-        )
-    return deps
-
-
 class KernelSegmentHost:
-    """The host values of the kernel segment that runs an operation call."""
+    """The host values of one kernel segment, carried by the segment's context.
+
+    Args:
+        deps: The segment's deps.
+    """
+
+    def __init__(self, deps: KernelDeps) -> None:
+        self._deps = deps
+
+    def _deps_of(self, ctx: ExecutionContext) -> KernelDeps:
+        """The deps of this host's segment; a context of another segment is refused."""
+        execution = self._deps.execution
+        if execution is None or execution.segment_id != ctx.segment_id or execution.run_id != ctx.run_id:
+            raise RuntimeError(f"The kernel segment of this host does not run the context of segment {ctx.segment_id}.")
+        return self._deps
 
     def principal(self, ctx: ExecutionContext) -> Any:
         """The segment's actor; ``None`` for a static or anonymous run."""
-        return _segment(ctx).principal
+        return self._deps_of(ctx).principal
 
     def visible_to(self, ctx: ExecutionContext) -> Any:
         """The actor's visibility; ``None`` keeps the unfiltered view of those modes."""
-        return _segment(ctx).visible_to
+        return self._deps_of(ctx).visible_to
 
     def subjects(self, ctx: ExecutionContext) -> tuple[Any, ...] | None:
         """The actor's visibility, and the owner's where another editor continues the run."""
-        deps = _segment(ctx)
+        deps = self._deps_of(ctx)
         return segment_subjects(deps.visible_to, deps.owner_visible_to)
 
     def attached_skills(self, ctx: ExecutionContext) -> tuple[Any, ...]:
         """The skills the run was started with, at the revisions the segment admitted."""
-        return _segment(ctx).attached_skills
+        return self._deps_of(ctx).attached_skills
 
     def search_provider(self, ctx: ExecutionContext) -> Any | None:
         """The run's search provider, guarded by its authority."""
-        return _segment(ctx).search_provider
+        return self._deps_of(ctx).search_provider
 
-    def provider_retry_observer(
-        self, ctx: ExecutionContext
-    ) -> Callable[[dict[str, object]], None] | None:
-        """The observer that shows one provider retry in the run's language."""
-        return _segment(ctx).provider_retry_observer
+
+def _segment(ctx: ExecutionContext) -> KernelDeps:
+    """The kernel deps of *ctx*'s segment, through the host the context carries."""
+    host = ctx.host
+    if not isinstance(host, KernelSegmentHost):
+        raise RuntimeError(f"No kernel segment hosts the context of segment {ctx.segment_id}.")
+    return host._deps_of(ctx)
 
 
 @dataclass(frozen=True)
@@ -134,13 +138,28 @@ class KernelAnalysisSources:
             for collection in getattr(output, "collections", [])
         )
 
-    def claim_windows(self, ctx: ExecutionContext, wanted: int) -> int:
-        return _segment(ctx).claim_document_windows(wanted)
+    async def check_access(self, ctx: ExecutionContext, opened: Mapping[str, str]) -> None:
+        """Check both readers and the pinned scope without fetching the document bodies."""
+        if not opened:
+            return
+        deps = _segment(ctx)
+        subjects = segment_subjects(deps.visible_to, deps.owner_visible_to)
+        collections = ctx.pins.knowledge_collection_ids
+        knowledge = deps.source_service.knowledge if deps.source_service else None
+        if not subjects or knowledge is None or (collections is not None and not set(opened.values()) <= collections):
+            raise AuthorizationRevoked("The documents of this analysis are no longer available.")
+        ids = set(opened)
+        for subject in subjects:
+            if not ids <= (await knowledge.citation_documents(ids, visible_to=subject)).keys():
+                raise AuthorizationRevoked("The documents of this analysis are no longer available.")
 
     def frame(self, ctx: ExecutionContext) -> KernelAnalysisFrame:
         deps = _segment(ctx)
         return KernelAnalysisFrame(
-            max_windows=int(deps.platform.document_analysis_max_windows),
+            max_windows=min(
+                int(deps.platform.document_analysis_max_windows),
+                max(0, int(deps.platform.document_analysis_max_windows_per_run) - deps.document_windows_used),
+            ),
             max_parallel=int(deps.platform.max_parallel_queries_per_task),
             answer_language=deps.answer_language,
         )

@@ -310,7 +310,22 @@ def _scan_url_candidate(text: str, start: int) -> str:
                 break
             parenthesis_depth -= 1
         end += 1
-    return text[start:end]
+    candidate = text[start:end]
+    # Only paired emphasis around a standalone URL is markup. Asterisks
+    # inside a path, query or explicit link destination belong to the URL.
+    if start and text[start - 1] == "*":
+        marker = "**" if start >= 2 and text[start - 2] == "*" else "*"
+        opening = start - len(marker)
+        previous = text[opening - 1] if opening else " "
+        quotes = {"'": "'", "“": "”", "„": "“", "«": "»", "»": "«"}
+        if previous.isspace() or previous in '([{"' or previous in quotes:
+            punctuation = ".,;:!?"
+            bare = candidate.rstrip(punctuation)
+            if previous in quotes:
+                bare = bare.removesuffix(quotes[previous]).rstrip(punctuation)
+            if bare.endswith(marker) and bare[-len(marker) - 1] not in "*\\":
+                return bare[:-len(marker)]
+    return candidate
 
 
 def _decoded_embedded_url_text(candidate: str) -> str:

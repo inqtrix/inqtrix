@@ -108,6 +108,8 @@ const de = {
     newResearch: 'Neue Recherche',
     startKind: 'Art der neuen Sitzung',
     startConversation: 'Gespräch',
+    requiresThorough: 'Deep Research benötigt mindestens die Stufe „Gründlich“.',
+    depthLabel: 'Recherchetiefe',
     startTitle: 'Welche Frage soll der Bericht beantworten?',
     startSubtitle: 'Die Recherche läuft im Hintergrund, mindestens gründlich und mit Websuche. Ihr Bericht liegt danach unter „Deep Research“ und lässt sich in jedem Gespräch mit „@“ anhängen.',
     groupRunning: 'Läuft gerade',
@@ -128,6 +130,7 @@ const de = {
     progressUnknown: 'Der Lauf hat noch keinen Fortschritt geschätzt',
     course: 'Verlauf',
     steps: {
+      subtask: 'Unterauftrag {number}',
       classified: 'Frage eingeordnet',
       round: 'Runde {round}',
       report: 'Bericht',
@@ -279,6 +282,8 @@ const en = {
     newResearch: 'New research',
     startKind: 'Kind of the new session',
     startConversation: 'Conversation',
+    requiresThorough: 'Deep Research requires the Thorough tier or higher.',
+    depthLabel: 'Research depth',
     startTitle: 'Which question should the report answer?',
     startSubtitle: 'The research runs in the background, thorough at least and with web search. Its report then stands under “Deep Research” and can be attached to any conversation with “@”.',
     groupRunning: 'Running now',
@@ -299,6 +304,7 @@ const en = {
     progressUnknown: 'The run has not estimated its progress yet',
     course: 'Course',
     steps: {
+      subtask: 'Subtask {number}',
       classified: 'Question sorted out',
       round: 'Round {round}',
       report: 'Report',

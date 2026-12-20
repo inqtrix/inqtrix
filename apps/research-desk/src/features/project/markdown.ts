@@ -103,7 +103,6 @@ export function serializeProjectManifest(
     // must not bleed into the live account row). These six fields have no
     // such rule, so writing them here would create a second, competing store
     // that silently wins whenever a project is opened.
-    selectedAgentEffort: null,
     selectedAgentModel: null,
     selectedAgentModelTier: null,
     selectedChatEffort: null,

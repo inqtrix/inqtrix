@@ -151,6 +151,7 @@ def _agent_run_payload() -> dict:
         ))
     finally:
         release.set()
+        aio.call_from_thread(store.aclose())
     return store._records[run_id].result or {}
 
 

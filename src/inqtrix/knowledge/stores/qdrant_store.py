@@ -40,6 +40,7 @@ import uuid
 from contextlib import nullcontext
 from typing import Any, Callable
 
+from inqtrix import aio
 from inqtrix.knowledge.evidence import CanonicalBodies
 from inqtrix.pagination import keyset_page
 from inqtrix.knowledge.stores.ports import (
@@ -1405,6 +1406,41 @@ class QdrantKnowledgeStore:
             id_of=lambda d: d.id,
         )
 
+    async def citation_document_headers(
+        self, ids: set[str],
+    ) -> dict[str, tuple[KnowledgeCollection, str | None]]:
+        """Two registry reads, excluding document text, chunks and vectors."""
+        def load():
+            _client, models = _require_qdrant()
+            self._ensure_registry()
+
+            def batch(keys: set[str], kind: str, fields: list[str]):
+                if not keys:
+                    return {}
+                points = self._client.retrieve(
+                    collection_name=REGISTRY_COLLECTION, ids=[_point_uuid(key) for key in sorted(keys)],
+                    with_payload=["record_id", "kind", *fields], with_vectors=False,
+                    consistency=models.ReadConsistencyType.ALL,
+                )
+                return {
+                    data["record_id"]: data for point in points
+                    if (data := point.payload) and data.get("kind") == kind and data.get("record_id") in keys
+                }
+
+            documents = batch(ids, "document", ["collection_id", "active_revision_id", "lifecycle_status"])
+            parents = batch(
+                {doc["collection_id"] for doc in documents.values()}, "collection",
+                ["name", "embedding_model", "embedding_dim", "created_at", "tenant_id", "created_by_user_id"],
+            )
+            return {
+                key: (self._collection_payload(parents[doc["collection_id"]], with_count=False),
+                      doc.get("active_revision_id"))
+                for key, doc in documents.items()
+                if doc["collection_id"] in parents and doc.get("lifecycle_status", "active") == "active"
+            }
+
+        return await _run_store_call(aio.run_blocking(load))
+
     async def get_document(self, document_id: str) -> KnowledgeDocument:
         return await asyncio.to_thread(self._sync_get_document, document_id)
 
@@ -1980,14 +2016,16 @@ class QdrantKnowledgeStore:
         if current is not None and current.get("active_revision_id") == revision_id:
             self._set_revision_status(revision_id, "active")
 
-    def _collection_payload(self, payload: dict[str, Any]) -> KnowledgeCollection:
+    def _collection_payload(
+        self, payload: dict[str, Any], *, with_count: bool = True,
+    ) -> KnowledgeCollection:
         return KnowledgeCollection(
             id=payload["record_id"],
             name=payload["name"],
             embedding_model=payload["embedding_model"],
             embedding_dim=payload["embedding_dim"],
             created_at=payload["created_at"],
-            document_count=self._count_documents(payload["record_id"]),
+            document_count=self._count_documents(payload["record_id"]) if with_count else 0,
             tenant_id=payload.get("tenant_id", "default"),
             created_by_user_id=_payload_user_id(
                 payload.get("created_by_user_id")

@@ -67,6 +67,8 @@ from inqtrix.services.knowledge_service import (
     SourceDocumentResolutionConflict,
 )
 from inqtrix.services.file_preparation import PreparationError, canonical_preparation
+from inqtrix.harness.contracts.budget import BudgetPurpose
+from inqtrix.services.provider_budget import standalone_budget
 from inqtrix.services.request_parsing import (
     error_response,
     workspace_id_for_write,
@@ -277,22 +279,23 @@ def build_router(container: "AppContainer") -> APIRouter:
         if not isinstance(body, dict):
             return error_response(400, "Invalid JSON body", "invalid_request_error")
         try:
-            collection = await service.create_collection(
-                name=str(body.get("name", "")),
-                embedding_model=(
-                    str(body["embedding_model"])
-                    if body.get("embedding_model") is not None
-                    else None
-                ),
-                # Scoped principals own what they create; the
-                # anonymous/static principals keep minting legacy
-                # (visible-to-all) collections.
-                created_by_user_id=(
-                    principal.user_id
-                    if principal.kind in ("oidc_session", "pat")
-                    else None
-                ),
-            )
+            with await standalone_budget(principal, BudgetPurpose.EMBEDDING):
+                collection = await service.create_collection(
+                    name=str(body.get("name", "")),
+                    embedding_model=(
+                        str(body["embedding_model"])
+                        if body.get("embedding_model") is not None
+                        else None
+                    ),
+                    # Scoped principals own what they create; the
+                    # anonymous/static principals keep minting legacy
+                    # (visible-to-all) collections.
+                    created_by_user_id=(
+                        principal.user_id
+                        if principal.kind in ("oidc_session", "pat")
+                        else None
+                    ),
+                )
         except KnowledgeValidationError as exc:
             return error_response(400, str(exc), "invalid_request_error")
         except EmbeddingProviderError as exc:
@@ -585,14 +588,15 @@ def build_router(container: "AppContainer") -> APIRouter:
                     summary, visible_to=visible_to
                 )
             else:
-                document = await service.add_document(
-                    collection_id=collection_id,
-                    title=prepared_title,
-                    text=prepared_text,
-                    metadata=prepared_metadata,
-                    visible_to=visible_to,
-                    page_texts=page_texts,
-                )
+                with await standalone_budget(principal, BudgetPurpose.EMBEDDING, indexing=True):
+                    document = await service.add_document(
+                        collection_id=collection_id,
+                        title=prepared_title,
+                        text=prepared_text,
+                        metadata=prepared_metadata,
+                        visible_to=visible_to,
+                        page_texts=page_texts,
+                    )
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content=exc.detail)
         except FileNotFound:
@@ -960,12 +964,13 @@ def build_router(container: "AppContainer") -> APIRouter:
                 "invalid_request_error",
             )
         try:
-            outcome = await service.search_reported(
-                query=str(body.get("query", "")),
-                collection_ids=collection_ids,
-                top_k=raw_top_k,
-                visible_to=visible_to,
-            )
+            with await standalone_budget(principal, BudgetPurpose.EMBEDDING):
+                outcome = await service.search_reported(
+                    query=str(body.get("query", "")),
+                    collection_ids=collection_ids,
+                    top_k=raw_top_k,
+                    visible_to=visible_to,
+                )
         except KnowledgeValidationError as exc:
             return error_response(400, str(exc), "invalid_request_error")
         except CollectionNotFound:

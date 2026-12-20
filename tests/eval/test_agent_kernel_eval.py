@@ -72,6 +72,8 @@ class ScriptedToolLLM(LLMProvider):
 
 
 class OneSourceSearch:
+    search_model = "test-search"
+
     def is_available(self) -> bool:
         return True
 
@@ -128,9 +130,12 @@ def _client(llm: LLMProvider, search: Any) -> TestClient:
         INQTRIX_AGENT_ALLOW_VOLATILE=True,
         INQTRIX_AGENT_KERNEL_ENABLED=True,
     )
+    from inqtrix.providers import instrument_providers
+    from inqtrix.providers.base import ProviderContext
+
     register_routes(
         router,
-        providers=SimpleNamespace(llm=llm, search=search),
+        providers=instrument_providers(ProviderContext(llm=llm, search=search), settings),
         strategies=SimpleNamespace(),
         settings=settings,
         semaphore_factory=lambda: __import__("asyncio").Semaphore(2),
@@ -171,11 +176,11 @@ SCENARIO_WRITE_GATE = KernelScenario(
     question=(
         "Aktualisiere mein Editor-Dokument doc-1: ersetze 'alt' durch 'neu'."
     ),
-    # autonomous, yet propose_editor_patch is ALWAYS gated (a write to the
-    # user's document is never autonomous) — this pins that the blanket
-    # auto-approver cannot clear a write path undetected: the gate must
-    # fire AND name propose_editor_patch.
-    autonomy="autonomous",
+    # strict asks before a proposal to the user's document (the other modes
+    # take it as a proposal the person accepts in the editor) — this pins
+    # that the blanket auto-approver cannot clear a write path undetected:
+    # the gate must fire AND name propose_editor_patch.
+    autonomy="strict",
     expect_gate=True,
     expected_gate_tool="propose_editor_patch",
 )

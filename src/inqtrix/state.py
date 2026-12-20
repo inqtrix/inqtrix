@@ -9,8 +9,10 @@ from queue import Queue
 from typing import Any, Callable, NotRequired, TypedDict
 
 from inqtrix.constants import MAX_TOTAL_SECONDS
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.evidence import WebRecency
-from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
+from inqtrix.harness.contracts.errors import AgentCancelled
+from inqtrix.harness.contracts.workflows import PhaseCount, PhaseReporter, WorkflowPhase
 from inqtrix.i18n import detect_ui_language
 from inqtrix.scoring import claim_assessments
 from inqtrix.runtime_logging import (
@@ -58,6 +60,7 @@ class AgentState(TypedDict):
     claim_needs_primary_total: int
     claim_needs_primary_supported: int
     search_offset: int
+    planned_query_count: NotRequired[int]
     gaps: str
     risk_score: int
     high_risk: bool
@@ -122,10 +125,6 @@ class AgentState(TypedDict):
     # untouched: state["_cancel_event"] is only present when the server
     # explicitly seeded it via initial_state(cancel_event=...).
     _cancel_event: NotRequired[threading.Event | None]
-    # Optional hard per-run LLM-token budget (the opt-in quota cap).
-    # ``0`` / absent = off; a positive value makes check_cancel_event
-    # raise AgentCancelled once cumulative tokens reach it.
-    _token_budget: NotRequired[int]
     # Optional server-validated recency filter supplied by a parent agent.
     # It remains separate from the classifier result so success and fallback
     # paths cannot accidentally replace the explicit execution contract.
@@ -135,6 +134,46 @@ class AgentState(TypedDict):
     # The native service lifts this marker into the shared typed failure path;
     # it is never used for planner/task control flow.
     _terminal_failure: NotRequired[dict[str, str]]
+    # The run's phases, where its host reports them: every node runs as one block of its phase.
+    _phases: NotRequired[PhaseReporter]
+
+
+RESEARCH_PHASES = (
+    WorkflowPhase(
+        phase_id="classify", label_key="research.phases.classify", budget_purpose=BudgetPurpose.PLANNING,
+        routing_node="classify",
+    ),
+    WorkflowPhase(
+        phase_id="plan", label_key="research.phases.plan", budget_purpose=BudgetPurpose.PLANNING,
+        routing_node="plan", optional=True,
+    ),
+    WorkflowPhase(
+        phase_id="search", label_key="research.phases.search", budget_purpose=BudgetPurpose.SEARCH,
+        routing_node="claim_extract", optional=True,
+    ),
+    WorkflowPhase(
+        phase_id="evaluate", label_key="research.phases.evaluate", budget_purpose=BudgetPurpose.JUDGE,
+        routing_node="evaluate", optional=True,
+    ),
+    WorkflowPhase(
+        phase_id="answer", label_key="research.phases.answer", budget_purpose=BudgetPurpose.ANSWER,
+        routing_node="answer",
+    ),
+)
+"""The phases of a research run: the nodes of its graph (``graph.default_graph_config``), each routing its
+own model calls. A question classify answers directly leaves plan, search and evaluate out, and evaluate
+sends a run back to plan for another round."""
+
+
+def research_counts(snapshot: dict[str, Any]) -> dict[PhaseCount, int]:
+    """What a research phase's row counts of the whole run, from the run's snapshot: its finished rounds, the
+    searches the provider ran (the planned ones where the run records none), its sources and its statements."""
+    return {
+        "rounds": int(snapshot.get("completed_rounds", 0)),
+        "queries": int(snapshot.get("executed_queries", snapshot.get("total_queries", 0))),
+        "sources": int(snapshot.get("total_sources", 0)),
+        "claims": int(snapshot.get("consolidated_claim_count", 0)),
+    }
 
 
 def initial_state(
@@ -147,19 +186,20 @@ def initial_state(
     max_rounds: int | None = None,
     run_id: str | None = None,
     run_event_sink: Callable[[str, dict[str, Any]], None] | None = None,
-    token_budget: int = 0,
     web_recency: WebRecency | None = None,
     time_zone: str = "",
+    phases: PhaseReporter | None = None,
 ) -> dict[str, Any]:
     """Create the initial AgentState for a run.
 
     The optional ``cancel_event`` lets :func:`check_cancel_event`
     interrupt the loop at node boundaries when the HTTP server detects
-    a client disconnect or native run cancellation. ``max_rounds`` and
-    ``run_event_sink`` are optional native-UI metadata hooks; callers
-    that do not expose live run events leave them unset. ``today`` is the
-    run's date in its ``time_zone`` (empty: the server's own clock), built
-    once here; every prompt of the run reads it.
+    a client disconnect or native run cancellation. ``max_rounds``,
+    ``run_event_sink`` and ``phases`` (the run's phase reporter over
+    :data:`RESEARCH_PHASES`, which the host builds) are optional native-UI
+    metadata hooks; callers that do not expose live run events leave them
+    unset. ``today`` is the run's date in its ``time_zone`` (empty: the
+    server's own clock), built once here; every prompt of the run reads it.
     """
     deadline = time.monotonic() + max_total_seconds
     # A provisional language from the question so the first progress event
@@ -241,59 +281,20 @@ def initial_state(
         state["_max_rounds"] = max(1, int(max_rounds))
     if run_event_sink is not None:
         state["_run_event_sink"] = run_event_sink
+    if phases is not None:
+        state["_phases"] = phases
     if cancel_event is not None:
         state["_cancel_event"] = cancel_event
-    if token_budget > 0:
-        state["_token_budget"] = int(token_budget)
     if web_recency is not None:
         state["_web_recency"] = web_recency
     return state
 
 
 def check_cancel_event(state: dict[str, Any]) -> None:
-    """Abort the run at a graph checkpoint for either stop reason.
-
-    Called by every LangGraph node at its entry point and at additional
-    intra-node checkpoints (between fan-outs, per answer section).
-    Provider-level cancellation (retry attempts, backoff sleeps) runs
-    through :func:`inqtrix.providers.base.provider_cancel_scope` on the
-    same event, which also ends a provider call its sync face waits for.
-    Two reasons:
-
-    * the per-run cancel event was set (client disconnect / native run
-      cancellation), or
-    * the optional hard per-run token budget (``_token_budget``, the
-      opt-in quota cap) has been reached by the cumulative token total.
-
-    No-op when neither is configured (single-stack / library mode keep
-    both absent).
-
-    Args:
-        state: The current :class:`AgentState`.
-
-    Raises:
-        AgentCancelled: When the cancel event is set, or when the token
-            budget is configured and the cumulative token total reaches
-            it.
-    """
+    """Raise AgentCancelled at a graph boundary if the caller requested a stop."""
     event = state.get("_cancel_event")
     if event is not None and event.is_set():
         raise AgentCancelled("Run cancelled.")
-    budget = state.get("_token_budget", 0)
-    if budget:
-        used = int(state.get("total_prompt_tokens", 0) or 0) + int(
-            state.get("total_completion_tokens", 0) or 0
-        )
-        if used >= budget:
-            log.warning(
-                "Run stopped by token budget: %d/%d tokens "
-                "(INQTRIX_QUOTA_MAX_TOKENS_PER_RUN).",
-                used,
-                budget,
-            )
-            raise AgentTokenBudgetExceeded(
-                "Run stopped by token budget (max_tokens_per_run)."
-            )
 
 
 _VALID_PROGRESS_SEVERITIES = frozenset({"info", "warning", "success", "error"})
@@ -439,6 +440,14 @@ def build_run_snapshot(
             int(writing[0]),
             int(writing[1]),
         )
+    if state.get("stop_reason"):
+        snapshot["stop_reason"] = state["stop_reason"]
+    elif state.get("_stop_reason") in ("budget", "deadline"):
+        snapshot["stop_reason"] = state["_stop_reason"]
+    # The phases of a run whose result names them (an agent run's): its last snapshot keeps them.
+    phases = state.get("phases")
+    if isinstance(phases, list):
+        snapshot["phases"] = [dict(entry) for entry in phases]
     execution = state.get("execution")
     if execution is not None:
         from pydantic import ValidationError
@@ -543,17 +552,3 @@ def append_iteration_log(s: dict, entry: dict[str, Any], *, testing_mode: bool =
     if testing_mode:
         s["iteration_logs"].append(sanitized_entry)
     log_iteration_entry(sanitized_entry)
-
-
-def track_tokens(s: dict, response: Any) -> None:
-    """Count token usage from an API response."""
-    if hasattr(response, "usage") and response.usage:
-        s["total_prompt_tokens"] += getattr(response.usage, "prompt_tokens", 0) or 0
-        s["total_completion_tokens"] += getattr(response.usage, "completion_tokens", 0) or 0
-        return
-
-    prompt_tokens = getattr(response, "prompt_tokens", None)
-    completion_tokens = getattr(response, "completion_tokens", None)
-    if prompt_tokens is not None or completion_tokens is not None:
-        s["total_prompt_tokens"] += int(prompt_tokens or 0)
-        s["total_completion_tokens"] += int(completion_tokens or 0)

@@ -12,7 +12,7 @@ import httpx
 from openai import APIStatusError
 
 from inqtrix.execution_failures import classify_execution_failure
-from inqtrix.exceptions import ModelCapacityReason
+from inqtrix.harness.contracts.errors import ModelCapacityReason
 from inqtrix.exceptions import AzureOpenAIAPIError
 from inqtrix.providers import base
 from inqtrix.providers.attempts import call_with_retries, observe_retries
@@ -53,6 +53,26 @@ def test_native_failure_typing_preserves_explicit_request_denial():
     assert classify_execution_failure(StatusError(400)) == "server_error"
 
 
+@pytest.mark.parametrize("millis,standard,seconds", [
+    ("5250", None, 5.25),
+    ("375", "10", 0.375),
+    ("0", "7", 7),
+    ("-1", "3", 3),
+    ("Infinity", "8", 8),
+    ("nan", "9", 9),
+    ("invalid", formatdate(2_000_000_030, usegmt=True), 30),
+])
+def test_retry_uses_the_precise_server_hint_before_the_standard_header(monkeypatch, millis, standard, seconds):
+    monkeypatch.setattr(base.time, "time", lambda: 2_000_000_000.0)
+    monkeypatch.setattr(base.random, "uniform", lambda *_: 0.25)
+    headers = {"Retry-After-Ms": millis}
+    if standard is not None:
+        headers["Retry-After"] = standard
+    response = httpx.Response(429, headers=headers, request=httpx.Request("POST", "https://provider.test"))
+    error = APIStatusError("Throttled.", response=response, body={})
+    assert base._retry_delay_seconds(0, base.sdk_retry_after(error)) == seconds + 0.25
+
+
 def test_retry_after_accepts_http_date_and_rejects_infinite_delays(monkeypatch):
     monkeypatch.setattr(base.time, "time", lambda: 2_000_000_000.0)
     monkeypatch.setattr(base.random, "uniform", lambda *_: 0.25)
@@ -61,11 +81,12 @@ def test_retry_after_accepts_http_date_and_rejects_infinite_delays(monkeypatch):
     assert base._retry_delay_seconds(0, "Infinity") == 0.25
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_retry_log_and_activity_share_the_operation_attempt_count(monkeypatch, caplog):
     monkeypatch.setattr(base, "_retry_delay_seconds", lambda *_args: 0.0)
     responses = iter([StatusError(503), "completed"])
 
-    async def send():
+    async def send(_settlement):
         value = next(responses)
         if isinstance(value, Exception):
             raise value

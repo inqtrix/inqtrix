@@ -4,7 +4,40 @@ import path from 'node:path'
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 
-import { draftFieldSetter, emptyAgentComposerDraft, type AgentComposerDraft } from './composerDraft'
+import {
+  draftFieldSetter,
+  emptyAgentComposerDraft,
+  hasUnsentAgentDraft,
+  type AgentComposerDraft,
+} from './composerDraft'
+
+describe('a draft a reload would lose', () => {
+  // The draft lives only in the desk's state: a reload of the page ends it.
+  it('is text the user typed or anything attached to the next question', () => {
+    const empty = emptyAgentComposerDraft()
+    expect(hasUnsentAgentDraft('Wie steht es um den Markt?', empty)).toBe(true)
+    expect(hasUnsentAgentDraft('', { ...empty, reportIds: ['run_1'] })).toBe(true)
+    expect(hasUnsentAgentDraft('', { ...empty, ruleIds: ['rule_1'] })).toBe(true)
+    expect(hasUnsentAgentDraft('', { ...empty, skillIds: ['skill_1'] })).toBe(true)
+    expect(hasUnsentAgentDraft('', {
+      ...empty,
+      canvasCommentQueue: [{ id: 'c1' } as unknown as AgentComposerDraft['canvasCommentQueue'][number]],
+    })).toBe(true)
+  })
+
+  it('holds a pinned document or an inline attachment even without plain text', () => {
+    const empty = emptyAgentComposerDraft()
+    expect(hasUnsentAgentDraft('', { ...empty, pinnedCanvasArtifactId: 'doc' })).toBe(true)
+    const doc = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'commandPill' }] }] }
+    expect(hasUnsentAgentDraft('', { ...empty, doc })).toBe(true)
+  })
+
+  it('is not blank text or a run setup alone', () => {
+    const empty = emptyAgentComposerDraft()
+    expect(hasUnsentAgentDraft('  \n', empty)).toBe(false)
+    expect(hasUnsentAgentDraft('', { ...empty, responseForm: 'chat' })).toBe(false)
+  })
+})
 
 describe('one field of the agent draft', () => {
   function harness() {

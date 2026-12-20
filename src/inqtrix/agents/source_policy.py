@@ -107,11 +107,12 @@ def execution_payload(
     *,
     effective_mode: str,
     response_form: str,
-    depth: str,
+    tier: str,
     model: str | None,
     reasoning_effort: str | None,
     source_policy: SourcePolicy,
     consent_reason: str,
+    live_text: bool | None = None,
     tool_use_counts: dict[str, int] | None = None,
     web_searches: int = 0,
     knowledge_searches: int | None = None,
@@ -133,7 +134,7 @@ def execution_payload(
     return {
         "effective_mode": effective_mode,
         "response_form": response_form,
-        "depth": depth,
+        "tier": tier,
         "model": model or "",
         "reasoning_effort": reasoning_effort or "",
         "source_policy": {
@@ -146,6 +147,7 @@ def execution_payload(
         "knowledge_scope": knowledge_scope,
         "knowledge_collection_count": int(knowledge_collection_count),
         "consent_reason": consent_reason,
+        **({"live_text": live_text} if live_text is not None else {}),
         "tool_use_counts": {
             "web": max(0, int(counts.get("web", 0) or 0)),
             "knowledge": max(0, int(counts.get("knowledge", 0) or 0)),

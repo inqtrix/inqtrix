@@ -70,6 +70,20 @@ describe('settleCanvasQueueAfterSubmit', () => {
   })
 })
 
+it('keeps the quoted revision when the document at submission is newer', () => {
+  const comment = { ...draft('check'), artifactId: 'memo', revision: 2 }
+  const attached = canvasContextFromSelection([comment], null, 3)
+  expect(attached?.revision).toBe(3)
+  expect(attached?.comments[0].revision).toBe(2)
+})
+
+it('uses the newer index revision of a closed attachment without retargeting its quote', () => {
+  const comment = { ...draft('check'), artifactId: 'memo', revision: 2 }
+  const attached = canvasContextFromSelection([comment], { artifactId: 'memo', revision: 3 }, 2)
+  expect(attached?.revision).toBe(3)
+  expect(attached?.comments[0].revision).toBe(2)
+})
+
 describe('canvasContextFromSelection (single-document channel)', () => {
   const draft = {
     artifactId: 'art_queue',

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 
+import { Fold } from '@/components/ui/fold'
 import { ExternalLink } from '@/components/icons'
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import { StatusBadge, type StatusTone } from '@/components/ui/status-badge'
@@ -54,6 +55,7 @@ export function EvidenceProvenancePanel({
         <EvidenceMetadata>
           <MetadataRow label={t.agent.canvas.referenceId} value={reference.referenceId} />
           <MetadataRow label={t.agent.canvas.documentId} value={reference.documentId} />
+          <MetadataRow label={t.agent.canvas.chunkIndex} value={reference.chunkIndex?.toString()} />
           <MetadataRow label={t.agent.canvas.collectionId} value={reference.collectionId} />
           <MetadataRow label={t.agent.canvas.chunkId} value={reference.chunkId} />
           <MetadataRow label={t.agent.canvas.revisionId} value={reference.revisionId} />
@@ -115,12 +117,14 @@ export function EvidenceProvenancePanel({
         />
       ))}
 
-      <EvidenceMetadata>
-        <MetadataRow label={t.agent.canvas.referenceId} value={reference.referenceId} />
-        <MetadataRow label={t.agent.canvas.sourceId} value={reference.sourceId} />
-        <MetadataRow label={t.agent.canvas.queryId} value={reference.queryId} />
-        <MetadataRow label={t.agent.canvas.citationId} value={reference.citationId} />
-      </EvidenceMetadata>
+      {(reference.referenceId || reference.sourceId || reference.queryId || reference.citationId) && (
+        <EvidenceMetadata>
+          <MetadataRow label={t.agent.canvas.referenceId} value={reference.referenceId} />
+          <MetadataRow label={t.agent.canvas.sourceId} value={reference.sourceId} />
+          <MetadataRow label={t.agent.canvas.queryId} value={reference.queryId} />
+          <MetadataRow label={t.agent.canvas.citationId} value={reference.citationId} />
+        </EvidenceMetadata>
+      )}
     </section>
   )
 }
@@ -278,10 +282,13 @@ function searchStatusTone(status: string | null): StatusTone {
 }
 
 function EvidenceMetadata({ children }: { children: ReactNode }) {
+  const { t } = useLocale()
   return (
-    <dl className="grid min-w-0 grid-cols-[minmax(7rem,auto)_minmax(0,1fr)] gap-x-3 gap-y-1 t-meta">
-      {children}
-    </dl>
+    <Fold title={t.agent.canvas.evidenceDetails}>
+      <dl className="grid min-w-0 grid-cols-[minmax(7rem,auto)_minmax(0,1fr)] gap-x-3 gap-y-1 t-meta">
+        {children}
+      </dl>
+    </Fold>
   )
 }
 

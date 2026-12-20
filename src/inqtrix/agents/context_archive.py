@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Sequence
 
+from inqtrix.harness.contracts.operations import TrustedArtifact, render_tool_names
+from inqtrix.harness.contracts.segments import RuntimeTexts
 from inqtrix.harness.contracts.sources import (
     ARCHIVE_CATALOGUE_MAX_PAGE_SIZE,
     ARCHIVE_CATALOGUE_PAGE_SIZE,
@@ -23,6 +26,7 @@ from inqtrix.harness.contracts.sources import (
     text_hash,
     window_bounds,
 )
+from inqtrix.citation_labels import DELEGATED_FAMILIES, citation_pattern
 
 
 CONTEXT_ARCHIVE_SECTION_CHARS = 20_000
@@ -45,31 +49,56 @@ class ArchiveCursorError(ValueError):
     """An archive catalogue cursor is invalid or belongs to an older set."""
 
 
-_ARCHIVED_RESULT_HEAD = "The complete tool result is above. Retained original: "
+ARCHIVE_READER = "{tool:canvas.read}"
+"""The tool that reads the run archive, as the placeholder the run's catalog renders."""
 
+def runtime_texts(
+    tool_names: Mapping[str, str], trusted_tools: Mapping[TrustedArtifact, frozenset[str]],
+    *, evidence_refs: Mapping[str, Mapping[str, Any]] | None = None,
+) -> RuntimeTexts:
+    """The runtime's words for a run: the way back to its archive, named as *tool_names* name the reading tool.
 
-def archived_result_pointer(artifact_id: str) -> str:
-    """The last line of a tool result the run archive keeps in full.
-
-    The tool writes it after the result, outside every fence, so a quoted
-    source cannot supply it; :func:`archived_result_id` reads it back.
+    A run whose catalog offers no reading tool has no way back: its reader is empty, a
+    placeholder never points the model at a call it cannot make, and a pointer asked for
+    anyway fails instead of naming a tool the model is not given. The evidence labels are the
+    agent's own and those a delegated research run brings along. The tools whose result loads a
+    skill are those *trusted_tools* trusts with it.
     """
-    return f"{_ARCHIVED_RESULT_HEAD}read_canvas(artifact_id='{artifact_id}')."
+    producers = trusted_tools.get(TrustedArtifact.EVIDENCE_IDS, frozenset())
+
+    def evidence_pairs(message: Any) -> tuple[tuple[str, str], ...]:
+        artifact = getattr(message, "artifact", None)
+        if not evidence_refs or message.name not in producers or not isinstance(artifact, dict):
+            return ()
+        ids = artifact.get(TrustedArtifact.EVIDENCE_IDS.value)
+        if not isinstance(ids, list):
+            return ()
+        pairs = []
+        for rid in ids:
+            if not isinstance(rid, str) or not re.fullmatch(r"ref_[0-9a-f]{16}", rid):
+                continue
+            label = str(evidence_refs.get(rid, {}).get("label") or "")
+            if citation_pattern(DELEGATED_FAMILIES).fullmatch(f"[{label}]"):
+                pairs.append((label, rid))
+        return tuple(pairs)
+
+    loaders = frozenset(trusted_tools.get(TrustedArtifact.SKILL_ACTIVATION, frozenset()))
+    try:
+        reader = render_tool_names(ARCHIVE_READER, tool_names)
+    except ValueError:
+        return RuntimeTexts(
+            archive_reader="", archive_pointer=_no_way_back, evidence_pairs=evidence_pairs, skill_loaders=loaders
+        )
+    return RuntimeTexts(
+        archive_reader=reader,
+        archive_pointer=lambda part: f"{reader}(artifact_id='{part}')",
+        evidence_pairs=evidence_pairs,
+        skill_loaders=loaders,
+    )
 
 
-def archived_result_id(text: str, prefix: str) -> str | None:
-    """The archive part a tool result names in its own last line, if it is in *prefix*."""
-    line = text.rstrip().rpartition("\n")[2]
-    if not line.startswith(_ARCHIVED_RESULT_HEAD):
-        return None
-    pointer = line[len(_ARCHIVED_RESULT_HEAD):]
-    opening, closing = "read_canvas(artifact_id='", "')."
-    if not (pointer.startswith(opening) and pointer.endswith(closing)):
-        return None
-    artifact_id = pointer[len(opening):-len(closing)]
-    if "'" in artifact_id or not artifact_id.startswith(f"{prefix}_"):
-        return None
-    return artifact_id
+def _no_way_back(part: str) -> str:
+    raise ValueError(f"The run offers no tool that reads its archive, so no pointer can name part {part}.")
 
 
 def encode_archive_data(value: Any) -> str:

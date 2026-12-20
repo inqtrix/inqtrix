@@ -44,67 +44,58 @@ preview.
 The escalation doctrine is "smallest sufficient tier"; the UI sells
 modes, never this taxonomy.
 
-## Speed/depth Stufen (schnell | gruendlich | tief)
+## Agent execution tiers
 
 Orthogonal to the S0-S2 taxonomy above, the user-facing **Stufe** dial
-selects how much work one Agent Desk run may do. All budgets live in ONE
-frozen table (`agents/tier_policy.py`, `TIER_POLICIES`) that every
-consumer reads: the kernel's search budgets and blocked tools, the child
-research profile, the review gate, the form default of the kernel's first
-message, and `/v1/capabilities`, which exposes the same table as
-`agent.tiers` + `agent.default_tier`. What the table publishes, the kernel
-enforces, with three named gaps: `clarification_rounds` is published from the
-table, and the kernel enforces only its zero (no `ask_user` at all); it does
-not count the rounds of a Stufe that allows some. The output form of `tief`
-reaches the kernel only as a sentence of its first message, and the form a
-run delivered is read from its result. `escalating` verification runs the
-same review pass as `standard`.
+selects how much work an Agent Desk run may do. The kernel reads its
+limits from `agents/presets.py`. Each source plugin supplies the same
+profile and search limits to the running segment and to
+`/v1/capabilities`. The catalog keeps the selected tier independent of
+the model and the permission mode.
 
-| Stufe | Clarification | Web budget | Delegation (kernel) | Verification | Output |
-|---|---|---|---|---|---|
-| `schnell` | none: `ask_user` is removed, and the message asks for visibly named assumptions instead | exactly one `web_instant` and one `search_project_knowledge` (both enforced at the kernel tool chokepoint, counted per successful search; reading a document spends neither); the message asks to search the collections the user released for the run (attached, or the session's knowledge switch), otherwise to use project knowledge only when the assignment names collections | none; no document analysis (`analyze_document`) | citation labels only (no review) | chat answer; a document only on request |
-| `gruendlich` (server default) | 1 round published | research children run profile `schnell` (1 round) | research and knowledge children (`run_web_research`, `delegate_batch` modes `research` and `knowledge`), document analysis (`analyze_document`) | the review pass | the kernel's routing: chat for a conversational answer, a canvas document for an artifact the user keeps or asks for |
-| `tief` | 2 rounds published | research children run profile `compact` | research and knowledge children, document analysis | the same review pass (the kernel adds no measured quote findings of its own) | canvas document, unless the user chose a form |
+A search request uses its place in model order before the approval
+card is built. A denied or failed request keeps that place. A retry of
+the same request consumes no additional place in the tier's tool
+allowance. Each physical provider attempt still goes through budget
+admission. The search counts in the result show successful searches.
 
-The ladder answers "how much work may one turn start": one search at the
-bottom, research children above it. The output column of `tief` reaches the
-kernel through its message: a run without a chosen form (`auto` counts as
-none) is told to write its result as a canvas document, and a form the user
-chose wins. The kernel is prompt-driven, so the form a run delivered is read
-from its result.
+The kernel counts a group of questions as one round. Reading the
+answer after resuming consumes no additional round. A decision about
+the run budget is separate. Output form is a prompt instruction and
+the result identifies the form actually delivered. Both `standard`
+and `escalating` verification run the review pass.
 
-Admission is additive: `agent_overrides.agent_tier` (or the `AGENT_TIER`
-env default) selects the Stufe; sending contradictory `depth` and
-`agent_tier` in one request is a 400, while an explicit request `depth`
-wins over a contradicting env-level tier (request beats env; the run
-then keeps legacy depth semantics, logged visibly). `tief` bridges to
-`depth=deep` internally so every existing depth consumer behaves
-unchanged. The tier never influences model routing — model choice stays
-exclusively with the model picker.
+| Tier | Clarification rounds | Research profile | Subtasks (total / parallel) | Review | Default form |
+|---|---:|---|---|---|---|
+| `schnell` | 0 | Instant search only | 0 / 0 | Labels | Chat |
+| `standard` | 1 | `schnell` | 1 / 1 | Labels | Automatic |
+| `gruendlich` | 1 | `compact` | 3 / 3 | Review pass | Automatic |
+| `tief` | 2 | `deep` | 6 / 3 | Review pass | Canvas |
 
-The Agent Desk composer preselects the Stufe the user picked last (the
-account preference `last_agent_tier`, kept in the browser without a per-user
-session) while `agent.tiers` still contains it, and `agent.default_tier`
-otherwise; a Stufe picked on the page wins for that page. The composer always
-submits the Stufe it shows, so the run carries an explicit `agent_tier`; the
-server derives nothing from the stored pick.
+The server selects `AGENT_TIER` (default `standard`) when an agent request
+omits `agent_overrides.tier`. An unavailable selection returns HTTP 400
+with `tier_unavailable`. The composer prefers the user's last available
+choice from `last_agent_tier`. Selecting a tier does not grant permission
+to run tools. The permission setting applies to one conversation.
 
-A kernel research child runs the Stufe's child profile
-(`web_child_profile`); a run without a Stufe gives a normal-depth child the
-profile `compact` and a Deep child `deep`. The kernel tools a Stufe removes
-are derived from the table (`blocked_kernel_tools`) and enforced at the
-dispatch chokepoint:
-`schnell` removes `ask_user`, `run_web_research`, `delegate_batch` and
-`analyze_document` (and clamps the iteration ceiling); `gruendlich` and `tief`
-remove nothing. `write_canvas` is never
-removed — a document on request is possible in every Stufe. A run
-without a Stufe (legacy `depth`) keeps every tool.
+The main model uses low effort for `schnell`, medium for `standard`
+and `gruendlich` and high for `tief`. An explicit request takes priority
+over a skill setting, which in turn takes priority over the preset.
+Helper roles use their own routes. The same priority order applies to
+the output form. The kernel supplies a single form instruction and
+reports the form actually delivered.
 
-An explicit `response_form` (`chat`/`canvas`) on the request comes before
-the Stufe's form default. The kernel states exactly one form rule in its
-first message: the explicit choice when there is one, otherwise the
-Stufe's default — never both, because two contradicting server
-instructions in one message leave the choice to the model.
+One graph step allows 4, 4, 6 or 8 parallel tasks respectively. The
+corresponding exploration windows are 90, 300, 900 and 1,800 seconds.
+These windows leave time for an answer under the run's active time
+limit. They do not determine the number of users the service admits.
+
+A root agent assignment can request an earlier decision before additional
+work via `agent_overrides.budget_checkpoint`, for example
+`{"meter":"model_calls","value":10}`. Meters are `model_calls`, `tool_calls`
+and `cost_micros`. The last requires a configured monetary ceiling and an
+identified model price. The choice cannot raise an allowance. A completed
+answer requires no additional decision.
 
 ## Report quality pipeline
 
@@ -159,11 +150,11 @@ Deterministic quality building blocks of the kernel live in
   `approval_scope` (`"once"` default, `"run"`). `"run"` is stored in
   the approval's `decision_payload` and folded at every segment start
   into the kernel's grant set: the gated tools of that gate stop
-  gating for the rest of the run. One exception: a later batch of
-  subtasks with a knowledge assignment asks again in a collection
-  scope the user did not choose, unless the user granted the knowledge
-  search itself for the run or gave the run-wide grant at a batch card
-  that named the collections (see Policy gates).
+  gating for the rest of the run. Reading changes nothing, so a grant
+  of one read-only tool (`effect` read in the catalog,
+  `read_only_tools`) holds for every read-only tool of the run, the
+  knowledge search and the batch of subtasks included; a tool that
+  writes keeps its own grant.
   Grants act only in the balanced
   mode table (`strict` stays per-call by design), never cover
   `ALWAYS_GATED_TOOLS`, and surface on the execution snapshot as
@@ -239,8 +230,10 @@ A checkpoint resumes only into the graph shape that wrote it. Every
 algorithm therefore names a `contract_version`, and every run is bound to its
 mode and to the version that mode carried when the run was accepted (the
 `runs.workflow_contract` column). A run claimed from the queue executes only
-under its own contract: a run that never ran takes the worker's version; a
-run with stored state from an older version, or of a retired mode, ends as
+under its own contract. A new run can take the worker's version. A read-only
+workflow declared with `ResumeMode.RESTART` can do the same after an
+earlier attempt if its input still validates. A run with a checkpoint
+from an older version, or of a retired mode, ends as
 `cancelled` (`workflow_contract_changed` / `workflow_retired`) and loses its
 checkpoint, and its active children are cancelled (`parent_cancelled`); a newer
 version or a mode the worker has not registered stops that worker's claims
@@ -289,32 +282,26 @@ settings are recorded before the kernel's automatic Deep effort increase and
 passed to knowledge children and role runs; research children keep their own
 routing. The increase stays local to the kernel loop and its revision.
 
-The normal/deep kernel bases are `kernel_max_tool_calls` (30/60 through
-the deep variant) and `kernel_max_iterations` (120/120: fourteen tool turns
-plus the answer in both — deep buys more tool calls and the verification
-pass, not more turns). Explicit extensions are bounded independently by
-`kernel_max_tool_calls_extension_ceiling` (60/120) and
-`kernel_max_iterations_extension_ceiling` (240/240), again with deep
-variants. A configured ceiling below its base cannot shrink the base; the
-effective ceiling is their maximum. `/v1/capabilities.agent.limits` publishes
-these pairs together with the document-analysis bounds, the research round
-limit, and the non-extendable token ceiling.
+The execution graph uses the remaining model allowance to bound its own
+recursion. Resuming a stored graph uses the budget the run still has.
+The graph does not ask users to authorize internal execution steps.
+`/v1/capabilities.agent.limits` publishes the tool allowances and
+document-analysis bounds.
+`agent.budget.max_cost_micros_per_run` publishes the optional list-price
+limit across the run tree. A positive limit applies before each provider
+attempt. An admitted answer can finish. Actual usage can exceed the
+estimate and counts against the remaining allowance. A priced web search
+needs a bound on provider charges including tool calls. The manifest lists
+excluded unpriced operations in `agent.budget.unpriced_exclusions`.
+
 Every live Agent execution snapshot publishes measured usage and the
 effective boundary in `execution.limits`; older servers omit the capability
 block and the UI hides it rather than guessing.
 
-The manifest also publishes the effective `schnell` kernel boundary (96
-steps and no in-run extension at the defaults: the published search, one
-knowledge/todo turn, one slack turn, plus eight read-only turns on evidence
-the session already retains, canvas documents, attached reports and the
-windows of a named document, so a follow-up reads before it answers and a
-document can be read to its end)
-instead of presenting the normal tier's larger allowance before submission.
-
 ## Interaction layer
 
 * **Two permission modes.** The UI presents
-  Standard/Auto (`/v1/capabilities` `agent.mode_presets`, mapped onto
+  Ask/Auto (`/v1/capabilities` `agent.mode_presets`, mapped onto
   the unchanged wire vocabulary `balanced`/`autonomous`;
   `advanced_autonomy` republishes the legacy three-way control incl.
   `strict`; `allow_autonomous=false` takes Auto away from the publication,
@@ -373,9 +360,11 @@ instead of presenting the normal tier's larger allowance before submission.
   session already holds. The deterministic trim policy
   drops older turns first and visibly truncates an oversized newest turn.
 * **Event transport fallback (T).** `GET /v1/runs/{id}/events?format=json
-  [&after=N]` returns the SAME replay buffer as an immediate JSON page
-  (`{data, terminal}`); the frontend channel degrades from SSE to this
-  poller (and back) with a visible hint when proxies buffer SSE.
+  [&after=N][&limit=L]` returns the same replay as an immediate JSON page
+  (`{data, terminal, has_more, next_after}`, at most 1000 events); the
+  frontend channel degrades from SSE to this poller (and back) with a
+  visible hint when proxies buffer SSE, and reads a page with `has_more`
+  on at once as part of its catch-up.
 * **Long-term memory.** Optional and personal. Accepted long-term memories
   live behind `AgentMemoryProvider` (first provider: self-hosted Mem0) and
   the Inqtrix `AgentMemoryService`. Anonymous/static principals cannot use
@@ -397,8 +386,8 @@ auto-retain memories yet.
 
 The Agent Desk's one **orchestrator**: an LLM
 tool-calling loop on LangChain's `create_agent`, assembled through the one
-harness seam (`agents/harness.py::build_kernel_agent`) with the kernel's own
-state (`agents/kernel/state.py`: `messages` as a delta channel that stores
+harness seam (`harness/runtime/graph_build.py::build_kernel_agent`) with the kernel's own
+state (`harness/runtime/state.py`: `messages` as a delta channel that stores
 writes and folds them with the public `add_messages`, a full snapshot every
 50 steps), and with contract tests in
 `tests/agents/test_harness_kernel_contract.py` and
@@ -448,7 +437,7 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   used. The checkpoint is ONLY a
   resumability cache: a run whose checkpoint is missing starts afresh only
   when its approvals, clarifications, artifacts and children are all read
-  and all empty (`agents/checkpoint_guard.py`).
+  and all empty (`harness/runtime/checkpoint_guard.py`).
   Otherwise it fails loudly ("The checkpoint for this agent run was lost")
   while control and artifact data stay intact, and the assignment restarts
   as a new run. The segment that ends a run deletes its checkpoint thread
@@ -511,28 +500,33 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
 * **Policy gates.** Every operation declares its approval rule; the
   harness (`harness/approval.py`) reads the rules into one table per
   autonomy mode, and the kernel's approval middleware
-  (`agents/kernel/middleware.py`) asks them per call. The rules map autonomy onto HITL
+  (`harness/runtime/middleware/approval.py`) asks them per call. The rules map autonomy onto HITL
   gates: balanced gates `web_instant` (query verbatim in the approval
   payload), `search_project_knowledge` unless the user picked the run's
   knowledge scope or granted the search for the run (collection ids the
   model sets itself are no consent: they can name every collection of the
-  boundary), and both child-run tools (`run_web_research`, `delegate_batch`). A grant of `delegate_batch` for the run covers a batch
-  with a knowledge assignment only when the user picked the run's knowledge
-  scope (attached collections, or the session switch for every visible
-  collection), granted the knowledge search itself for the run, or gave the
-  grant at the approval of a batch with a knowledge assignment whose card
-  named the collections: over a scope the user did not pick, a batch granted
-  at a card of research alone asks again, as the agent's own knowledge
-  search does, and that search keeps asking for itself. An approval card
+  boundary), and both child-run tools (`run_web_research`, `delegate_batch`). All of them only read, so a grant of any one for
+  the run frees them all (see Run-wide tool grants). Without a grant, a
+  batch with a knowledge assignment asks over a scope the user did not
+  pick (attached collections, or the session switch for every visible
+  collection), as the agent's own knowledge search does. An approval card
   names the collections wherever the operation behind its tool declares
   `knowledge_scope` among the facts of its card (`gate_context`): the
   knowledge search, the document reader, the document analysis, and a
-  batch for a knowledge assignment. Strict also gates broad internal reads,
+  batch for a knowledge assignment. The card also lists what the call reads
+  or writes, one line per target under the word of its kind: a project
+  document under the title the run's evidence holds, an editor document
+  under the title the run's read of it found, a report or a skill under the
+  title the run knows, a field as the model sent it. A value is looked up
+  only where its kind lives, and one the run knows no title for stands as
+  sent. Strict also gates broad internal reads,
   while
   `read_evidence` consumes already registered evidence without a new approval;
-  `propose_editor_patch` gates in EVERY mode, and no run-wide grant frees it.
-  Its gate carries one predicate in every mode: a proposal to a document the
-  run's last read found in collaboration mode asks nothing, because such a
+  `propose_editor_patch` gates only in strict: a proposal changes nothing
+  until the person accepts it in the editor, change by change, and that
+  acceptance is the review. Its strict gate carries one predicate: a
+  proposal to a document the run's last read found in collaboration mode
+  asks nothing, because such a
   document accepts no agent proposal and the tool refuses the call without
   effect (see Editor read/propose discipline). A gate parks the
   run as a `kind="tool"` approval whose id derives from the
@@ -657,7 +651,10 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   The owner can discover earlier questions, user decisions, published answers,
   Canvas revisions and recorded kernel transcripts through `search_context` and
   read selected originals through `read_context`. These use the existing run,
-  decision and artifact stores, not a second conversation database. Model inputs
+  decision and artifact stores, not a second conversation database. Only
+  finished content is a source: an artifact whose current revision is not
+  `ready` (an answer's draft its run never published, the text a stop cut off,
+  a write the agent had not finished) is not listed. Model inputs
   cannot select a caller, workspace or session. Every read verifies the current
   session, source owner, version and retained dependency grants. A result share
   grants no private transcript access. Source receipts are checkpointed separately
@@ -696,8 +693,16 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   stops visibly with originals retained; it never falls back to prefix slicing.
   The same placeholders clear answered tool results from the model input before
   any context compaction summary, from 100,000 tokens or the compaction trigger,
-  whichever is lower; the newest three results, the user's answers and loaded
-  skills stay verbatim.
+  whichever is lower. The newest three results, failed results, the user's
+  answers and loaded skills stay verbatim. A placeholder pairs each registered
+  reference ID with its label in the current run. Only tools declared as
+  evidence producers can supply IDs. Source titles cannot create citations.
+  The summary separates decisions and reasons, completed work, failures,
+  open points and unverified assumptions. The task list describes the last
+  plan. The model checks recorded outcomes before repeating work.
+  The compacted view can name up to 20 recent session documents by ID,
+  kind, revision and author. It reports how many more are available.
+  Reading hints and evidence links are scoped to the current segment.
   Unknown model cards retain provider-driven context recovery.
   Public captured archives reject edits and renames with `archive_immutable` (HTTP 409).
   Ordinary Canvas documents keep their complete Markdown, revision and editing
@@ -767,7 +772,12 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   structured call of the `agent_file_analysis` node per window, at most
   `INQTRIX_AGENT_MAX_PARALLEL_QUERIES_PER_TASK` at a time, every reported
   passage checked through `knowledge.document.cite`, and no call that joins
-  the passages into an answer.
+  the passages into an answer. One call starts one internal
+  `document_analysis` child with its own progress, stop control and share
+  of the run budget. Group documents with the same questions in one call.
+  Different objectives use successive turns. The child restarts from its
+  input on takeover. Its parent rechecks document access before using the
+  verified evidence. The child publishes no independent answer.
   The sweep reads each document window by window through
   `knowledge.document.read` (20,000 characters per window, 1,000 of them
   shared with the next: 4 windows for 66,389 characters, 32 for 602,381),
@@ -781,8 +791,13 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   it cannot change what is read, because the sweep's capabilities are fixed
   in code. The window's system prompt states the limits the server enforces
   on every quote (passages per window, quote length, minimum words), built
-  from the same constants. A provider failure stops the calls not yet made:
-  the failing window names `provider_error`, the windows after it
+  from the same constants. Each field adds five places to a shared window
+  limit, up to 25 for five fields. A passage can serve several fields.
+  Reaching the shared limit or naming five passages for any one field
+  leaves open whether the window holds more. A provider stop signal
+  indicating a cut or a refusal leaves the window unanalysed even if the
+  JSON is valid. A provider failure stops the calls not yet made.
+  The failing window names `provider_error`, the windows after it
   `not_called_after_failure`, and what was analysed stays. A content refusal
   of one window (a terminal rejection whose structured code is
   `content_filter`, `provider_failure_contract.CONTENT_REFUSAL_CODES`) is
@@ -829,11 +844,15 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   id, the windows granted, the cells) and binds every opened document as
   material. The windows of all analyses of a run share
   `INQTRIX_AGENT_DOCUMENT_ANALYSIS_MAX_WINDOWS_PER_RUN`, counted from the
-  stored records at every segment start; a failed analysis keeps the windows
-  it claimed. A call counts once as a use of project knowledge, and only when
-  it read something. Each analysed document gets one live activity row
-  (`document_analysis`, keyed by the call), sent for the first and every
-  fifth processed window and when it settles. The Stufe `schnell` blocks the
+  stored records at every segment start. A failed analysis that returned a
+  reading record keeps its granted windows. With no record, a later attempt
+  can read the same windows again. Provider attempts still count against
+  the run budget. A call counts once as a use of project knowledge when it
+  read something. The child reports the `read`, `map` and `verify` stages
+  live through `inqtrix.operation.progress`, counted in windows. A usable
+  reading at a budget boundary remains available with a `stop_reason`
+  and explicit gaps. A manual stop cancels only the selected branch.
+  The Stufe `schnell` blocks the
   tool; a skill whose `allowed_tools` names `read_project_document` allows
   it; `strict` asks first and the card names the run's collections. What the
   server read is published as `execution.document_analyses`; the coverage
@@ -865,9 +884,12 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   the run read (read ranges, unread remainder, read completely), for the
   chat answer and the canvases the run itself wrote; a delegated run's memo
   keeps its own reading record. Beside it the handover carries the run's
-  call records: each decided tool approval and the tools the run called
+  call records: each decided tool approval, the tools the run called
   (successful calls per tool, also when there are none), so a requirement
-  on the procedure such as "without web search" is checkable. A call record
+  on the procedure such as "without web search" is checkable, and each
+  proposal the run made to an editor document (the edits of the call that
+  ran and the content mode the run's last read of the document found), so
+  what a proposal adds and that it changes nothing else are checkable. A call record
   says what the run did, not what a statement rests on: a run that holds
   nothing else is still reviewed from general knowledge. Every message the harness
   places into the transcript itself carries the harness-note prefix explained
@@ -973,26 +995,23 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   Source tier is quality metadata rather than a domain admission list. An
   unknown publisher remains in the ledger and its complete provider-grounded
   answer reaches the model; the tier never silently removes the information.
-* **Transparent limits.** Kernel tool-call and graph-step limits are
-  checkpoint-safe decision gates. An overflowing tool batch is rejected in
-  full before any tool executes; reaching either boundary creates one durable
-  clarification and parks the existing run as `waiting_for_input`. The user
+* **Transparent limits.** An overflowing tool batch stops before any
+  tool executes. An extendable run limit can pause the run at a safe
+  checkpoint with one durable question in `waiting_for_input`. The user
   may extend to the published operator ceiling, accept an explicitly labelled
   non-generative partial receipt, or cancel. An extension folds into the same
-  checkpointed run and retains prior tool/token usage; it does not create a
-  second lifecycle or reset counters. LangGraph's per-invocation
-  `recursion_limit` is reduced by the checkpoint's cumulative step coordinate,
-  so approval and clarification resumes cannot acquire a fresh step budget.
-  The `schnell` step/tool ceiling is intentionally not extendable because an
+  checkpointed run. The checkpoint retains the tool count and the account
+  retains provider usage across approvals and clarifications.
+  The `schnell` tool ceiling is intentionally not extendable because an
   extension would contradict that tier's latency contract.
-* **Token boundary.** The model-call boundary checks the cancel event and the
-  run-cumulative token budget (prior segments recovered from checkpointed
-  `usage_metadata`). A token ceiling is a typed, visible operator stop and is
-  not offered as extendable: provider usage from the failing graph node is not
-  yet an exactly-once checkpointed continuation coordinate. Presenting the
-  same three choices here would risk replaying paid work or undercounting it.
-  The Agent Desk therefore labels token limits separately from recoverable
-  tool/step gates.
+* **Token boundary.** Each provider attempt reserves capacity from its
+  run account before dispatch. The root and its delegated work share the
+  configured ceiling. Only newly read input and generated output count
+  toward the token limit. The account settles measured work even on a stop.
+  Checkpointed messages keep their full size for context management.
+  When a stop prevents a requested wait, the segment closes open work and
+  settles before committing cancellation. The worker acknowledges only a
+  successful terminal write or a successful park.
 * **Continuity + events.** The per-run user message carries the
   session context (history block, artifact registry for CAS updates,
   response-form hints) — the system prompt stays compile-time static.
@@ -1026,16 +1045,19 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   the outcome record's summary and lines, transcript lines) comes from the
   i18n table in that language. External content reaches the
   model inside `<untrusted_content source="…">` fences (`untrusted_fence`,
-  `inqtrix.untrusted_content`): source excerpts, search answers, documents,
+  `inqtrix.harness.contracts.untrusted_content`): source excerpts, search answers, documents,
   earlier outputs handed to a reviser or a memory reflection, the questions,
   option wording and
   assumptions of the run's clarification record, the older conversation a
   context compaction condenses and the summary it puts back. The delimiter is
   neutralized inside the payload in every spelling the neutralizer counts (any
-  letter case, and whitespace or an invisible gap character after `<` and
+  letter case, and whitespace or any character Unicode lists as
+  default-ignorable, such as zero-width and bidirectional controls,
+  invisible operators, variation selectors and tag characters, after `<` and
   around `/`), so embedded text can neither close a fence nor forge one that
-  way; other format characters, full-width or small less-than signs and
-  invisible characters inside the tag name are not counted; titles and URLs that stand on the
+  way; full-width or small less-than signs, letters from other scripts that
+  look like Latin ones and invisible characters inside the tag name are not
+  counted; titles and URLs that stand on the
   server's own lines outside a fence are neutralized the same way. What a
   fence means is stated once, in `UNTRUSTED_CONTENT_RULE`, and the provider
   layer appends it to the system instruction of every model call
@@ -1058,7 +1080,9 @@ engine it replaced is retired (see [Older mission runs](#older-mission-runs)).
   `Tool blocked:`) — the one contract the checkpoint rehydration counts by.
   The update stream emits `tool.started/finished` (redacted previews),
   `todo.updated`, deterministic `narration` (content-hash ids), and
-  `phase.changed` for timeline compatibility.
+  `phase.changed` for each change of the kernel's declared phases: a call
+  opens the phase its tool's `phase_hint` names, the answer turn runs
+  `write`, its review `review` and `revise`.
   Run SSE independently re-resolves the credential and current run access
   immediately before each data frame. Revoking a viewer closes only that
   viewer's stream; revoking or downgrading the effective actor also terminates
@@ -1103,8 +1127,8 @@ session's existing `items_json`; the composer's `/web` command switches it
 on — a no-op when it already is, and never a second depth control, depth
 is the tier's job); `knowledge` is `available` when the message attached a
 collection (`@collection`, which pins the scope to that chip) or when the
-session's knowledge switch is on (`/wissen`, the glyph beside the web
-glyph, persisted in `items_json.knowledge_switch`, submitted as
+session's knowledge switch is on (`/knowledge`, shown as an inline chip,
+persisted in `items_json.knowledge_switch`, submitted as
 `knowledge_filters.scope = "all"`), and `disabled` otherwise. There is no
 per-message execution route: the tier decides how deep a run goes.
 
@@ -1127,7 +1151,7 @@ repeated once when it fails, both calls inside the probe's 2 s bound, and
 every failed call logs a `WARNING` with its exception type). Clients must
 feature-detect these entries: a disabled or unwired backend is an
 unavailable control with an explanation, never a silent fallback. A run that
-names collections explicitly (chip or `/wissen`) or a knowledge-desk ask is
+names collections explicitly (chip or `/knowledge`) or a knowledge-desk ask is
 refused at submission with HTTP 503 `knowledge_store_unavailable` while the
 store is down; a run that merely could use knowledge is admitted and its
 knowledge tool fails loudly with `knowledge.store_unavailable` instead of
@@ -1136,8 +1160,8 @@ does not embed (one short attempt and one retry, `QUERY_EMBEDDING_TIMEOUT`
 seconds each) fails the same way with `knowledge.embedding_unavailable`: the
 model reads why and the run goes on without project knowledge.
 
-The composer's knowledge switch (`/wissen`, or the knowledge glyph next to
-the web glyph) submits `knowledge_filters.scope = "all"`: the server resolves
+The composer's knowledge switch (`/knowledge`) submits
+`knowledge_filters.scope = "all"`. The server resolves
 it to every collection the signed-in caller may see and pins that set like
 explicit chips (`explicit = true`, so the balanced gate treats it as the
 user's own choice); an unscoped principal (auth mode `none`/`apikey`) keeps
@@ -1160,7 +1184,7 @@ when queries are not captured.
 The kernel projects one `execution` object into state-bearing run
 snapshots, the terminal result state, and the public completed-result export:
 
-`effective_mode`, `response_form`, `depth`, `model`,
+`effective_mode`, `response_form`, `tier`, `model`, `live_text`,
 `reasoning_effort`, effective `source_policy`, `consent_reason`, and
 `tool_use_counts.web|knowledge`. The key set is total (empty optional strings
 and zero counts are explicit), so a client never has to infer whether a source
@@ -1228,8 +1252,8 @@ nothing. The skill editor shows these lines after an import.
   balanced gates (the only way a skill can force review), and loading such
   a skill mid-run in Auto is refused, because the gate set is compiled; `auto`
   follows the mode; a stored or sent `never` reads as `auto`. The strictest
-  activated skill wins; the patch gate (`propose_editor_patch`) is
-  untouchable by skills, and so is the one call it lets pass without a
+  activated skill wins; the strict mode's patch gate (`propose_editor_patch`)
+  is untouchable by skills, and so is the one call it lets pass without a
   card, the proposal to a collaboration document the tool refuses.
 * **Model activation.** Attached skills inject as delimited
   USER-content blocks (marked as user content that cannot lift
@@ -1374,54 +1398,33 @@ result, its prompt and its model-routing node; the built-in profile is
   `kernel_role_tool_calls_base + kernel_role_tool_calls_per_source x sources`,
   where `sources` counts the outputs under work, the references behind the
   evidence address (`WorkHandover.evidence_references`) and the released
-  sources, each exactly once. It is never below the operator's normal
-  allowance (`INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS`, so no role gets less than
-  a run without a derived budget) and never above the allowance of the Stufe
-  that commissioned it (so no role costs more than the run that ordered it).
-  The step budget is priced from that allowance; neither extends. The
+  sources, each exactly once. The standard tier's tool allowance is
+  the floor. The commissioning tier's tool ceiling bounds the result.
+  The role cannot ask for an extension. The
   defaults are a starting estimate, not a measured distribution.
   Delivering the result
   executes nothing and spends no tool budget. The token ceiling is the
   operator's run cap, as for every child.
-* **Price class.** A role inherits the Stufe (or, without one, the depth) of
-  the run that commissioned it, through the same inheritance rule research
-  and knowledge children use (`inherited_stufe`), so the thoroughness a user
-  selected does not end at the handover.
-  The Deep effort elevation stays local to the kernel's own reasoning loop —
-  a role resolves under its own routing node, whose model and effort follow
-  the user's selection.
+* **Price class.** A role inherits the commissioning execution tier and
+  draws on a share of the parent budget. Its model and effort follow its
+  own route and explicit overrides.
 * **Not a conversation source.** A role run holds nothing but re-read material:
   it is left out of the session's source catalogue (`search_context` /
   `read_context`) and of the session history. Its trace nests under the parent
   run; the desk shows it as one delegation row ("Prüfrolle (Unterauftrag)")
   joined to the child through the role's origin key.
 
-## Deep mode
+## Workload and verification
 
-Thoroughness is ORTHOGONAL to the permission mode: `agent_overrides.depth`
-(`normal` | `deep`, default `normal`, published as `agent.depth_modes` +
-`agent.default_depth`) selects deterministic budget-plus-verification —
-never an unbounded loop:
+The execution tier controls workload independently of permission mode.
+For Quick, Standard, Thorough and Deep, the initial model allowances are
+12, 30, 90 and 150 calls across the run tree. The corresponding ceilings
+are 12, 60, 120 and 300. The server reserves 1, 1, 5 or 9 calls for
+finishing work. A tool batch that exceeds its allowance waits before
+execution. A research subtask receives the report profile of the
+execution tier.
 
-* **Effort.** The kernel node runs on `high` reasoning effort unless the
-  request or a skill pin already chose one (precedence: explicit request
-  effort > skill pin > deep > tier map). The tier stays with the tier
-  map (`agent_kernel` is high-tier already).
-* **Budgets.** The kernel `recursion_limit` rises to
-  `INQTRIX_AGENT_KERNEL_MAX_ITERATIONS_DEEP` (120 = 14 sequential tool
-  turns plus the answer; one tool turn and the answer turn each cost 8
-  measured super-steps) — a raised, still operator-bounded decision point.
-  Independently,
-  all model-emitted tool calls count against a checkpoint-derived
-  cumulative limit (30 normal, 60 deep); an overflowing multi-call batch
-  is rejected before any tool executes. Explicit extension may raise the
-  effective deep limits only to 240 steps and 120 tool calls by default.
-* **Child profiles.** A research child runs a profile the server fixes,
-  with no model-controlled profile argument: without a Stufe, `compact` for
-  a normal run and `deep` for a Deep run; with a Stufe, the Stufe's child
-  profile (`gruendlich` `schnell`, `tief` `compact`).
-* **Verification pass.** Before finalizing, a run that owes a review (the
-  `verify` level of its Stufe; without a Stufe the legacy rule `depth=deep`)
+* **Verification pass.** A run with a review in its tier
   has its outputs reviewed once, on the selected model and effort
   (`agent_deep_review` in the tier map, high tier by default). The Stufe
   decides WHETHER a run is reviewed; the size of the material decides HOW.
@@ -1498,7 +1501,8 @@ never an unbounded loop:
   could not confirm (`lines`). A verdict the server cannot assess, such as
   one that negates a flag without naming a reason, makes the review
   `unavailable` in the outcome record, and the outputs stand as written.
-* **Revision.** `deep_review_findings` exposes the located findings before
+* **Revision.** The `inqtrix.agent.review.findings` event exposes the
+  located findings, through the run's reader guard, before
   the one revision call, which receives the evidence of exactly those bases
   and returns only a finding id and replacement text per edit. The revision
   replaces exactly the quoted passages, each with the citation run right
@@ -1619,21 +1623,20 @@ never an unbounded loop:
   confirmation that fails or answers nothing usable adds a warning of its
   own, and the edits the first call held are counted as `unconfirmed`
   without a code. The model's reason stays in the trace.
-* **Outcome.** Every final narration after a verdict is the outcome
-  record's `summary`, built from the same review facts the record is sent
-  from: an applied edit reads "überarbeitet, nicht nachgeprüft", and
+* **Outcome.** Every final narration after a verdict names the outcome
+  record, built from the same review facts, and the desk words it from the
+  record's `summary`: an applied edit reads "überarbeitet, nicht nachgeprüft", and
   "behoben und nachgeprüft" only when the re-check held it; unchecked points
   and open criteria are named even when the verdict has no finding. When the
-  revision leaves a counted finding unapplied, a `critic_revision_discarded`
-  activity lists each named finding with its reason, and its text stands.
+  revision leaves a counted finding unapplied, a second findings event lists
+  each named finding with its reason code (`unapplied`), and its text stands.
   The run then sends its outcome record (`inqtrix.agent.outcome`), built from
   its review: once per segment that leaves the kernel with a decision (the
   normal end, after everything that can still fail the run; a cancel at the
   model boundary or during the review; a graph error; any error after the
   loop; a limit's partial answer or cancel), never for a park and never for
   a role run, with every line through the run's reader guard. A Stufe that
-  skips the review records it as `waived`; a kernel request without a Stufe
-  that owes no review by its depth records `not_run`. The desk takes its
+  skips the review records it as `waived`. The desk takes its
   words about the review from this record alone, never from a phase or an
   activity (see [React UI](../deployment/react-ui.md)). Payloads and
   references stay unchanged, so new sources must enter a canvas through its
@@ -1643,16 +1646,16 @@ never an unbounded loop:
   names the reason; a stop during the review or the revision ends that
   narration naming the stop. Unusable edits, a revision that does not fit its context
   and CAS conflicts preserve them too: the summary counts the findings they
-  named, and `critic_revision_discarded` gives each one's reason.
+  named, and the findings event gives each one's reason.
 * **Prompt bias.** The deep user-message section biases research toward
   thorough research over instant search, and demands explicit assumptions.
 
 ## Dependencies
 
 Optional extra `agent`: `langchain` and `langchain-core` (the kernel's
-agent loop, assembled in `agents/harness.py`), `langgraph-checkpoint-postgres`,
+agent loop, assembled in `harness/runtime/graph_build.py`), `langgraph-checkpoint-postgres`,
 `psycopg`. The agent checkpointer loads only LangGraph's safe types plus the
-list `CHECKPOINT_TYPES` in `agents/checkpointing.py` (empty: the kernel keeps
+list `CHECKPOINT_TYPES` in `runs/checkpointing.py` (empty: the kernel keeps
 plain data and LangChain messages), passed to the serializer directly, so it
 holds whether or not `LANGGRAPH_STRICT_MSGPACK` is set; a value of another type
 loads as raw data, is logged and counted, and stops a kernel run before its next

@@ -30,6 +30,7 @@ from pydantic_settings import BaseSettings, NoDecode
 
 from inqtrix import aio
 from inqtrix.constants import (
+    DEFAULT_LANE_WEIGHTS,
     ANSWER_PROMPT_CITATIONS_MAX,
     CLAIM_EXTRACT_TIMEOUT,
     CONFIDENCE_STOP,
@@ -46,7 +47,7 @@ from inqtrix.constants import (
     SEARCH_CACHE_TTL,
     SEARCH_TIMEOUT,
 )
-from inqtrix.model_routing import resolve_model, validate_model_tier
+from inqtrix.model_routing import describe_resolution, validate_model_tier
 from inqtrix.urls import is_time_zone
 from inqtrix.report_profiles import (
     ReportProfile,
@@ -91,6 +92,17 @@ _PROFILE_TIERS = "INQTRIX_<PROVIDER>_HIGH_MODEL, _MID_MODEL and _FAST_MODEL (eac
 
 
 RETIRED_SETTINGS: tuple[RetiredSetting, ...] = (
+    RetiredSetting("DEPTH", "AGENT_TIER"),
+    RetiredSetting("INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS", "the agent tier preset"),
+    RetiredSetting("INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS_DEEP", "the agent tier preset"),
+    RetiredSetting("INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS_EXTENSION_CEILING", "the agent tier preset"),
+    RetiredSetting("INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS_EXTENSION_CEILING_DEEP", "the agent tier preset"),
+    RetiredSetting("INQTRIX_AGENT_KERNEL_MAX_ITERATIONS", "the agent tier preset"),
+    RetiredSetting("INQTRIX_AGENT_KERNEL_MAX_ITERATIONS_DEEP", "the agent tier preset"),
+    RetiredSetting("INQTRIX_AGENT_KERNEL_MAX_ITERATIONS_EXTENSION_CEILING", "the agent tier preset"),
+    RetiredSetting("INQTRIX_AGENT_KERNEL_MAX_ITERATIONS_EXTENSION_CEILING_DEEP", "the agent tier preset"),
+    RetiredSetting("INQTRIX_AGENT_KERNEL_SUFFICIENCY_MIN_TOOL_CALLS", "the agent tier preset"),
+    RetiredSetting("INQTRIX_AGENT_KERNEL_SUFFICIENCY_MIN_TOOL_CALLS_DEEP", "the agent tier preset"),
     RetiredSetting(
         "INQTRIX_LOG_ENABLED",
         "INQTRIX_LOG_TARGET (console, file, both or none)",
@@ -115,6 +127,11 @@ RETIRED_SETTINGS: tuple[RetiredSetting, ...] = (
         "warn",
         abort_in_modes=frozenset({"gateway"}),
     ),
+    RetiredSetting(
+        "INQTRIX_AZURE_FOUNDRY_MAX_CONCURRENCY",
+        "INQTRIX_PROVIDER_LIMITS (limits per provider and deployment across workers)",
+        "warn",
+    ),
     # Azure OpenAI and the Foundry search are reached with keys only.
     RetiredSetting(
         "AZURE_TENANT_ID",
@@ -135,7 +152,7 @@ RETIRED_SETTINGS: tuple[RetiredSetting, ...] = (
     # ignoring one undoes no choice.
     RetiredSetting(
         "INQTRIX_AGENT_MAX_PARALLEL_CHILDREN",
-        "RUN_MAX_CONCURRENT_PER_USER (child runs of a kernel batch count against it)",
+        "RUN_MAX_CONCURRENT_PER_USER (queued and running root runs per user)",
         "warn",
     ),
     *(
@@ -152,7 +169,7 @@ RETIRED_SETTINGS: tuple[RetiredSetting, ...] = (
     ),
     RetiredSetting(
         "INQTRIX_AGENT_ALLOW_WEB_DISCOVERY_PREVIEW",
-        "the run's Stufe (agent_tier) and permission mode, which decide its web research",
+        "the run's tier and permission mode, which decide its web research",
         "warn",
     ),
     # A set number of clarification rounds narrowed what a run may ask, and
@@ -161,7 +178,7 @@ RETIRED_SETTINGS: tuple[RetiredSetting, ...] = (
     # stops the start as well.
     RetiredSetting(
         "INQTRIX_AGENT_MAX_CLARIFICATION_ROUNDS",
-        "the run's Stufe (agent_tier), which decides its clarification rounds",
+        "the run's tier, which decides its clarification rounds",
         "abort",
     ),
     RetiredSetting(
@@ -443,11 +460,9 @@ class ModelSettings(BaseModel):
 
         Returns:
             ``classify_model`` if set, else the classify tier model, else
-            ``reasoning_model``. Equivalent to ``resolve_model("classify",
-            self)``; kept as a property for backward compatibility with
-            existing callers and the ``/health`` / ``/v1/stacks`` payloads.
+            ``reasoning_model``. The health and stack payloads use the same choice.
         """
-        return resolve_model("classify", self)
+        return describe_resolution("classify", self)["model"]
 
     @property
     def effective_claim_extract_model(self) -> str:
@@ -457,7 +472,7 @@ class ModelSettings(BaseModel):
             ``claim_extract_model`` if set, else the claim_extract tier
             model, else ``reasoning_model``.
         """
-        return resolve_model("claim_extract", self)
+        return describe_resolution("claim_extract", self)["model"]
 
     @property
     def effective_evaluate_model(self) -> str:
@@ -467,7 +482,7 @@ class ModelSettings(BaseModel):
             ``evaluate_model`` if set, else the evaluate tier model, else
             ``reasoning_model``.
         """
-        return resolve_model("evaluate", self)
+        return describe_resolution("evaluate", self)["model"]
 
 
 class AgentSettings(BaseSettings):
@@ -491,83 +506,22 @@ class AgentSettings(BaseSettings):
         ReportProfile.COMPACT,
         alias="REPORT_PROFILE",
         description=(
-            "Selects the answer style and depth preset (``schnell``, "
-            "``compact`` or ``deep``). The active profile triggers a bundle "
-            "of profile-specific overrides. ``schnell`` runs exactly one "
-            "round (``max_rounds=1``, ``min_rounds=1``, "
-            "``first_round_queries=6``, ``max_total_seconds=3600``) with a "
-            "short two-section answer; ``compact`` sets ``max_rounds=2``, "
-            "``min_rounds=1``, ``confidence_stop=7`` and "
-            "``first_round_queries=6``; ``deep`` sets ``max_rounds=4``, "
-            "``min_rounds=2``, ``confidence_stop=8``, "
-            "``first_round_queries=8``, ``answer_prompt_citations_max=500``, "
-            "uniform 600-second AI-operation budgets and a 3600-second "
-            "active run budget) for any field the user has not "
-            "set explicitly."
+            "Research report profile (schnell, compact or deep). Applies the defaults "
+            "from report_profiles to fields without an explicit setting."
         ),
     )
-    """Selects the answer style and depth preset (``schnell``, ``compact`` or ``deep``). The active profile triggers profile-specific overrides for any field the user has not set explicitly: ``schnell`` runs exactly one round with the broad first-round queries and a short two-section answer (the latency-first profile); ``compact`` uses ``max_rounds=2``, ``min_rounds=1``, ``confidence_stop=7`` and ``first_round_queries=6``; ``deep`` uses ``max_rounds=4``, ``min_rounds=2``, ``confidence_stop=8``, ``first_round_queries=8`` and the larger answer/timeout budgets."""
-    depth: Literal["normal", "deep"] = Field(
-        "normal",
-        alias="DEPTH",
-        description=(
-            "Agent-mode thoroughness: ``normal`` or ``deep``. "
-            "``deep`` is deterministic budget-plus-verification, never an "
-            "unbounded loop: the kernel runs with high reasoning effort "
-            "(unless the request or a skill pin sets one), a raised "
-            "iteration ceiling, child research runs on the DEEP report "
-            "profile, and one rubric-checked verification pass before "
-            "the final answer. Orthogonal to the permission mode."
-        ),
-    )
-    """Agent-mode thoroughness: ``normal`` (default) or ``deep``. Deep = deterministic budget + verification: high reasoning effort on the kernel node (precedence: explicit request effort > skill pin > deep), ``kernel_max_iterations_deep`` as the loop ceiling, child research runs forced onto the DEEP report profile, and exactly ONE rubric-checked verification/revision round before finalization. Distinct from ``report_profile`` (research-mode answer preset) and orthogonal to autonomy."""
+    """Select the report structure, search rounds and evidence budgets for one research workflow."""
+    tier: str = Field("standard", alias="AGENT_TIER", description="Default agent execution tier.")
+    max_tier: str = Field("tief", alias="AGENT_MAX_TIER", description="Highest selectable agent execution tier.")
 
-    agent_tier: Literal["", "schnell", "gruendlich", "tief"] = Field(
-        "",
-        alias="AGENT_TIER",
-        description=(
-            "User-facing speed/depth tier of the Agent Desk (Stufen): "
-            "``schnell`` (one instant search, no clarification, no plan "
-            "gate outside strict, chat answer), ``gruendlich`` (default "
-            "behavior with bounded research children) or ``tief`` (full "
-            "budgets, canvas report, escalating verification). The "
-            "empty string means 'not selected' and keeps the legacy "
-            "``depth`` semantics untouched. The operational meaning per "
-            "tier lives in ONE table, "
-            ":data:`inqtrix.agents.tier_policy.TIER_POLICIES`."
-        ),
-    )
-    """User-facing Agent-Desk speed/depth tier (``schnell``/``gruendlich``/``tief``); empty string = not selected (legacy ``depth`` semantics apply unchanged). A selected tier bridges into ``depth`` (``tief`` -> ``deep``, else ``normal``) at the override seam so every existing depth consumer keeps working; the per-tier budgets/gates come from :data:`inqtrix.agents.tier_policy.TIER_POLICIES` (published == enforced). Never entangled with model selection."""
-
-    @field_validator("depth", mode="before")
-    @classmethod
-    def _normalize_depth(cls, value: object) -> str:
-        """Normalize the sole agent-depth contract and reject unknown values.
-
-        Args:
-            value: Constructor or environment value supplied for ``depth``.
-
-        Returns:
-            The lower-case ``normal`` or ``deep`` token.
-
-        Raises:
-            ValueError: If the value is not one of the two public depths.
-        """
-        normalized = str(value).strip().lower()
-        if normalized not in {"normal", "deep"}:
-            raise ValueError("depth must be 'normal' or 'deep'")
-        return normalized
     max_rounds: int = Field(
         MAX_ROUNDS,
         alias="MAX_ROUNDS",
         description=(
-            "Hard upper bound for the research loop. Mirrors "
-            "``AgentConfig.max_rounds`` — see that field for tuning "
-            "guidance. Default ``2`` matches COMPACT; DEEP raises "
-            "to ``4``."
+            "Maximum number of research rounds. Defaults to the active report profile."
         ),
     )
-    """Hard upper bound for the research loop. Mirrors ``AgentConfig.max_rounds`` — see that field for tuning guidance. Default ``2`` matches COMPACT; DEEP raises to ``4``."""
+    """Maximum research rounds for a single report."""
     min_rounds: int = Field(
         1,
         alias="MIN_ROUNDS",
@@ -592,22 +546,22 @@ class AgentSettings(BaseSettings):
         alias="CONFIDENCE_STOP",
         description=(
             "Minimum evaluator confidence (1-10) at which the stop "
-            "cascade may emit ``done``. Default ``7`` for COMPACT, "
-            "``8`` for DEEP. Lower for latency-sensitive deployments."
+            "cascade may emit ``done``. Default ``7`` for COMPACT "
+            "and DEEP. Lower for latency-sensitive deployments."
         ),
     )
-    """Minimum evaluator confidence (1-10) at which the stop cascade may emit ``done``. Default ``7`` for COMPACT, ``8`` for DEEP. Lower for latency-sensitive deployments."""
+    """Minimum evaluator confidence (1-10) at which the stop cascade may emit ``done``. Default ``7`` for COMPACT and DEEP. Lower for latency-sensitive deployments."""
     first_round_queries: int = Field(
         FIRST_ROUND_QUERIES,
         alias="FIRST_ROUND_QUERIES",
         description=(
             "Number of broad queries generated in Round 0 by the plan "
-            "node. Default ``6`` for COMPACT, ``8`` for DEEP. Setting "
+            "node. Default ``6`` for COMPACT and DEEP. Setting "
             "below ``4`` typically starves later rounds of source "
             "diversity."
         ),
     )
-    """Number of broad queries generated in Round 0 by the plan node. Default ``6`` for COMPACT, ``8`` for DEEP. Setting below ``4`` typically starves later rounds of source diversity."""
+    """Number of broad queries generated in Round 0 by the plan node. Default ``6`` for COMPACT and DEEP. Setting below ``4`` typically starves later rounds of source diversity."""
     answer_prompt_citations_max: int = Field(
         ANSWER_PROMPT_CITATIONS_MAX,
         alias="ANSWER_PROMPT_CITATIONS_MAX",
@@ -1001,12 +955,10 @@ class ServerSettings(BaseSettings):
         ge=1,
         description=(
             "Threads reserved for event-stream readers in the HTTP "
-            "server. Three kinds of reader draw from it: every open run "
-            "event stream, every open indexing event stream, and every "
-            "streamed chat completion (which holds one for its whole "
-            "turn while it drains progress). The count is not bounded by "
-            "the number of runs — several viewers may watch the same "
-            "one. Beyond this many readers, they are served in rotation, "
+            "server. Every streamed chat completion draws one for its "
+            "whole turn while it drains progress; the run and indexing "
+            "event streams wait on the event loop and take none. Beyond "
+            "this many readers, they are served in rotation, "
             "which delays events rather than dropping them. A waiting "
             "thread costs a few kilobytes and does not hold the "
             "interpreter lock, so this is sized generously on purpose; "
@@ -1014,7 +966,7 @@ class ServerSettings(BaseSettings):
             "readers."
         ),
     )
-    """Threads reserved for event-stream readers in the HTTP server (default 128). Drawn on by open run streams, open indexing streams, and streamed chat completions alike; viewer count is not bounded by run count. Past this many readers they are served in rotation — events are delayed, never dropped. Kept separate from the AI lane so a busy chat cannot stall event delivery."""
+    """Threads reserved for event-stream readers in the HTTP server (default 128). Drawn on by streamed chat completions; the run and indexing event streams take none. Past this many readers they are served in rotation — events are delayed, never dropped. Kept separate from the AI lane so a busy chat cannot stall event delivery."""
     run_max_concurrent: int | None = Field(
         100,
         alias="RUN_MAX_CONCURRENT",
@@ -1032,42 +984,38 @@ class ServerSettings(BaseSettings):
     )
     """Active-worker cap for native ``/v1/runs`` jobs, set by default so runs and chat completions have explicit per-surface caps. Clearing the environment variable yields this default, not ``None``; the fallback to ``max_concurrent`` survives only for programmatic callers. Chat and runs each admit up to their own value, so the worst case is the sum."""
     run_max_concurrent_per_user: int | None = Field(
-        None,
+        8,
         alias="RUN_MAX_CONCURRENT_PER_USER",
         ge=1,
         description=(
-            "Optional per-principal fairness bound UNDER the global run "
-            "cap: at most this many slot-occupying native runs per "
-            "verified subject (QUEUED+RUNNING standard runs and agent "
-            "CHILDREN). Parked/waiting runs hold no slot and are "
-            "excluded; agent PARENTS are excluded too (they park "
-            "immediately and must not contend against their own "
-            "children). The children of ONE kernel batch "
-            "(delegate_batch, three at most) are the FLOOR, not the "
-            "target: a user may keep several Agent Desks running side by "
-            "side, and each of those trees needs its own batch — size it "
-            "at that many batches plus headroom (startup warns only when "
-            "it falls below a single batch). Approximate on Postgres under "
-            "READ COMMITTED (may transiently exceed by a few); exact "
-            "in-memory. Unset (default) keeps admission purely global — "
-            "single-operator deployments stay byte-identical. Anonymous "
-            "submissions (no subject) are never capped."
+            "Maximum queued and running root runs per executing user, including agent roots. "
+            "Children and parked roots do not count. A saved continuation waits for a slot. "
+            "Concurrent PostgreSQL admissions can briefly exceed the limit."
         ),
     )
-    """Optional per-principal fairness bound under the global run cap (default ``None`` = off). Counts a subject's slot-occupying native runs at admission — QUEUED+RUNNING standard runs and agent CHILDREN. Excluded: parked/waiting runs (slot-free) and agent PARENTS (they park immediately and must not contend against their own children). The children of one kernel batch (``delegate_batch``, three at most) are the FLOOR, not the target: a user may keep several Agent Desks running at once, and each tree needs its own batch, so size it at that many batches plus headroom. The composition root warns at startup only when the value falls below a SINGLE batch. APPROXIMATE on the Postgres backend: under READ COMMITTED, concurrent submits by one subject can transiently exceed the cap by a few — acceptable for a fairness bound (the in-memory backend is exact). It protects OTHER users from a noisy neighbour; the monthly quota bounds the neighbour's own spend."""
+    """Personal limit for queued and running root runs. Anonymous jobs have no personal limit."""
+
+    run_lane_weights: tuple[
+        Annotated[int, Field(gt=0)], Annotated[int, Field(gt=0)], Annotated[int, Field(gt=0)],
+    ] = Field(
+        DEFAULT_LANE_WEIGHTS, alias="RUN_LANE_WEIGHTS",
+        description="Weights for interactive, standard and heavy roots, as a JSON array of three positive integers.",
+    )
+    """Relative admission weights for new work. Continuing work has priority."""
+
     run_queue_max_size: int = Field(
         100,
         alias="RUN_QUEUE_MAX_SIZE",
         ge=0,
         description=(
             "Maximum number of native ``/v1/runs`` jobs waiting in the "
-            "FIFO queue. Active native jobs are governed by "
+            "run queue. Active native jobs are governed by "
             "``run_max_concurrent`` or ``max_concurrent`` and do not "
             "count against this limit. When the queue is full, ``POST "
             "/v1/runs`` returns HTTP 429."
         ),
     )
-    """Maximum number of native ``/v1/runs`` jobs waiting in the FIFO queue. Active native jobs are governed by ``run_max_concurrent`` or ``max_concurrent`` and do not count against this limit. When the queue is full, ``POST /v1/runs`` returns HTTP 429."""
+    """Maximum number of native ``/v1/runs`` jobs waiting in the run queue. Active native jobs are governed by ``run_max_concurrent`` or ``max_concurrent`` and do not count against this limit. When the queue is full, ``POST /v1/runs`` returns HTTP 429."""
     run_completed_ttl_seconds: int = Field(
         300,
         alias="RUN_COMPLETED_TTL_SECONDS",
@@ -1094,13 +1042,14 @@ class ServerSettings(BaseSettings):
             "completed research reports stay fetchable from the database, so "
             "they survive page reloads, re-logins, and other devices instead "
             "of vanishing after the in-memory TTL. The in-memory store "
-            "ignores this value. Lazy cleanup deletes terminal rows older "
-            "than the window (their events and result payloads cascade); "
-            "raise it to keep reports longer at the cost of bounded table "
-            "growth, or set 0 to evict on the next cleanup."
+            "ignores this value. The run sweep deletes terminal rows older "
+            "than the window, once a minute in small batches (their events "
+            "and result payloads cascade); raise it to keep reports longer "
+            "at the cost of bounded table growth, or set 0 to delete them "
+            "at the next sweep."
         ),
     )
-    """Retention (seconds) for terminal native run records in the durable (Postgres) store; default 90 days. Distinct from ``run_completed_ttl_seconds``, which bounds the in-memory store's replay buffer to a short window: this governs how long completed research reports stay fetchable from the database, so they survive page reloads, re-logins, and other devices instead of vanishing after the in-memory TTL. The in-memory store ignores this value. Lazy cleanup deletes terminal rows older than the window (their events and result payloads cascade); raise it to keep reports longer at the cost of bounded table growth, or set 0 to evict on the next cleanup. Rows that never reached a terminal state are force-failed after a hard 7-day cap and then age out through this same window — a stuck payload therefore lives at most 7 days plus this retention, like any ordinarily failed run."""
+    """Retention (seconds) for terminal native run records in the durable (Postgres) store; default 90 days. Distinct from ``run_completed_ttl_seconds``, which bounds the in-memory store's replay buffer to a short window: this governs how long completed research reports stay fetchable from the database, so they survive page reloads, re-logins, and other devices instead of vanishing after the in-memory TTL. The in-memory store ignores this value. The run sweep deletes terminal rows older than the window, once a minute in small batches (their events and result payloads cascade); raise it to keep reports longer at the cost of bounded table growth, or set 0 to delete them at the next sweep. Rows that never reached a terminal state are force-failed after a hard 7-day cap and then age out through this same window — a stuck payload therefore lives at most 7 days plus this retention, like any ordinarily failed run."""
     run_incognito_retention_seconds: int = Field(
         RUN_INCOGNITO_RETENTION_SECONDS,
         alias="RUN_INCOGNITO_RETENTION_SECONDS",
@@ -1336,6 +1285,9 @@ class ServerSettings(BaseSettings):
     """Externally reachable base URL used for trusted collaboration origins, OIDC callback derivation, and clickable citations; empty keeps internal citation URIs and does not trust forwarded origins."""
 
 
+DEFAULT_DATABASE_APP_ROLE = "inqtrix_app"
+
+
 class StorageSettings(BaseSettings):
     """Persistence-backend configuration for the platform layer.
 
@@ -1412,7 +1364,7 @@ class StorageSettings(BaseSettings):
     )
     """Operator assertion that workloads and poolers are stopped and their database sessions drained before an installed schema changes revision."""
     app_role: str = Field(
-        "inqtrix_app",
+        DEFAULT_DATABASE_APP_ROLE,
         alias="INQTRIX_DATABASE_APP_ROLE",
         description=(
             "Postgres role every application transaction switches to "
@@ -2428,23 +2380,24 @@ class AuthSettings(BaseSettings):
         ge=0,
         description=(
             "Upper bound in days for every personal access token in gateway "
-            "mode, existing ones included; 0 removes the bound. Without "
-            "SCIM this and ``INQTRIX_GATEWAY_PAT_INACTIVE_DAYS`` cannot "
-            "both be 0."
+            "and oidc mode, existing ones included; 0 removes the bound. In "
+            "gateway mode without SCIM this and "
+            "``INQTRIX_GATEWAY_PAT_INACTIVE_DAYS`` cannot both be 0; in oidc "
+            "mode both 0 logs a WARNING at start."
         ),
     )
-    """Upper bound in days for every personal access token in gateway mode (default 90; 0 = none). Without SCIM, not both PAT bounds may be 0."""
+    """Upper bound in days for every personal access token in gateway and oidc mode (default 90; 0 = none). Gateway mode without SCIM refuses both PAT bounds at 0; oidc mode warns."""
     gateway_pat_inactive_days: int = Field(
         0,
         alias="INQTRIX_GATEWAY_PAT_INACTIVE_DAYS",
         ge=0,
         description=(
-            "A personal access token counts only while its owner started a "
-            "gateway session within this many days; 0 (default) turns the "
-            "check off."
+            "A personal access token counts only while its owner signed in "
+            "(gateway or oidc mode) within this many days; 0 (default) turns "
+            "the check off."
         ),
     )
-    """A personal access token counts only if its owner started a gateway session within this many days (default 0 = off)."""
+    """A personal access token counts only if its owner signed in (gateway or oidc mode) within this many days (default 0 = off)."""
     scim_enabled: bool = Field(
         False,
         alias="INQTRIX_SCIM_ENABLED",
@@ -3045,12 +2998,16 @@ class QueueSettings(BaseSettings):
         gt=0,
         description=(
             "Interval at which a worker re-claims its own in-flight "
-            "stream entries (XCLAIM JUSTID) to reset their idle time. "
-            "Keeps long research runs from being stolen while still "
-            "letting crashed workers be detected quickly."
+            "stream entries (XCLAIM JUSTID) to reset their idle time, "
+            "and renews the lease its claims of runs, indexing jobs and "
+            "deletions hold in Postgres. A process running an upload "
+            "renews the update time of its row at the same interval. "
+            "Keeps long research runs from "
+            "being stolen while still letting crashed workers be "
+            "detected quickly."
         ),
     )
-    """Interval at which a worker re-claims its own in-flight stream entries (XCLAIM JUSTID) to reset their idle time."""
+    """Interval at which a worker re-claims its own in-flight stream entries (XCLAIM JUSTID) to reset their idle time and renews the Postgres lease of its claims."""
     worker_claim_idle_seconds: float = Field(
         90.0,
         alias="INQTRIX_WORKER_CLAIM_IDLE_SECONDS",
@@ -3060,10 +3017,13 @@ class QueueSettings(BaseSettings):
             "pending stream entry (XAUTOCLAIM). Sized to heartbeat "
             "loss (several missed heartbeats), NOT to the maximum run "
             "duration — the heartbeat keeps legitimate long runs "
-            "below this idle time."
+            "below this idle time. A claim's lease in Postgres runs "
+            "one heartbeat shorter than this threshold; a running job "
+            "is taken over only once its lease ran out, by the "
+            "database clock."
         ),
     )
-    """Idle threshold after which another worker may reclaim a pending stream entry (XAUTOCLAIM). Sized to heartbeat loss, not to maximum run duration."""
+    """Idle threshold after which another worker may reclaim a pending stream entry (XAUTOCLAIM). Sized to heartbeat loss, not to maximum run duration; a claim's Postgres lease runs one heartbeat shorter."""
     blocking_pool_size: int = Field(
         default_factory=aio.default_lane_size,
         alias="INQTRIX_BLOCKING_POOL_SIZE",
@@ -3164,9 +3124,9 @@ class QuotaSettings(BaseSettings):
         description=(
             "Default LLM tokens (prompt + completion, summed across "
             "runs, chat and editor) a user may consume per calendar "
-            "month. ``0`` = unlimited. Recorded post-hoc from the "
-            "usage each call reports; the current run finishes and the "
-            "NEXT submission is blocked once the budget is reached."
+            "month. ``0`` = unlimited. Native runs are limited by the "
+            "balance at submission and on resume. Measured usage is "
+            "charged after each segment."
         ),
     )
     """Default LLM tokens per user per calendar month (runs + chat + editor). ``0`` = unlimited."""
@@ -3227,16 +3187,12 @@ class QuotaSettings(BaseSettings):
         alias="INQTRIX_QUOTA_MAX_TOKENS_PER_RUN",
         ge=0,
         description=(
-            "Optional HARD per-run token budget. ``0`` (default) = off "
-            "— the per-period quota lets the current bounded run finish "
-            "and blocks the next. When set, a single run that crosses "
-            "this budget mid-flight is cancelled at the next graph-node "
-            "boundary via the existing cancel token (a graceful stop "
-            "that returns the partial result, never a mid-call kill). "
-            "Independent of the monthly token quota."
+            "Token ceiling for a run including its delegated work. Zero disables the per-run ceiling. "
+            "The server checks capacity before dispatch and records actual usage even when a request "
+            "exceeds its estimate. Cached input reads are excluded."
         ),
     )
-    """Optional hard per-run token budget; ``0`` = off. Cancels a run gracefully at the next node boundary via the existing cancel token."""
+    """Optional token ceiling shared across all segments of the run and its children."""
 
 
 LLM_PROFILE_PROVIDERS: tuple[str, ...] = ("azure", "anthropic", "bedrock")
@@ -3477,17 +3433,18 @@ class ProviderSettings(BaseSettings):
         description="Optional pinned version label for the Azure Foundry Web Search agent.",
     )
     """Optional pinned version label for the Azure Foundry Web Search agent."""
-    azure_foundry_max_concurrency: int = Field(
-        6,
-        ge=1,
-        alias="INQTRIX_AZURE_FOUNDRY_MAX_CONCURRENCY",
-        description=(
-            "Maximum simultaneous Azure Foundry web-search operations in "
-            "one process. The provider enforces this on its shared instance, "
-            "so Research and Agent Desk waves cannot independently exceed it."
-        ),
+    provider_limits: dict[
+        Annotated[str, Field(min_length=1)],
+        dict[Annotated[str, Field(min_length=1)], Annotated[
+            dict[Literal["max_concurrent", "requests_per_minute"], Annotated[int, Field(strict=True, gt=0)]],
+            Field(min_length=1),
+        ]],
+    ] = Field(
+        default_factory=dict,
+        alias="INQTRIX_PROVIDER_LIMITS",
+        description="Provider and deployment to shared concurrency and rolling minute limits. Unset means no fixed cap.",
     )
-    """Per-process Azure Foundry web-search concurrency ceiling shared by every caller of the provider instance (default ``6``)."""
+    """Optional positive limits per provider and deployment, shared across processes with a Valkey queue."""
 
     temperature: float | None = Field(
         None,
@@ -4129,98 +4086,14 @@ class AgentPlatformSettings(BaseSettings):
         ),
     )
     """Character budget of the model-facing skill disclosure block (default 4000). Deterministic cut with a visible overflow line — a silent truncation would hide activatable skills from the model."""
-    kernel_max_iterations: int = Field(
-        120,
-        ge=1,
-        alias="INQTRIX_AGENT_KERNEL_MAX_ITERATIONS",
-        description=(
-            "Initial cumulative LangGraph super-step allowance for one "
-            "kernel run. The kernel graph lifts the default bound to 9999; "
-            "this restores a durable user-decision point. Sized by "
-            "formula: 8 (answer turn) + N tool turns x 8 super-steps; "
-            "the default 120 buys 14 sequential tool turns plus the "
-            "answer — a research child, a follow-up search, the todo "
-            "bookkeeping and a document fit without an extension "
-            "decision."
-        ),
+    max_cost_micros_per_run: int = Field(
+        0, ge=0, alias="INQTRIX_BUDGET_MAX_COST_MICROS_PER_RUN",
+        description="List-price allowance per run tree or chat in millionths of a US dollar. Zero disables it.",
     )
-    """Cumulative checkpointed LangGraph super-step limit per kernel run (default 120 = 8 + 14x8). The limit counts graph super-steps, NOT model turns: the final answer turn costs 8 (``_ANSWER_TURN_SUPERSTEPS``) and every tool-calling turn 8 (``_SUPERSTEPS_PER_TOOL_TURN``) — both measured and pinned by the harness contract test. 120 therefore buys exactly 14 sequential tool turns plus the answer; lower limits may allow barely one ordinary tool turn. ``kernel_max_tool_calls`` (30) stays the limit on PARALLEL batch work; sequentially this recursion ceiling binds first. Reaching it parks the checkpointed run for an explicit user decision; no partial answer is implied."""
-    kernel_max_iterations_deep: int = Field(
-        120,
-        ge=1,
-        alias="INQTRIX_AGENT_KERNEL_MAX_ITERATIONS_DEEP",
-        description=(
-            "Initial cumulative LangGraph super-step allowance for one "
-            "kernel run in Deep mode. "
-            "Same turn allowance as the normal ceiling: Deep buys more "
-            "tool calls and the verification pass, not more turns. "
-            "Reaching it parks for an explicit, operator-bounded "
-            "decision."
-        ),
+    max_wall_seconds_per_run: int = Field(
+        14_400, ge=1, alias="INQTRIX_BUDGET_MAX_WALL_SECONDS_PER_RUN",
+        description="Maximum active seconds per native run tree, excluding waits for human input or approval.",
     )
-    """LangGraph ``recursion_limit`` per kernel run when ``depth=deep`` (default 120 = 8 + 14x8). Same measured arithmetic as the normal ceiling and the same 14 sequential tool turns plus the answer; Deep buys more tool calls and the verification pass, not more turns and never an unbounded loop. The equality with the normal ceiling is deliberate: a thorough run is bounded by its tool calls, not by its steps, so raising this would buy turns a run does not use; the thoroughness a Stufe promises is bought in tool calls. Reaching the ceiling parks a durable run for an explicit partial/cancel/extension decision; the extension remains bounded by ``kernel_max_iterations_extension_ceiling_deep``. When a deployment lengthens deep runs further, raise the edge route timeout (Helm ``timeout: 3630s``) and ``INQTRIX_MAX_TOTAL_SECONDS`` in the same change, otherwise a K8s route cuts the SSE stream mid-run."""
-    kernel_max_iterations_extension_ceiling: int = Field(
-        240,
-        ge=1,
-        alias="INQTRIX_AGENT_KERNEL_MAX_ITERATIONS_EXTENSION_CEILING",
-        description=(
-            "Operator ceiling for an explicitly user-extended normal "
-            "kernel step limit. It can never reduce the configured base."
-        ),
-    )
-    """Maximum cumulative checkpointed kernel super-steps after an explicit user extension in normal mode (default 240 = 8 + 29x8). This is an operator safety ceiling, not a model-controlled budget."""
-    kernel_max_iterations_extension_ceiling_deep: int = Field(
-        240,
-        ge=1,
-        alias="INQTRIX_AGENT_KERNEL_MAX_ITERATIONS_EXTENSION_CEILING_DEEP",
-        description=(
-            "Operator ceiling for an explicitly user-extended deep "
-            "kernel step limit. It can never reduce the configured base."
-        ),
-    )
-    """Maximum cumulative checkpointed kernel super-steps after an explicit user extension in Deep mode (default 240)."""
-    kernel_max_tool_calls: int = Field(
-        30,
-        ge=1,
-        alias="INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS",
-        description=(
-            "Run-wide tool-call ceiling for normal kernel runs. Every call "
-            "in a model batch counts; an overflowing batch is rejected "
-            "before any tool executes."
-        ),
-    )
-    """Run-wide tool-call ceiling for normal kernel runs (default 30). The count is derived from checkpointed AI messages, making the limit cumulative and idempotent across park/resume; an overflowing multi-call batch is rejected in full before dispatch."""
-    kernel_max_tool_calls_deep: int = Field(
-        60,
-        ge=1,
-        alias="INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS_DEEP",
-        description=(
-            "Run-wide tool-call ceiling for deep kernel runs. It has the "
-            "same pre-dispatch and resume-safe semantics as the normal "
-            "ceiling."
-        ),
-    )
-    """Run-wide tool-call ceiling for Deep kernel runs (default 60). Deep permits more evidence work while retaining the same whole-batch rejection contract."""
-    kernel_max_tool_calls_extension_ceiling: int = Field(
-        60,
-        ge=1,
-        alias="INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS_EXTENSION_CEILING",
-        description=(
-            "Operator ceiling for an explicitly user-extended normal "
-            "kernel tool-call limit. It can never reduce the configured base."
-        ),
-    )
-    """Maximum run-wide tool calls after an explicit user extension in normal mode (default 60). Overflowing batches remain atomic: none of their tools run before the decision."""
-    kernel_max_tool_calls_extension_ceiling_deep: int = Field(
-        120,
-        ge=1,
-        alias="INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS_EXTENSION_CEILING_DEEP",
-        description=(
-            "Operator ceiling for an explicitly user-extended deep "
-            "kernel tool-call limit. It can never reduce the configured base."
-        ),
-    )
-    """Maximum run-wide tool calls after an explicit user extension in Deep mode (default 120)."""
     kernel_role_tool_calls_base: int = Field(
         6,
         ge=0,
@@ -4254,30 +4127,6 @@ class AgentPlatformSettings(BaseSettings):
         ),
     )
     """Advisory kernel sufficiency judge (default on). The middleware node is always compiled in; this flag short-circuits the judgement, so per-turn super-step costs stay constant either way. schnell-tier runs never judge (their budget is one search)."""
-    kernel_sufficiency_min_tool_calls: int = Field(
-        3,
-        ge=1,
-        alias="INQTRIX_AGENT_KERNEL_SUFFICIENCY_MIN_TOOL_CALLS",
-        description=(
-            "Source uses (each successful web or project-knowledge "
-            "tool call once, a citation of passages already read not "
-            "at all, a batch of subtasks once per source its subtasks "
-            "go to) before the first sufficiency judgement of a normal "
-            "kernel run. Runs below the threshold never pay a judge "
-            "call."
-        ),
-    )
-    """Sufficiency threshold of normal runs (default 3): the count of source uses that arms the first advisory verdict — each successful web or project-knowledge tool call once (a citation of passages the run already read not at all), a batch of subtasks once per source its subtasks go to, whatever their results (so a mixed batch counts twice). Runs with fewer uses never spend judge tokens."""
-    kernel_sufficiency_min_tool_calls_deep: int = Field(
-        5,
-        ge=1,
-        alias="INQTRIX_AGENT_KERNEL_SUFFICIENCY_MIN_TOOL_CALLS_DEEP",
-        description=(
-            "Source uses before the first sufficiency judgement of a "
-            "deep kernel run, counted as for normal runs."
-        ),
-    )
-    """Sufficiency threshold of Deep runs (default 5): Deep buys more evidence work before the first advisory verdict — proportional to its doubled tool budget."""
     kernel_sufficiency_max_judgements: int = Field(
         2,
         ge=1,
@@ -4523,6 +4372,16 @@ plans and verifies. It reads the Stufe or the subject, or its docstring says
 why it does not — a thoroughness limit that is silently tier-blind is a
 promise of depth that a constant quietly revokes."""
 
+THOROUGHNESS_REASONS = {
+    "kernel_role_tool_calls_base": "A reviewer must locate the material even for a single source.",
+    "kernel_role_tool_calls_per_source": "A review scales with the evidence handed to the role.",
+    "kernel_sufficiency_max_judgements": "Repeated advice competes with the answer for model calls.",
+    "document_analysis_max_documents": "Each document needs independent evidence and access checks.",
+    "document_analysis_max_windows": "One reading task must fit its evidence into the handover.",
+    "document_analysis_max_windows_per_run": "Several reading tasks share a single allowance for the assignment.",
+}
+
+
 AGENT_PLATFORM_LIMIT_PURPOSE: dict[str, str] = {
     # -- capacity ----------------------------------------------------------
     "skills_max_attached": LIMIT_CAPACITY,
@@ -4533,19 +4392,11 @@ AGENT_PLATFORM_LIMIT_PURPOSE: dict[str, str] = {
     "kernel_context_offload_chars": LIMIT_CAPACITY,
     "max_parallel_queries_per_task": LIMIT_CAPACITY,
     "checkpointer_pool_size": LIMIT_CAPACITY,
+    "max_wall_seconds_per_run": LIMIT_CAPACITY,
+    "max_cost_micros_per_run": LIMIT_CAPACITY,
     # -- thoroughness ------------------------------------------------------
-    "kernel_max_iterations": LIMIT_THOROUGHNESS,
-    "kernel_max_iterations_deep": LIMIT_THOROUGHNESS,
-    "kernel_max_iterations_extension_ceiling": LIMIT_THOROUGHNESS,
-    "kernel_max_iterations_extension_ceiling_deep": LIMIT_THOROUGHNESS,
-    "kernel_max_tool_calls": LIMIT_THOROUGHNESS,
-    "kernel_max_tool_calls_deep": LIMIT_THOROUGHNESS,
-    "kernel_max_tool_calls_extension_ceiling": LIMIT_THOROUGHNESS,
-    "kernel_max_tool_calls_extension_ceiling_deep": LIMIT_THOROUGHNESS,
     "kernel_role_tool_calls_base": LIMIT_THOROUGHNESS,
     "kernel_role_tool_calls_per_source": LIMIT_THOROUGHNESS,
-    "kernel_sufficiency_min_tool_calls": LIMIT_THOROUGHNESS,
-    "kernel_sufficiency_min_tool_calls_deep": LIMIT_THOROUGHNESS,
     "kernel_sufficiency_max_judgements": LIMIT_THOROUGHNESS,
     "document_analysis_max_documents": LIMIT_THOROUGHNESS,
     "document_analysis_max_windows": LIMIT_THOROUGHNESS,

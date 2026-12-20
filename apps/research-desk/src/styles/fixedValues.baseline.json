@@ -1,12 +1,12 @@
 {
   "totals": {
-    "fontSize": 101,
-    "lineHeight": 36,
-    "elementSize": 376,
-    "radius": 16,
+    "fontSize": 95,
+    "lineHeight": 33,
+    "elementSize": 360,
+    "radius": 15,
     "shadow": 47,
     "colour": 40,
-    "motion": 41
+    "motion": 40
   },
   "files": {
     "src/components/ErrorBoundary.tsx": {
@@ -123,9 +123,8 @@
     },
     "src/features/agent/AgentComposer.tsx": {
       "fontSize": 2,
-      "elementSize": 10,
-      "radius": 1,
-      "motion": 1
+      "elementSize": 9,
+      "radius": 1
     },
     "src/features/agent/AgentPulseTrack.tsx": {
       "elementSize": 5
@@ -136,7 +135,6 @@
     },
     "src/features/agent/AgentWorkspace.tsx": {
       "fontSize": 1,
-      "lineHeight": 1,
       "elementSize": 3
     },
     "src/features/agent/ComposerGateTray.tsx": {
@@ -166,9 +164,9 @@
       "shadow": 1
     },
     "src/features/agent/timeline/AgentTimeline.tsx": {
-      "fontSize": 7,
-      "lineHeight": 7,
-      "elementSize": 15,
+      "fontSize": 5,
+      "lineHeight": 5,
+      "elementSize": 10,
       "radius": 1
     },
     "src/features/agent/timeline/inlineMarkdown.tsx": {
@@ -182,10 +180,7 @@
       "lineHeight": 1
     },
     "src/features/composer/CommandPillView.tsx": {
-      "fontSize": 1,
-      "lineHeight": 1,
-      "elementSize": 7,
-      "radius": 1
+      "lineHeight": 1
     },
     "src/features/composer/ComposerIconButton.tsx": {
       "elementSize": 1
@@ -344,10 +339,6 @@
       "fontSize": 1,
       "lineHeight": 1,
       "elementSize": 13
-    },
-    "src/features/researchRuns/ReasoningEffortControl.tsx": {
-      "fontSize": 3,
-      "elementSize": 3
     },
     "src/features/sharing/EditorGuestLinksSection.tsx": {
       "fontSize": 1,

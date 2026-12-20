@@ -96,6 +96,7 @@ def test_runs_return_429_envelope_when_queue_full(monkeypatch):
         wait_for_run_status(client, first.json()["run_id"], "completed")
 
     assert overflow.status_code == 429
+    assert int(overflow.headers["Retry-After"]) > 0
     assert overflow.json() == {
         "error": {
             "message": "Too many queued research jobs. Please wait.",

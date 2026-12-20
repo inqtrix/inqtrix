@@ -3,6 +3,7 @@ import type { Dispatch } from 'react'
 
 import {
   answerAgentRunClarification,
+  cancelResearchRun,
   decideAgentRunApproval,
   fetchResearchRunSummary,
   exportAgentRunArtifact,
@@ -24,6 +25,8 @@ import type {
 } from './types'
 import {
   canEditAgentRun,
+  draftRevisionToRead,
+  type AgentAnswerDraftRevision,
   type AgentRunRecord,
   type AgentSessionArtifactIndex,
   type AgentSessionRecord,
@@ -164,6 +167,25 @@ export function useAgentControlApi({
             question: childSummary.question,
             runId: run.runId,
             type: 'setAgentChildGates',
+          })
+        })
+      }
+      // A draft of the second version names the revision of the answer that
+      // holds its text; the run shows the draft once that text is read.
+      const draft = draftRevisionToRead(run)
+      if (draft) {
+        void refetch(answerDraftFetchKey(run, draft), async (options) => {
+          const artifact = await getAgentRunArtifact(
+            run.runId,
+            draft.artifactId,
+            draft.revision,
+            options,
+          )
+          dispatch({
+            markdown: artifact.content_markdown,
+            revision: draft.revision,
+            runId: run.runId,
+            type: 'setAgentAnswerDraftText',
           })
         })
       }
@@ -410,6 +432,19 @@ export function useAgentControlApi({
     [dispatch, requireEditableRun],
   )
 
+  // A child's stop asks for the CHILD's end through the run's own cancel
+  // route: the server checks the edit grant on the canonical root, as for
+  // the run's stop. The child's summary in the response is discarded; the
+  // local echo lands on the PARENT record, where the child's row lives.
+  const cancelChildRun = useCallback(
+    async (parentRunId: string, childRunId: string) => {
+      requireEditableRun(parentRunId)
+      await cancelResearchRun(childRunId, optionsRef.current)
+      dispatch({ childRunId, runId: parentRunId, type: 'markAgentChildCancelRequested' })
+    },
+    [dispatch, requireEditableRun],
+  )
+
   const loadArtifact = useCallback(
     (runId: string, artifactId: string, revision?: number) => shareArtifactLoad(
       artifactLoadsRef.current,
@@ -511,11 +546,11 @@ export function useAgentControlApi({
   )
 
   const exportArtifact = useCallback(
-    async (runId: string, artifactId: string, title?: string) => {
+    async (runId: string, artifactId: string, title?: string, expectedRevision?: number, language?: string) => {
       const result = await exportAgentRunArtifact(
         runId,
         artifactId,
-        { target: 'editor_document', title },
+        { target: 'editor_document', title, expected_revision: expectedRevision, language },
         optionsRef.current,
       )
       // Reuse authoritative hydration, including the editor's autosave
@@ -541,6 +576,7 @@ export function useAgentControlApi({
   return useMemo(() => ({
     answerChildClarification,
     answerClarification,
+    cancelChildRun,
     decideApproval,
     decideChildApproval,
     exportArtifact,
@@ -551,6 +587,7 @@ export function useAgentControlApi({
   }), [
     answerChildClarification,
     answerClarification,
+    cancelChildRun,
     decideApproval,
     decideChildApproval,
     exportArtifact,
@@ -592,6 +629,15 @@ function answerFetchKey(
 
 function childGateFetchKey(runId: string, childRunId: string): string {
   return `${runId}:child_gates:${childRunId}`
+}
+
+/** The read of a draft's text, a surface of the answer: a failure shows
+ * on the run like a failed answer read. */
+function answerDraftFetchKey(
+  run: Pick<AgentRunRecord, 'runId'>,
+  draft: Pick<AgentAnswerDraftRevision, 'artifactId' | 'revision'>,
+): string {
+  return `${run.runId}:answer:${draft.artifactId}:draft:${draft.revision}`
 }
 
 /** Deadline for one control-surface fetch. */
@@ -666,6 +712,8 @@ function agentControlFetchKeys(
     for (const [childRunId, gates] of Object.entries(run.childGates)) {
       if (gates.stale) keys.add(childGateFetchKey(run.runId, childRunId))
     }
+    const draft = draftRevisionToRead(run)
+    if (draft) keys.add(answerDraftFetchKey(run, draft))
     if (run.artifactsStale) {
       keys.add(`${run.runId}:artifacts`)
       continue

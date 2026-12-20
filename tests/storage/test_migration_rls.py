@@ -464,6 +464,11 @@ def test_postcondition_rejects_tenant_table_ownership_drift(
         )
 
 
+def test_session_inputs_require_tenant_isolation_at_the_packaged_head() -> None:
+    assert "agent_inputs" in TENANT_RLS_TABLES
+    assert "run_budget_accounts" in TENANT_RLS_TABLES
+
+
 def test_head_postcondition_rejects_runtime_dependency_acl_drift(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

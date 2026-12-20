@@ -268,7 +268,7 @@ function childGateLabel(
   if (question) {
     return fullDelegationText(run.approvals, question) ?? question
   }
-  const toolCallId = child.taskId.split(':')[0]
+  const toolCallId = child.parentInvocationId
   const toolRow = toolCallId
     ? run.stepLog.find((entry) => entry.activityKey === `tool:${toolCallId}`)
     : undefined

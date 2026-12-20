@@ -1,5 +1,3 @@
-import '@fontsource-variable/inter/index.css'
-import 'katex/dist/katex.min.css'
 import '@/styles/globals.css'
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
@@ -250,7 +248,6 @@ function canvasRun(artifact: AgentArtifactRecord): AgentRunRecord {
     phase: 'done',
     question: 'Fixture question',
     runId: RUN_ID,
-    station: 'execution',
     status: 'completed',
     stepLog: [],
     touchedArtifacts: [],
@@ -289,6 +286,9 @@ function CanvasFixture({ heldAnswers, storedBody }: { heldAnswers: boolean; stor
     [RUN_ID]: canvasRun(canvasArtifact(storedBody, 1, 'agent')),
   }))
   const [saveRegistry] = useState(createCanvasSaveRegistry)
+  const [mount, remount] = useState(0)
+  const [readOnly, setReadOnly] = useState(false)
+  const competingRevision = Number(parameters.get('competing') ?? 0)
   const context = useMemo<AgentCanvasContextValue>(() => ({
     canvasCommentEdit: null,
     canvasComments: [],
@@ -310,11 +310,18 @@ function CanvasFixture({ heldAnswers, storedBody }: { heldAnswers: boolean; stor
     pollingRunIds: [],
     queueCanvasComment: () => false,
     renameArtifact: async () => unavailable('renameArtifact'),
-    runs,
+    runs: readOnly ? {
+      [RUN_ID]: { ...runs[RUN_ID], access: { mode: 'shared', permission: 'view' } },
+    } : runs,
     saveArtifact: async (_runId, _artifactId, markdown, expectedRevision) => {
       window.__canvasSaves = [...(window.__canvasSaves ?? []), { expectedRevision, markdown }]
       await serverAnswer(heldAnswers)
       const revision = expectedRevision + 1
+      if (expectedRevision < competingRevision) {
+        setRuns({ [RUN_ID]: canvasRun(canvasArtifact('Remote ' + revision, revision, 'user')) })
+        await serverAnswer(false)
+        return { kind: 'conflict', currentRevision: revision }
+      }
       setRuns((current) => ({
         ...current,
         [RUN_ID]: canvasRun(canvasArtifact(markdown, revision, 'user')),
@@ -327,12 +334,14 @@ function CanvasFixture({ heldAnswers, storedBody }: { heldAnswers: boolean; stor
     sessionFileNames: {},
     updateCanvasComment: noOp,
     workspaceId: 'browser-fixture',
-  }), [heldAnswers, runs, saveRegistry])
+  }), [heldAnswers, runs, saveRegistry, readOnly, competingRevision])
 
   return (
     <main className="flex h-screen flex-col bg-background">
       <AgentCanvasReactContext.Provider value={context}>
-        <DocumentCanvasView descriptor={{ artifactId: ARTIFACT_ID, runId: RUN_ID, view: 'document' }} />
+        {competingRevision > 0 && <button onClick={() => setReadOnly(true)}>Read only</button>}
+        {competingRevision > 0 && <button onClick={() => remount((n) => n + 1)}>Remount</button>}
+        <DocumentCanvasView key={mount} descriptor={{ artifactId: ARTIFACT_ID, runId: RUN_ID, view: 'document' }} />
       </AgentCanvasReactContext.Provider>
     </main>
   )

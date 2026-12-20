@@ -1,13 +1,12 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
   createFileAssetPlaceholders,
   createFileUploadRegistry,
-  ingestFiles,
   runFileIngestPipeline,
   stripServerUploadFailureWarning,
   type FileIngestQueueItem,
 } from './ingest'
-import type { FileParser, ParsedFile } from './parsing'
+import type { ParsedFile } from './parsing'
 
 const stubParsed: ParsedFile = {
   extractedText: 'hello',
@@ -15,11 +14,6 @@ const stubParsed: ParsedFile = {
   parseStatus: 'parsed',
   parseWarning: null,
   textTruncated: false,
-}
-
-const stubParser: FileParser = {
-  parse: async () => stubParsed,
-  supports: () => true,
 }
 
 function textFile(name: string): File {
@@ -34,96 +28,6 @@ function readyUpload(serverFileId: string) {
     status: 'ready' as const,
   }
 }
-
-describe('ingestFiles', () => {
-  it('shapes each file into an asset with the origin and section', async () => {
-    const assets = await ingestFiles(
-      [textFile('Report.txt')],
-      { kind: 'editor', sectionId: 'sec-1' },
-      stubParser,
-    )
-    expect(assets).toHaveLength(1)
-    expect(assets[0]).toMatchObject({
-      extractedText: 'hello',
-      fileName: 'Report.txt',
-      label: 'report',
-      origin: 'editor',
-      sectionId: 'sec-1',
-    })
-  })
-
-  it('writes umlauts out in the label of a German file name', async () => {
-    const assets = await ingestFiles(
-      [textFile('Übersicht Straße.txt')],
-      { kind: 'chat', sectionId: 'sec-1' },
-      stubParser,
-    )
-    expect(assets.map((asset) => asset.label)).toEqual(['uebersicht-strasse'])
-  })
-
-  it('de-duplicates labels against existing and incoming files', async () => {
-    const assets = await ingestFiles(
-      [textFile('Doc.txt'), textFile('Doc.txt')],
-      { kind: 'chat', sectionId: 'sec-1' },
-      stubParser,
-      ['doc'],
-    )
-    expect(assets.map((asset) => asset.label)).toEqual(['doc-2', 'doc-3'])
-  })
-
-  it('uploads the original bytes and tags the upload as client-parsed', async () => {
-    const upload = vi.fn(async () => readyUpload('srv-file-1'))
-    const assets = await ingestFiles(
-      [textFile('Doc.txt')],
-      { kind: 'chat', sectionId: 'sec-1' },
-      stubParser,
-      [],
-      upload,
-    )
-    expect(assets[0].serverFileId).toBe('srv-file-1')
-    expect(assets[0].parseWarning).toBeNull()
-    // Upload is fast/local: text is the client parse, provenance is 'client'
-    // (it upgrades to 'markitdown' later, at vector-index time).
-    expect(assets[0].extractedText).toBe('hello')
-    expect(assets[0].parserId).toBe('client')
-    expect(upload).toHaveBeenCalledWith(
-      expect.any(File),
-      expect.objectContaining({
-        assetId: assets[0].id,
-        groupId: null,
-        origin: 'chat',
-        sectionId: 'sec-1',
-      }),
-    )
-  })
-
-  it('keeps the asset local with a visible warning when the upload fails', async () => {
-    const assets = await ingestFiles(
-      [textFile('Doc.txt')],
-      { kind: 'chat', sectionId: 'sec-1' },
-      stubParser,
-      [],
-      async () => {
-        throw new Error('server down')
-      },
-    )
-    expect(assets[0].serverFileId).toBeNull()
-    expect(assets[0].parseWarning).toContain('Server-Upload fehlgeschlagen')
-    expect(assets[0].parseWarning).toContain('server down')
-    expect(assets[0].extractedText).toBe('hello')
-    expect(assets[0].parserId).toBe('client')
-  })
-
-  it('stays purely local without a server upload function', async () => {
-    const assets = await ingestFiles(
-      [textFile('Doc.txt')],
-      { kind: 'chat', sectionId: 'sec-1' },
-      stubParser,
-    )
-    expect(assets[0].serverFileId).toBeNull()
-    expect(assets[0].parserId).toBe('client')
-  })
-})
 
 describe('createFileAssetPlaceholders', () => {
   it('creates pending rows synchronously with deduped labels and stable order', () => {
@@ -148,6 +52,14 @@ describe('createFileAssetPlaceholders', () => {
     )
     expect(records[0].uploadPending).toBe(false)
     expect(records[0].parsePending).toBe(true)
+  })
+
+  it('writes umlauts out in the label of a German file name', () => {
+    const { records } = createFileAssetPlaceholders(
+      [textFile('Übersicht Straße.txt')],
+      { kind: 'library', sectionId: 'sec-1' },
+    )
+    expect(records.map((record) => record.label)).toEqual(['uebersicht-strasse'])
   })
 })
 

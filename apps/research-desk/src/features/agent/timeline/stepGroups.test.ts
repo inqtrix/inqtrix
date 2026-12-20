@@ -37,6 +37,22 @@ describe('groupStepEntries', () => {
     expect((items[1] as { entries: AgentStepEntry[] }).entries.map((e) => e.seq)).toEqual([2, 3, 4])
   })
 
+  it('groups reads only after ordering, keeping the key of parallel reads that finish in reverse', () => {
+    const read = (seq: number, finishedSeq: number): AgentStepEntry => ({
+      ...entry(seq, 'activity'), activityOperationCode: 'read_evidence',
+      invocationId: 'inv-' + seq, finishedSeq, status: 'completed',
+    })
+    const log = [read(1, 6), read(2, 5), entry(3, 'gate_requested'), entry(4, 'approval_decided')]
+    const active = groupStepEntries(log, false)
+    const recap = groupStepEntries(log, true)
+    expect(active.map((row) => row.kind)).toEqual(['evidence', 'entry', 'entry'])
+    expect(recap.map((row) => row.kind)).toEqual(['entry', 'entry', 'evidence'])
+    expect(recap[2]).toMatchObject({ seq: 1, entries: [log[1], log[0]] })
+    expect(log.map((row) => row.seq)).toEqual([1, 2, 3, 4])
+    const separate = groupStepEntries([read(1, 3), read(2, 6), entry(4, 'approval_decided')], true)
+    expect(separate.map((row) => row.kind)).toEqual(['evidence', 'entry', 'evidence'])
+  })
+
   it('only recognises the per-section narration ids', () => {
     expect(isSectionLine(entry(1, 'narration', 'n-section-12'))).toBe(true)
     expect(isSectionLine(entry(1, 'narration', 'n-synthesis'))).toBe(false)

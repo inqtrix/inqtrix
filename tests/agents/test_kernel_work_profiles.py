@@ -33,6 +33,7 @@ from inqtrix.harness.contracts.results import WorkHandover
 from inqtrix.exceptions import AgentPolicyDenied
 from inqtrix.providers.base import ChatTurn, ToolCallRequest
 
+from tests.agents._agent_helpers import closing_review_words, review_lines, rows
 from tests.agents.test_kernel_deep_mode import (
     REVIEW_RESULT_CALL,
     StructuredScriptedLLM,
@@ -42,8 +43,9 @@ from tests.agents.test_kernel_prompt_events import (
     make_client,
     wait_status,
 )
-from tests._process_loop import AwaitedRunnable, run_on_configured_loop
+from tests._process_loop import AwaitedRunnable, limited, run_on_configured_loop
 from tests._catalog import declared_tool_names
+from inqtrix.agents.prompts import KERNEL_TODO_TEXTS
 
 
 @pytest.fixture(autouse=True)
@@ -82,7 +84,7 @@ def _bare_deps(run_id: str) -> KernelDeps:
 
 def _deep_run(client, *, session_id: str = "", question: str = "Wie ist die Lage?") -> str:
     body = {"question": question, "mode": "agent_kernel", "autonomy": "autonomous",
-            "agent_overrides": {"depth": "deep"}}
+            "agent_overrides": {"tier": "tief"}}
     if session_id:
         body["session_id"] = session_id
     response = client.post("/v1/runs", json=body)
@@ -102,11 +104,14 @@ def _events(client, run_id: str) -> list[dict[str, Any]]:
     return client.get(f"/v1/runs/{run_id}/events", params={"format": "json"}).json()["data"]
 
 
-def _review_narrations(client, run_id: str) -> list[str]:
-    return [
-        event["data"]["text"] for event in _events(client, run_id)
-        if event.get("data", {}).get("narration_id") == "kernel_deep_review"
-    ]
+def _review_templates(client, run_id: str) -> list[str]:
+    """The templates of the review's transcript lines, in the order sent."""
+    return [line["template_key"] for line in review_lines(rows(_events(client, run_id)))]
+
+
+def _closing_review_words(client, run_id: str) -> str:
+    """The words of the review's closing line: the summary of the outcome record it names."""
+    return closing_review_words(rows(_events(client, run_id)))
 
 
 # -- the profile belongs to the server ------------------------------------- #
@@ -240,14 +245,13 @@ def test_a_generated_tool_outside_the_profile_is_refused_by_the_call_path():
     import asyncio
 
     from inqtrix import harness
-    from inqtrix.agents.kernel.deps import kernel_policy, set_kernel_deps
+    from inqtrix.agents.kernel.deps import kernel_policy
     from inqtrix.agents.kernel.tool_host import KernelToolHost
     from inqtrix.harness.contracts.errors import ErrorCode, OperationError
     from tests._catalog import kernel_segment
 
     deps = kernel_segment(_bare_deps("run_role"))
     deps.work_profile = resolve_work_profile("review")
-    set_kernel_deps(deps)
     assert kernel_policy(deps).role_tools == frozenset(deps.work_profile.allowed_tools)
     # A call the host makes on its own goes through the segment's context as it was opened: it carries
     # no snapshot, so the rules of the model's tools do not meet it.
@@ -257,7 +261,7 @@ def test_a_generated_tool_outside_the_profile_is_refused_by_the_call_path():
     call = harness.invocation_for(registry, "research.report.read", args, run_id="run_role", tool_call_id="call_report")
 
     with pytest.raises(OperationError) as refused:
-        asyncio.run(harness.dispatch(registry, "research.report.read", args, call, KernelToolHost().context()))
+        asyncio.run(harness.dispatch(registry, "research.report.read", args, call, KernelToolHost(deps.segment_context()).context()))
 
     assert refused.value.code is ErrorCode.POLICY_DENIED
     assert refused.value.model_text() == (
@@ -353,7 +357,7 @@ def test_the_role_prompt_is_the_role_frame_not_the_conversational_kernel():
     from inqtrix.providers import instrument_providers
     from inqtrix.providers.base import ProviderContext
     from inqtrix.settings import Settings
-    from inqtrix.untrusted_content import UNTRUSTED_CONTENT_RULE, UNTRUSTED_FENCE_CLOSE
+    from inqtrix.harness.contracts.untrusted_content import UNTRUSTED_CONTENT_RULE, UNTRUSTED_FENCE_CLOSE
 
     llm = StructuredScriptedLLM([_text_turn("Erste Antwort.")], [dict(PASSING)])
     # Served the way every server factory serves an injected provider, so
@@ -409,7 +413,7 @@ def test_free_text_instead_of_the_typed_result_is_no_result():
         assert result["work_result"]["value"] is None
         # The prose never becomes the parent's review, and the answer stands.
         assert client.get(f"/v1/runs/{run_id}/result").json()["answer"] == "Erste Antwort."
-        assert any("kein typisiertes Ergebnis" in text for text in _review_narrations(client, run_id))
+        assert "kernel_review_result_missing" in _review_templates(client, run_id)
 
 
 class _InvalidThenLLM(StructuredScriptedLLM):
@@ -462,7 +466,7 @@ def test_an_unrepairable_result_ends_bounded_as_schema_invalid():
         result = client.get(f"/v1/runs/{role['run_id']}/result").json()
         assert result["work_result"]["status"] == "schema_invalid"
         assert client.get(f"/v1/runs/{run_id}/result").json()["answer"] == "Erste Antwort."
-        assert any("Prüfergebnis ungültig" in text for text in _review_narrations(client, run_id))
+        assert "kernel_review_schema_invalid" in _review_templates(client, run_id)
     # Bounded by the provider attempt budget, never by the script's patience.
     assert 1 < len(llm.role_calls) < 10
 
@@ -584,7 +588,7 @@ def test_a_finding_whose_basis_was_not_read_is_open_and_never_applied():
             ("finding", ["basis_unconfirmed"]),
         ]
         assert "Befund ohne bestätigte Grundlage, nicht angewendet" in record["lines"][0]["text"]
-        assert _review_narrations(client, run_id)[-1].endswith("Geprüft aus Modellwissen, ohne Quellen · 1 Befund nicht angewendet")
+        assert _closing_review_words(client, run_id) == "Geprüft aus Modellwissen, ohne Quellen · 1 Befund nicht angewendet"
     # No revision ran on an unconfirmed finding.
     assert [call["schema_name"] for call in llm.structured_calls] == [REVIEW_RESULT_CALL]
 
@@ -610,31 +614,18 @@ def test_what_the_role_could_not_check_stays_visible_as_open():
 # -- budget ----------------------------------------------------------------- #
 
 
-def _client_with_tool_budget(llm, budget: int):
-    """A server on which a role gets exactly *budget* tool calls.
+def _client_with_tool_budget(llm, budget: int, monkeypatch):
+    from tests._catalog import set_tool_allowance
 
-    The role's budget is derived from its subject between two bounds, so
-    pinning it means pinning both ends: the normal allowance is the floor
-    under which no role falls, and how far the commissioning tier may REACH
-    is the ceiling above which no role rises. Pinning only the floor would
-    leave the derivation free to buy the role more than the test says.
-    """
-    client = make_client(llm)
-    platform = client.container.settings.agent_platform
-    platform.kernel_max_tool_calls = budget
-    platform.kernel_max_tool_calls_deep = budget
-    # A role is capped by how far its tier may REACH, so a test that wants a
-    # role on a tiny budget has to pin the reach as well as the base.
-    platform.kernel_max_tool_calls_extension_ceiling = budget
-    platform.kernel_max_tool_calls_extension_ceiling_deep = budget
-    return client
+    set_tool_allowance(monkeypatch, budget, tier="tief", ceiling=budget)
+    return make_client(llm)
 
 
-def test_delivering_the_result_spends_no_tool_budget():
+def test_delivering_the_result_spends_no_tool_budget(monkeypatch):
     """A role that read up to its budget can still say what it found."""
     llm = StructuredScriptedLLM([_text_turn("Erste Antwort.")], [dict(PASSING)])
     llm.role_reads = [lambda prompt: ("read_evidence", {}), lambda prompt: ("read_evidence", {})]
-    client = _client_with_tool_budget(llm, 2)
+    client = _client_with_tool_budget(llm, 2, monkeypatch)
     with client:
         run_id = _deep_run(client)
         role = _role_children(client, run_id)[0]
@@ -644,14 +635,14 @@ def test_delivering_the_result_spends_no_tool_budget():
     assert (limit["used"], limit["limit"], limit["ceiling"], limit["extendable"]) == (2, 2, 2, False)
 
 
-def test_an_exhausted_role_budget_is_a_typed_outcome_not_a_question_to_the_user():
+def test_an_exhausted_role_budget_is_a_typed_outcome_not_a_question_to_the_user(monkeypatch):
     """The reason also reaches the run's outcome record: the answer block
     shows the record's sentence in place of the closing narration, so a
     reason that stopped on the way would leave the reader with the general
     sentence."""
     llm = StructuredScriptedLLM([_text_turn("Erste Antwort.")], [dict(PASSING)])
     llm.role_reads = [lambda prompt: ("read_evidence", {})] * 3
-    client = _client_with_tool_budget(llm, 2)
+    client = _client_with_tool_budget(llm, 2, monkeypatch)
     with client:
         run_id = _deep_run(client)
         role = _role_children(client, run_id)[0]
@@ -659,7 +650,7 @@ def test_an_exhausted_role_budget_is_a_typed_outcome_not_a_question_to_the_user(
         result = client.get(f"/v1/runs/{role['run_id']}/result").json()
         assert result["work_result"]["status"] == "budget_exhausted"
         assert client.get(f"/v1/runs/{run_id}/result").json()["answer"] == "Erste Antwort."
-        assert any("Prüfbudget erschöpft" in text for text in _review_narrations(client, run_id))
+        assert "kernel_review_budget_exhausted" in _review_templates(client, run_id)
         record = [
             event["data"] for event in _events(client, run_id)
             if event["type"] == OUTCOME_EVENT
@@ -788,8 +779,8 @@ def test_success_criteria_are_numbered_data_and_absent_when_the_run_has_none():
 
 def test_the_result_call_is_counted_by_nobody():
     """One counter serves the budget and the checkpoint rehydration."""
-    from inqtrix.agents.kernel.algorithm import _checkpointed_tool_call_count
-    from inqtrix.agents.kernel.middleware import requested_tool_calls
+    from inqtrix.harness.runtime.transcript import checkpointed_tool_calls
+    from inqtrix.harness.runtime.transcript import requested_tool_calls
 
     messages = [
         {"role": "assistant", "tool_calls": [{"name": "read_evidence"}, {"name": "read_canvas"}]},
@@ -800,7 +791,7 @@ def test_the_result_call_is_counted_by_nobody():
     assert requested_tool_calls(messages) == 4
     assert requested_tool_calls(messages, uncounted=result) == 2
     snapshot = SimpleNamespace(values={"messages": messages})
-    assert _checkpointed_tool_call_count(snapshot, uncounted=result) == 2
+    assert checkpointed_tool_calls(snapshot, uncounted=result) == 2
 
 
 def test_a_review_too_large_for_one_prompt_is_read_not_skipped():
@@ -829,10 +820,10 @@ def test_a_review_too_large_for_one_prompt_is_read_not_skipped():
     client = make_client(llm)
     with client:
         run_id = _deep_run(client, session_id="sess-role-large")
-        narrations = _review_narrations(client, run_id)
+        closing = _closing_review_words(client, run_id)
     assert [call["schema_name"] for call in llm.structured_calls] == [REVIEW_RESULT_CALL]
     assert "Langer Absatz." in llm.structured_calls[0]["prompt"]
-    assert narrations[-1].endswith("Geprüft aus Modellwissen, ohne Quellen · ohne Befund")
+    assert closing == "Geprüft aus Modellwissen, ohne Quellen · ohne Befund"
 
 
 def test_the_role_system_prompt_is_english():
@@ -867,7 +858,7 @@ def test_a_role_graph_is_compiled_as_its_own_variant(monkeypatch):
     """Profile tools only, no user gate, the typed result, its own cache entry."""
     from langchain.agents.structured_output import ToolStrategy
 
-    from inqtrix.agents import harness
+    from inqtrix.harness.runtime import graph_build as harness
     from inqtrix.harness.contracts.results import SourcePolicy
 
     built: list[dict[str, Any]] = []
@@ -881,10 +872,10 @@ def test_a_role_graph_is_compiled_as_its_own_variant(monkeypatch):
     kernel = client.container.registry.workflow("agent_kernel").runner
     profile = resolve_work_profile("review")
     policy = SourcePolicy()
-    role = kernel._compiled_graph("strict", source_policy=policy, max_tool_calls=30, profile=profile)
-    conversation = kernel._compiled_graph("strict", source_policy=policy, max_tool_calls=30)
+    role = kernel._compiled_graph("strict", source_policy=policy, profile=profile)
+    conversation = kernel._compiled_graph("strict", source_policy=policy)
     assert role is not conversation
-    assert kernel._compiled_graph("balanced", source_policy=policy, max_tool_calls=30, profile=profile) is role
+    assert kernel._compiled_graph("balanced", source_policy=policy, profile=profile) is role
     role_kwargs, conversation_kwargs = built
     assert {tool.name for tool in role_kwargs["tools"]} == set(profile.allowed_tools)
     # A role re-reads what its parent reached under the user's approvals: even
@@ -896,9 +887,9 @@ def test_a_role_graph_is_compiled_as_its_own_variant(monkeypatch):
     assert [spec.name for spec in strategy.schema_specs] == [REVIEW_RESULT_CALL]
     # The budget exemption (derived from the framework's spec) and the kernel's
     # own count (derived from the profile) must name the same call.
-    from inqtrix.agents.kernel.algorithm import _result_call_names
+    from inqtrix.agents.kernel.algorithm import result_call_names
 
-    assert harness.result_call_names(strategy) == _result_call_names(profile) == {REVIEW_RESULT_CALL}
+    assert harness.result_call_names(strategy) == result_call_names(profile) == {REVIEW_RESULT_CALL}
     assert conversation_kwargs["response_format"] is None
     assert "REVIEW ROLE" in role_kwargs["system_prompt"]
     assert "REVIEW ROLE" not in conversation_kwargs["system_prompt"]
@@ -909,8 +900,8 @@ def test_the_checkpoint_of_a_role_run_holds_plain_data():
     from langchain.agents.structured_output import ToolStrategy
     from langgraph.checkpoint.memory import MemorySaver
 
-    from inqtrix.agents.harness import build_kernel_agent
-    from inqtrix.agents.kernel.chat_bridge import build_tool_chat_model
+    from inqtrix.harness.runtime.graph_build import build_kernel_agent
+    from inqtrix.harness.runtime.model_bridge import build_tool_chat_model
 
     profile = resolve_work_profile("review")
     llm = StructuredScriptedLLM([], [dict(PASSING)])
@@ -919,10 +910,11 @@ def test_the_checkpoint_of_a_role_run_holds_plain_data():
         tools=[],
         system_prompt="role",
         checkpointer=MemorySaver(),
-        max_tool_calls=5,
+        tool_budget=True,
         context_keep_messages=8,
         response_format=ToolStrategy(profile.result_model, handle_errors=False),
-    ))
+        todo_texts=KERNEL_TODO_TEXTS,
+    ), context=limited(5))
     config = {"configurable": {"thread_id": "role-plain"}, "recursion_limit": 40}
     agent.invoke({"messages": [{"role": "user", "content": "review"}]}, config=config)
     stored = agent.get_state(config).values["structured_response"]
@@ -931,15 +923,13 @@ def test_the_checkpoint_of_a_role_run_holds_plain_data():
 
 
 @pytest.mark.parametrize(("refuse", "sentence"), [
-    pytest.param(True, "Prüfung nicht gestartet — bestehende Outputs bleiben unverändert.",
-                 id="not-started"),
-    pytest.param(False, "Prüfung abgebrochen — bestehende Outputs bleiben unverändert.",
-                 id="broke-off"),
+    pytest.param(True, "kernel_review_unavailable", id="not-started"),
+    pytest.param(False, "kernel_review_failed", id="broke-off"),
 ])
 def test_an_unstarted_review_narrates_no_runtime_text(refuse, sentence):
     """The review upgrades an answer the run already has; it is never a
     dependency. What went wrong is the runtime's English and goes to the
-    log; the reader gets the reason's own sentence."""
+    log; the reader gets the reason's own sentence, by its template."""
     # Without a scripted verdict the role's model call fails: the role breaks off.
     client = make_client(StructuredScriptedLLM([_text_turn("Erste Antwort.")], []))
     submit = client.container.run_service.asubmit
@@ -955,10 +945,10 @@ def test_an_unstarted_review_narrates_no_runtime_text(refuse, sentence):
         run_id = _deep_run(client)
         assert client.get(f"/v1/runs/{run_id}/result").json()["answer"] == "Erste Antwort."
         assert (_role_children(client, run_id) == []) is refuse
-        narrations = _review_narrations(client, run_id)
+        templates = _review_templates(client, run_id)
     # Transport-neutral wording: the same sentence has to serve a failed
     # single call, which never had a role to name.
-    assert narrations[-1].endswith(sentence)
+    assert templates[-1] == sentence
 
 
 @pytest.mark.parametrize(("stored", "expected"), [

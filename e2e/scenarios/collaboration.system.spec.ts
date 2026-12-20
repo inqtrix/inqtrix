@@ -3935,7 +3935,8 @@ async function waitForObservedSocketClosure(
 ): Promise<void> {
   await expect.poll(async () => {
     const state = await observedCollaborationSocketState(page)
-    return collaborationSocketWindow(state.events, socketId, afterOrder) !== null
+    // Keep the last observation in the assertion report when the socket never closes.
+    return collaborationSocketWindow(state.events, socketId, afterOrder) === null ? state : true
   }, { timeout: 30_000 }).toBe(true)
 }
 

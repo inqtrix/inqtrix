@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.auth.principal import Principal
 from inqtrix.harness.contracts.errors import OperationError
 from inqtrix.plugins.knowledge.operations import KnowledgeSearchInput, build_handlers
@@ -25,7 +25,7 @@ from inqtrix.knowledge.stores.ports import VectorStoreUnavailable
 from inqtrix.server.routers.capabilities import source_control
 from tests._catalog import answering_whole
 from tests._segments import SegmentsHost
-from tests._process_loop import run_on_configured_loop
+from tests._process_loop import run_on_configured_loop, with_runtime
 
 HOST = SegmentsHost()
 ANON = HOST.open(principal=Principal(user_id=None, kind="anonymous"))
@@ -173,7 +173,7 @@ class _OutageService:
 
 
 def _search_handler(service: object):
-    return build_handlers(service, HOST)["knowledge.search"]  # type: ignore[arg-type]
+    return build_handlers(service)["knowledge.search"]  # type: ignore[arg-type]
 
 
 def test_knowledge_search_names_the_outage_as_a_503_capability_error() -> None:
@@ -201,7 +201,7 @@ def _outage_catalog():
             http_status=503,
         )
 
-    return answering_whole("knowledge", {"knowledge.search": search}, host=HOST)
+    return answering_whole("knowledge", {"knowledge.search": search})
 
 
 def test_kernel_tool_tells_the_model_once_and_forbids_retries() -> None:
@@ -220,13 +220,9 @@ def test_kernel_tool_tells_the_model_once_and_forbids_retries() -> None:
         plugin_registry=registry,
         execution=ANON,
     )
-    try:
-        set_kernel_deps(deps)
-        text = run_on_configured_loop(search.ainvoke({
-            "type": "tool_call", "id": "call_outage", "name": "search_project_knowledge", "args": {"query": "Frist?"},
-        })).content
-    finally:
-        set_kernel_deps(None)
+    text = run_on_configured_loop(search.ainvoke(with_runtime({
+        "type": "tool_call", "id": "call_outage", "name": "search_project_knowledge", "args": {"query": "Frist?"},
+    }, deps.segment_context()))).content
     # A contract failure text (SOURCE_TOOL_FAILURE_PREFIXES): the tool span,
     # the usage recount and the transcript row all read it as failed. The
     # earlier "Knowledge store unavailable" opening matched no prefix.

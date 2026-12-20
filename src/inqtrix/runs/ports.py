@@ -15,11 +15,18 @@ from dataclasses import dataclass
 import uuid
 from typing import TYPE_CHECKING, Any, Protocol
 
+from inqtrix.harness.contracts.capacity import TierLane
+from inqtrix.harness.contracts.budget import BudgetExtension, RootBudget
+from inqtrix.project.agent_sessions_ports import Followup
+from inqtrix.quota.models import RunQuota
+from inqtrix.runs.shared import EVENT_PAGE_LIMIT
+
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from inqtrix.auth.principal import Principal, UserContext
     from inqtrix.auth.shares import ShareFacts
+    from inqtrix.harness.contracts.events import EventOutcome, PendingEvent
     from inqtrix.runs.records import RunWork
 
 
@@ -35,9 +42,13 @@ class RunStoreMetrics:
     worker fleet — not this API process — owns the execution slots.
     """
 
-    queued: int
+    by_lane: dict[TierLane, int]
     active: int
     capacity: int | None
+
+    @property
+    def queued(self) -> int:
+        return sum(self.by_lane.values())
 
 
 class CheckpointCleanup(Protocol):
@@ -65,11 +76,30 @@ class InProcessCheckpointCleanup(Protocol):
 
 
 class RunSubscriptionPort(Protocol):
-    """What the SSE route consumes from a subscription."""
+    """What the SSE route consumes from a subscription: the replay, then the live frames of the store's tail."""
 
-    run_id: str
+    stream_id: str
+    """The run whose events these are."""
     replay: list[dict[str, Any]]
-    queue: Any
+    terminal: bool
+    """The run's row said it had ended when the replay was read, and no page is left unread: the replay
+    holds the run's last event, or the reader's cursor already lies past it."""
+    has_more: bool
+    """The one-shot read stopped at its limit and more stored events follow; never set together with
+    ``terminal``. A stream reads every page, so its value is always ``False``."""
+
+    @property
+    def ended(self) -> bool:
+        """No live frame follows any more."""
+        ...
+
+    def link(self, event: dict[str, Any]) -> dict[str, Any]:
+        """A replayed event as this delivery hands it out, with its ``prev_sequence``."""
+        ...
+
+    async def next_frame(self, timeout: float) -> dict[str, Any] | None:
+        """The next live frame with its ``prev_sequence``; ``None`` when none came within *timeout*, or at the end."""
+        ...
 
     def close(self) -> None:
         """Detach the subscriber; idempotent."""
@@ -100,10 +130,20 @@ class RunStorePort(Protocol):
         kind: str = "standard",
         parent_run_id: str | None = None,
         root_run_id: str | None = None,
+        expected_parent_attempt: int | None = None,
         session_id: str | None = None,
         origin_key: str | None = None,
+        child_batch_size: int = 1,
+        root_budget: RootBudget | None = None,
+        run_quota: RunQuota | None = None,
+        followup: Followup | None = None,
     ) -> dict[str, Any]:
         """Accept one run; returns the public summary (HTTP 202 body).
+
+        ``expected_parent_attempt`` is the claim attempt of the spawning
+        parent's segment: the durable store refuses a new child unless the
+        parent still runs at it (``RunAttemptFenced``); the memory store has
+        no claim to check.
 
         ``mode`` and ``workflow_contract`` are the run's binding: the caller
         names both, the contract being the one the mode's algorithm carries
@@ -298,11 +338,12 @@ class RunStorePort(Protocol):
         ...
 
     def sweep(self) -> None:
-        """Run the cleanup pass every access runs, without waiting for one.
+        """Run the store's maintenance pass.
 
         Retention (the short incognito window included), the waiting TTL and
         the stuck-run failsafe; the API process calls it on a clock so they
-        hold while nobody reads the store.
+        hold while nobody reads the store. A durable store's reads leave all
+        of it to this pass.
         """
         ...
 
@@ -330,13 +371,17 @@ class RunStorePort(Protocol):
         workspace_id: str | None = None,
         visible_to: "UserContext | None" = None,
         stream: bool = True,
+        after: int = 0,
+        limit: int = EVENT_PAGE_LIMIT,
     ) -> RunSubscriptionPort:
         """Event subscription with stored replay plus live tail.
 
-        ``stream=False`` requests a one-shot replay read (the JSON
-        polling fallback): identical visibility semantics, but no live
-        tail — implementations must not register the subscriber or
-        count it as a stream viewer.
+        The replay holds the stored events with a sequence above *after*,
+        read in order, at most *limit* per read. ``stream=False`` requests a
+        one-shot replay read (the JSON polling fallback): identical
+        visibility semantics, one page, but no live tail —
+        implementations must not register the subscriber or count it as a
+        stream viewer. A stream reads every page before its live tail.
         """
         ...
 
@@ -449,6 +494,20 @@ class RunStorePort(Protocol):
         """
         ...
 
+    def flush_events(
+        self,
+        run_id: str,
+        events: Sequence[PendingEvent],
+        fence_attempt: int | None = None,
+        *,
+        landed: Callable[[int], None] | None = None,
+    ) -> list[EventOutcome]:
+        """Write a bundle of one run's events in one step; one outcome per event, in order.
+
+        *landed* learns the run's newest sequence once the events are stored.
+        """
+        ...
+
     def complete(
         self,
         run_id: str,
@@ -456,6 +515,7 @@ class RunStorePort(Protocol):
         *,
         snapshot: dict[str, Any] | None = None,
         fence_attempt: int | None = None,
+        full_answer: bool = False,
     ) -> None:
         """Store the result and mark completed (absorbing).
 
@@ -471,6 +531,8 @@ class RunStorePort(Protocol):
         message: str,
         *,
         error_type: str = "server_error",
+        meter: str | None = None,
+        detail_code: str = "",
         fence_attempt: int | None = None,
     ) -> None:
         """Mark failed with a sanitized error (absorbing).
@@ -501,7 +563,8 @@ class RunStorePort(Protocol):
     ) -> bool:
         """Park a RUNNING run in a waiting status (agent interrupt); whether it parked.
 
-        ``False`` when a pending cancel request turned the park into a cancel.
+        ``False`` when a pending cancellation prevents the park. The caller
+        must finish the segment and cancel the run.
 
         Non-terminal: the run keeps its work/payload for a later
         :meth:`resume_run`; sweeps exclude waiting runs, only the
@@ -527,6 +590,7 @@ class RunStorePort(Protocol):
         actor_user_id: uuid.UUID | None = None,
         execution_scopes: frozenset[str] = frozenset(),
         control_write: Any = None,
+        budget_extension: BudgetExtension | None = None,
     ) -> dict[str, Any]:
         """Move a waiting run back to ``queued`` and re-dispatch it.
 
@@ -629,6 +693,8 @@ class RunStorePort(Protocol):
     async def atotal_elapsed_seconds(self, *args: Any, **kwargs: Any) -> float: ...
 
     async def aemit(self, *args: Any, **kwargs: Any) -> bool: ...
+
+    async def aflush_events(self, *args: Any, **kwargs: Any) -> list[Any]: ...
 
     async def acomplete(self, *args: Any, **kwargs: Any) -> None: ...
 

@@ -20,10 +20,11 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
-from inqtrix.agents.harness import build_kernel_agent
-from inqtrix.agents.kernel.chat_bridge import build_tool_chat_model
+from inqtrix.harness.runtime.graph_build import build_kernel_agent
+from inqtrix.harness.runtime.model_bridge import build_tool_chat_model
 from inqtrix.providers.base import ChatTurn, LLMProvider, ToolCallRequest
-from tests._process_loop import AwaitedRunnable
+from tests._process_loop import AwaitedRunnable, limited
+from inqtrix.agents.prompts import KERNEL_TODO_TEXTS
 
 
 class _ScriptedProvider(LLMProvider):
@@ -77,9 +78,10 @@ def _kernel(provider: _ScriptedProvider, tools: list, saver: MemorySaver):
         system_prompt="Test.",
         interrupt_on={"echo_tool": True},
         checkpointer=saver,
-        max_tool_calls=5,
+        tool_budget=True,
         context_keep_messages=20,
-    ))
+        todo_texts=KERNEL_TODO_TEXTS,
+    ), context=limited(5))
 
 
 def _park(saver: MemorySaver, config: dict) -> list:

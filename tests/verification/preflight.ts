@@ -97,6 +97,19 @@ export function environmentCheck(
     : failed(engine, id, `${variableName} is not configured.`)
 }
 
+/** The run environment's own Compose call of the canonical stack
+ * (`INQTRIX_E2E_STACK_COMPOSE`) must name an executable file. */
+export function stackComposeCallCheck(
+  context: RunContext,
+  engine: VerificationEngine,
+): PreflightCheck {
+  const value = context.environment.INQTRIX_E2E_STACK_COMPOSE?.trim() ?? ''
+  const path = isAbsolute(value) ? value : resolve(context.repositoryRoot, value)
+  return value && executableFile(path)
+    ? passed(engine, 'stack-compose-call', 'INQTRIX_E2E_STACK_COMPOSE names an executable Compose call.')
+    : failed(engine, 'stack-compose-call', 'INQTRIX_E2E_STACK_COMPOSE names a missing or non-executable file.')
+}
+
 export function executableCheck(
   context: RunContext,
   engine: VerificationEngine,

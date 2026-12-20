@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from inqtrix.harness.contracts.evidence import WebRecency
 
@@ -299,6 +299,8 @@ class RunRequest(BaseModel):
         ),
     )
     """The raw chat messages array as received, for algorithms or diagnostics that need more than the flattened ``history`` block. Optional; native run submissions may leave it empty."""
+    workflow_input: dict[str, JsonValue] = Field(default_factory=dict)
+    """The workflow's validated, server-supplied input shared by all attempts."""
     agent_overrides: dict[str, Any] = Field(
         default_factory=dict,
         description=(

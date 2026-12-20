@@ -43,6 +43,22 @@
     background-color: color-mix(in oklab, var(--brand) 22%, transparent);
   }
 
+  [data-numbered-sources] :where(.chat-markdown, .report-markdown) a[href^="#kref-"] {
+    font-size: inherit;
+    line-height: inherit;
+    vertical-align: baseline;
+    font-weight: 500;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  [data-numbered-sources] :where(.chat-markdown, .report-markdown) a[href^="#kref-"]:hover {
+    text-decoration: underline;
+  }
+
   .chat-markdown [data-line],
   .report-markdown [data-line] {
     padding-inline: 0.75rem;
@@ -251,5 +267,26 @@
     [role="tab"] {
       border-color: ButtonText;
     }
+  }
+}
+
+@layer components {
+  @media screen and (prefers-reduced-motion: no-preference) {
+    .markdown-new-text {
+      animation: markdown-reveal var(--duration-fade) ease-out;
+    }
+  }
+}
+
+@keyframes markdown-reveal {
+  from {
+    mask-image: linear-gradient(to right, currentColor 50%, transparent);
+    mask-size: 200% 100%;
+    mask-position: 100% 0;
+  }
+  to {
+    mask-image: linear-gradient(to right, currentColor 50%, transparent);
+    mask-size: 200% 100%;
+    mask-position: 0 0;
   }
 }

@@ -17,7 +17,7 @@ marker — a shortened context never masquerades as the whole history
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, TYPE_CHECKING
 
 from inqtrix.artifact_names import (
@@ -27,11 +27,12 @@ from inqtrix.artifact_names import (
 from inqtrix.agents.clarification import round_qa_lines
 from inqtrix.agents.context_sources import encode_source
 from inqtrix.agents.run_access import arun_visible_to_both
-from inqtrix.untrusted_content import neutralize_fence_delimiters, untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters, untrusted_fence
+from inqtrix.source_list import displayed_sources, same_source_version, source_list
 from inqtrix.pagination import decode_cursor
 
 if TYPE_CHECKING:
-    from inqtrix.agents.control_ports import AgentControlStore
+    from inqtrix.harness.contracts.control import AgentControlStore
 
 log = logging.getLogger(__name__)
 
@@ -118,6 +119,29 @@ class SessionContextPack:
     session order, with the labels the earlier turns cited them by — a
     follow-up turn registers them as known evidence so "[W3]" in its
     answer still resolves instead of being marked unsupported."""
+
+    _turns: tuple[_VerbatimTurn, ...] = field(default=(), repr=False)
+
+    def with_displayed_sources(self, registered: list[dict[str, Any]]) -> str:
+        """Attach numbers inside the last answer's data fence, after registration."""
+        if not self._turns or not self._turns[-1].sources:
+            return self.history_block
+        from inqtrix.agents.evidence import dedup_key
+
+        turn = self._turns[-1]
+        current = {dedup_key(ref): ref for ref in registered}
+        mapping = {}
+        for group in turn.sources:
+            for ref in group:
+                key = dedup_key(dict(ref))
+                found = current.get(key)
+                if key and found and same_source_version(ref, found):
+                    mapping[ref["label"]] = str(found.get("label") or "")
+        note = displayed_sources(turn.sources, mapping)
+        if not note:
+            return self.history_block
+        updated = replace(turn, data_head="\n".join(filter(None, (turn.data_head, note))))
+        return _within_budget([*self._turns[:-1], updated])
 
 
 async def build_session_context(
@@ -239,6 +263,7 @@ async def _build(
     # session deliverable. Import their metadata from the already authorized
     # session listing; full search answers remain behind the evidence reader's
     # origin check. Internal bundles do not enter the user-facing file index.
+    latest_refs = ()
     reference_artifacts = list(artifacts)
     for summary in summaries:
         if summary.get("status") != "completed":
@@ -247,9 +272,15 @@ async def _build(
             after = None
             while True:
                 page, cursor = await control.list_artifacts(
-                    str(summary["run_id"]), kind="evidence_bundle", after=after,
+                    str(summary["run_id"]), kind=None if summary is summaries[-1] else "evidence_bundle",
+                    after=after,
                 )
-                reference_artifacts.extend(page)
+                for item in page:
+                    if item.kind == "evidence_bundle":
+                        reference_artifacts.append(item)
+                    elif (summary is summaries[-1] and item.kind == "answer"
+                          and item.status == "ready" and item.updated_by == "agent"):
+                        latest_refs = item.refs
                 if not cursor:
                     break
                 after = decode_cursor(cursor)
@@ -299,6 +330,7 @@ async def _build(
                     run_store=run_store,
                     control=control,
                     visible_to=visible_to,
+                    source_refs=latest_refs if summary is summaries[-1] else (),
                     question_cut=_question_cut_marker(run_id, question_reader),
                 )
             )
@@ -307,6 +339,7 @@ async def _build(
                 _one_liner(summary, _question_cut_marker(run_id, question_reader))
             )
     return SessionContextPack(
+        _turns=tuple(turns) if latest_refs else (),
         history_block=_within_budget(turns),
         artifact_registry=registry,
         last_response_form=last_response_form,
@@ -331,6 +364,7 @@ class _VerbatimTurn:
     body: str
     data_head: str = ""
     body_is_data: bool = True
+    sources: tuple = ()
     question_cut: str = _QUESTION_CUT_MARKER
     """What a head too long for the budget ends in (:func:`_question_cut_marker`)."""
 
@@ -408,6 +442,7 @@ async def _verbatim_turn(
     run_store: Any,
     control: "AgentControlStore",
     visible_to: Any,
+    source_refs: tuple = (),
     question_cut: str = _QUESTION_CUT_MARKER,
 ) -> _VerbatimTurn:
     # The question is NOT capped here, and it is read from the durable
@@ -455,8 +490,13 @@ async def _verbatim_turn(
             exc_info=True,
         )
     status = str(summary.get("status", ""))
+    sources: tuple = ()
     if status == "completed":
         body = await _answer_body(run_id, run_store, visible_to)
+        if source_refs and body:
+            sources = source_list(body, source_refs).groups
+        if len(body) > TURN_BODY_CHAR_CAP:
+            body = body[:TURN_BODY_CHAR_CAP] + _CUT_MARKER
         agent_line = f"Agent: {body}" if body else "Agent: (result no longer available)"
     else:
         word = _TERMINAL_WORDS.get(status, status)
@@ -464,6 +504,7 @@ async def _verbatim_turn(
     return _VerbatimTurn(
         head=f"User: {_owner_text(question)}",
         data_head="\n".join(lines),
+        sources=sources,
         body=agent_line,
         question_cut=question_cut,
     )
@@ -491,10 +532,7 @@ async def _answer_body(run_id: str, run_store: Any, visible_to: Any) -> str:
         payload = await run_store.aresult(run_id, visible_to=visible_to)
     except Exception:  # noqa: BLE001 — pruned result is a normal state
         return ""
-    body = str(payload.get("answer", "") or "").strip()
-    if len(body) > TURN_BODY_CHAR_CAP:
-        body = body[:TURN_BODY_CHAR_CAP] + _CUT_MARKER
-    return body
+    return str(payload.get("answer", "") or "").strip()
 
 
 def _within_budget(turns: list[_VerbatimTurn]) -> str:

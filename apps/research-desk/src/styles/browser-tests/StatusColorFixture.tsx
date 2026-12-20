@@ -1,5 +1,4 @@
 import { createRoot } from 'react-dom/client'
-import '@fontsource-variable/inter/index.css'
 
 import { Button } from '@/components/ui/button'
 import { toneBadge, toneText, type MentionTone } from '@/lib/tone'

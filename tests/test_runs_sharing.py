@@ -13,6 +13,7 @@ with a header-based oidc test provider — the recipient-side path
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 import uuid
@@ -22,6 +23,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from inqtrix.harness.contracts.budget import BudgetLimits, RootBudget
 from inqtrix.auth.directory import MemoryUserDirectory
 from inqtrix.auth.identity_memory import MemoryIdentityStore
 from inqtrix.auth.memory_authority import MemoryAuthorityCoordinator
@@ -33,6 +35,7 @@ from inqtrix.auth.principal import (
     Principal,
     UserContext,
 )
+from inqtrix.auth.principal_generation import EXPECTED_USER_ID_HEADER
 from inqtrix.providers.base import ProviderContext
 from inqtrix.server.container import build_container
 from inqtrix.server.routers import runs as runs_router
@@ -325,6 +328,82 @@ def test_view_cancel_denies_before_mutating_running_run():
         release.set()
 
 
+def test_a_child_stops_under_the_edit_grant_on_its_root():
+    """A child's stop checks the edit grant on the tree's root, as the run's own stop does.
+
+    No grant names the child: a view grantee of the root cannot stop it, an edit grantee of the root can, and
+    the stop takes the child alone.
+    """
+    identity = MemoryIdentityStore()
+    store = RunStore(
+        max_concurrent=2,
+        max_queue_size=8,
+        completed_ttl_seconds=60,
+        event_buffer_size=16,
+    )
+    store.bind_authorization(
+        share_lookup=identity.permission_for_sync,
+        share_workspace_check=identity.share_workspace_sync,
+        resource_access_guard=identity.resource_access_guard_sync,
+        restrict_to_workspace_members=False,
+    )
+    release = threading.Event()
+
+    def blocking_work(handle):
+        release.wait(timeout=5)
+        if handle.cancel_event.is_set():
+            handle.cancel("client_requested_cancel")
+        else:
+            handle.complete({"answer": "done"})
+
+    def submit(**kwargs: Any) -> str:
+        return store.submit(
+            mode="research",
+            workflow_contract=1,
+            question="Testfrage?",
+            stack_name="default",
+            work=on_lane(blocking_work),
+            created_by_user_id=OWNER,
+            created_by_tenant_id="default",
+            **kwargs,
+        )["run_id"]
+
+    root_id = submit(kind="agent")
+    child_id = submit(kind="agent_child", parent_run_id=root_id, root_run_id=root_id)
+    try:
+        identity.add_share(
+            recipient_user_id=RECIPIENT,
+            resource_type="run",
+            resource_id=root_id,
+            permission=SharePermission.VIEW,
+            granted_by_user_id=OWNER,
+        )
+        with pytest.raises(RunNotFound):
+            store.cancel(child_id, visible_to=scoped(RECIPIENT))
+        assert not store._records[child_id].cancel_event.is_set()
+
+        active = asyncio.run(
+            identity.inbox_for_recipient(
+                tenant_id="default", recipient_user_id=RECIPIENT
+            )
+        )[0]
+        assert asyncio.run(
+            identity.update_share_permission(
+                tenant_id="default",
+                share_id=active.id,
+                permission=SharePermission.EDIT,
+                expected_revision=active.revision,
+                actor_user_id=OWNER,
+            )
+        ) is not None
+        stopped = store.cancel(child_id, visible_to=scoped(RECIPIENT))
+        assert stopped["run_id"] == child_id
+        assert store._records[child_id].cancel_event.is_set()
+        assert not store._records[root_id].cancel_event.is_set()
+    finally:
+        release.set()
+
+
 # ---------------------------------------------------------------------------
 # Recipient-side HTTP path (runs + shares routers, real ShareService)
 # ---------------------------------------------------------------------------
@@ -342,6 +421,9 @@ class OidcHeaderProvider(AuthProvider):
     def __init__(self, users: MemoryUserDirectory) -> None:
         self._users = users
         self.revoke_live = False
+        self.live_user: uuid.UUID | None = None
+        """When set, a stream's live credential names this user, as after a sign-in as another user in
+        another tab."""
 
     @property
     def mode(self) -> AuthMode:
@@ -377,6 +459,8 @@ class OidcHeaderProvider(AuthProvider):
                 from fastapi import HTTPException
 
                 raise HTTPException(status_code=401, detail="revoked")
+            if self.live_user is not None:
+                return Principal(user_id=self.live_user, kind="oidc_session", tenant_id="default", role="member")
             return self.resolve_principal(request)
 
         setattr(_dependency, "__inqtrix_live_resolver__", _live_dependency)
@@ -580,12 +664,29 @@ def test_run_stream_stops_before_replay_when_credential_is_revoked(monkeypatch):
     assert events.text == ""
 
 
+def test_run_stream_ends_silently_when_the_signed_in_user_changes(monkeypatch, caplog):
+    """A sign-in as another user in another tab ends the stream at its next frame, without an exception."""
+    client = make_sharing_client(monkeypatch)
+    with client:
+        run_id = create_completed_run(client)
+        client.auth_provider.live_user = RECIPIENT  # type: ignore[attr-defined]
+
+        with caplog.at_level(logging.ERROR):
+            events = client.get(
+                f"/v1/runs/{run_id}/events",
+                headers={**user_headers(OWNER), EXPECTED_USER_ID_HEADER: str(OWNER)},
+            )
+
+    assert events.status_code == 200
+    assert events.text == ""
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR] == []
+
+
 def test_json_polling_is_a_one_shot_read_not_a_stream_viewer(monkeypatch):
     """``?format=json`` must subscribe with ``stream=False``, SSE with True.
 
-    Without the flag every ~3s poll of the 4a fallback registers a full
-    subscription: a throwaway poller thread per poll and one viewer-
-    histogram join per poll, biasing the 5b evidence gate. Killing
+    Without the flag every poll of the JSON fallback would join the run's
+    tail as a viewer and count once in the viewer histogram. Killing
     mutant: dropping ``stream=not wants_json`` from the router call.
     """
     from inqtrix.runs.memory_store import RunStore
@@ -593,17 +694,9 @@ def test_json_polling_is_a_one_shot_read_not_a_stream_viewer(monkeypatch):
     seen: list[bool] = []
     original = RunStore.subscribe
 
-    def recording(
-        self, run_id, *, workspace_id=None, visible_to=None, stream=True
-    ):
-        seen.append(stream)
-        return original(
-            self,
-            run_id,
-            workspace_id=workspace_id,
-            visible_to=visible_to,
-            stream=stream,
-        )
+    def recording(self, run_id, **kwargs):
+        seen.append(kwargs.get("stream", True))
+        return original(self, run_id, **kwargs)
 
     monkeypatch.setattr(RunStore, "subscribe", recording)
     client = make_sharing_client(monkeypatch)
@@ -831,10 +924,10 @@ def test_http_children_follow_parent_view_share(monkeypatch):
                 handle.complete({"answer": "fertig"}),
             )),
             kind="agent",
+            root_budget=RootBudget(tier="tief", limits=BudgetLimits()),
             created_by_user_id=OWNER,
             created_by_tenant_id="default",
         )
-        release_parent.set()
         child = store.submit(
             mode="research",
             workflow_contract=1,
@@ -847,6 +940,7 @@ def test_http_children_follow_parent_view_share(monkeypatch):
             created_by_user_id=OWNER,
             created_by_tenant_id="default",
         )
+        release_parent.set()
         deadline = time.time() + 2.0
         while time.time() < deadline:
             if (

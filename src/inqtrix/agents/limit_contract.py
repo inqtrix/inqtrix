@@ -16,11 +16,12 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
 from typing import Any, Literal
 
-from inqtrix.i18n import t
-from inqtrix.agents.control_ports import AgentControlStore
+from inqtrix.i18n import t, t_count
+from inqtrix.harness.contracts.control import AgentControlStore
+from inqtrix.harness.contracts.narration import NARRATION_TEMPLATES
 from inqtrix.harness.contracts.ports import (
     ClarificationNotFound,
     ClarificationRecord,
@@ -31,12 +32,12 @@ LIMIT_CHOICE_EXTEND = "extend"
 LIMIT_CHOICE_PARTIAL = "partial"
 LIMIT_CHOICE_CANCEL = "cancel"
 
-LimitKind = Literal["tool_calls", "steps"]
+LimitKind = Literal["tool_calls", "model_calls", "wall_seconds", "tokens", "cost_micros"]
 LimitChoice = Literal["extend", "partial", "cancel"]
 
 _LIMIT_ID = re.compile(
     r"^clr_[A-Za-z0-9]+_limit_"
-    r"(?P<kind>tool_calls|steps)_"
+    r"(?P<kind>tool_calls|model_calls|wall_seconds|tokens|cost_micros)_"
     r"(?P<used>[0-9]+)_"
     r"(?P<current>[0-9]+)_"
     r"(?P<proposed>[0-9]+)_"
@@ -63,6 +64,15 @@ class AgentLimitGate:
             f"clr_{run_id[-12:]}_limit_{self.kind}_"
             f"{self.used}_{self.current}_{self.proposed}_{self.ceiling}"
         )
+
+    def narration(self) -> tuple[str, dict[str, int]]:
+        """The gate's transcript line: its template, and the numbers of the gate that template names.
+
+        The line says what the card's question says (:func:`create_or_get_limit_gate`),
+        worded by the desk.
+        """
+        key = f"agent_limit_{self.kind}_{'extendable' if self.extendable else 'fixed'}"
+        return key, {name: getattr(self, name) for name in NARRATION_TEMPLATES[key]}
 
     def payload(self, *, clarification_id: str) -> dict[str, Any]:
         return {
@@ -96,6 +106,22 @@ def next_extended_limit(*, current: int, ceiling: int, required: int = 0) -> int
     return min(ceiling, max(current * 2, required))
 
 
+def _duration(seconds: int) -> str:
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return " ".join(f"{n} {unit}" for n, unit in ((hours, "h"), (minutes, "min"), (seconds, "s")) if n)
+
+
+def _allowance(kind: LimitKind, value: int, words: dict[str, str]) -> str:
+    if kind == "tokens":
+        return t_count(words, "agent_limit_token_amount", value)
+    whole, fraction = divmod(value, 1_000_000)
+    amount = f"{whole}.{fraction:06d}".rstrip("0").rstrip(".")
+    if words["language"] == "de":
+        amount = amount.replace(".", ",")
+    return f"{amount} USD"
+
+
 async def create_or_get_limit_gate(
     control: AgentControlStore,
     *,
@@ -117,12 +143,13 @@ async def create_or_get_limit_gate(
         pass
 
     words = {"language": language or ""}
-    noun = t(
-        words,
-        "agent_limit_noun_tool_calls"
-        if gate.kind == "tool_calls"
-        else "agent_limit_noun_steps",
-    )
+    timed = gate.kind == "wall_seconds"
+    spending = gate.kind in ("tokens", "cost_micros")
+    proposed: int | str = gate.proposed
+    if timed:
+        proposed = _duration(gate.proposed)
+    elif spending:
+        proposed = _allowance(gate.kind, gate.proposed, words)
     options: list[dict[str, str]] = []
     if gate.extendable:
         options.append(
@@ -131,7 +158,7 @@ async def create_or_get_limit_gate(
                 "label": t(
                     words,
                     "agent_limit_option_extend_label",
-                    proposed=gate.proposed,
+                    proposed=proposed,
                 ),
                 "description": t(
                     words, "agent_limit_option_extend_description"
@@ -156,34 +183,46 @@ async def create_or_get_limit_gate(
             },
         ]
     )
-    ceiling_text = (
-        t(
-            words,
-            "agent_limit_ceiling_extendable",
-            proposed=gate.proposed,
-            ceiling=gate.ceiling,
+    if timed:
+        question = t(words, "agent_limit_time_question", current=_duration(gate.current))
+    elif spending and not gate.extendable:
+        question = t(
+            words, "agent_limit_spending_fixed",
+            current=_allowance(gate.kind, gate.current, words), ceiling=_allowance(gate.kind, gate.ceiling, words),
         )
-        if gate.extendable
-        else t(words, "agent_limit_ceiling_fixed")
-    )
-    reached_text = t(
-        words,
-        "agent_limit_reached_tool_calls"
-        if gate.kind == "tool_calls"
-        else "agent_limit_reached_steps",
-        used=gate.used,
-        noun=noun,
-        current=gate.current,
-    )
+    elif spending:
+        question = t(
+            words, "agent_limit_spending_question",
+            current=_allowance(gate.kind, gate.current, words), proposed=proposed,
+        )
+    else:
+        noun = t(words, f"agent_limit_noun_{gate.kind}")
+        ceiling_text = (
+            t(
+                words,
+                "agent_limit_ceiling_extendable",
+                proposed=gate.proposed,
+                ceiling=gate.ceiling,
+            )
+            if gate.extendable
+            else t(words, "agent_limit_ceiling_fixed")
+        )
+        reached_text = t(
+            words,
+            "agent_limit_reached_tool_calls"
+            if gate.kind == "tool_calls"
+            else "agent_limit_reached_count",
+            used=gate.used,
+            noun=noun,
+            current=gate.current,
+        )
+        question = f"{reached_text}{ceiling_text}" + t(words, "agent_limit_question_suffix")
     record = ClarificationRecord(
         clarification_id=clarification_id,
         run_id=run_id,
-        question=(
-            f"{reached_text}{ceiling_text}"
-            + t(words, "agent_limit_question_suffix")
-        ),
+        question=question,
         options=tuple(options),
-        default_assumption=t(words, "agent_limit_default_assumption"),
+        default_assumption="" if timed or spending else t(words, "agent_limit_default_assumption"),
     )
     return await control.create_clarification(record), True
 
@@ -215,11 +254,17 @@ def recorded_limit_choice(record: ClarificationRecord) -> LimitChoice | None:
 
     if record.status != "answered" or parse_limit_gate(record) is None:
         return None
-    raw = (record.option_id or record.answer).strip().casefold()
+    return limit_choice(record.option_id or record.answer)
+
+
+def limit_choice(value: str) -> LimitChoice | None:
+    """Match only an explicit option or its unambiguous text."""
+    raw = value.strip().casefold()
     aliases = {
         LIMIT_CHOICE_EXTEND: LIMIT_CHOICE_EXTEND,
         "erweitern": LIMIT_CHOICE_EXTEND,
-        "extend": LIMIT_CHOICE_EXTEND,
+        "weitermachen": LIMIT_CHOICE_EXTEND,
+        "continue": LIMIT_CHOICE_EXTEND,
         LIMIT_CHOICE_PARTIAL: LIMIT_CHOICE_PARTIAL,
         "teilstand übernehmen": LIMIT_CHOICE_PARTIAL,
         "teilstand uebernehmen": LIMIT_CHOICE_PARTIAL,
@@ -283,6 +328,7 @@ async def effective_tool_grants(
     run_id: str,
     decided_by: "uuid.UUID | None",
     always_gated: Collection[str],
+    read_only: Collection[str] = (),
 ) -> frozenset[str]:
     """Fold approved run-wide tool grants into one per-segment set.
 
@@ -300,6 +346,11 @@ async def effective_tool_grants(
     (*always_gated*, as the catalog declares them) are excluded by
     construction — the service refuses to store such a grant, and this fold
     refuses to honor one that slipped in anyway.
+
+    Reading changes nothing: a grant of one of the *read_only* tools (as
+    the catalog declares them) holds for every one of them, so a person
+    who frees one search or read for the run frees the run's searching and
+    reading. A tool that writes keeps its own grant.
     """
     granted: set[str] = set()
     records = await control.list_approvals(run_id)
@@ -314,99 +365,7 @@ async def effective_tool_grants(
             name = str(action.get("tool") or "")
             if name and name not in always_gated:
                 granted.add(name)
+    reading = frozenset(read_only).difference(always_gated)
+    if granted & reading:
+        granted |= reading
     return frozenset(granted)
-
-
-async def knowledge_batch_granted(
-    control: AgentControlStore,
-    *,
-    run_id: str,
-    decided_by: "uuid.UUID | None",
-) -> bool:
-    """Whether the user granted, for the run, a batch that searches project knowledge.
-
-    Folded like :func:`effective_tool_grants`, from the decided approval
-    rows at every segment start. It counts only a run-wide approve of a
-    batch with a knowledge assignment whose card named the collections
-    (``knowledge_scope`` in the gate payload): the user then saw the
-    boundary the assignments search and approved such batches for the rest
-    of the run. A grant given at a batch of research alone named no
-    collections and covers no knowledge assignment. Like the tool grants it
-    counts only in the segments of the person who gave it.
-    """
-    from inqtrix.agents.source_policy import BATCH_TOOL_NAME
-    from inqtrix.harness import batch_reaches_knowledge
-
-    for record in await control.list_approvals(run_id):
-        if record.kind != "tool" or record.decision != "approve":
-            continue
-        if dict(record.decision_payload).get("approval_scope") != "run":
-            continue
-        if record.decided_by_user_id != decided_by:
-            continue
-        if record.payload.get("knowledge_scope") is None:
-            continue
-        if any(
-            str(action.get("tool") or "") == BATCH_TOOL_NAME and batch_reaches_knowledge(action.get("args"))
-            for action in record.payload.get("actions") or []
-        ):
-            return True
-    return False
-
-
-BOUND_BUDGET_SIBLING_SHARE = 0.5
-"""Share below which a sibling budget counts as barely spent.
-
-Half is not a threshold anybody tuned: it is the point at which a sibling is
-no longer merely unused but demonstrably not the cost the run is paying. A
-binding budget whose siblings sit under it is measuring something other than
-what it stands for.
-"""
-
-
-def disproportionate_budget(
-    limits: Mapping[str, Mapping[str, Any]],
-    *,
-    bound: str,
-    share: float = BOUND_BUDGET_SIBLING_SHARE,
-) -> str:
-    """Name a budget that BOUND while its siblings were barely spent.
-
-    *bound* is the budget that actually stopped the run, named by the caller
-    that stopped it. It is not re-derived from the spent counts, because the
-    count of a budget that rejected a whole batch is SMALLER than its limit:
-    the refused calls never executed and are not counted. Asking
-    ``used >= limit`` would therefore see a binding budget only when the
-    rejected batch happened to begin exactly on the ceiling, and stay silent
-    for every partial overshoot — the common case.
-
-    Three budgets bound one run — tool calls, steps, tokens — and they are
-    meant to bound the same thing, its cost. When one of them stops a run at
-    100% while the others sit below half, they no longer measure one cost:
-    the binding one has become a proxy for something it does not track, and
-    the run was stopped by the proxy rather than by its price. That is a
-    finding about the budget, not about the run, and it is invisible in
-    every per-limit message, each of which reports only its own number.
-
-    Returns the finding as one line, or ``""`` when no budget bound or the
-    siblings were spent too.
-    """
-    spent: dict[str, tuple[int, int]] = {}
-    for kind, row in limits.items():
-        limit = int(row.get("limit") or 0)
-        if limit > 0:
-            spent[kind] = (max(0, int(row.get("used") or 0)), limit)
-    if bound not in spent or len(spent) < 2:
-        return ""
-    siblings = {
-        other: pair for other, pair in spent.items() if other != bound
-    }
-    if not all(
-        used < share * limit for used, limit in siblings.values()
-    ):
-        return ""
-    used, limit = spent[bound]
-    return f"{bound} bound at {used}/{limit} while " + ", ".join(
-        f"{other}={other_used}/{other_limit}"
-        for other, (other_used, other_limit) in sorted(siblings.items())
-    )

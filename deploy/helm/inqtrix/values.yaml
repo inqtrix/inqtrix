@@ -181,24 +181,10 @@ observability:
 # docs/deployment/kubernetes.md.
 api:
   replicaCount: 1
-  # Default sizing for the shipped run cap (MAX_CONCURRENT /
-  # RUN_MAX_CONCURRENT, 100 each). Resident memory grows with the number of
-  # concurrent runs (about 620 MB for the api at that cap, with providers
-  # mostly waiting), so treat the memory request as a floor for that cap: a
-  # request below the pod's real load leaves it burstable, and a burstable
-  # pod is the first thing evicted under node pressure. Lower the run cap
-  # before lowering the request; raise request and limit together for a
-  # higher cap or heavier providers.
-  # CPU: one API process serves every request on a single event loop, so a
-  # pod uses at most about one core; add replicas rather than raising the
-  # limit. Measured on a local reference stack, an idle API needs about 0.05
-  # cores plus a few milliseconds of CPU per second for each open browser tab,
-  # and chat answers are computed here too. The 250m request is a starting
-  # point for a small team without live collaboration: watch the real usage.
-  # With collaboration.enabled the API relays and persists every editor
-  # update (roughly 13 ms of CPU each under sustained typing, derived from the
-  # same measurements), so request 1 core per replica there. An HPA target is
-  # a percentage of this request.
+  # Each process serves requests on one event loop. Scale API replicas
+  # when CPU-bound. With sustained collaborative editing, start with a
+  # CPU request of 1 core per replica and check event-loop lag. The HPA
+  # target is relative to the request.
   resources:
     requests:
       cpu: 250m
@@ -289,15 +275,9 @@ collaboration:
   secret:
     existingSecret: ""
     key: INQTRIX_COLLABORATION_SECRET
-  # Memory: Node caps its heap at about half of the container memory limit,
-  # so the limit stays twice the request. Measured on a local reference stack,
-  # the idle service holds about 130 MiB and keeps 210 to 315 MiB after work;
-  # open documents cost little, while typing in long documents allocates
-  # heavily for as long as it lasts (four people typing in 85-page documents
-  # peaked near 1 GiB). For teams that type concurrently in documents of about
-  # 50 pages or more, use requests 1Gi and limits 2Gi. Sizing rule and CPU
-  # figures: Scaling in docs/deployment/kubernetes.md. Every change restarts
-  # the single replica (Recreate) and briefly disconnects all editors.
+  # Document size and simultaneous updates drive CPU and memory use.
+  # See Scaling in docs/deployment/kubernetes.md for sizing guidance.
+  # Changing resources restarts this single replica and disconnects editors.
   resources:
     requests:
       cpu: 100m
@@ -321,19 +301,9 @@ collaboration:
 worker:
   enabled: true
   replicaCount: 1
-  # Default sizing for the shipped run cap (MAX_CONCURRENT /
-  # RUN_MAX_CONCURRENT, 100 each). Resident memory grows with the number of
-  # concurrent runs (about 700 MB for the worker at that cap, with providers
-  # mostly waiting), so treat the memory request as a floor for that cap: a
-  # request below the pod's real load leaves it burstable, and a burstable
-  # pod is the first thing evicted under node pressure. Lower the run cap
-  # before lowering the request; raise request and limit together for a
-  # higher cap or heavier providers.
-  # CPU: a run mostly waits on providers, but writing its report is real
-  # work: measured on a local reference stack, a compact research run used
-  # about 0.05 cores on average and about 0.3 cores while writing its report.
-  # The 250m request is a starting point; size it from the number of runs
-  # that write reports at the same time.
+  # Size CPU for simultaneous report generation and memory for the
+  # concurrent jobs on each worker. Check provider waits and the job
+  # queue before increasing concurrency.
   resources:
     requests:
       cpu: 250m
@@ -586,7 +556,7 @@ pgbouncer:
 
 qdrant:
   enabled: false
-  image: docker.io/qdrant/qdrant:v1.20.2@sha256:d277592721d2e3b73f9b797b53cf05e6a5bb2134f6d13fdbda4ca51782afbcac
+  image: docker.io/qdrant/qdrant:v1.20.3@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649
   imagePullPolicy: IfNotPresent
   # The chart runs the upstream image as a fixed non-root UID on vanilla
   # Kubernetes. The template therefore routes every mutable Qdrant path
@@ -631,11 +601,12 @@ valkey:
   # Embedded verbatim into INQTRIX_VALKEY_URL, so use only URL-unreserved
   # characters [A-Za-z0-9._~-] (the chart fails the render otherwise).
   password: ""
-  persistence:
-    enabled: true
-    size: 5Gi
-    storageClass: ""
-  # Fixed non-root UID + fsGroup so the data volume is owned and writable.
+  # The bundled broker keeps nothing on disk (no append-only file, no
+  # snapshots, /data in memory), so it has no persistence settings and needs
+  # no backup: Postgres is the one durable store. An upgrade from a chart
+  # version with a StatefulSet leaves the claim data-<release>-valkey-0
+  # behind; delete it by hand once the new broker runs.
+  # Fixed non-root UID + fsGroup so the in-memory /data is owned and writable.
   podSecurityContext:
     runAsUser: 999
     runAsGroup: 999

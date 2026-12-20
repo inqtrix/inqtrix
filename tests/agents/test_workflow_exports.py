@@ -46,7 +46,9 @@ def _llm(mode: str) -> ScriptedToolLLM:
 @pytest.mark.parametrize("mode", ["agent_kernel", "direct_llm"])
 def test_the_export_a_client_receives_matches_its_golden(mode: str) -> None:
     """The export of the mode stays byte for byte while the mode becomes a declared workflow."""
-    client = make_kernel_client(_llm(mode))
+    from tests.contract._app import metered_llm
+
+    client = make_kernel_client(metered_llm(_llm(mode)))
     with client:
         run_id = client.post("/v1/runs", json={"question": _QUESTION, "mode": mode}).json()["run_id"]
         wait_status(client, run_id, {"completed"})

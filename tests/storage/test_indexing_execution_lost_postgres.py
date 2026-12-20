@@ -3,8 +3,10 @@
 An indexing row stuck in ``running``/``cancelling`` without an executing
 thread blocks its whole collection: reindex submissions conflict, the
 active-collection checks veto asset deletion, and ``cancelling`` has no
-API exit at all. These tests pin the read-triggered fence that frees the
-collection, the eager restart sweep, and the paused-rows guard.
+API exit at all. These tests pin the fence of the recovery step that frees
+the collection, the eager restart sweep, and the paused-rows guard; no read
+runs the fence or any cleanup, and a failing recovery step costs the sweep
+none of its retention.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from sqlalchemy import insert, select, text
 
 from inqtrix.runs import durable_store
 from inqtrix.runs.indexing_postgres import PostgresIndexingJobStore
+from inqtrix.runs.indexing_records import IndexingJobNotFound
 from inqtrix.storage.db import build_engine, build_session_factory
 from inqtrix.storage.indexing_orm import indexing_job_events, indexing_jobs
 from inqtrix.storage.migrate import run_migrations
@@ -132,6 +135,7 @@ async def _seed_job(
     age_seconds: float,
     cancel_requested: bool = False,
     collection_id: str = COLLECTION_ID,
+    finished_age: float | None = None,
 ) -> None:
     engine = build_engine(TEST_DATABASE_URL)
     try:
@@ -151,6 +155,7 @@ async def _seed_job(
                         cancel_requested=cancel_requested,
                         created_at=now - age_seconds,
                         started_at=now - age_seconds,
+                        finished_at=None if finished_age is None else now - finished_age,
                     )
                 )
     finally:
@@ -199,8 +204,10 @@ async def _failed_event_count(job_id: str) -> int:
 
 
 async def wait_for_status(store, job_id, statuses, timeout=10.0):
+    """Wait for *statuses* while the recovery step runs as on its clock; a read alone recovers nothing."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        await store.arecover()
         summary = await store.aget(job_id)
         if summary["status"] in statuses:
             return summary
@@ -216,6 +223,7 @@ async def test_lost_cancelling_job_frees_the_collection(store, zero_grace):
         job_id, status="cancelling", age_seconds=300, cancel_requested=True
     )
     store._last_execution_lost_check = None
+    await store.arecover()
     assert await store.ahas_active_job(COLLECTION_ID) is False
     row = await _job_row(job_id)
     assert row["status"] == "failed"
@@ -260,9 +268,49 @@ async def test_paused_rows_are_never_fence_candidates(store, zero_grace):
     job_id = f"job_paused_{uuid.uuid4().hex}"
     await _seed_job(job_id, status="paused_dependency", age_seconds=3600)
     store._last_execution_lost_check = None
-    await store.aget(job_id)
+    await store.arecover()
     row = await _job_row(job_id)
     assert row["status"] == "paused_dependency"
+
+
+@pytest.mark.asyncio
+async def test_reads_leave_cleanup_to_the_sweep_and_a_lost_job_ends_in_it(store, zero_grace):
+    """No read deletes an expired job or ends a lost one; the recovery step and the sweep, each on its clock, do."""
+    expired = f"job_expired_{uuid.uuid4().hex}"
+    lost = f"job_lost_{uuid.uuid4().hex}"
+    await _seed_job(expired, status="completed", age_seconds=900, finished_age=400)
+    await _seed_job(lost, status="cancelling", age_seconds=300, cancel_requested=True)
+    store._last_execution_lost_check = None
+
+    assert (await store.aget(expired))["status"] == "completed"
+    assert {expired, lost} <= {job["job_id"] for job in await store.alist(collection_id=COLLECTION_ID)}
+    assert await store.ahas_active_job(COLLECTION_ID) is True
+    assert (await _job_row(lost))["status"] == "cancelling"
+
+    await store.arecover()
+    await store.asweep()
+
+    assert (await _job_row(lost))["status"] == "failed"
+    assert await store.ahas_active_job(COLLECTION_ID) is False
+    with pytest.raises(IndexingJobNotFound):
+        await store.aget(expired)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_recovery_step_costs_the_sweep_none_of_its_retention(store, monkeypatch):
+    """The recovery step keeps a clock of its own: when it fails, the sweep still removes what expired."""
+    expired = f"job_expired_{uuid.uuid4().hex}"
+    await _seed_job(expired, status="completed", age_seconds=900, finished_age=400)
+
+    async def fails() -> None:
+        raise RuntimeError("synthetic recovery failure")
+
+    monkeypatch.setattr(store, "_recover", fails)
+
+    await store.asweep()
+
+    with pytest.raises(IndexingJobNotFound):
+        await store.aget(expired)
 
 
 @pytest.mark.asyncio

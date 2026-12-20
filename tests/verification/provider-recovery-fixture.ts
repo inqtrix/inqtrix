@@ -5,6 +5,27 @@ import type { CleanupLedger } from './cleanup-ledger.ts'
 import { requireContainerCommand, runContainerCommand } from './container-engine.ts'
 import type { RunContext } from './run-context.ts'
 
+/**
+ * How the verifier calls Compose for the canonical stack. A run environment
+ * that names its own call in `INQTRIX_E2E_STACK_COMPOSE` (an executable that
+ * runs Compose with the stack's files, environment files, profiles and
+ * provider, and takes only the Compose arguments) is used as it is; else
+ * Podman Compose runs the stack file with the two environment-file paths.
+ */
+export function stackComposeCall(environment: NodeJS.ProcessEnv): { base: string[]; command: string } {
+  const own = environment.INQTRIX_E2E_STACK_COMPOSE?.trim()
+  if (own) return { base: [], command: own }
+  const secretsFile = environment.INQTRIX_E2E_STACK_SECRETS_FILE
+  const configFile = environment.INQTRIX_E2E_STACK_CONFIG_FILE
+  if (!secretsFile || !configFile) {
+    throw new Error('An own Compose call or explicit opaque stack environment-file paths are required.')
+  }
+  return {
+    base: ['compose', '-f', 'deploy/compose/compose.stack.yaml', '--env-file', secretsFile, '--env-file', configFile],
+    command: 'podman',
+  }
+}
+
 /** Temporary SDK seam in the already running canonical API and worker. */
 export async function prepareProviderRecoveryFixture(
   context: RunContext,
@@ -13,18 +34,12 @@ export async function prepareProviderRecoveryFixture(
   if (context.containerEngine !== 'podman') {
     throw new Error('Provider recovery verification requires explicit local Podman control.')
   }
-  const secretsFile = context.environment.INQTRIX_E2E_STACK_SECRETS_FILE
-  const configFile = context.environment.INQTRIX_E2E_STACK_CONFIG_FILE
-  if (!secretsFile || !configFile) throw new Error('Explicit opaque stack environment-file paths are required.')
-  const base = [
-    'compose', '-f', 'deploy/compose/compose.stack.yaml',
-    '--env-file', secretsFile, '--env-file', configFile,
-  ]
+  const call = stackComposeCall(context.environment)
   const overlay = resolve(context.reportDirectory, 'provider-fixture.override.yaml')
   const fixture = resolve(context.repositoryRoot, 'tests/verification/fixtures/provider-faults.py')
   let activationStarted = false
   const compose = async (args: string[], label: string) => {
-    const result = await runContainerCommand('podman', args, {
+    const result = await runContainerCommand(call.command, [...call.base, ...args], {
       cwd: context.repositoryRoot,
       environment: context.environment,
       abortSignal: AbortSignal.timeout(120_000),
@@ -35,7 +50,7 @@ export async function prepareProviderRecoveryFixture(
   }
   await cleanupLedger.register('resource', 'temporary provider verification command override', async () => {
     if (activationStarted) {
-      await compose([...base, 'up', '-d', '--no-deps', '--force-recreate', 'api', 'worker'],
+      await compose(['up', '-d', '--no-deps', '--force-recreate', 'api', 'worker'],
         'provider-fixture-restore')
       for (const service of ['api', 'worker']) {
         const restored = await runContainerCommand('podman', [
@@ -59,7 +74,7 @@ export async function prepareProviderRecoveryFixture(
   await writeFile(overlay, JSON.stringify({ services: { api: service('api'), worker: service('worker') } }),
     { mode: 0o600 })
   activationStarted = true
-  await compose([...base, '-f', overlay, 'up', '-d', '--no-deps', '--force-recreate', 'api', 'worker'],
+  await compose(['-f', overlay, 'up', '-d', '--no-deps', '--force-recreate', 'api', 'worker'],
     'provider-fixture-activate')
   const baseURL = context.environment.INQTRIX_E2E_BASE_URL ?? 'http://localhost:8080'
   const deadline = Date.now() + 60_000

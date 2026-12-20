@@ -3,12 +3,14 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   type AdminUser,
   createAdminUser,
+  eraseAdminUser,
+  previewAdminUserErasure,
   listAdminUsers,
   resetUserPassword,
   setAdminUserDisabled,
   setAdminUserRole,
 } from '@/api/inqtrixClient'
-import { seedAdminUsers } from './demo'
+import { demoErasurePreview, seedAdminUsers } from './demo'
 
 type AdminUsersStatus = 'idle' | 'loading' | 'ready' | 'error'
 
@@ -211,5 +213,18 @@ export function useAdminUsers({
     [demo],
   )
 
-  return { createUser, reload, resetPassword, setDisabled, setRole, state }
+  const previewErasure = useCallback(async (id: string) => (
+    demo ? demoErasurePreview(id) : previewAdminUserErasure(id)
+  ), [demo])
+
+  const eraseUser = async (id: string) => {
+    if (demo) {
+      setState(current => ({ ...current, users: current.users.filter(user => user.id !== id) }))
+      return
+    }
+    await eraseAdminUser(id)
+    void reload()
+  }
+
+  return { createUser, eraseUser, previewErasure, reload, resetPassword, setDisabled, setRole, state }
 }

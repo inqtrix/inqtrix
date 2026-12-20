@@ -1,12 +1,31 @@
+import { isValidElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEMO_OPERATION_DESCRIPTORS } from '../demoOperationDescriptors'
 import { registerOperationDescriptors } from '../presentation/operationDescriptors'
 
-import type { ResearchRunStatus } from '@/features/researchRuns/types'
+import { createEmptyProjectState } from '@/features/project/seedProject'
+import { researchDeskReducer } from '@/features/researchDesk/state'
+import {
+  ANSWER_DELTA_TYPE,
+  applyAnswerFrame,
+  applyLiveGap,
+  liveAfterRow,
+  liveDegraded,
+  type LiveAnswer,
+} from '@/features/researchRuns/liveFrames'
+import type { ResearchRunEvent, ResearchRunStatus, ResearchRunSummary } from '@/features/researchRuns/types'
 import { translations } from '@/i18n/translations'
-import { agentRunFromSummary, type AgentRunOutcome } from '../model'
-import { activityText, AgentRunTurn, EvidenceReadGroup, type AgentTimelineActions } from './AgentTimeline'
+import { createRunEventCoalescer } from '../deltaCoalescer'
+import { agentRunFromSummary, type AgentChildProgressRecord, type AgentRunOutcome } from '../model'
+import { currentAgentControlFetchFailures } from '../useAgentControlApi'
+import {
+  activityText,
+  AgentRunTurn,
+  DelegatedChildRows,
+  EvidenceReadGroup,
+  type AgentTimelineActions,
+} from './AgentTimeline'
 
 const localeState = vi.hoisted(() => ({ locale: 'de' as 'de' | 'en' }))
 // The lane renders without a DOM, so no click can open a disclosure: a
@@ -41,6 +60,24 @@ function run() {
 }
 
 const actions = {} as AgentTimelineActions
+
+/** The summary of a running agent run, as the run list brings it. */
+function agentSummary(runId: string): ResearchRunSummary {
+  return {
+    access: { mode: 'owner' }, run_id: runId, status: 'running', queue_position: null,
+    question: 'Wie hoch sind die Zölle?', stack: 'default', mode: 'agent_kernel', kind: 'agent',
+    session_id: `s-${runId}`, agent_overrides: {}, created_at: 1_700_000_000, started_at: 1_700_000_001,
+    finished_at: null, elapsed_seconds: null, snapshot: {}, error: null, events_url: `/v1/runs/${runId}/events`,
+  }
+}
+
+/** A live text frame of the first attempt of `msg_1`, as the stream hands it on. */
+function liveFrame(runId: string, ordinal: number, offset: number, delta: string): ResearchRunEvent {
+  return {
+    type: ANSWER_DELTA_TYPE, run_id: runId, segment_id: 'seg_1', attempt: 1,
+    data: { message: { message_id: 'msg_1', attempt: 1 }, ordinal, offset, delta, after_sequence: 0, received_at: 1 },
+  } as unknown as ResearchRunEvent
+}
 
 function addAnswer(record: ReturnType<typeof run>, withSources = true, writing = false) {
   record.artifactOrder = ['answer']
@@ -100,6 +137,122 @@ describe('the failure line of a turn', () => {
   })
 })
 
+/** The buttons of an element tree that carry a name and a click: pressed without a DOM. */
+function pressable(node: unknown): Array<{ label: string; press: () => void }> {
+  if (Array.isArray(node)) return node.flatMap(pressable)
+  if (!isValidElement(node)) return []
+  const props = node.props as { 'aria-label'?: string; children?: unknown; onClick?: () => void }
+  const own = props.onClick && props['aria-label'] ? [{ label: props['aria-label'], press: props.onClick }] : []
+  return [...own, ...pressable(props.children)]
+}
+
+describe('the children of a delegation', () => {
+  // A batch starts its children at once: each has a row of its own, in the
+  // order of its assignments, with a stop of its own while it works.
+  const child = (
+    childRunId: string,
+    taskId: string,
+    overrides: Partial<AgentChildProgressRecord> = {},
+  ): AgentChildProgressRecord => ({
+    childRunId,
+    // Each hangs at the delegation's call, a child of the run itself.
+    parentInvocationId: 'call_batch',
+    path: [childRunId],
+    runStatus: 'running',
+    snapshot: { current_node: 'search', total_queries: 2 },
+    startedAt: 1_700_000_100,
+    taskId,
+    ...overrides,
+  })
+  const delegation = (children: AgentChildProgressRecord[]) => {
+    const record = run()
+    record.status = 'waiting_for_children'
+    record.stepLog = [{
+      activityKey: 'tool:call_batch',
+      activityOperationCode: 'delegate_batch',
+      at: 1,
+      detail: 'Zwei Stränge untersuchen',
+      kind: 'activity',
+      seq: 1,
+      status: 'running',
+    }]
+    record.children = Object.fromEntries(children.map((item) => [item.childRunId, item]))
+    return record
+  }
+  const rows = (html: string) => html.split('data-testid="agent-child-progress"').slice(1)
+
+  it('keeps incomplete assignments numbered after their batch returns', () => {
+    const record = delegation([
+      child('a', 'call_batch:0', { runStatus: 'completed' }),
+      child('b', 'call_batch:1', { runStatus: 'failed', errorCode: 'budget_exhausted' }),
+      child('c', 'call_batch:2', { runStatus: 'cancelled' }),
+      child('d', 'call_batch:3', { runStatus: 'completed', snapshot: { stop_reason: 'model_calls' } }),
+    ])
+    record.stepLog[0].status = 'completed'
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} historical run={record} />)
+    const found = rows(html)
+    expect(found).toHaveLength(3)
+    expect(found[0]).toContain('Unterauftrag 2 · fehlgeschlagen')
+    expect(found[0]).toContain(translations.de.agent.timeline.failureCodes.budget_exhausted)
+    expect(found[1]).toContain('Unterauftrag 3 · abgebrochen')
+    expect(found[2]).toContain('Unterauftrag 4 · Teilergebnis · Grenze erreicht (Modellaufrufe)')
+    expect(html.split('data-testid="agent-activity-item"')[1].split('</p>')[0]).not.toContain('text-success')
+  })
+
+  it('gives each child of a batch its own row with its own stop, in the order of the assignments', () => {
+    // The second assignment reported first: the rows still follow the assignments.
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} historical run={delegation([
+      child('child-b', 'call_batch:1', { snapshot: { current_node: 'plan' } }),
+      child('child-a', 'call_batch:0'),
+    ])} />)
+    const found = rows(html)
+    expect(found).toHaveLength(2)
+    expect(found[0]).toContain('Unterauftrag 1 · Sucht · 2 Suchanfragen')
+    expect(found[0]).toContain('aria-label="Unterauftrag 1 stoppen"')
+    expect(found[1]).toContain('Unterauftrag 2 · Plant die Suche')
+    expect(found[1]).toContain('aria-label="Unterauftrag 2 stoppen"')
+  })
+
+  it("stops a child by the child's own id, never by its parent's", () => {
+    const record = delegation([child('child-a', 'call_batch:0'), child('child-b', 'call_batch:1')])
+    const cancelChildRun = vi.fn()
+    const stops = pressable(DelegatedChildRows({
+      actions: { ...actions, cancelChildRun },
+      delegated: [record.children['child-a'], record.children['child-b']],
+      locale: 'de',
+      run: record,
+      t: translations.de,
+    }))
+    expect(stops.map((stop) => stop.label)).toEqual(['Unterauftrag 1 stoppen', 'Unterauftrag 2 stoppen'])
+
+    stops[1].press()
+
+    expect(cancelChildRun.mock.calls).toEqual([[record.runId, 'child-b']])
+  })
+
+  it('says a stop was asked for until the child ended, then that it stopped, and offers no second stop', () => {
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} historical run={delegation([
+      child('child-a', 'call_batch:0', { cancelRequested: true }),
+      child('child-b', 'call_batch:1', { cancelRequested: true, runStatus: 'cancelled' }),
+      child('child-c', 'call_batch:2'),
+    ])} />)
+    const [requested, stopped, working] = rows(html)
+    expect(requested).toContain('Unterauftrag 1 · Abbruch angefordert')
+    expect(requested).not.toContain('stoppen"')
+    expect(stopped).toContain('Unterauftrag 2 · gestoppt')
+    expect(stopped).not.toContain('stoppen"')
+    expect(working).toContain('aria-label="Unterauftrag 3 stoppen"')
+  })
+
+  it('offers no stop in a run shared for viewing', () => {
+    const record = delegation([child('child-a', 'call_batch:0')])
+    record.access = { mode: 'shared', permission: 'view' }
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} historical run={record} />)
+    expect(rows(html)[0]).toContain('Unterauftrag · Sucht · 2 Suchanfragen')
+    expect(html).not.toContain('Unterauftrag stoppen')
+  })
+})
+
 describe('the Stufe in the header of the question', () => {
   const tierOf = (html: string) =>
     html.match(/data-testid="agent-run-tier"[^>]*>([^<]*)</)?.[1] ?? null
@@ -123,22 +276,21 @@ describe('the Stufe in the header of the question', () => {
   it.each(['running', 'queued', 'waiting_for_input'] as const)('names the Stufe while the run is %s', (status) => {
     // The settings line appears only once a turn has ended; the header is
     // where a running turn shows what it was started with.
-    expect(tierOf(turn({ agent_tier: 'schnell' }, status))).toBe('Schnell')
+    expect(tierOf(turn({ tier: 'schnell' }, status))).toBe('Schnell')
   })
 
   it('names the Stufe of a finished run as well', () => {
-    expect(tierOf(turn({ agent_tier: 'gruendlich' }, 'completed'))).toBe('Gründlich')
+    expect(tierOf(turn({ tier: 'gruendlich' }, 'completed'))).toBe('Gründlich')
   })
 
   it('calls a Tief run "Tief", not "Deep"', () => {
-    // The server records depth "deep" for every Tief run; the Stufe names it.
-    const html = turn({ agent_tier: 'tief', depth: 'deep' })
+    const html = turn({ tier: 'tief', depth: 'deep' })
     expect(tierOf(html)).toBe('Tief')
     expect(html).not.toContain('>Deep<')
   })
 
-  it('keeps "Deep" for a stored run that ran deep without a Stufe', () => {
-    expect(tierOf(turn({ depth: 'deep' }))).toBe('Deep')
+  it('does not infer a tier from an unrelated legacy field', () => {
+    expect(tierOf(turn({ depth: 'deep' }))).toBeNull()
   })
 
   it('shows nothing for a run without Stufe or depth', () => {
@@ -147,7 +299,7 @@ describe('the Stufe in the header of the question', () => {
 
   it('names the Stufe in English for an English desk', () => {
     localeState.locale = 'en'
-    expect(tierOf(turn({ agent_tier: 'schnell' }))).toBe('Quick')
+    expect(tierOf(turn({ tier: 'schnell' }))).toBe('Quick')
   })
 })
 
@@ -158,13 +310,13 @@ describe('run settings in the transcript', () => {
       question: 'Welche Pflichten gelten?', stack: 'default',
       access: { mode: 'owner' },
       mode: 'agent_kernel', kind: 'agent',
-      agent_overrides: { autonomy: 'balanced', agent_tier: 'gruendlich' },
+      agent_overrides: { autonomy: 'balanced', tier: 'gruendlich' },
       created_at: 1_700_000_000, started_at: 1_700_000_001, finished_at: 1_700_000_090,
       elapsed_seconds: 89,
       snapshot: {
         current_node: 'agent_kernel', last_message: '',
         execution: {
-          effective_mode: 'agent_kernel', response_form: 'chat', depth: 'normal',
+          effective_mode: 'agent_kernel', response_form: 'chat', tier: 'gruendlich',
           model: 'gpt-5.4', reasoning_effort: 'medium',
           source_policy: { web: 'disabled', knowledge: 'available' },
           knowledge_scope: 'all', knowledge_collection_count: 3,
@@ -185,7 +337,7 @@ describe('run settings in the transcript', () => {
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
     const line = html.match(/data-testid="agent-run-settings"[^>]*>([^<]*)</)
     expect(line?.[1]).toBe(
-      'Automatisch · Standard · Gründlich · gpt-5.4 · Aufwand Med · Web aus · Wissen 7 Suchen (alle Sammlungen)',
+      'Automatisch · Nachfragen · Gründlich · gpt-5.4 · Aufwand mittel · Web aus · Wissen 7 Suchen (alle Sammlungen)',
     )
     expect(html.indexOf('data-testid="agent-run-settings"'))
       .toBeGreaterThan(html.indexOf(translations.de.agent.timeline.recapTitle))
@@ -332,15 +484,29 @@ describe('agent activity transcript', () => {
     }
   })
 
-  it('keeps exactly one expanded work plan while the answer is writing', () => {
+  it('folds the one work plan once the answer is written, its finished steps finished', () => {
+    // The plan read "running" while the answer was already being written.
     const record = run()
-    record.todos = [{ content: 'Ergebnis formulieren', status: 'in_progress' }]
+    record.todos = [
+      { content: 'Quellen sammeln', status: 'in_progress' },
+      { content: 'Ergebnis formulieren', status: 'pending' },
+    ]
+    record.stepLog = [{
+      seq: 1, at: 1, kind: 'activity', activityKey: 'tool:call_1', activityOperationCode: 'web_instant',
+      status: 'completed', todoIndex: 0,
+    }]
+    const before = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
+    expect(before).toContain('Quellen sammeln')
+    expect(before).not.toContain('data-testid="agent-todo-toggle"')
+
     addAnswer(record, true, true)
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
     expect(html.match(/data-testid="agent-todo-list"/g)).toHaveLength(1)
-    expect(html).toContain('Ergebnis formulieren')
-    expect(html).not.toContain('data-testid="agent-todo-toggle"')
+    expect(html).toMatch(/data-testid="agent-todo-toggle"[^>]*>.*1\/2 als erledigt gemeldet/)
+    expect(html).not.toContain('Quellen sammeln')
     expect(html).not.toContain('data-testid="agent-sources"')
+    // The reported list stays as the model wrote it.
+    expect(record.todos[0].status).toBe('in_progress')
   })
 
   it('names an unavailable quality review in the collapsed completion recap', () => {
@@ -598,6 +764,37 @@ describe('a finished task in the transcript', () => {
   })
 })
 
+describe('a transcript line of the runtime', () => {
+  afterEach(() => {
+    localeState.locale = 'de'
+  })
+
+  it('reads in the language of the line, not of the interface', () => {
+    localeState.locale = 'en'
+    const record = run()
+    record.stepLog = [{
+      seq: 1, at: 1, kind: 'narration', narrationId: 'ctx_1_abcd1234', detail: 'change',
+      templateKey: 'kernel_context_compacted', params: { count: 4 }, language: 'de',
+      related: [{ kind: 'entity', key: 'art_run_activity_ctx' }],
+    }]
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
+    expect([
+      html.includes('Kontext komprimiert: 4 ältere Nachrichten zusammengefasst und im Lauf-Archiv gesichert.'),
+      html.includes('Context compacted'),
+    ]).toEqual([true, false])
+  })
+
+  it('shows a line stored with the server text as before', () => {
+    const record = run()
+    record.stepLog = [{
+      seq: 1, at: 1, kind: 'narration', narrationId: 'n-limit-tokens-run', detail: 'limit', phase: 'execution',
+      text: 'Das feste serverseitige Tokenlimit ist erreicht.',
+    }]
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
+    expect(html).toContain('Das feste serverseitige Tokenlimit ist erreicht.')
+  })
+})
+
 describe('the outcome line under the answer', () => {
   const LINES = [
     { kind: 'not_checked', text: 'Die Frist konnte nicht geprüft werden.', reasons: [] },
@@ -641,6 +838,16 @@ describe('the outcome line under the answer', () => {
   it.each(['waived', 'not_run'])('shows nothing when no review was owed (%s)', (review) => {
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={answered(review)} historical />)
     expect([html.includes('data-testid="agent-run-outcome"'), html.includes('Geprüft')]).toEqual([false, false])
+  })
+
+  it('keeps the complete verdict in the recap while the published answer is loading', () => {
+    const record = answered('completed')
+    record.artifacts.answer.publicationNeedsReconcile = true
+    record.outcome!.details = 'Zwei Quellen geprüft'
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} historical />)
+    expect(html.split(record.outcome!.summary)).toHaveLength(2)
+    expect(html).toContain(translations.de.agent.timeline.outcomeLinesToggle)
+    expect(html).toContain(translations.de.agent.timeline.outcomeDetailsToggle)
   })
 
   it('drops the line under an answer the user edited and keeps the recap', () => {
@@ -788,18 +995,20 @@ describe('the draft while the review runs', () => {
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={withDraft()} />)
     expect([
       html.includes('Die Frist gilt ab August 2026'),
-      html.includes(timeline.answerDraftReviewing),
+      html.includes(`>${timeline.answerDraftReviewing}<`),
       html.includes('data-answer-state="draft-reviewing"'),
       html.includes(`aria-label="${timeline.answerCopy}"`),
       html.includes(`aria-label="${timeline.answerOpenCanvas}"`),
     ]).toEqual([true, true, true, false, false])
   })
 
-  it('shows the work plan once beside the draft', () => {
+  it('shows the work plan once beside the draft, folded to its headline', () => {
     const record = withDraft()
     record.todos = [{ content: 'Kurzfazit formulieren', status: 'in_progress' }]
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)
-    expect(html.split('Kurzfazit formulieren').length - 1).toBe(1)
+    expect(html.match(/data-testid="agent-todo-list"/g)).toHaveLength(1)
+    expect(html.match(/data-testid="agent-todo-toggle"/g)).toHaveLength(1)
+    expect(html).not.toContain('Kurzfazit formulieren')
   })
 
   it('keeps the draft while the reviewed answer is still being published', () => {
@@ -853,6 +1062,25 @@ describe('the draft while the review runs', () => {
     ]).toEqual([true, false, false, false])
   })
 
+  it('keeps the draft under review while the published answer of a completed run is read', () => {
+    // The run published its answer and ended; the answer's text is still on
+    // its way. A cancelled run's released row is no published answer.
+    const completed = withDraft('completed')
+    publish(completed, '')
+    completed.artifacts.answer.publicationNeedsReconcile = true
+    const cancelled = withDraft('cancelled')
+    publish(cancelled, '')
+    cancelled.artifacts.answer.contentMarkdown = undefined
+    const reading = renderToStaticMarkup(<AgentRunTurn actions={actions} run={completed} />)
+    const stopped = renderToStaticMarkup(<AgentRunTurn actions={actions} run={cancelled} />)
+    expect([
+      reading.includes('Die Frist gilt ab August 2026'),
+      reading.includes('data-answer-state="draft-reviewing"'),
+      reading.includes(timeline.answerDraftUnreviewed),
+      stopped.includes('data-answer-state="draft-unreviewed"'),
+    ]).toEqual([true, true, false, true])
+  })
+
   it('keeps the draft as unreviewed when the run was cancelled', () => {
     const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={withDraft('cancelled')} historical />)
     expect([
@@ -862,6 +1090,269 @@ describe('the draft while the review runs', () => {
       html.includes(`aria-label="${timeline.answerCopy}"`),
       html.includes(timeline.cancelled),
     ]).toEqual([true, true, true, false, true])
+  })
+
+  it('announces the draft once, politely, while the review runs', () => {
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} reviewOwed run={withDraft()} />)
+    expect(announcement(html)).toBe(timeline.answerDraftAnnouncement)
+    expect(answerBlockTag(html).includes('aria-live')).toBe(false)
+  })
+})
+
+/** The opening tag of the answer block. */
+function answerBlockTag(html: string): string {
+  return /<div[^>]*data-testid="agent-answer"[^>]*>/.exec(html)?.[0] ?? ''
+}
+
+/** What the answer block's polite announcement says. */
+function announcement(html: string): string | null {
+  return /data-testid="agent-answer-announcement"[^>]*>([^<]*)</.exec(html)?.[1] ?? null
+}
+
+describe('the live text of the answer', () => {
+  const timeline = translations.de.agent.timeline
+
+  /** A running turn whose model wrote *texts* so far, as its frames brought them. */
+  function writing(texts: string[], outcome?: 'tool_call' | 'answer') {
+    const record = run()
+    let offset = 0
+    record.liveAnswer = texts.reduce<LiveAnswer | undefined>((live, text, ordinal) => {
+      const next = applyAnswerFrame(live, {
+        message: { message_id: 'msg_1', attempt: 1 }, ordinal, offset, delta: text, after_sequence: 1,
+        received_at: 1, ...(outcome && ordinal === texts.length - 1 ? { turn_outcome: outcome } : {}),
+      })
+      offset += new TextEncoder().encode(text).byteLength
+      return next
+    }, undefined)
+    return record
+  }
+
+  it('shows the text as a draft under review while the model writes, busy, and announces no frame of it', () => {
+    const html = renderToStaticMarkup(
+      <AgentRunTurn actions={actions} reviewOwed run={writing(['Die Antwort ', 'entsteht gerade'])} />,
+    )
+    expect([
+      html.includes('Die Antwort entsteht gerade'),
+      html.includes(`>${timeline.answerDraftReviewing}<`),
+      html.includes('data-answer-state="live"'),
+      answerBlockTag(html).includes('aria-busy="true"'),
+      answerBlockTag(html).includes('aria-live'),
+      announcement(html),
+      html.includes(`aria-label="${timeline.answerCopy}"`),
+    ]).toEqual([true, true, true, true, false, '', false])
+  })
+
+  it('labels the text of a Stufe that owes no review as unreviewed', () => {
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={writing(['Kurz und knapp.'], 'answer')} />)
+    expect([
+      html.includes('Kurz und knapp.'),
+      html.includes(timeline.answerDraftUnreviewed),
+      html.includes(`>${timeline.answerDraftReviewing}<`),
+      answerBlockTag(html).includes('aria-busy="true"'),
+    ]).toEqual([true, true, false, false])
+  })
+
+  it('takes the note before tool calls out of the answer area', () => {
+    const html = renderToStaticMarkup(
+      <AgentRunTurn actions={actions} reviewOwed run={writing(['Ich suche zuerst die Quellen.'], 'tool_call')} />,
+    )
+    expect([html.includes('Ich suche zuerst die Quellen.'), html.includes('data-testid="agent-answer"')])
+      .toEqual([false, false])
+  })
+
+  it('says that the live text broke off and that the answer follows whole', () => {
+    const record = writing(['Die Antwort '])
+    record.liveAnswer = applyLiveGap(record.liveAnswer, { message: { message_id: 'msg_1', attempt: 1 }, scope: 'live' })
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} reviewOwed run={record} />)
+    expect([html.includes('Die Antwort '), html.includes(timeline.liveTextInterrupted)]).toEqual([false, true])
+  })
+
+  it('says that a run shows no live text where its stream or its stack carries none', () => {
+    const degraded = run()
+    degraded.liveAnswer = liveDegraded(undefined)
+    const quiet = renderToStaticMarkup(<AgentRunTurn actions={actions} run={run()} />)
+    const fromStream = renderToStaticMarkup(<AgentRunTurn actions={actions} run={degraded} />)
+    const fromStack = renderToStaticMarkup(<AgentRunTurn actions={actions} liveTextOff run={run()} />)
+    const ended = run()
+    ended.status = 'completed'
+    const afterTheEnd = renderToStaticMarkup(<AgentRunTurn actions={actions} historical liveTextOff run={ended} />)
+    expect([quiet, fromStream, fromStack, afterTheEnd].map((html) => html.includes(timeline.liveTextOff)))
+      .toEqual([false, true, true, false])
+  })
+
+  it('says so from the frames as the stream hands them on, through the coalescer and the reducer', () => {
+    // A live gap and a stream without live text carry their fields in the
+    // frame itself, no payload; they pass the desk's one coalescer as every
+    // frame does, and nothing of the stream breaks on them.
+    const runId = 'run_live_frames'
+    let state = researchDeskReducer(createEmptyProjectState(), { summary: agentSummary(runId), type: 'upsertAgentRunSummary' })
+    const coalescer = createRunEventCoalescer(ANSWER_DELTA_TYPE, (event) => {
+      state = researchDeskReducer(state, { event, receivedAt: 1_700_000_010, type: 'appendApiRunEvent' })
+    }, () => undefined)
+    const render = () => renderToStaticMarkup(<AgentRunTurn actions={actions} reviewOwed run={state.agentRuns[runId]} />)
+    coalescer.push(liveFrame(runId, 0, 0, 'Die Antwort '))
+    coalescer.push({
+      type: 'inqtrix.stream.gap', run_id: runId, scope: 'live', message: { message_id: 'msg_1', attempt: 1 },
+      requested_ordinal: 1, earliest_ordinal: 3,
+    } as unknown as ResearchRunEvent)
+    const brokenOff = render()
+    coalescer.push({
+      type: 'inqtrix.stream.degraded', run_id: runId, reason: 'live_channel_unavailable',
+    } as unknown as ResearchRunEvent)
+    const degraded = render()
+    expect([
+      brokenOff.includes('Die Antwort '),
+      brokenOff.includes(timeline.liveTextInterrupted),
+      degraded.includes(timeline.liveTextOff),
+    ]).toEqual([false, true, true])
+  })
+
+  it('keeps the text standing, without its label, until the published answer replaces it', () => {
+    const record = writing(['Die fertige Antwort.'], 'answer')
+    record.liveAnswer = liveAfterRow(record.liveAnswer as LiveAnswer, 'inqtrix.answer.ready')
+    addAnswer(record)
+    record.artifacts.answer.contentMarkdown = ''
+    record.artifacts.answer.publicationNeedsReconcile = true
+    const waiting = renderToStaticMarkup(<AgentRunTurn actions={actions} reviewOwed run={record} />)
+    expect([
+      waiting.includes('Die fertige Antwort.'),
+      waiting.includes(`>${timeline.answerDraftReviewing}<`),
+      waiting.includes(timeline.answerDraftUnreviewed),
+    ]).toEqual([true, false, false])
+
+    record.artifacts.answer.contentMarkdown = 'Die veröffentlichte Antwort.'
+    record.artifacts.answer.publicationNeedsReconcile = undefined
+    const published = renderToStaticMarkup(<AgentRunTurn actions={actions} reviewOwed run={record} />)
+    expect([
+      published.includes('Die veröffentlichte Antwort.'),
+      published.includes('Die fertige Antwort.'),
+      published.includes('data-answer-state="ready"'),
+    ]).toEqual([true, false, true])
+  })
+})
+
+describe('an answer the run did not publish', () => {
+  const timeline = translations.de.agent.timeline
+
+  function unpublished(current: 'interrupted' | 'draft') {
+    const record = run()
+    record.status = 'cancelled'
+    addAnswer(record)
+    record.artifacts.answer = {
+      ...record.artifacts.answer,
+      contentMarkdown: 'Der halbe Satz, bei dem',
+      revision: 2,
+      revisions: [
+        { revision: 1, createdBy: 'agent', createdAt: 1, status: 'writing' },
+        { revision: 2, createdBy: 'agent', createdAt: 2, status: current },
+      ],
+      status: 'interrupted',
+    }
+    return record
+  }
+
+  it('shows the text a stop cut off as stopped', () => {
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} historical run={unpublished('interrupted')} />)
+    expect([
+      html.includes('Der halbe Satz, bei dem'),
+      html.includes(timeline.answerStopped),
+      html.includes('data-answer-state="stopped"'),
+      html.includes(timeline.answerInterrupted),
+      html.includes(`aria-label="${timeline.answerCopy}"`),
+    ]).toEqual([true, true, true, false, false])
+  })
+
+  it('shows a draft the run never published as unreviewed', () => {
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} historical run={unpublished('draft')} />)
+    expect([
+      html.includes('Der halbe Satz, bei dem'),
+      html.includes(timeline.answerDraftUnreviewed),
+      html.includes('data-answer-state="draft-unreviewed"'),
+      html.includes(timeline.answerInterrupted),
+      html.includes(`aria-label="${timeline.answerCopy}"`),
+    ]).toEqual([true, true, true, false, false])
+  })
+
+  it('shows the text a stop kept as stopped once the run ended, without a reload', () => {
+    // The stop's write keeps the text as the answer's `interrupted` revision
+    // and releases the answer, signals it, and the run ends: the end makes the
+    // run read its answer list, then the text of the answer the list names.
+    const runId = 'run_stopped_live'
+    const artifactId = `answer-${runId}`
+    const stored = (sequence: number, type: string, data: Record<string, unknown>): ResearchRunEvent => ({
+      type, run_id: runId, sequence, created_at: 1_700_000_010 + sequence, data,
+    })
+    const meta = {
+      artifact_id: artifactId, run_id: runId, session_id: null, kind: 'answer' as const, title: 'Antwort',
+      status: 'ready' as const, revision: 1, updated_by: 'agent' as const, refs_count: 0,
+      created_at: 1_700_000_013, updated_at: 1_700_000_013,
+    }
+    let state = researchDeskReducer(createEmptyProjectState(), { summary: agentSummary(runId), type: 'upsertAgentRunSummary' })
+    // The run's artifact list as the desk read it when the run began: none yet.
+    state = researchDeskReducer(state, { artifacts: [], runId, type: 'setAgentRunArtifacts' })
+    for (const event of [
+      liveFrame(runId, 0, 0, 'Die Zölle '),
+      liveFrame(runId, 1, 11, 'steigen'),
+      stored(1, 'inqtrix.run.cancel_requested', {}),
+      stored(2, 'inqtrix.agent.artifact.created', {
+        artifact_id: artifactId, kind: 'answer', revision: 1, title: 'Antwort', status: 'ready',
+        updated_by: 'agent', from_revision: 0,
+      }),
+      stored(3, 'inqtrix.run.cancelled', { reason: 'client_requested_cancel' }),
+    ]) state = researchDeskReducer(state, { event, receivedAt: 1_700_000_020, type: 'appendApiRunEvent' })
+    const ended = state.agentRuns[runId].artifactsStale
+    state = researchDeskReducer(state, { artifacts: [meta], runId, type: 'setAgentRunArtifacts' })
+    const answerKey = `${runId}:answer:${artifactId}:1`
+    const read = currentAgentControlFetchFailures(state.agentRuns, new Set([answerKey]))
+    state = researchDeskReducer(state, {
+      artifact: {
+        ...meta, content_markdown: 'Die Zölle steigen um', payload: {}, refs: [],
+        revisions: [{ revision: 1, created_by: 'agent', created_at: 1_700_000_013, status: 'interrupted' }],
+      },
+      runId,
+      type: 'setAgentRunArtifactDetail',
+    })
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={state.agentRuns[runId]} />)
+    expect([ended, [...read]]).toEqual([true, [answerKey]])
+    expect([
+      html.includes('Die Zölle steigen um'),
+      html.includes(timeline.answerStopped),
+      html.includes('data-answer-state="stopped"'),
+      answerBlockTag(html).includes('aria-busy'),
+    ]).toEqual([true, true, true, false])
+  })
+})
+
+it('counts only phase headings the transcript can display without changing stored rows', () => {
+  const record = run()
+  record.stepLog = [
+    { seq: 1, at: 1, kind: 'phase', phase: 'execution' },
+    { seq: 2, at: 2, kind: 'phase', phase: 'done' },
+  ]
+  const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)
+  expect(html).toContain('Ausführung')
+  record.status = 'completed'
+  const recap = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)
+  expect(recap).toContain('Verlauf · 1 Schritt')
+  expect(record.stepLog).toHaveLength(2)
+})
+
+describe('approval steps', () => {
+  it.each([
+    ['approved', 'ShieldCheck', 'Werkzeug freigegeben'],
+    ['edited', 'PenLine', 'Werkzeug mit Änderungen freigegeben'],
+    ['rejected', 'XCircle', 'Werkzeug abgelehnt'],
+  ])('distinguishes the request from an %s decision without a second approval row', (detail, icon, label) => {
+    const record = run()
+    record.stepLog = [
+      { seq: 1, at: 1, kind: 'gate_requested', approvalId: 'request', detail: 'tool' },
+      { seq: 2, at: 2, kind: 'approval_decided', approvalId: 'request', detail },
+    ]
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)
+    expect(html).toContain('data-icon="Shield"')
+    expect(html).toContain('Werkzeug-Freigabe angefragt')
+    expect(html).toContain(`data-icon="${icon}"`)
+    expect(html.split(label)).toHaveLength(2)
   })
 })
 
@@ -901,5 +1392,124 @@ describe('the review row', () => {
     } finally {
       disclosureState.expanded = false
     }
+  })
+
+  it('words a row of the findings type itself, with the full count', () => {
+    // The findings type carries no label: the count is the desk's line,
+    // and it counts what the review found, not the bounded list it shows.
+    const record = run()
+    record.stepLog = [{
+      kind: 'activity', seq: 1, at: 1, activityKind: 'deep_review_findings',
+      findings: FINDINGS, findingCount: 25,
+    }]
+    disclosureState.expanded = true
+    try {
+      const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)
+      expect([
+        html.includes('25 Hinweise aus der Prüfung'),
+        html.includes(translations.de.agent.timeline.reviewFindingsToggle),
+        FINDINGS.every((finding) => html.includes(finding.quote) && html.includes(finding.finding)),
+      ]).toEqual([true, true, true])
+    } finally {
+      disclosureState.expanded = false
+    }
+  })
+
+  it('names each finding a revision left standing with why, in the desk words', () => {
+    const record = run()
+    record.stepLog = [{
+      kind: 'activity', seq: 1, at: 1, activityKind: 'critic_revision_discarded',
+      unapplied: [
+        { finding: 'Gliederung ergänzen.', reason: 'write_conflict' },
+        { finding: 'Quelle nennen.', reason: 'reason_from_a_newer_server' },
+      ],
+      revisionState: 'partially_discarded',
+    }]
+    const render = () => renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)
+    const closed = render()
+    expect(closed).toContain('Nur ein Teil der Änderungen wurde übernommen')
+    expect(closed).not.toContain('Gliederung ergänzen.')
+    disclosureState.expanded = true
+    try {
+      const open = render()
+      expect(open).toContain('Gliederung ergänzen. · Dokument wurde zwischenzeitlich geändert')
+      expect(open).toContain('Quelle nennen. · Grund nicht verfügbar')
+      expect(open).not.toContain('reason_from_a_newer_server')
+    } finally {
+      disclosureState.expanded = false
+    }
+  })
+})
+
+describe('the progress of a call under its row', () => {
+  const tool = (status: string, invocationId = 'call_a') => ({
+    kind: 'activity' as const, seq: 1, at: 1, activityKey: `tool:${invocationId}`, invocationId,
+    activityKind: 'searching', activityOperationCode: 'analyze_document', detail: 'Verträge', status,
+  })
+  const open = (invocationId: string, done: number) => ({
+    [`run_activity|invocation|${invocationId}`]: {
+      runId: 'run_activity', scope: 'invocation', scopeId: invocationId, epoch: 'seg_1|1', seq: done, open: true,
+      frame: { operationId: 'documents.analyze', stage: 'map', done, total: 12, unit: 'window', facts: {}, latest: [] },
+    },
+  })
+
+  it('stands under the row of its call, once, while the call runs', () => {
+    const record = run()
+    record.stepLog = [tool('running')]
+    record.progress = open('call_a', 3)
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)
+    expect(html.match(/data-testid="agent-progress-row"/g)).toHaveLength(1)
+    expect(html.indexOf('Wertet die Abschnitte aus · 3/12 Abschnitte'))
+      .toBeGreaterThan(html.indexOf('data-testid="agent-activity-item"'))
+  })
+
+  it('shows the model turn as its own row with its stage and liveness, from the run progress of the turn alone', () => {
+    const record = run()
+    expect(renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)).not.toContain('agent-progress-row')
+    record.progress = {
+      'run_activity|run|model_turn': {
+        runId: 'run_activity', scope: 'run', scopeId: 'model_turn', epoch: 'seg_1|1', seq: 2, open: true,
+        frame: { stage: 'compacting', facts: {}, latest: [], liveness: { providerCalls: 2, retries: 1 } },
+      },
+    }
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)
+    const progress = html.indexOf('data-testid="agent-progress-row"')
+    expect(html.indexOf('data-testid="agent-model-turn"')).toBeGreaterThan(-1)
+    expect(progress).toBeGreaterThan(html.indexOf('Überlegung'))
+    expect(html.indexOf('Überlegung')).toBeGreaterThan(-1)
+    expect(html.slice(progress)).toContain('2 Anfragen · 1 Wiederholung')
+    // The head names the stage; the row under the turn does not say it twice.
+    expect(html.match(/Verdichtet den Verlauf/g)).toHaveLength(1)
+    expect(html.indexOf('Verdichtet den Verlauf')).toBeLessThan(progress)
+  })
+
+  it('shows a declined call neutrally, never as a failure', () => {
+    const record = run()
+    record.stepLog = [tool('declined')]
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)
+    expect(html).toContain('Abgelehnt')
+    const row = /<p class="([^"]*)" data-testid="agent-activity-item"/.exec(html)?.[1]
+    expect(row).toContain('text-muted-foreground')
+    expect(row).not.toContain('text-destructive')
+    expect(html).not.toContain(translations.de.status.failed)
+  })
+})
+
+describe('the bound of the step log', () => {
+  it('says how many older steps it hides and offers to show them all', () => {
+    const record = run()
+    record.stepLog = [{ kind: 'notice', seq: 6, at: 1, noticeCode: 'tool_limit', current: 3, total: 9 }]
+    record.stepLogHidden = 5
+    const html = renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)
+    expect(html).toContain('5 ältere Schritte ausgeblendet')
+    expect(html).toContain('alle zeigen')
+    record.stepLogHidden = 1
+    expect(renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)).toContain('1 älterer Schritt ausgeblendet')
+  })
+
+  it('says nothing while it hides nothing', () => {
+    const record = run()
+    record.stepLog = [{ kind: 'notice', seq: 1, at: 1, noticeCode: 'tool_limit', current: 3, total: 9 }]
+    expect(renderToStaticMarkup(<AgentRunTurn actions={actions} run={record} />)).not.toContain('ausgeblendet')
   })
 })

@@ -636,14 +636,10 @@ async def test_a_failed_row_returns_to_awaiting_on_a_retried_reservation(
 async def test_reservation_survives_a_failing_follow_up_write(
     service, monkeypatch
 ) -> None:
-    """The observed failure, replayed: write two dies, the row tells the truth.
+    """A reservation must survive a connection loss between writes.
 
-    An asyncpg connection timeout between the two reservation writes left
-    an asset that looked like a complete file and had no bytes. With the
-    intent applied AT the insert, the follow-up write may fail freely --
-    the stored row is already 'awaiting_upload', visible in the library as
-    "Datei noch nicht uebertragen" with a retry affordance instead of as a
-    normal file that 409s on indexing.
+    The initial insert stores 'awaiting_upload' so the library can offer
+    a retry even if the second write fails.
     """
 
     async def _dies(*args, **kwargs):
@@ -664,8 +660,7 @@ async def test_reservation_survives_a_failing_follow_up_write(
 
     stored = await service._store.get_asset("fa_atomic")
     assert stored.upload_status == "awaiting_upload", (
-        "the insert itself must carry the intent; before the fix this row "
-        "was 'ready' with no bytes -- the exact observed corruption"
+        "The initial insert must mark the upload as pending"
     )
     assert stored.server_file_id is None
 

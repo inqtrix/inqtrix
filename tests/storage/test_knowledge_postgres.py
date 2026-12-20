@@ -163,6 +163,54 @@ async def test_collection_share_facts_read_owner_and_name_only(store) -> None:
 
 
 @pytest.mark.asyncio
+async def test_citation_documents_check_access_and_deletions_in_one_metadata_query(store):
+    from sqlalchemy import event
+    from inqtrix.storage.deletions_orm import deletion_operations
+
+    collection = await store.create_collection(
+        name="Sources", embedding_model="m", embedding_dim=2, created_by_user_id=OWNER_USER_ID,
+    )
+    docs = [await store.add_document(
+        collection_id=collection.id, title="Memo", text=body, metadata={},
+        chunks=[body], embeddings=[[1.0, 0.0]], source_chunks=[body], actor_user_id=OWNER_USER_ID,
+    ) for body in ("first", "second")]
+    ids = {doc.id for doc in docs}
+    assert await store.visible_citation_documents(ids, actor_user_id=STRANGER_USER_ID) == {}
+    assert await store.visible_citation_documents(ids, actor_user_id=None) == {}
+    engine = store._session_factory.kw["bind"].sync_engine
+    statements = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "knowledge_documents" in statement:
+            statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert await store.visible_citation_documents(ids, actor_user_id=OWNER_USER_ID) == {
+            doc.id: doc.active_revision_id for doc in docs
+        }
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert len(statements) == 1 and "knowledge_documents.text" not in statements[0]
+    for kind, field, target, hidden in (
+        ("knowledge_document", "document_id", docs[0].id, {docs[0].id}),
+        ("knowledge_collection", "collection_id", collection.id, ids),
+        ("vector_index", "server_collection_id", collection.id, ids),
+    ):
+        operation = str(uuid.uuid4())
+        try:
+            async with store._session_factory.begin() as db:
+                await db.execute(insert(deletion_operations).values(
+                    operation_id=operation, target_kind=kind, target_id=target, context={field: target},
+                    created_at=time.time(), updated_at=time.time(),
+                ))
+            assert set(await store.visible_citation_documents(ids, actor_user_id=OWNER_USER_ID)) == ids - hidden
+        finally:
+            async with store._session_factory.begin() as db:
+                await db.execute(delete(deletion_operations).where(deletion_operations.c.operation_id == operation))
+
+
+@pytest.mark.asyncio
 async def test_collection_lifecycle_and_document_count(store) -> None:
     collection = await store.create_collection(
         name="Vertraege", embedding_model="m", embedding_dim=2,

@@ -20,6 +20,7 @@ import {
   type SyncLifecycleToken,
 } from '@/features/project/useProjectSyncLifecycle'
 import type { ResearchDeskAction } from '@/features/researchDesk/state'
+import { clearPendingInputs, type TabSends } from './sessionInputs'
 import { useSessionDeletionApi } from '@/features/project/useSessionDeletionApi'
 import type { AgentSessionGroupRecord, AgentSessionRecord } from './model'
 import {
@@ -37,7 +38,7 @@ const AUTOSAVE_DEBOUNCE_MS = 1_500
  * simplified): sessions are metadata rows only — the turns are durable
  * server RUNS hydrated separately via the run list. Hydrates on activation
  * and pushes fingerprint-guarded changes debounced ({@link pushAgentSessions});
- * a session row is deleted only through the explicit deletion API, a session
+ * a session row is deleted from the server only through the explicit deletion API, a session
  * group by the group diff.
  */
 /** Hydration identities (workspace:epoch) whose first listing SUCCEEDED in
@@ -54,6 +55,8 @@ export function useAgentSessionsApi({
   apiKey,
   dispatch,
   projectEpoch,
+  tabSends,
+  inputUser,
   refreshKey = 0,
   sessionGroups,
   sessionOrder,
@@ -69,6 +72,8 @@ export function useAgentSessionsApi({
    * did when the hook lived in the Agent Desk; the shell counts each opening
    * of the Agent Desk. The listing's settled state keeps its identity, so a
    * known list is not loaded again behind a skeleton. */
+  tabSends?: TabSends
+  inputUser?: string | null
   refreshKey?: number
   sessionGroups: Record<string, AgentSessionGroupRecord>
   sessionOrder: string[]
@@ -107,6 +112,8 @@ export function useAgentSessionsApi({
   hydrationIdentityRef.current = hydrationIdentity
   const bindSyncPass = useSyncScope(syncActive, hydrationIdentity)
 
+  const selectedRef = useRef(selectedSessionId)
+  selectedRef.current = selectedSessionId
   const sessionsRef = useRef(sessions)
   sessionsRef.current = sessions
   const sessionOrderRef = useRef(sessionOrder)
@@ -131,6 +138,8 @@ export function useAgentSessionsApi({
   } = useSessionDeletionApi({
     enabled: syncActive,
     onComplete: (sessionId, operationId) => {
+      tabSends?.delete(sessionId)
+      if (inputUser) clearPendingInputs(inputUser, [inputUser, workspaceId, sessionId])
       syncedRef.current.delete(sessionId)
       dispatch({ operationId, sessionId, type: 'deleteAgentSession' })
     },
@@ -144,11 +153,18 @@ export function useAgentSessionsApi({
     targetKind: 'agent_session',
   })
 
+  const listedScope = useRef<string | null>(null)
   const reset = useCallback(() => {
-    syncedRef.current.clear()
+    // A refresh in the same scope needs the confirmed baseline. A different
+    // account or project must never inherit it, even on a failed listing.
+    const scope = syncActiveRef.current ? hydrationIdentityRef.current : null
+    if (listedScope.current !== scope) {
+      syncedRef.current.clear()
+      flushingRef.current = false
+      flushPendingRef.current = false
+      listedScope.current = scope
+    }
     syncedGroupsRef.current.clear()
-    flushingRef.current = false
-    flushPendingRef.current = false
     // A sync that starts over (another project, the demo, a new listing)
     // owes nothing to the last listing's failure; a new failure says so again.
     setError(null)
@@ -160,13 +176,20 @@ export function useAgentSessionsApi({
     (token: SyncLifecycleToken) => {
       void (async () => {
         try {
+          const before = Object.values(sessionsRef.current).filter((row) => syncedRef.current.has(row.id))
           const [serverGroups, serverSessions] = await Promise.all([
             listAgentSessionGroups(optionsRef.current),
             listAgentSessions(optionsRef.current),
           ])
           if (token.cancelled) return
+          const present = new Set(serverSessions.map((row) => row.id))
+          const missing = before.filter((row) => !present.has(row.id)
+            && !row.deletion && row.persistable !== false
+            && syncedRef.current.get(row.id) === agentSessionFingerprint(row))
+          for (const row of missing) syncedRef.current.delete(row.id)
           dispatch({
             groups: serverGroups,
+            missing,
             sessions: serverSessions,
             type: 'upsertServerAgentSessions',
           })
@@ -266,12 +289,15 @@ export function useAgentSessionsApi({
    * a phantom session id attached to a durable run. */
   const createSession = useCallback(async (session: AgentSessionRecord) => {
     if (!syncActiveRef.current || session.persistable === false) return false
+    const from = selectedRef.current
+    const inScope = bindSyncPass()
     try {
       const wire = await saveAgentSession(
         session.id,
         serverAgentSessionPayload(session),
         optionsRef.current,
       )
+      if (!inScope()) return false
       // Seed before dispatch: reducer state from the confirmed response must
       // not schedule an immediate duplicate autosave PUT.
       syncedRef.current.set(session.id, agentSessionFingerprint({
@@ -285,17 +311,17 @@ export function useAgentSessionsApi({
       }))
       dispatch({
         groups: [],
-        selectSessionId: session.id,
+        selectSessionId: selectedRef.current === from ? session.id : undefined,
         sessions: [wire],
         type: 'upsertServerAgentSessions',
       })
       setError(null)
       return true
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught))
+      if (inScope()) setError(caught instanceof Error ? caught.message : String(caught))
       return false
     }
-  }, [dispatch])
+  }, [bindSyncPass, dispatch])
 
   useEffect(() => {
     if (!syncActive || !hydrated) return undefined
@@ -314,7 +340,7 @@ export function useAgentSessionsApi({
   // user submits even when the session was picked before the listing landed.
   useEffect(() => {
     if (!syncActive || !hydrated || !selectedSessionId) return undefined
-    if (sessionsRef.current[selectedSessionId]?.deletion) return undefined
+    if (!sessionsRef.current[selectedSessionId] || sessionsRef.current[selectedSessionId].deletion) return undefined
     if (sessionsRef.current[selectedSessionId]?.persistable === false) {
       return undefined
     }

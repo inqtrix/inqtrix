@@ -290,12 +290,10 @@ export type AttachmentContextReadiness = {
 }
 
 type AttachmentContextReadinessOptions = {
-  /** Incognito is the only supported local-file exception. Normal Chat and
-   * Editor calls deliberately leave this false, so a client parse cannot
-   * silently stand in for a missing server source. */
-  allowLocalFiles?: boolean
-  /** Fresh load-on-use bodies. In connected mode these are canonical
-   * server-prepared bodies; only explicit incognito uses local extraction. */
+  /** Fresh load-on-use bodies; in connected mode the canonical
+   * server-prepared text. The body check runs only for an asset with a
+   * bound, server-prepared upload, so a client parse never stands in for a
+   * missing server source. */
   assetBodyOverride?: ReadonlyMap<string, string>
   /** Load-on-use state for metadata-only server assets. Without an observed
    * successful load, an empty local body is pending rather than falsely ready. */
@@ -348,26 +346,18 @@ function assetAttachmentReadiness(
     }
   }
 
-  if (!options.allowLocalFiles) {
-    if (asset.uploadStatus !== 'ready' || !asset.serverFileId) {
-      return failedAttachmentReadiness(
-        'upload_not_bound',
-        asset.uploadError ?? null,
-        asset.uploadStatus === 'failed' || asset.uploadStatus === 'cancelled'
-          ? [asset.id]
-          : [],
-      )
-    }
-    if (
-      !asset.preparedParserId
-      || !asset.preparedContentHash
-      || !asset.preparedAt
-    ) {
-      return failedAttachmentReadiness(
-        'server_preparation_missing',
-        'Die serverseitig vorbereitete Dokumentquelle ist nicht verfügbar.',
-      )
-    }
+  if (asset.uploadStatus !== 'ready' || !asset.serverFileId) {
+    return failedAttachmentReadiness(
+      'upload_not_bound',
+      asset.uploadError ?? null,
+    )
+  }
+  if (
+    !asset.preparedParserId
+    || !asset.preparedContentHash
+    || !asset.preparedAt
+  ) {
+    return failedAttachmentReadiness('server_preparation_missing')
   }
 
   if (asset.parsePending) {
@@ -381,11 +371,7 @@ function assetAttachmentReadiness(
   if (asset.parseStatus === 'error' || asset.parseStatus === 'unsupported') {
     return failedAttachmentReadiness('parse_failed', asset.parseWarning)
   }
-  if (
-    !options.allowLocalFiles
-    && !options.requireContent
-    && !asset.preparedText?.trim()
-  ) {
+  if (!options.requireContent && !asset.preparedText?.trim()) {
     const bodyState = options.bodyLoadStates?.[asset.id]
     if (bodyState?.status === 'failed') {
       return failedAttachmentReadiness('content_empty', bodyState.error)
@@ -401,7 +387,7 @@ function assetAttachmentReadiness(
   }
   if (options.requireContent) {
     const body = options.assetBodyOverride?.get(asset.id)
-      ?? (options.allowLocalFiles ? asset.extractedText : asset.preparedText ?? '')
+      ?? asset.preparedText ?? ''
     if (!body.trim()) return failedAttachmentReadiness('content_empty')
   }
   return { error: null, reason: null, retryAssetIds: [], status: 'ready' }
@@ -668,8 +654,8 @@ export function dedupeChatContextRefs(
 export function referenceDocsFromRefs(
   state: ProjectState,
   refs: readonly ChatContextReferenceRecord[],
-  /** Freshly fetched canonical prepared bodies, or explicit incognito-local
-   * bodies, loaded before an editor AI run and overriding stale state. */
+  /** Freshly fetched canonical prepared bodies, loaded before an editor AI
+   * run and overriding stale state. */
   assetBodyOverride?: ReadonlyMap<string, string>,
 ): ReferenceDoc[] {
   return chatAttachmentsFromRefs(state, refs, assetBodyOverride)
@@ -706,10 +692,7 @@ export type ChatAttachmentChipModel = {
 export function chatAttachmentChipsFromRefs(
   state: ProjectState,
   refs: readonly ChatContextReferenceRecord[],
-  options: Pick<
-    AttachmentContextReadinessOptions,
-    'allowLocalFiles' | 'bodyLoadStates'
-  > = {},
+  options: Pick<AttachmentContextReadinessOptions, 'bodyLoadStates'> = {},
 ): ChatAttachmentChipModel[] {
   const reports = completedReportOptions(state)
   const rules = projectChatRules(state)

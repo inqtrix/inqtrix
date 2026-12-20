@@ -25,7 +25,7 @@ const SNAPSHOT = fileURLToPath(
 type PublishedEntry = { id: string | null; tool: string | null }
 
 const NAMES = new Set(
-  (JSON.parse(readFileSync(SNAPSHOT, 'utf-8')) as PublishedEntry[])
+  (JSON.parse(readFileSync(SNAPSHOT, 'utf-8')) as { tools: PublishedEntry[] }).tools
     .flatMap((entry) => [entry.id, entry.tool])
     .filter((name): name is string => Boolean(name)),
 )

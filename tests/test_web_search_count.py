@@ -17,11 +17,11 @@ pytest.importorskip("langchain")
 
 from langchain_core.messages import ToolMessage
 
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.source_policy import SourcePolicy, execution_payload
-from inqtrix.runs.shared import build_child_progress_payload
+from inqtrix.runs.shared import child_progress_payload, event_catalog
 from inqtrix.state import build_run_snapshot
-from tests._process_loop import run_on_configured_loop
+from tests._process_loop import run_on_configured_loop, with_runtime
 
 
 def test_a_research_run_names_the_searches_its_provider_ran():
@@ -41,7 +41,8 @@ def test_a_research_run_names_the_searches_its_provider_ran():
 
 
 def test_the_parent_learns_the_searches_its_research_child_ran():
-    projected = build_child_progress_payload(
+    projected = child_progress_payload(
+        event_catalog(),
         child_run_id="run_child",
         parent_task_id="call_abc",
         run_status="running",
@@ -57,7 +58,7 @@ def test_the_execution_block_carries_the_searches_the_run_ran_itself():
     payload = execution_payload(
         effective_mode="agent_kernel",
         response_form="chat",
-        depth="normal",
+        tier="standard",
         model="m",
         reasoning_effort="",
         source_policy=SourcePolicy(),
@@ -82,20 +83,16 @@ def test_an_instant_search_counts_and_a_delegation_does_not():
     from inqtrix.agents.control_memory import MemoryAgentControlStore
     from inqtrix.agents.source_policy import SourcePolicy
     from tests._catalog import catalog, kernel_tools
-    from tests.test_capabilities import ANON, HOST, _StubSearch
+    from tests.test_capabilities import ANON, _StubSearch
 
     deps = _deps()
     deps.control = MemoryAgentControlStore()
-    deps.plugin_registry = catalog(host=HOST, search=_StubSearch())
+    deps.plugin_registry = catalog(search=_StubSearch())
     deps.execution = ANON
     deps.source_policy = SourcePolicy(web="available", knowledge="disabled")
-    set_kernel_deps(deps)
-    try:
-        search = {tool.name: tool for tool in kernel_tools(deps.plugin_registry)}["web_instant"]
-        run_on_configured_loop(search.ainvoke({"type": "tool_call", "id": "call_ws", "name": "web_instant", "args": {"query": "Frist"}}))
-        deps.record_source_tool_use("web")  # what a delegation spends of the budget
-    finally:
-        set_kernel_deps(None)
+    search = {tool.name: tool for tool in kernel_tools(deps.plugin_registry)}["web_instant"]
+    run_on_configured_loop(search.ainvoke(with_runtime({"type": "tool_call", "id": "call_ws", "name": "web_instant", "args": {"query": "Frist"}}, deps.segment_context())))
+    deps.record_source_tool_use("web")  # what a delegation spends of the budget
     assert (deps.web_searches, deps.tool_use_counts["web"]) == (1, 2)
 
 
@@ -205,5 +202,5 @@ def test_a_search_that_finished_beside_a_question_still_counts_after_the_answer(
         events = client.get(f"/v1/runs/{run_id}/events?format=json").json()["data"]
     execution = summary["snapshot"]["execution"]
     assert (search.queries, execution["web_searches"]) == (["Frage eins"], 1)
-    ended = [event["data"]["tool_call_id"] for event in events if event["type"] == "inqtrix.agent.tool.finished"]
+    ended = [event["data"]["invocation_id"] for event in events if event["type"] == "inqtrix.agent.tool.finished"]
     assert sorted(ended) == ["call_ask", "call_w1"]

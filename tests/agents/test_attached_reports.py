@@ -23,6 +23,7 @@ from inqtrix.services.attached_report_resolver import (
 )
 from tests._store_doubles import BothNames
 from tests._catalog import declared_tool_names, kernel_tooling
+from tests._segments import SegmentsHost
 from inqtrix.prompt_language import resolve_answer_language
 from tests._process_loop import run_on_configured_loop
 
@@ -144,7 +145,8 @@ def test_an_attached_report_reaches_the_kernel_with_the_title_the_user_saw():
     pytest.importorskip("langchain")
     from types import SimpleNamespace
 
-    from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm, _row_preview
+    from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
+    from inqtrix.harness.runtime.stream import _row_preview
     from inqtrix.harness import tool_presentations
 
     algo = KernelAgentAlgorithm(
@@ -154,9 +156,9 @@ def test_an_attached_report_reaches_the_kernel_with_the_title_the_user_saw():
         **kernel_tooling(),
     )
     context = SimpleNamespace(
-        agent_settings=SimpleNamespace(time_zone=""), authority_check=None, cancel_token=None,
+        agent_settings=SimpleNamespace(time_zone="", tier="standard", max_tier="tief"), authority_check=None, cancel_token=None,
         event_sink=lambda *_: None, aevent_sink=None, principal=None, providers=SimpleNamespace(search=None),
-        run_id="run_new", token_budget=0, workspace_id="", child_workflows=frozenset(),
+        run_id="run_new", workspace_id="", child_workflows=frozenset(),
     )
     request = SimpleNamespace(
         attached_reports=[
@@ -166,11 +168,11 @@ def test_an_attached_report_reaches_the_kernel_with_the_title_the_user_saw():
         question="Schreibe einen Sprechzettel.",
     )
     # No segment opens here: the deps read no subject and no context.
-    opened = SimpleNamespace(context=None, visible_to=None, owner_visible_to=None)
+    opened = SimpleNamespace(context=SegmentsHost().open(run_id="run_new"), visible_to=None, owner_visible_to=None)
     deps = run_on_configured_loop(algo._build_deps("run_new", None, context, request, opened=opened))
     assert deps.attached_report_ids == ("run_a",)
     report_row = tool_presentations(algo._tool_catalog)["read_research_report"]
-    assert _row_preview(report_row, {"report_id": "run_a"}, deps) == "Batterieverordnung?"
+    assert _row_preview(report_row, {"report_id": "run_a"}, deps.segment_context()) == "Batterieverordnung?"
 
 
 def test_no_attachment_adds_no_section():

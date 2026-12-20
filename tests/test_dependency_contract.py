@@ -195,3 +195,31 @@ def test_infrastructure_bound_modules_use_the_registered_markers() -> None:
         assert _module_pytestmark(path) == marker, (
             f"{path.name} must carry {marker}; the gate lives in tests/conftest.py"
         )
+
+
+def _uses_postgres_marker(path: Path) -> bool:
+    """Whether the module applies ``pytest.mark.postgres`` anywhere: module-wide, on a test or on a parameter."""
+    return any(
+        isinstance(node, ast.Attribute)
+        and node.attr == "postgres"
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "mark"
+        for node in ast.walk(ast.parse(path.read_text()))
+    )
+
+
+def test_every_postgres_proof_lives_where_the_integration_run_collects_it() -> None:
+    """The infrastructure-bound run collects ``tests/storage`` and the loop's ``tests/test_aio.py``.
+
+    Without a database URL the marker skips a test, so a Postgres test in any other place skips in
+    every run and proves nothing, silently (docs/development/running-tests.md names the paths).
+    """
+    tests = _ROOT / "tests"
+    outside = sorted(
+        str(path.relative_to(_ROOT))
+        for path in tests.rglob("test_*.py")
+        if tests / "storage" not in path.parents
+        and path != tests / "test_aio.py"
+        and _uses_postgres_marker(path)
+    )
+    assert outside == []

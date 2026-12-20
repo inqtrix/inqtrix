@@ -136,7 +136,6 @@ def test_a_research_run_builds_its_state_in_its_zone(monkeypatch, sent: str, dat
         cancel_token=None,
         run_id=None,
         event_sink=None,
-        token_budget=0,
         providers=ProviderContext(llm=_ClassifyLLM(), search=_NoSearch()),
         strategies=create_default_strategies(settings),
         agent_settings=settings,

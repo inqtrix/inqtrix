@@ -1,7 +1,6 @@
 """Bedrock API keys: which credential signs each call, and what the start says.
 
-No live call (operator decision: Bedrock is proven offline only). A real
-``bedrock-runtime`` client signs every request; a ``before-send`` handler reads
+A ``bedrock-runtime`` client signs every request. A ``before-send`` handler reads
 the signed ``Authorization`` header and answers the request, so nothing leaves
 the process.
 """
@@ -20,6 +19,9 @@ from botocore.awsrequest import AWSResponse
 from inqtrix.providers import create_providers
 from inqtrix.providers.bedrock import BedrockLLM
 from inqtrix.settings import BedrockProfileSettings, ProviderSettings, Settings
+
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
 
 KEY = "ABSKQmVkcm9ja0FQSUtleS1leGFtcGxl"
 _BODY = json.dumps({

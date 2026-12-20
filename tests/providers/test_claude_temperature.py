@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import json
 import logging
 
@@ -28,6 +29,7 @@ def test_a_thinking_call_drops_the_temperature_and_says_so_once(caplog):
     ) == 1
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_an_anthropic_call_that_thinks_carries_no_temperature():
     sent: list[dict] = []
 

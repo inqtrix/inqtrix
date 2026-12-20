@@ -26,7 +26,7 @@ env paths together and make their `INQTRIX_ENV_FILE` /
 this same Compose argv; it does not maintain another config or infer a cloud
 provider.
 
-Volumes are project-prefixed because the compose project is named `inqtrix`. The default stack creates `inqtrix_pgdata`, `inqtrix_objectstore` and `inqtrix_trace_spool`; the optional profiles add `inqtrix_qdrant_storage` (`knowledge`), `inqtrix_valkey_data` (`workers`), `inqtrix_seaweedfs_data` (`s3`), `inqtrix_clickhouse_data` and `inqtrix_langfuse_valkey_data` (`observability`), and `inqtrix_dex_data` (`oidc`).
+Volumes are project-prefixed because the compose project is named `inqtrix`. The default stack creates `inqtrix_pgdata`, `inqtrix_objectstore` and `inqtrix_trace_spool`; the optional profiles add `inqtrix_qdrant_storage` (`knowledge`), `inqtrix_seaweedfs_data` (`s3`), `inqtrix_clickhouse_data` and `inqtrix_langfuse_valkey_data` (`observability`), and `inqtrix_dex_data` (`oidc`). The job broker of the `workers` profile keeps nothing on disk and has no volume; a stack that ran it with one keeps the old `inqtrix_valkey_data` until you remove it, which is safe once the new broker runs.
 
 The `psql` and `pg_dump` examples below spell out the shipped defaults `-U inqtrix -d inqtrix`; a stack whose `deploy/.env.stack` sets a different `INQTRIX_PG_USER` or `INQTRIX_PG_DB` must substitute those values in every one of them, because the compose env file is not loaded into the shell that types the command.
 
@@ -387,6 +387,8 @@ docker run --rm -v inqtrix_objectstore:/data -v "$PWD:/out" \
 ```
 
 If you run `--profile knowledge`, also snapshot the Qdrant volume (`inqtrix_qdrant_storage`) the same way; re-ingestion can rebuild it, so it is optional.
+
+The job broker of `--profile workers` needs no backup: it keeps nothing on disk, and every run, indexing job and deletion lives in Postgres. Jobs a worker was running at backup time come back after a restore as well: once their leases have run out, another worker takes them over.
 
 ## Restore
 

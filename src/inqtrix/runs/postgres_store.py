@@ -27,12 +27,15 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
-from queue import Empty, Queue, SimpleQueue
+from functools import partial
+from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import (
     Text,
     and_,
@@ -44,7 +47,6 @@ from sqlalchemy import (
     exists,
     false,
     func,
-    insert,
     literal,
     or_,
     select,
@@ -59,39 +61,55 @@ from inqtrix.storage.migration_contract import (
     assert_schema_head,
 )
 from inqtrix.auth.log_redaction import log_authorization_denial
-from inqtrix.auth.permissions import SharePermission
+from inqtrix.auth.permissions import SharePermission, share_permissions_satisfying
 from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.auth.shares import ShareFacts
 from inqtrix.constants import RUN_INCOGNITO_RETENTION_SECONDS
+from inqtrix.constants import DEFAULT_LANE_WEIGHTS
+from inqtrix.harness.contracts.capacity import TierLane
+from inqtrix.runs.admission import LaneSchedule, lane_for
 from inqtrix.harness.contracts.errors import AuthorizationRevoked
+from inqtrix.harness.contracts.ports import ensure_run_attempt
+from inqtrix.harness.contracts.segments import ProgressRoute
 from inqtrix.execution_failures import terminate_native_run
-from inqtrix.observability.propagation import inject_traceparent
+from inqtrix.observability.propagation import TELEMETRY_FIELD, inject_traceparent
+from inqtrix.observability.otel import record_run_wait
 from inqtrix.runs.durable_store import (
     DEFAULT_TENANT,
+    ClaimDeferred,
     DurableJobStoreBase,
-    PollingJobSubscription,
     _LocalJob,
+    claim_condition,
 )
+from inqtrix.runs.event_tail import TailHub, TailKey, TailSubscription
 from inqtrix.pagination import encode_cursor
+from inqtrix.runs.budget_postgres import PostgresBudgetLedger, change_human_wait, end_budget, insert_child, insert_root
+from inqtrix.harness.contracts.budget import BudgetExtension, BudgetView, RootBudget
+from inqtrix.harness.contracts.ports import BudgetTransitions
+from inqtrix.quota.models import RunQuota
 from inqtrix.runs.ports import CheckpointCleanup, RunStoreMetrics
 from inqtrix.runs.shared import (
+    snapshot_with_budget,
     ADMIN_CANCEL_REASON,
     BINDING_ASKED_STATUS,
+    EVENT_PAGE_LIMIT,
     binding_overview_payload,
     bridge_to_loop,
     clipped_question,
     access_annotation as _access_annotation,
-    build_child_progress_payload,
     build_run_summary,
-    expand_run_event,
     question_was_clipped,
     run_elapsed_seconds,
+    run_list_summary,
     run_segment_id,
-    should_project_child_event,
+    stored_event,
+    terminal_audit_outcome,
 )
+from inqtrix.runs.event_sink import LockedRunPath, append_events
 from inqtrix.runtime_logging import new_run_id
-from inqtrix.exceptions import RunAccessDenied, RunNotFound
+from inqtrix.exceptions import RunAccessDenied, RunCleanupFailed, RunNotFound
 from inqtrix.runs.records import (
+    HUMAN_WAIT_STATUSES,
     IMPORTED_RUN_CONTRACT,
     TERMINAL_RUN_STATUSES,
     WAITING_RUN_STATUSES,
@@ -112,12 +130,15 @@ from inqtrix.storage.agent_control_orm import (
     run_plan_tasks,
     run_plans,
 )
-from inqtrix.storage.agent_sessions_orm import agent_sessions
+from inqtrix.project.agent_sessions_ports import Followup, input_hold_reason
+from inqtrix.storage.agent_sessions_orm import agent_inputs, agent_sessions, first_turn_id
+from inqtrix.storage.user_events_postgres import append_user_invalidation
 from inqtrix.storage.agent_memory_orm import agent_feedback, agent_memory_candidates
-from inqtrix.storage.identity_orm import resource_shares, workspace_members
+from inqtrix.storage.identity_orm import active_account, resource_shares, users, workspace_members
 from inqtrix.storage.knowledge_sessions_orm import knowledge_sessions
 from inqtrix.auth.audit_entries import build_audit_entry
 from inqtrix.observability.incognito import incognito_request
+from inqtrix.observability.metrics_defs import active_metrics
 from inqtrix.storage.resource_access import (
     append_resource_effects,
     lock_active_users,
@@ -134,7 +155,8 @@ from inqtrix.harness.contracts.binding import (
     check_run_binding,
 )
 from inqtrix.harness.contracts.events import (
-    CHILD_PROGRESS_EVENT,
+    EventOutcome,
+    PendingEvent,
     RUN_CANCELLED_EVENT,
     RUN_CANCEL_REQUESTED_EVENT,
     RUN_COMPLETED_EVENT,
@@ -145,7 +167,7 @@ from inqtrix.harness.contracts.events import (
     RUN_TRACE_EVENT,
     RUN_WAITING_EVENT,
 )
-from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT
+from inqtrix.harness.contracts.events import BUDGET_UPDATED_EVENT, TOOL_ATTEMPT_EVENT
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -158,6 +180,9 @@ log = logging.getLogger(__name__)
 _TERMINAL_VALUES = tuple(status.value for status in TERMINAL_RUN_STATUSES)
 
 _WAITING_VALUES = tuple(status.value for status in WAITING_RUN_STATUSES)
+
+_CLAIM_STATUSES = (RunStatus.QUEUED.value, RunStatus.RUNNING.value)
+"""The statuses a claim may find a run in; which running run it takes, the run's lease decides (``claim_condition``)."""
 
 _BINDING_END_REASONS = {
     BindingVerdict.RETIRE_OLDER: "workflow_contract_changed",
@@ -186,6 +211,17 @@ _TERMINAL_EVENT_TYPES = frozenset(
 )
 
 _POST_COMMIT_HANDOFF_KEY = "inqtrix_run_post_commit_handoffs"
+
+_RETENTION_BATCH_SIZE = 100
+"""Retention candidates one transaction of the sweep deletes at most; their roots stay held only that long."""
+
+
+class _ReplayPage(NamedTuple):
+    """One replay read of a run's stored events (see ``_replay_db``)."""
+
+    events: list[dict[str, Any]]
+    has_more: bool
+    terminal: bool
 
 
 class _SubtreeCancel(NamedTuple):
@@ -309,7 +345,11 @@ class ClaimedRun:
     execution_scopes: tuple[str, ...] = ()
     #: The execution segment this claim runs.
     segment_id: str | None = None
-
+    #: Where the segment's progress goes: the run's tenant, its ancestors on the locked path, whether it is incognito.
+    progress_route: ProgressRoute | None = None
+    previous_budget: dict[str, Any] | None = None
+    queued_at: float | None = None
+    """Start of the queue interval this claim closed. A running takeover has none."""
 
 
 def _never_claimed(row: Mapping[str, Any]) -> bool:
@@ -336,10 +376,11 @@ class PostgresRunStore(DurableJobStoreBase):
             part of the queue-saturation formula.
         max_queue_size: Waiting-run bound; exceeding it with all slots
             busy rejects submissions (HTTP 429 upstream).
-        completed_ttl_seconds: Retention for terminal runs; lazy
-            cleanup deletes older rows (events cascade).
+        completed_ttl_seconds: Retention for terminal runs; the sweep
+            deletes older rows (events cascade).
         incognito_ttl_seconds: Retention for terminal incognito knowledge
-            runs; the same cleanup deletes them after this shorter window.
+            runs; the same sweep deletes them after this shorter window,
+            and every read hides them from its end on.
         worker_id: Identity stamped into ``claimed_by`` for runs this
             process executes or fences.
         audit: Optional audit sink; visibility denials are persisted
@@ -353,6 +394,10 @@ class PostgresRunStore(DurableJobStoreBase):
             queue-backed WORKER passes an explicit ``False`` because its
             ``queue=None`` is claim-mode wiring and stream reclaim owns
             crash recovery there.
+        lease_seconds: How long a claim keeps its run alive without a
+            renewal. Only the worker process sets it: its loop renews the
+            lease with every heartbeat. ``None`` (the API process): its
+            claims hold no lease.
 
     Tenancy: run rows live in the single deployment tenant
     (``default``) at the RLS layer — exactly like the in-memory store,
@@ -378,12 +423,14 @@ class PostgresRunStore(DurableJobStoreBase):
         waiting_ttl_seconds: float = 7 * 24 * 3600.0,
         queued_ttl_seconds: float = 2 * 3600.0,
         max_concurrent_per_user: int | None = None,
+        lane_weights: tuple[int, int, int] = DEFAULT_LANE_WEIGHTS,
         restrict_to_workspace_members: bool = False,
         sharing_enabled: bool = True,
         recover_orphans: bool | None = None,
         audit_service_starts: bool = True,
         checkpoint_cleanup: CheckpointCleanup | None = None,
         incognito_ttl_seconds: int = RUN_INCOGNITO_RETENTION_SECONDS,
+        lease_seconds: float | None = None,
     ) -> None:
         # Validate BEFORE super().__init__ adopts the engine — a config
         # error must not leak it.
@@ -404,7 +451,12 @@ class PostgresRunStore(DurableJobStoreBase):
             worker_id=worker_id,
             queue=queue,
             recover_orphans=recover_orphans,
+            lease_seconds=lease_seconds,
         )
+        self.budget_ledger_factory = partial(
+            PostgresBudgetLedger, factory=self._session_factory, tenant_id=DEFAULT_TENANT, app_role=self._app_role,
+        )
+        self.budget_transitions: BudgetTransitions | None = None
         self._max_concurrent = max_concurrent
         self._dispatch_queue = dispatch_queue if dispatch_queue is not None else queue
         self._max_queue_size = max_queue_size
@@ -417,6 +469,7 @@ class PostgresRunStore(DurableJobStoreBase):
         self._queued_ttl_seconds = float(queued_ttl_seconds)
         self._sharing_enabled = sharing_enabled
         self._max_concurrent_per_user = max_concurrent_per_user
+        self._schedule = LaneSchedule(lane_weights)
         self._restrict_to_workspace_members = restrict_to_workspace_members
         # TTL-swept waiting run ids, handed over from the cleanup
         # transaction once it committed; _release_swept_locals() then
@@ -433,33 +486,37 @@ class PostgresRunStore(DurableJobStoreBase):
         # (run id, its status, its subtree) once the transaction committed;
         # _dispatch_woken_parents() projects them into local work handles.
         self._cascades: SimpleQueue[tuple[str, str, tuple[str, ...]]] = SimpleQueue()
+        # The tail that feeds the live viewers of this store's runs in this process.
+        self._tail = TailHub(self._read_events_after, job_kind=self._job_kind)
 
     async def astart(self) -> None:
         """Make orphans of the previous process terminal before the first client read.
 
         Without a queue worker every open run an earlier process created
-        ends here, a parked one's included. A failure loses nothing: the
-        flag clears only once a sweep committed, so a later cleanup pass
-        retries it, at most every ``_RESTART_SWEEP_RETRY_SECONDS``, and the
-        lost-execution fence still catches queued and running orphans
-        meanwhile; startup gains no new hard dependency.
+        ends here, a parked one's included: the recovery step runs once,
+        then the sweep. A failure loses nothing: the flag clears only once
+        a sweep committed, so the recovery step retries it on its clock, at
+        most every ``_RESTART_SWEEP_RETRY_SECONDS``, and the lost-execution
+        fence still catches queued and running orphans meanwhile; startup
+        gains no new hard dependency.
         """
         if not self._sweep_orphans:
             return
         try:
+            await self.arecover()
             await self.asweep()
-        except Exception:  # noqa: BLE001 — lazy cleanup remains
+        except Exception:  # noqa: BLE001 — the periodic sweep retries
             log.warning(
-                "Startup cleanup failed; a later database access retries it.",
+                "Startup cleanup failed; the periodic sweep retries it.",
                 exc_info=True,
             )
 
     start = bridge_to_loop(astart)
 
     async def _release_swept_locals(self) -> None:
-        """Apply post-commit handoffs produced by lazy cleanup.
+        """Apply post-commit handoffs produced by a sweep or an expiry pass.
 
-        The cleanup transaction records swept ids and parents to wake only
+        The transaction records swept ids and parents to wake only
         from SQLAlchemy's ``after_commit`` hook. The caller may
         therefore safely release retained closures and dispatch resumed
         parents without observing state that later rolls back.
@@ -483,6 +540,7 @@ class PostgresRunStore(DurableJobStoreBase):
         self,
         session: "AsyncSession",
         *,
+        wait: tuple[str, str, float, float, Mapping[str, Any]] | None = None,
         swept_run_ids: Sequence[str] = (),
         woken_parent_ids: Sequence[str] = (),
         cascades: Sequence[tuple[str, str, tuple[str, ...]]] = (),
@@ -494,7 +552,7 @@ class PostgresRunStore(DurableJobStoreBase):
         work handles of the runs they ended or asked to stop. A transaction
         that rolls back publishes nothing.
         """
-        if not swept_run_ids and not woken_parent_ids and not cascades:
+        if not swept_run_ids and not woken_parent_ids and not cascades and wait is None:
             return
         sync_session = session.sync_session
         pending = sync_session.info.setdefault(
@@ -509,6 +567,8 @@ class PostgresRunStore(DurableJobStoreBase):
         pending["swept"].extend(swept_run_ids)
         pending["parents"].extend(woken_parent_ids)
         pending["cascades"].extend(cascades)
+        if wait is not None:
+            pending.setdefault("waits", []).append(wait)
         if pending["registered"]:
             return
         pending["registered"] = True
@@ -516,6 +576,8 @@ class PostgresRunStore(DurableJobStoreBase):
         @event.listens_for(sync_session, "after_commit", once=True)
         def _publish(committed_session: Any) -> None:
             committed = committed_session.info.pop(_POST_COMMIT_HANDOFF_KEY, {})
+            for interval in committed.get("waits", ()):
+                record_run_wait(*interval)
             for run_id in committed.get("swept", ()):
                 self._swept_waiting.put(run_id)
             for parent_id in committed.get("parents", ()):
@@ -523,7 +585,7 @@ class PostgresRunStore(DurableJobStoreBase):
             for cascade in committed.get("cascades", ()):
                 self._cascades.put(cascade)
 
-    async def _dispatch_woken_parents(self) -> None:
+    async def _dispatch_woken_parents(self, *, kick: bool = True) -> None:
         """Dispatch parents whose last child's terminal write woke them.
 
         Also drains the committed child cascades first — every
@@ -543,7 +605,9 @@ class PostgresRunStore(DurableJobStoreBase):
         and a parent whose closure is gone (process restarted while
         parked) is logged loudly: it cannot resume in-process and ends
         through the restart sweep or the lost-execution fence, never
-        silently.
+        silently. ``kick=False`` is for the dispatcher's own claim: the
+        dispatcher starts what this re-appends in its own loop, and
+        kicking it from inside would wait on itself.
         """
         self._drain_cascades()
         requeued = False
@@ -555,7 +619,7 @@ class PostgresRunStore(DurableJobStoreBase):
             if self._dispatch_queue is not None:
                 try:
                     await self._dispatch_queue.enqueue(
-                        run_id=parent_id, tenant_id=DEFAULT_TENANT
+                        run_id=parent_id, tenant_id=DEFAULT_TENANT, lane=TierLane.CONTINUATION,
                     )
                 except Exception:  # noqa: BLE001 — row committed; reconciler heals
                     log.warning(
@@ -581,7 +645,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     local.parked = False
                     self._pending.append(parent_id)
                     requeued = True
-        if requeued:
+        if requeued and kick:
             await self._dispatch_now()
 
     # -- public surface (RunStore parity) -------------------------------- #
@@ -603,8 +667,13 @@ class PostgresRunStore(DurableJobStoreBase):
         kind: str = "standard",
         parent_run_id: str | None = None,
         root_run_id: str | None = None,
+        expected_parent_attempt: int | None = None,
         session_id: str | None = None,
         origin_key: str | None = None,
+        child_batch_size: int = 1,
+        root_budget: RootBudget | None = None,
+        run_quota: RunQuota | None = None,
+        followup: Followup | None = None,
     ) -> dict[str, Any]:
         """Persist one queued run, then dispatch locally or enqueue.
 
@@ -612,10 +681,16 @@ class PostgresRunStore(DurableJobStoreBase):
         into ``request_payload["body"]`` and the row view lifts it back
         out for summaries.
 
+        With ``expected_parent_attempt`` set, a new agent child is created
+        only while its parent row is running, not stopping and at that
+        attempt, checked under the parent's path lock.
+
         Raises:
             RunQueueFull: When the waiting queue is full and every
                 execution slot is busy (queue-mode counts are
                 cluster-wide via the database).
+            RunAttemptFenced: The parent is no longer that attempt's to
+                write; no child was created.
         """
         # Best-effort fence before admission (bounded by grace +
         # throttle): a lost execution should stop holding a concurrency
@@ -631,6 +706,10 @@ class PostgresRunStore(DurableJobStoreBase):
             body["origin_key"] = origin_key
             durable_payload["body"] = body
         summary, created = await self._submit_db(
+            followup=followup,
+            child_batch_size=child_batch_size,
+            root_budget=root_budget,
+            run_quota=run_quota,
             tenant_id=DEFAULT_TENANT,
             question=clipped_question(question),
             stack_name=stack_name,
@@ -646,6 +725,7 @@ class PostgresRunStore(DurableJobStoreBase):
             kind=kind,
             parent_run_id=parent_run_id,
             root_run_id=root_run_id,
+            expected_parent_attempt=expected_parent_attempt,
             session_id=session_id,
             # The retention sweep's index of the flag the run service
             # put into the request; written once, never updated.
@@ -655,9 +735,10 @@ class PostgresRunStore(DurableJobStoreBase):
         if not created:
             return summary
         run_id = summary["run_id"]
+        lane = lane_for(root_budget.tier if root_budget else mode, continuing=parent_run_id is not None)
         if self._dispatch_queue is not None:
             try:
-                await self._dispatch_queue.enqueue(run_id=run_id, tenant_id=DEFAULT_TENANT)
+                await self._dispatch_queue.enqueue(run_id=run_id, tenant_id=DEFAULT_TENANT, lane=lane)
             except Exception:  # noqa: BLE001 — row is committed; visible
                 # The run row is the source of truth: the worker
                 # reconciler re-dispatches stale queued rows, so a
@@ -670,7 +751,7 @@ class PostgresRunStore(DurableJobStoreBase):
                 )
         else:
             with self._lock:
-                self._local[run_id] = _LocalJob(work=work)
+                self._local[run_id] = _LocalJob(work=work, lane=lane)
                 self._pending.append(run_id)
             await self._dispatch_now()
         return summary
@@ -710,7 +791,7 @@ class PostgresRunStore(DurableJobStoreBase):
             raise ValueError("source_run_id must not be empty")
         if len(source_run_id) > 255:
             raise ValueError("source_run_id must not exceed 255 characters")
-        summary = await self._import_completed_run_db(
+        return await self._import_completed_run_db(
             tenant_id=DEFAULT_TENANT,
             source_run_id=source_run_id,
             question=clipped_question(question),
@@ -726,8 +807,6 @@ class PostgresRunStore(DurableJobStoreBase):
             created_by_user_id=created_by_user_id,
             created_by_tenant_id=created_by_tenant_id,
         )
-        await self._release_swept_locals()
-        return summary
 
     import_completed_run = bridge_to_loop(aimport_completed_run)
 
@@ -738,11 +817,8 @@ class PostgresRunStore(DurableJobStoreBase):
         workspace_id: str | None = None,
         visible_to: "UserContext | None" = None,
     ) -> dict[str, Any]:
-        """Return a public summary for *run_id*."""
-        await self._expire_lost_executions()
-        summary = await self._summary_db(run_id, workspace_id, visible_to)
-        await self._release_swept_locals()
-        return summary
+        """Return a public summary for *run_id*; like every read, it leaves expiry and retention to the sweep."""
+        return await self._summary_db(run_id, workspace_id, visible_to)
 
     get = bridge_to_loop(aget)
 
@@ -753,10 +829,7 @@ class PostgresRunStore(DurableJobStoreBase):
         visible_to: "UserContext | None" = None,
     ) -> list[dict[str, Any]]:
         """Return public summaries, newest first (unbounded)."""
-        await self._expire_lost_executions()
-        summaries = await self._list_db(workspace_id, visible_to)
-        await self._release_swept_locals()
-        return summaries
+        return await self._list_db(workspace_id, visible_to)
 
     list = bridge_to_loop(alist)
 
@@ -767,9 +840,7 @@ class PostgresRunStore(DurableJobStoreBase):
         visible_to: "UserContext | None" = None,
     ) -> list[dict[str, Any]]:
         """Visible summaries of one agent session, oldest first."""
-        summaries = await self._list_session_runs_db(session_id, visible_to)
-        await self._release_swept_locals()
-        return summaries
+        return await self._list_session_runs_db(session_id, visible_to)
 
     list_session_runs = bridge_to_loop(alist_session_runs)
 
@@ -954,6 +1025,7 @@ class PostgresRunStore(DurableJobStoreBase):
                             runs.c.created_by_user_id,
                             runs.c.workspace_id,
                             runs.c.status,
+                            runs.c.waiting_since,
                         )
                         .where(
                             runs.c.tenant_id == tenant_id,
@@ -999,7 +1071,7 @@ class PostgresRunStore(DurableJobStoreBase):
                         session,
                         str(row["run_id"]),
                         tenant_id,
-                        str(row["status"]),
+                        str(row["status"]), row["waiting_since"],
                         cascade_reason="session_deleting",
                     )
             remaining = tuple(
@@ -1338,9 +1410,7 @@ class PostgresRunStore(DurableJobStoreBase):
         materialised whole on every poll. Keyed on the existing
         ``ix_runs_tenant_created_id`` (created_at, run_id) index.
         """
-        result = await self._list_page_db(workspace_id, visible_to, limit, after)
-        await self._release_swept_locals()
-        return result
+        return await self._list_page_db(workspace_id, visible_to, limit, after)
 
     list_page = bridge_to_loop(alist_page)
 
@@ -1356,27 +1426,26 @@ class PostgresRunStore(DurableJobStoreBase):
     metrics_snapshot = bridge_to_loop(ametrics_snapshot)
 
     async def _metrics_snapshot_db(self) -> RunStoreMetrics:
-        async with self._session("default") as session:
-            rows = (
-                await session.execute(
-                    select(runs.c.status, func.count())
-                    .where(
-                        runs.c.status.in_(
-                            (
-                                RunStatus.QUEUED.value,
-                                RunStatus.RUNNING.value,
-                            )
-                        )
-                    )
-                    .group_by(runs.c.status)
-                )
-            ).all()
-        counts = {status: count for status, count in rows}
-        return RunStoreMetrics(
-            queued=counts.get(RunStatus.QUEUED.value, 0),
-            active=counts.get(RunStatus.RUNNING.value, 0),
-            capacity=None,
-        )
+        from inqtrix.storage.budget_orm import run_budget_accounts as accounts
+
+        continuing = or_(runs.c.started_at.isnot(None), runs.c.parent_run_id.isnot(None))
+        tier = func.coalesce(accounts.c.tier, runs.c.mode)
+        async with self._session(DEFAULT_TENANT) as session:
+            rows = await session.execute(
+                select(runs.c.status, tier, continuing, func.count()).select_from(runs)
+                .outerjoin(accounts, and_(accounts.c.tenant_id == runs.c.tenant_id, accounts.c.run_id == runs.c.run_id,
+                                           runs.c.status == RunStatus.QUEUED.value))
+                .where(runs.c.status.in_(_CLAIM_STATUSES))
+                .group_by(runs.c.status, tier, continuing)
+            )
+        active = 0
+        waiting = Counter()
+        for status, profile, priority, count in rows:
+            if status == RunStatus.RUNNING.value:
+                active += count
+            else:
+                waiting[lane_for(profile, continuing=priority)] += count
+        return RunStoreMetrics(by_lane=dict(waiting), active=active, capacity=None)
 
     async def aowner_user_id(self, run_id: str) -> uuid.UUID | None:
         """The run's creator regardless of visibility (share layer)."""
@@ -1400,7 +1469,7 @@ class PostgresRunStore(DurableJobStoreBase):
         lookup (``owner_user_id`` precedent). Row shape matches the
         owner SSE replay: ``{type, run_id, sequence, created_at, data}``.
         """
-        return await self._poll_events_db(run_id, DEFAULT_TENANT, int(after))
+        return await self._read_events_after(DEFAULT_TENANT, run_id, int(after), None)
 
     events_snapshot = bridge_to_loop(aevents_snapshot)
 
@@ -1657,8 +1726,13 @@ class PostgresRunStore(DurableJobStoreBase):
         *,
         run_id: str,
         chain: list[dict[str, Any]],
+        skip_locked: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-        """Lock a previously probed lineage in canonical root-to-leaf order."""
+        """Lock a previously probed lineage in canonical root-to-leaf order.
+
+        With *skip_locked* a root another transaction holds is not waited
+        for: the lineage counts as not found.
+        """
         locked_path: list[dict[str, Any]] = []
         for expected in reversed(chain):
             locked = (
@@ -1666,7 +1740,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     await session.execute(
                         select(runs)
                         .where(runs.c.run_id == expected["run_id"])
-                        .with_for_update()
+                        .with_for_update(skip_locked=skip_locked and not locked_path)
                     )
                 )
                 .mappings()
@@ -1690,13 +1764,27 @@ class PostgresRunStore(DurableJobStoreBase):
         *,
         actor_user_id: uuid.UUID | None = None,
         use_execution_actor: bool = True,
-    ) -> tuple[dict[str, Any], dict[str, Any], Any | None]:
+    ) -> LockedRunPath:
         """Lock one run lineage root-to-leaf and resolve root authority.
 
         Every execution mutation uses this order. A share revoke locks the
         same canonical root/share pair, so either the mutation commits before
         the revoke or it observes the revoke and cannot persist output.
         """
+        path, _ancestors = await self._lock_execution_lineage_db(
+            session, run_id, actor_user_id=actor_user_id, use_execution_actor=use_execution_actor
+        )
+        return path
+
+    async def _lock_execution_lineage_db(
+        self,
+        session: "AsyncSession",
+        run_id: str,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        use_execution_actor: bool = True,
+    ) -> tuple[LockedRunPath, tuple[str, ...]]:
+        """:meth:`_lock_execution_path_db`, and the run's ancestors on the locked path, the parent first."""
         chain = await self._probe_run_path_db(session, run_id)
 
         root_probe = chain[-1]
@@ -1734,26 +1822,37 @@ class PostgresRunStore(DurableJobStoreBase):
         )
         if not authority_consistent:
             access = None
-        return target, root, access
+        ancestors = tuple(str(item["run_id"]) for item in reversed(locked_path[:-1]))
+        return LockedRunPath(target, root, access), ancestors
 
     async def _lock_system_run_path_db(
         self,
         session: "AsyncSession",
         run_id: str,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Lock lineage for retention/recovery without user authorization."""
+        *,
+        skip_locked: bool = False,
+    ) -> LockedRunPath:
+        """Lock lineage for retention/recovery without user authorization (``access`` stays ``None``).
+
+        Raises:
+            RunNotFound: The lineage is gone or, with *skip_locked*, its root
+                is held by another transaction (a second sweep): a later pass
+                takes it.
+        """
         chain = await self._probe_run_path_db(session, run_id)
         target, root, _locked_path = await self._lock_probed_run_path_db(
-            session, run_id=run_id, chain=chain
+            session, run_id=run_id, chain=chain, skip_locked=skip_locked
         )
-        return target, root
+        return LockedRunPath(target, root, None)
 
     async def _lock_run_subtree_db(
         self,
         session: "AsyncSession",
         run_id: str,
+        *,
+        for_update: bool = True,
     ) -> list[dict[str, Any]]:
-        """Lock one already lineage-locked subtree in root-to-leaf order."""
+        """Lock one already lineage-locked subtree in root-to-leaf order; without *for_update*, only read it."""
         descendants = (
             select(
                 runs.c.run_id,
@@ -1771,20 +1870,17 @@ class PostgresRunStore(DurableJobStoreBase):
                 runs.c.parent_run_id == descendants.c.run_id,
             )
         )
-        return [
-            dict(row)
-            for row in (
-                await session.execute(
-                    select(runs)
-                    .join(
-                        descendants,
-                        descendants.c.run_id == runs.c.run_id,
-                    )
-                    .order_by(descendants.c.depth, runs.c.run_id)
-                    .with_for_update(of=runs)
-                )
-            ).mappings()
-        ]
+        query = (
+            select(runs)
+            .join(
+                descendants,
+                descendants.c.run_id == runs.c.run_id,
+            )
+            .order_by(descendants.c.depth, runs.c.run_id)
+        )
+        if for_update:
+            query = query.with_for_update(of=runs)
+        return [dict(row) for row in (await session.execute(query)).mappings()]
 
     async def _check_execution_authority_db(self, run_id: str) -> None:
         async with self._session(DEFAULT_TENANT) as session:
@@ -1845,8 +1941,41 @@ class PostgresRunStore(DurableJobStoreBase):
         workspace_id: str | None,
         requester_user_id: uuid.UUID | None,
     ) -> None:
+        """Delete one terminal run tree; its checkpoint threads go first, outside every lock and transaction.
+
+        The gate runs twice: once to learn the tree, its transaction ended
+        before the checkpoint store is called, and once more under its locks
+        in the transaction that deletes the rows. A failed cleanup keeps the
+        rows for a retry; a terminal tree admits no new run, so both passes
+        see the same tree.
+        """
+        subtree = await self._deletable_tree_db(run_id, workspace_id, requester_user_id, remove=False)
+        await self._cleanup_checkpoints(subtree)
+        await self._deletable_tree_db(run_id, workspace_id, requester_user_id, remove=True)
+
+    async def _cleanup_checkpoints(self, subtree: Sequence[Mapping[str, Any]]) -> None:
+        """Delete the checkpoint threads of *subtree*'s runs; the caller holds no lock and no transaction.
+
+        Raises:
+            RunCleanupFailed: A thread could not be deleted; its rows stay for a retry.
+        """
+        if self._checkpoint_cleanup is None:
+            return
+        for child in subtree:
+            await self._checkpoint_cleanup(
+                child["run_id"], child["mode"], never_claimed=_never_claimed(child)
+            )
+
+    async def _deletable_tree_db(
+        self,
+        run_id: str,
+        workspace_id: str | None,
+        requester_user_id: uuid.UUID | None,
+        *,
+        remove: bool,
+    ) -> list[dict[str, Any]]:
+        """The gate of a user's delete (owner, workspace, a terminal tree) and the tree; with *remove*, the delete."""
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             access = await lock_resource_access(
                 session,
                 tenant_id=DEFAULT_TENANT,
@@ -1883,18 +2012,13 @@ class PostgresRunStore(DurableJobStoreBase):
                 raise RunNotFound(run_id)
             if row["status"] not in {status.value for status in TERMINAL_RUN_STATUSES}:
                 raise RunActive(run_id)
-            # Parent/root foreign keys cascade through descendants. Their
-            # execution caches must be removed under the same terminal fence.
+            # Parent/root foreign keys cascade through descendants: the whole
+            # tree is terminal, or nothing of it is deleted.
             subtree = await self._lock_run_subtree_db(session, run_id)
             if any(child["status"] not in _TERMINAL_VALUES for child in subtree):
                 raise RunActive(run_id)
-            if self._checkpoint_cleanup is not None:
-                for child in subtree:
-                    await self._checkpoint_cleanup(
-                        child["run_id"],
-                        child["mode"],
-                        never_claimed=_never_claimed(child),
-                    )
+            if not remove:
+                return subtree
             recipients = await revoke_resource_shares(
                 session,
                 tenant_id=row["tenant_id"],
@@ -1913,7 +2037,26 @@ class PostgresRunStore(DurableJobStoreBase):
                 scope="runs",
                 additional_targets=recipients,
             )
+            if row["kind"] == "agent" and row["session_id"]:
+                # Losing the most recent predecessor also ends siblings addressed to
+                # older roots. A later manual success must never revive this chain.
+                sid = row["session_id"]
+                previous = await session.scalar(select(agent_sessions.c.followup_after_run_id).where(
+                    agent_sessions.c.tenant_id == row["tenant_id"], agent_sessions.c.id == sid,
+                ).with_for_update())
+                affected = await session.execute(update(agent_inputs).where(
+                    agent_inputs.c.tenant_id == row["tenant_id"], agent_inputs.c.session_id == sid,
+                    agent_inputs.c.state == "pending", agent_inputs.c.hold_reason.is_(None),
+                    or_(agent_inputs.c.target_run_id == run_id,
+                        and_(previous == run_id, agent_inputs.c.delivery == "next_turn")),
+                ).values(hold_reason="no_confirmed_predecessor"))
+                if affected.rowcount and access.owner_user_id is not None:
+                    await append_user_invalidation(
+                        session, tenant_id=row["tenant_id"], target_user_id=access.owner_user_id,
+                        scope="agent_inputs", resource_type="agent_session", resource_id=sid,
+                    )
             await session.execute(delete(runs).where(runs.c.run_id == run_id))
+            return subtree
 
     async def aresult(
         self,
@@ -1923,9 +2066,7 @@ class PostgresRunStore(DurableJobStoreBase):
         visible_to: "UserContext | None" = None,
     ) -> dict[str, Any]:
         """Return the stored result payload for a completed run."""
-        result = await self._result_db(run_id, workspace_id, visible_to)
-        await self._release_swept_locals()
-        return result
+        return await self._result_db(run_id, workspace_id, visible_to)
 
     result = bridge_to_loop(aresult)
 
@@ -1962,7 +2103,6 @@ class PostgresRunStore(DurableJobStoreBase):
         """Cancel one durable run tree and expose the committed affected ids."""
         summary, cascaded_children = await self._cancel_db(run_id, workspace_id, visible_to)
         await self._release_swept_locals()
-        await self._dispatch_woken_parents()
         self._apply_cancelled_locals(
             run_id,
             str(summary["status"]),
@@ -1988,7 +2128,6 @@ class PostgresRunStore(DurableJobStoreBase):
             control_write,
         )
         await self._release_swept_locals()
-        await self._dispatch_woken_parents()
         return result
 
     authorized_control_write = bridge_to_loop(aauthorized_control_write)
@@ -2044,15 +2183,50 @@ class PostgresRunStore(DurableJobStoreBase):
         self._checkpoint_cleanup = cleanup
 
     async def asweep(self) -> None:
-        """Run the cleanup pass every access runs, without waiting for one.
+        """One pass of the store's maintenance; the API process runs it on a clock, no read runs any of it.
 
-        Its own transaction under the default tenant (like the worker's
-        reconciler), then the post-commit handoffs.
+        In one transaction what expired (the waiting and queued TTL, the
+        stuck-run failsafe) with its post-commit handoffs, then what retention
+        lets go, batch by batch (:meth:`_sweep_retained_runs`): the ordinary
+        window, then the short incognito one. The recovery step is not part
+        of it: it keeps a clock of its own (:meth:`arecover`), so its failure
+        never costs a pass its retention.
         """
-        await self._cleanup_pass_db()
+        async with self._session(DEFAULT_TENANT) as session:
+            await self._expire_db(session)
         await self._release_swept_locals()
+        now = time.time()
+        await self._sweep_retained_runs(
+            runs.c.status.in_(_TERMINAL_VALUES),
+            runs.c.finished_at.isnot(None),
+            runs.c.finished_at < now - self._completed_ttl_seconds,
+        )
+        await self._sweep_retained_runs(self._incognito_expired(now))
 
     sweep = bridge_to_loop(asweep)
+
+    async def arecover(self) -> None:
+        """The recovery step, on a clock of its own and once at the start: a restart sweep still due, then lost executions.
+
+        Without a reader or an open stream a run no process executes ends
+        here within the interval, and its terminal event wakes an attached
+        stream.
+        """
+        await self._recover()
+
+    def _incognito_expired(self, now: float) -> Any:
+        """An incognito run whose window after it finished has passed.
+
+        The one predicate of the incognito window: the sweep deletes these
+        rows, and every read leaves them out until it has, so the window
+        holds between two sweeps as well.
+        """
+        return and_(
+            runs.c.incognito.is_(True),
+            runs.c.status.in_(_TERMINAL_VALUES),
+            runs.c.finished_at.isnot(None),
+            runs.c.finished_at < now - self._incognito_ttl_seconds,
+        )
 
     async def adelete(
         self,
@@ -2070,7 +2244,6 @@ class PostgresRunStore(DurableJobStoreBase):
         still-active run.
         """
         await self._delete_db(run_id, workspace_id, requester_user_id)
-        await self._release_swept_locals()
         with self._lock:
             self._local.pop(run_id, None)
             try:
@@ -2087,30 +2260,44 @@ class PostgresRunStore(DurableJobStoreBase):
         workspace_id: str | None = None,
         visible_to: "UserContext | None" = None,
         stream: bool = True,
-    ) -> PollingJobSubscription:
-        """Subscribe to a run's event stream with full stored replay.
+        after: int = 0,
+        limit: int = EVENT_PAGE_LIMIT,
+    ) -> TailSubscription:
+        """Subscribe to a run's event stream with its stored replay after *after*.
 
-        ``stream=False`` serves a one-shot replay read (the JSON polling
-        fallback): same visibility check and replay, but no poller
-        thread, no registration, no viewer-metric observation.
+        A stream of a running run joins the store's tail on the running loop once its visibility is
+        checked, under the tenant of the row that passed the check, and before it reads its replay, page
+        by page; its live frames come from the tail. ``stream=False`` serves a one-shot replay read (the
+        JSON polling fallback): same visibility check, one page of at most *limit* events, no viewer.
         """
-        await self._expire_lost_executions()
-        tenant_id, replay = await self._replay_db(run_id, workspace_id, visible_to)
-        await self._release_swept_locals()
-        return PollingJobSubscription(
-            self,
+        joined: list[Any] = []
+
+        def join(row: Mapping[str, Any]) -> None:
+            if stream and row["status"] not in _TERMINAL_VALUES:
+                joined.append(self._tail.join(TailKey(row["tenant_id"], run_id), head=int(row["event_seq"])))
+
+        try:
+            page = await self._replay_db(
+                run_id, workspace_id, visible_to, after=after, limit=limit, every_page=stream, on_visible=join
+            )
+        except BaseException:
+            for viewer in joined:
+                viewer.leave()
+            raise
+        if page.terminal:
+            for viewer in joined:
+                viewer.leave()
+            joined.clear()
+        return TailSubscription(
             run_id,
-            tenant_id,
-            replay,
-            terminal_events=_TERMINAL_EVENT_TYPES,
-            thread_label="inqtrix-run-events",
-            stream=stream,
+            after=after,
+            replay=page.events,
+            terminal=page.terminal,
+            has_more=page.has_more,
+            viewer=joined[0] if joined else None,
         )
 
     subscribe = bridge_to_loop(asubscribe)
-
-    def unsubscribe(self, run_id: str, queue: Queue) -> None:
-        """Parity no-op: polling subscriptions detach via ``close()``."""
 
     async def aemit(
         self,
@@ -2120,7 +2307,7 @@ class PostgresRunStore(DurableJobStoreBase):
         *,
         fence_attempt: int | None = None,
     ) -> bool:
-        """Append one event (plus snapshot companion) to the run.
+        """Append one event to the run; a snapshot it carries becomes the run's.
 
         With *fence_attempt* set (worker handles), events from a
         superseded attempt are dropped with a visible log instead of
@@ -2128,9 +2315,99 @@ class PostgresRunStore(DurableJobStoreBase):
         where the event was dropped, for that reason or because the run
         is terminal.
         """
-        return await self._emit_db(run_id, event_type, payload or {}, fence_attempt)
+        outcomes = await self.aflush_events(
+            run_id, [PendingEvent(event_type, payload or {})], fence_attempt
+        )
+        return outcomes[0] is EventOutcome.LANDED
 
-    emit = bridge_to_loop(aemit)
+    def emit(
+        self,
+        run_id: str,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        fence_attempt: int | None = None,
+    ) -> bool:
+        """:meth:`aemit` for code on a thread of the transition lane."""
+        outcomes = self.flush_events(
+            run_id, [PendingEvent(event_type, payload or {})], fence_attempt
+        )
+        return outcomes[0] is EventOutcome.LANDED
+
+    async def aflush_events(
+        self,
+        run_id: str,
+        events: Sequence[PendingEvent],
+        fence_attempt: int | None = None,
+        *,
+        landed: Callable[[int], None] | None = None,
+    ) -> list[EventOutcome]:
+        """Write *events* to the run's log in one transaction; one outcome per event.
+
+        *landed* learns the run's newest sequence once the transaction that stored the events committed; a flush
+        that stored nothing does not call it.
+
+        Raises:
+            AuthorizationRevoked: The execution authority changed; nothing is written.
+        """
+        if not events:
+            return []
+        types = ", ".join(event.event_type for event in events)
+        async with self._session(DEFAULT_TENANT) as session:
+            locking = time.monotonic()
+            path = await self._lock_execution_path_db(session, run_id)
+            lock_wait = time.monotonic() - locking
+            if path.access is None:
+                raise AuthorizationRevoked(
+                    "run event discarded after execution authority changed"
+                )
+            if fence_attempt is not None:
+                # Atomic fence: the sequence allocation itself carries
+                # the ownership condition, so a takeover between a
+                # check and the write cannot interleave zombie events.
+                fenced_seq = (
+                    await session.execute(
+                        update(runs)
+                        .where(
+                            runs.c.run_id == run_id,
+                            runs.c.claimed_by == self._worker_id,
+                            runs.c.attempt == fence_attempt,
+                        )
+                        .values(event_seq=runs.c.event_seq + 0)
+                        .returning(runs.c.event_seq)
+                    )
+                ).scalar_one_or_none()
+                if fenced_seq is None:
+                    log.warning(
+                        "Events %s for run %s discarded; the run now belongs to another "
+                        "worker attempt.",
+                        types,
+                        run_id,
+                    )
+                    return [EventOutcome.SUPERSEDED] * len(events)
+            status = str(path.target["status"])
+            if status in _TERMINAL_VALUES:
+                # The log's ends-terminal invariant is what stops SSE
+                # streams; post-terminal signals are dropped LOUDLY
+                # (memory parity) — finished-run clients reconcile via
+                # the REST reads.
+                log.warning(
+                    "Events %s for run %s discarded: the run is already terminal (%s), "
+                    "and the event log ends with the terminal event.",
+                    types,
+                    run_id,
+                    status,
+                )
+                return [EventOutcome.DROPPED_TERMINAL] * len(events)
+            written = await append_events(session, path, events, status=status, project=True)
+        if landed is not None and run_id in written:
+            landed(written[run_id])
+        metrics = active_metrics()
+        if metrics is not None:
+            metrics.observe_event_flush(events=len(events), lock_wait_seconds=lock_wait)
+        return [EventOutcome.LANDED] * len(events)
+
+    flush_events = bridge_to_loop(aflush_events)
 
     async def acomplete(
         self,
@@ -2139,6 +2416,7 @@ class PostgresRunStore(DurableJobStoreBase):
         *,
         snapshot: dict[str, Any] | None = None,
         fence_attempt: int | None = None,
+        full_answer: bool = False,
     ) -> bool:
         """Store the final result and mark the run completed.
 
@@ -2152,6 +2430,7 @@ class PostgresRunStore(DurableJobStoreBase):
             run_id,
             RunStatus.COMPLETED,
             fence_attempt=fence_attempt,
+            full_answer=full_answer,
             result=dict(result),
             snapshot=dict(snapshot) if snapshot else None,
             event_builder=lambda row_snapshot: (
@@ -2179,6 +2458,8 @@ class PostgresRunStore(DurableJobStoreBase):
         message: str,
         *,
         error_type: str = "server_error",
+        meter: str | None = None,
+        detail_code: str = "",
         fence_attempt: int | None = None,
     ) -> bool:
         """Mark a run failed with a sanitized error payload.
@@ -2187,6 +2468,10 @@ class PostgresRunStore(DurableJobStoreBase):
             ``True`` when the transition landed (see :meth:`complete`).
         """
         error = {"message": sanitize_error(message), "type": error_type}
+        if meter:
+            error["meter"] = meter
+        if detail_code:
+            error["code"] = detail_code
         landed = await self._terminal_db(
             run_id,
             RunStatus.FAILED,
@@ -2248,11 +2533,9 @@ class PostgresRunStore(DurableJobStoreBase):
         The executing closure returns right after; the local job
         (no-queue mode) is retained by the dispatch worker so
         :meth:`resume_run` can re-dispatch the same closure. Only the
-        two waiting statuses are accepted, and only from RUNNING. When
-        a cancel request is already pending, the run is CANCELLED
-        instead of parked, with the reason of the last request — a
-        cancelled assignment must not sit in a waiting status until
-        its TTL (memory-store parity).
+        waiting statuses are accepted, and only from RUNNING. A pending
+        stop returns False so the caller can settle the segment before
+        it completes the cancellation.
         """
         waiting = RunStatus(status)
         if waiting not in WAITING_RUN_STATUSES:
@@ -2281,8 +2564,7 @@ class PostgresRunStore(DurableJobStoreBase):
         # re-dispatch to this worker's unwind, exactly like resume_run).
         await self._dispatch_woken_parents()
         if not parked:
-            # Resolved as a cancel (a cancel request was pending):
-            # nothing is retained, the unwind cleans up normally.
+            # A pending stop prevented the park. No resume will be scheduled.
             with self._lock:
                 local = self._local.get(run_id)
                 if local is not None:
@@ -2299,6 +2581,7 @@ class PostgresRunStore(DurableJobStoreBase):
         actor_user_id: uuid.UUID | None = None,
         execution_scopes: frozenset[str] = frozenset(),
         control_write: Any = None,
+        budget_extension: BudgetExtension | None = None,
     ) -> dict[str, Any]:
         """Move a waiting run back to QUEUED and dispatch it.
 
@@ -2347,11 +2630,12 @@ class PostgresRunStore(DurableJobStoreBase):
             actor_user_id,
             execution_scopes,
             control_write,
+            budget_extension,
         )
         await self._release_swept_locals()
         if self._dispatch_queue is not None:
             try:
-                await self._dispatch_queue.enqueue(run_id=run_id, tenant_id=DEFAULT_TENANT)
+                await self._dispatch_queue.enqueue(run_id=run_id, tenant_id=DEFAULT_TENANT, lane=TierLane.CONTINUATION)
             except Exception:  # noqa: BLE001 — row committed; reconciler heals
                 log.warning(
                     "Resume dispatch for run %s could not be sent; the reconciler will "
@@ -2386,9 +2670,7 @@ class PostgresRunStore(DurableJobStoreBase):
         Authorization happens on the PARENT (the route resolves it via
         :meth:`get` first); children inherit that access.
         """
-        children = await self._children_db(run_id)
-        await self._release_swept_locals()
-        return children
+        return await self._children_db(run_id)
 
     children = bridge_to_loop(achildren)
 
@@ -2401,27 +2683,35 @@ class PostgresRunStore(DurableJobStoreBase):
         *,
         allow_takeover: bool,
         workflow_contracts: Mapping[str, int],
+        restart_inputs: Mapping[str, type[BaseModel]] | None = None,
     ) -> ClaimedRun | None:
         """Atomically claim one run for execution.
+
+        A ``running`` run is taken over only once its lease ran out, by the
+        database clock: a living lease belongs to a holder that still renews
+        it, whatever message arrives. The claim writes this store's lease
+        (:attr:`lease_seconds`), or none.
 
         Args:
             run_id: Run to claim.
             tenant_id: Tenant carried in the dispatch message.
-            allow_takeover: Permit claiming a run already marked
-                ``running`` — only correct for redeliveries (the
-                previous worker stopped heartbeating); fresh duplicate
-                messages must NOT take over a healthy execution.
+            allow_takeover: The message is a redelivery (the previous
+                holder's stream entry fell silent): it also takes a
+                ``running`` run that holds no lease, as a claim of the API
+                process leaves it.
+            restart_inputs: Input schemas for workflows without checkpoint state.
             workflow_contracts: The contract this worker carries per
                 registered mode. A run is executed only under the contract
                 it is bound to; a run that never ran takes the worker's.
 
         Returns:
             The claim with its fencing ``attempt``, or ``None`` when
-            the run is terminal, missing, or running elsewhere, or when
-            its binding ended it (an older contract with stored state, or
-            a retired mode).
+            the run is terminal, missing, or running under a living lease or
+            elsewhere, or when its binding ended it (an older contract with
+            stored state, or a retired mode).
 
         Raises:
+            ClaimDeferred: The personal limit blocks this queued root.
             RunBindingNewer: The run is bound to a newer contract; the
                 claim rolled back.
             WorkflowUnavailable: The run's mode is not registered here;
@@ -2432,6 +2722,7 @@ class PostgresRunStore(DurableJobStoreBase):
             tenant_id,
             allow_takeover=allow_takeover,
             workflow_contracts=workflow_contracts,
+            restart_inputs=restart_inputs,
         )
         # A run the claim ended may have been a parent's last open child: the
         # woken parent goes out now, not with this process's next write.
@@ -2439,6 +2730,29 @@ class PostgresRunStore(DurableJobStoreBase):
         return claimed
 
     claim_for_execution = bridge_to_loop(aclaim_for_execution)
+
+    async def arenew_leases(self, tenant_id: str, attempts: Mapping[str, int]) -> set[str]:
+        """Renew the leases of the runs this worker holds, each at the attempt named in *attempts*.
+
+        Returns:
+            The runs whose lease was renewed; a run held elsewhere, at another
+            attempt, no longer running, or locked by another transaction is
+            left out.
+        """
+        return await self._renew_leases_db(
+            tenant_id, attempts, key=runs.c.run_id, running=(RunStatus.RUNNING.value,)
+        )
+
+    async def astale_running(self, *, grace_seconds: float) -> list[tuple[str, str, int]]:
+        """Running ``(run_id, tenant_id, attempt)`` whose lease ran out longer than *grace_seconds* ago.
+
+        Feed of the worker's reconcile for runs whose holder died after the
+        broker lost their messages: a fresh delivery takes such a run over.
+        A run without a lease never appears.
+        """
+        return await self._expired_leases_db(
+            key=runs.c.run_id, running=(RunStatus.RUNNING.value,), grace_seconds=grace_seconds
+        )
 
     async def aend_outdated_waits(self, workflow_contracts: Mapping[str, int]) -> int:
         """End parked runs this worker could no longer resume, at once.
@@ -2553,7 +2867,6 @@ class PostgresRunStore(DurableJobStoreBase):
             actor_user_id=actor_user_id,
         )
         await self._release_swept_locals()
-        await self._dispatch_woken_parents()
         for run_id, status, affected in trees:
             self._apply_cancelled_locals(run_id, status, affected)
         return outcome
@@ -2578,24 +2891,39 @@ class PostgresRunStore(DurableJobStoreBase):
 
     dispatch_status = bridge_to_loop(adispatch_status)
 
-    async def astale_queued_runs(self, *, older_than_seconds: float) -> list[tuple[str, str]]:
-        """Queued ``(run_id, tenant_id)`` pairs older than the threshold.
+    async def aqueued_dispatches(
+        self, *, older_than_seconds: float = 0, run_ids: Sequence[str] | None = None,
+    ) -> list[tuple[str, str, TierLane | None]]:
+        """Read a single dispatch snapshot for deferred jobs or queue recovery.
 
-        Re-enqueue feed for the worker's reconciler: a crash between
-        the run-row insert and the stream ``XADD`` leaves the row
-        queued with no message; re-dispatching is safe because fresh
-        duplicates never take over a healthy execution.
+        For an explicit batch, a missing row no longer waits and a missing
+        lane means the actor is still at capacity. Recovery skips those
+        blocked rows, except on broker rebuild when every row needs delivery.
         """
-        return await self._stale_queued_db(older_than_seconds)
+        condition = (
+            runs.c.run_id.in_(run_ids) if run_ids is not None
+            else func.coalesce(runs.c.queued_since, runs.c.created_at) < time.time() - older_than_seconds
+        )
+        async with self._session(DEFAULT_TENANT) as session:
+            rows = await self._queued_capacity(session, condition)
+        if run_ids is not None:
+            return [(rid, tenant, lane if ready else None) for rid, tenant, ready, lane in rows]
+        return [(rid, tenant, lane) for rid, tenant, ready, lane in rows if ready or older_than_seconds == 0]
 
-    stale_queued_runs = bridge_to_loop(astale_queued_runs)
+    queued_dispatches = bridge_to_loop(aqueued_dispatches)
 
     # -- in-process execution hooks (no-queue mode) ---------------------- #
 
     def _make_claimed_handle(self, run_id: str, cancel_event, claimed: ClaimedRun) -> RunHandle:
-        """The in-process handle names the segment and the attempt of its claim."""
+        """The in-process handle names the segment, the attempt and the progress route of its claim."""
         return RunHandle(
-            self, run_id, cancel_event, segment_id=claimed.segment_id, segment_attempt=claimed.attempt
+            self,
+            run_id,
+            cancel_event,
+            segment_id=claimed.segment_id,
+            segment_attempt=claimed.attempt,
+            previous_budget=claimed.previous_budget,
+            progress_route=claimed.progress_route,
         )
 
     def _enter_execution_telemetry(
@@ -2677,22 +3005,18 @@ class PostgresRunStore(DurableJobStoreBase):
         )
         await self._dispatch_woken_parents()
 
-    # -- subscription poll bridge ----------------------------------------- #
+    # -- the tail's read ---------------------------------------------------- #
 
-    def _events_after(
-        self, run_id: str, tenant_id: str, after_sequence: int
+    async def _read_events_after(
+        self, tenant_id: str, run_id: str, after: int, limit: int | None
     ) -> list[dict[str, Any]]:
-        return self._call(self._poll_events_db(run_id, tenant_id, after_sequence))
+        """The stored events of a run after *after*, at most *limit*: the read of the store's tail and of the admin drawer.
 
-    async def _poll_events_db(
-        self, run_id: str, tenant_id: str, after_sequence: int
-    ) -> list[dict[str, Any]]:
-        # The fence hook on the poll path is what lets an ALREADY
-        # ATTACHED stream self-heal: the next subscription poll
-        # terminalizes a lost run, reads its terminal event, and closes
-        # the stream.
-        await self._expire_lost_executions()
-        return await self._events_after_db(run_id, tenant_id, after_sequence)
+        A lost run reaches an attached stream through the recovery step
+        (:meth:`arecover`): its terminal event wakes the tail.
+        """
+        async with self._session(tenant_id) as session:
+            return await self._fetch_events(session, run_id, after, limit)
 
     # -- lost-execution fence (no-queue mode) ----------------------------- #
 
@@ -2745,12 +3069,22 @@ class PostgresRunStore(DurableJobStoreBase):
             )
             return True
 
+    async def _restart_sweep_db(self) -> None:
+        async with self._session(DEFAULT_TENANT) as session:
+            # The flag clears once THIS transaction committed: a sweep that
+            # rolls back stays due for a later pass.
+            self._retire_restart_sweep_after_commit(session)
+            woken = await self._recover_orphans_db(session)
+            self._register_post_commit_handoffs(session, woken_parent_ids=woken)
+        await self._release_swept_locals()
+
     # -- async database operations ----------------------------------------- #
 
     async def _admit_agent_child_db(
         self,
         session: "AsyncSession",
         fields: dict[str, Any],
+        expected_parent_attempt: int | None = None,
     ) -> dict[str, Any] | None:
         """Canonicalize one child and serialize it against tree cancellation.
 
@@ -2816,6 +3150,13 @@ class PostgresRunStore(DurableJobStoreBase):
             or bool(root["cancel_requested"])
         ):
             raise RunParentInactive("agent child parent or root is no longer active")
+        if expected_parent_attempt is not None:
+            ensure_run_attempt(
+                status=str(parent["status"]),
+                attempt=int(parent["attempt"]),
+                cancel_requested=bool(parent["cancel_requested"]),
+                expected_attempt=expected_parent_attempt,
+            )
         fields["root_run_id"] = canonical_root_id
         fields["created_by_user_id"] = root["created_by_user_id"]
         fields["created_by_tenant_id"] = root["created_by_tenant_id"]
@@ -2826,14 +3167,50 @@ class PostgresRunStore(DurableJobStoreBase):
         return None
 
     async def _submit_db(
-        self, *, tenant_id: str, **fields: Any
+        self,
+        *,
+        tenant_id: str,
+        expected_parent_attempt: int | None = None,
+        child_batch_size: int = 1,
+        root_budget: RootBudget | None = None,
+        run_quota: RunQuota | None = None,
+        followup: Followup | None = None,
+        **fields: Any,
     ) -> tuple[dict[str, Any], bool]:
         async with self._session(tenant_id) as session:
-            await self._cleanup_db(session)
-            existing = await self._admit_agent_child_db(session, fields)
+            # Admission counts what expiry ends: a parked run whose wait ran
+            # out still holds its agent session, a queued or stuck run a slot.
+            await self._expire_db(session)
+            existing = await self._admit_agent_child_db(
+                session, fields, expected_parent_attempt
+            )
             if existing is not None:
                 return existing, False
+            effective_actor_user_id = fields.get("execution_actor_user_id")
+            if effective_actor_user_id is not None and not await lock_active_users(
+                session,
+                tenant_id=tenant_id,
+                user_ids=(effective_actor_user_id,),
+                exclude_erasing=followup is not None,
+            ):
+                raise RunNotFound("inactive submitting user")
             session_id = fields.get("session_id")
+            if followup is not None:
+                # The completed root precedes the session lock, as it does on input admission.
+                if not followup.matches(
+                    fields["kind"], fields["mode"], fields.get("parent_run_id"), session_id,
+                    tenant_id, effective_actor_user_id, fields.get("workspace_id"),
+                ):
+                    raise RunSessionActive(str(session_id))
+                previous = await session.scalar(select(runs.c.run_id).where(
+                    runs.c.tenant_id == tenant_id, runs.c.run_id == followup.predecessor,
+                    runs.c.session_id == session_id, runs.c.kind == "agent", runs.c.parent_run_id.is_(None),
+                    runs.c.created_by_user_id.is_not_distinct_from(followup.author),
+                    runs.c.workspace_id.is_not_distinct_from(followup.workspace_id),
+                    runs.c.status == RunStatus.COMPLETED.value, runs.c.cancel_requested.is_(False),
+                ).with_for_update())
+                if previous is None:
+                    raise RunSessionActive(str(session_id))
             session_table = None
             if session_id and fields.get("kind") in {"agent", "agent_child"}:
                 session_table = agent_sessions
@@ -2844,8 +3221,12 @@ class PostgresRunStore(DurableJobStoreBase):
             ):
                 session_table = knowledge_sessions
             if session_table is not None:
-                active_session = await session.scalar(
-                    select(session_table.c.id)
+                root = fields.get("kind") == "agent" and not fields.get("parent_run_id")
+                columns = [session_table.c.id]
+                if root:
+                    columns.append(agent_sessions.c.followup_after_run_id)
+                active_session = (await session.execute(
+                    select(*columns)
                     .where(
                         session_table.c.tenant_id == tenant_id,
                         session_table.c.id == session_id,
@@ -2858,16 +3239,19 @@ class PostgresRunStore(DurableJobStoreBase):
                         session_table.c.lifecycle_status == "active",
                     )
                     .with_for_update()
-                )
+                )).first()
                 if active_session is None:
                     raise RunSessionActive(str(session_id))
-            effective_actor_user_id = fields.get("execution_actor_user_id")
-            if effective_actor_user_id is not None and not await lock_active_users(
-                session,
-                tenant_id=tenant_id,
-                user_ids=(effective_actor_user_id,),
-            ):
-                raise RunNotFound("inactive submitting user")
+                if followup is not None and active_session.followup_after_run_id != followup.predecessor:
+                    raise RunSessionActive(str(session_id))
+                if root and active_session.followup_after_run_id is not None:
+                    first = first_turn_id(tenant_id, session_id)
+                    cleared = await session.scalar(update(agent_sessions).where(
+                        agent_sessions.c.tenant_id == tenant_id, agent_sessions.c.id == session_id,
+                        first == followup.row.input_id if followup else first.is_(None),
+                    ).values(followup_after_run_id=None).returning(agent_sessions.c.id))
+                    if cleared is None:
+                        raise RunSessionActive(str(session_id))
             queued = await session.scalar(
                 select(func.count())
                 .select_from(runs)
@@ -2884,41 +3268,26 @@ class PostgresRunStore(DurableJobStoreBase):
                 raise RunQueueFull("native run queue is full")
             if (
                 self._max_concurrent_per_user is not None
+                and fields.get("parent_run_id") is None
                 and effective_actor_user_id is not None
             ):
-                # Fairness bound UNDER the global cap, counted in the SAME
-                # transaction as the insert. COUNTED: QUEUED+RUNNING
-                # standard runs and agent CHILDREN (the runs that occupy
-                # an execution slot). EXCLUDED: WAITING runs (parked,
-                # slot-free) AND agent PARENTS (kind='agent'), which park
-                # immediately and must not contend against their own
-                # children for the user's budget. Scope is created_by_user_id
-                # only (single-tenant today; see the memory-store note).
-                #
-                # APPROXIMATE bound: under READ COMMITTED the COUNT takes
-                # no lock on the counted rows, so N concurrent submits by
-                # one user can each observe cap-1 and all pass, transiently
-                # reaching up to cap+N-1. That is acceptable for a
-                # fairness bound (the memory store IS exact under its
-                # lock); a hard guarantee would need SELECT FOR UPDATE on
-                # a per-user sentinel or SERIALIZABLE retry, at real
-                # hot-path cost. The docstring calls this out.
+                # Concurrent admissions may see the same count under READ COMMITTED.
                 in_flight = await session.scalar(
-                    select(func.count())
-                    .select_from(runs)
-                    .where(
+                    select(func.count()).select_from(runs).where(
                         runs.c.execution_actor_user_id == effective_actor_user_id,
-                        runs.c.kind != "agent",
-                        runs.c.status.in_(
-                            (
-                                RunStatus.QUEUED.value,
-                                RunStatus.RUNNING.value,
-                            )
-                        ),
+                        runs.c.parent_run_id.is_(None),
+                        runs.c.status.in_(_CLAIM_STATUSES),
                     )
                 )
                 if (in_flight or 0) >= self._max_concurrent_per_user:
                     raise RunPerUserLimit("per-user in-flight run cap reached")
+
+            if run_quota is not None:
+                from inqtrix.storage.quota_postgres import admit_run_in
+
+                if (run_quota.subject.tenant_id, run_quota.subject.user_id) != (tenant_id, effective_actor_user_id):
+                    raise RunNotFound("invalid submitting account")
+                await admit_run_in(session, run_quota, followup.charge_id if followup else None)
 
             # Never before this store's construction: the restart sweep
             # spares every row this process created by that bound.
@@ -2934,27 +3303,38 @@ class PostgresRunStore(DurableJobStoreBase):
                 if _ACTIVE_AGENT_SESSION_CONSTRAINT in str(exc.orig):
                     raise RunSessionActive(fields.get("session_id")) from exc
                 raise
+            if root_budget is not None:
+                await insert_root(session, tenant_id, run_id, root_budget)
+            elif fields.get("kind") == "agent_child" and self.budget_transitions is not None:
+                await insert_child(
+                    session, tenant_id, self.budget_transitions,
+                    fields["root_run_id"], fields["parent_run_id"], run_id, child_batch_size,
+                )
+            if followup is not None:
+                bound = await session.scalar(update(agent_inputs).where(
+                    agent_inputs.c.input_id == followup.row.input_id,
+                    agent_inputs.c.author_user_id.is_not_distinct_from(effective_actor_user_id),
+                    agent_inputs.c.state == "pending",
+                ).values(state="claimed", followup_run_id=run_id).returning(agent_inputs.c.input_id))
+                if not bound:
+                    raise RunSessionActive(str(session_id))
+                if effective_actor_user_id is not None:
+                    await append_user_invalidation(
+                        session, tenant_id=tenant_id, target_user_id=effective_actor_user_id, scope="agent_inputs",
+                        resource_type="agent_session", resource_id=session_id,
+                    )
             position = await self._queue_position_db(session, created_at)
-            await self._append_events_db(
+            await append_events(
                 session,
-                run_id,
-                tenant_id,
-                expand_run_event(
-                    RUN_QUEUED_EVENT,
-                    {"status": "queued", "queue_position": position},
-                    status=RunStatus.QUEUED.value,
-                )[1],
-            )
-            await self._project_child_progress_db(
-                session,
-                child_run_id=run_id,
-                kind=str(fields.get("kind") or "standard"),
-                parent_run_id=fields.get("parent_run_id"),
-                request_payload=fields.get("request_payload") or {},
-                run_status=RunStatus.QUEUED.value,
-                event_type=RUN_QUEUED_EVENT,
-                payload={"status": "queued", "queue_position": position},
-                snapshot={},
+                LockedRunPath.of_written_run(run_id),
+                [
+                    PendingEvent(
+                        RUN_QUEUED_EVENT,
+                        {"status": "queued", "queue_position": position},
+                    )
+                ],
+                status=RunStatus.QUEUED.value,
+                project=True,
             )
             await append_resource_effects(
                 session,
@@ -3023,7 +3403,6 @@ class PostgresRunStore(DurableJobStoreBase):
             "error": error,
         }
         async with self._session(tenant_id) as session:
-            await self._cleanup_db(session)
             if created_by_user_id is not None and not await lock_active_users(
                 session,
                 tenant_id=tenant_id,
@@ -3197,9 +3576,12 @@ class PostgresRunStore(DurableJobStoreBase):
         """The row plus the share grant that admitted it (if any).
 
         Shared-in runs bypass the workspace namespace filter — they
-        carry the grantor's workspace id.
+        carry the grantor's workspace id. An incognito run past its window
+        is not found, swept or not.
         """
-        query = select(runs).where(runs.c.run_id == run_id)
+        query = select(runs).where(
+            runs.c.run_id == run_id, ~self._incognito_expired(time.time())
+        )
         if for_update:
             query = query.with_for_update()
         row = (await session.execute(query)).mappings().first()
@@ -3278,26 +3660,25 @@ class PostgresRunStore(DurableJobStoreBase):
                 owner_members.c.tenant_id == DEFAULT_TENANT,
                 owner_members.c.user_id == owner_user_id,
                 recipient_members.c.user_id == recipient_user_id,
-            )
+            ).correlate(runs)
         )
 
-    def _share_permission_expr(self, visible_to: "UserContext"):
-        """Correlated accepted-share permission for run list queries."""
+    def _share_permission_expr(self, tenant_id, actor):
+        """Correlated accepted-share permission for list and dispatch queries."""
         if not self._sharing_enabled:
             return literal(None, type_=resource_shares.c.permission.type)
-        principal = visible_to.principal
         criteria = [
-            resource_shares.c.tenant_id == principal.tenant_id,
+            resource_shares.c.tenant_id == tenant_id,
             resource_shares.c.resource_type == "run",
             resource_shares.c.resource_id == runs.c.run_id,
-            resource_shares.c.recipient_user_id == principal.user_id,
+            resource_shares.c.recipient_user_id == actor,
             resource_shares.c.accepted_at.isnot(None),
             resource_shares.c.revoked_at.is_(None),
         ]
         if self._restrict_to_workspace_members:
             criteria.append(
                 self._common_workspace_exists(
-                    runs.c.created_by_user_id, principal.user_id
+                    runs.c.created_by_user_id, actor
                 )
             )
         return (
@@ -3350,7 +3731,6 @@ class PostgresRunStore(DurableJobStoreBase):
         visible_to: "UserContext | None",
     ) -> dict[str, Any]:
         async with self._denials_audited(visible_to), self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             row, shared = await self._visible_row_db(
                 session, run_id, workspace_id, visible_to
             )
@@ -3385,10 +3765,12 @@ class PostgresRunStore(DurableJobStoreBase):
 
         The single definition of who may see a run, used by both the
         unbounded ``_list_db`` and the paginated ``_list_page_db`` so the
-        two can never drift.
+        two can never drift. An incognito run past its window is left out,
+        swept or not.
         """
+        query = query.where(~self._incognito_expired(time.time()))
         if visible_to is not None:
-            shared_permission = self._share_permission_expr(visible_to)
+            shared_permission = self._share_permission_expr(visible_to.principal.tenant_id, visible_to.principal.user_id)
             owned = and_(
                 runs.c.created_by_user_id == visible_to.principal.user_id,
                 runs.c.created_by_tenant_id == visible_to.principal.tenant_id,
@@ -3444,7 +3826,6 @@ class PostgresRunStore(DurableJobStoreBase):
         visible_to: "UserContext | None",
     ) -> list[dict[str, Any]]:
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             query = self._apply_run_visibility(
                 # run_id tiebreaker matches list_page's keyset order, so the
                 # unbounded internal read and the paginated HTTP endpoint agree
@@ -3490,7 +3871,6 @@ class PostgresRunStore(DurableJobStoreBase):
         after: tuple[float, str] | None,
     ) -> tuple[list[dict[str, Any]], str | None]:
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             query = self._apply_run_visibility(
                 _summary_select(),
                 workspace_id,
@@ -3533,13 +3913,15 @@ class PostgresRunStore(DurableJobStoreBase):
                     else None
                 )
                 summaries.append(
-                    build_run_summary(
-                        _summary_view(row),
-                        queue_position=positions.get(row["run_id"]),
-                        access=_access_annotation(
-                            shared,
-                            owner_user_id=row["created_by_user_id"],
-                        ),
+                    run_list_summary(
+                        build_run_summary(
+                            _summary_view(row),
+                            queue_position=positions.get(row["run_id"]),
+                            access=_access_annotation(
+                                shared,
+                                owner_user_id=row["created_by_user_id"],
+                            ),
+                        )
                     )
                 )
             return summaries, next_cursor
@@ -3551,7 +3933,6 @@ class PostgresRunStore(DurableJobStoreBase):
         visible_to: "UserContext | None",
     ) -> dict[str, Any]:
         async with self._denials_audited(visible_to), self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             row, _shared = await self._visible_row_db(
                 session, run_id, workspace_id, visible_to
             )
@@ -3572,7 +3953,6 @@ class PostgresRunStore(DurableJobStoreBase):
     ) -> Any:
         """Run a control callback in the transaction that locks the run root."""
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             actor_user_id = (
                 visible_to.principal.user_id if visible_to is not None else None
             )
@@ -3599,7 +3979,6 @@ class PostgresRunStore(DurableJobStoreBase):
         the same complete tree as the in-memory store.
         """
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             actor_user_id = (
                 visible_to.principal.user_id if visible_to is not None else None
             )
@@ -3624,7 +4003,7 @@ class PostgresRunStore(DurableJobStoreBase):
             # parent's; children inherit it). The per-child
             # wake probe no-ops here: the parent went terminal first.
             woken = await self._cancel_row_db(
-                session, run_id, row["tenant_id"], row["status"]
+                session, run_id, row["tenant_id"], row["status"], row["waiting_since"]
             )
             subtree = await self._cancel_live_subtree_db(session, run_id, reason=None)
             cascaded = list(subtree.run_ids[1:])
@@ -3699,7 +4078,7 @@ class PostgresRunStore(DurableJobStoreBase):
                 session,
                 descendant_id,
                 str(descendant["tenant_id"]),
-                status,
+                status, descendant["waiting_since"],
                 cascade_reason=reason,
             )
             if woken_parent is not None:
@@ -3781,6 +4160,7 @@ class PostgresRunStore(DurableJobStoreBase):
         run_id: str,
         tenant_id: str,
         status: str,
+        since: float | None,
         *,
         cascade_reason: str | None = None,
     ) -> str | None:
@@ -3806,7 +4186,7 @@ class PostgresRunStore(DurableJobStoreBase):
         """
         if status in _WAITING_VALUES:
             landed, woken_parent = await self._cancel_waiting_row_db(
-                session, run_id, tenant_id, cascade_reason=cascade_reason
+                session, run_id, tenant_id, status, since, cascade_reason=cascade_reason
             )
             if landed:
                 return woken_parent
@@ -3887,18 +4267,22 @@ class PostgresRunStore(DurableJobStoreBase):
                 )
             ).scalar_one_or_none()
             if requested is not None:
-                await self._append_events_db(
+                # The request reaches the parent's log too: a stopped child's
+                # row reads "requested" there until its terminal event arrives.
+                await append_events(
                     session,
-                    run_id,
-                    tenant_id,
-                    expand_run_event(
-                        RUN_CANCEL_REQUESTED_EVENT,
-                        {
-                            "status": "running",
-                            "reason": (cascade_reason or "client_requested_cancel"),
-                        },
-                        status=RunStatus.RUNNING.value,
-                    )[1],
+                    LockedRunPath.of_written_run(run_id),
+                    [
+                        PendingEvent(
+                            RUN_CANCEL_REQUESTED_EVENT,
+                            {
+                                "status": "running",
+                                "reason": (cascade_reason or "client_requested_cancel"),
+                            },
+                        )
+                    ],
+                    status=RunStatus.RUNNING.value,
+                    project=True,
                 )
                 return None
             # Lost the CAS: the run went terminal (absorbing, nothing
@@ -3907,10 +4291,10 @@ class PostgresRunStore(DurableJobStoreBase):
             # the wait immediately.
             fresh = (
                 await session.execute(
-                    select(runs.c.status).where(runs.c.run_id == run_id)
+                    select(runs.c.status, runs.c.waiting_since).where(runs.c.run_id == run_id)
                 )
-            ).scalar_one_or_none()
-            if fresh in _WAITING_VALUES:
+            ).first()
+            if fresh is not None and fresh.status in _WAITING_VALUES:
                 # The degrade path keeps the cascade attribution: a
                 # parent-failure cancel that lost the RUNNING CAS to a
                 # concurrent park must not flip to the generic
@@ -3919,6 +4303,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     session,
                     run_id,
                     tenant_id,
+                    fresh.status, fresh.waiting_since,
                     cascade_reason=cascade_reason,
                 )
                 return woken_parent
@@ -3929,6 +4314,8 @@ class PostgresRunStore(DurableJobStoreBase):
         session: "AsyncSession",
         run_id: str,
         tenant_id: str,
+        status: str,
+        since: float | None,
         *,
         cascade_reason: str | None = None,
     ) -> tuple[bool, str | None]:
@@ -3976,6 +4363,7 @@ class PostgresRunStore(DurableJobStoreBase):
         ).first()
         if waited is None:
             return False, None
+        await self._end_wait_db(session, tenant_id, run_id, status, now, since, waited[3])
         woken_parent = await self._record_terminal_run_db(
             session,
             run_id=run_id,
@@ -3994,6 +4382,20 @@ class PostgresRunStore(DurableJobStoreBase):
         )
         return True, woken_parent
 
+    async def _end_wait_db(
+        self, session: "AsyncSession", tenant_id: str, run_id: str, status: str, now: float,
+        since: float | None, payload: Mapping[str, Any] | None, *,
+        budget_extension: BudgetExtension | None = None,
+    ) -> None:
+        if status not in _WAITING_VALUES:
+            return
+        if self.budget_transitions is not None and status in HUMAN_WAIT_STATUSES:
+            await change_human_wait(
+                session, tenant_id, self.budget_transitions, run_id, now, entering=False, budget_extension=budget_extension,
+            )
+        if since is not None and isinstance(payload, Mapping) and (carrier := payload.get(TELEMETRY_FIELD)):
+            self._register_post_commit_handoffs(session, wait=(run_id, status, since, now, carrier))
+
     async def _mark_waiting_db(
         self,
         run_id: str,
@@ -4002,16 +4404,12 @@ class PostgresRunStore(DurableJobStoreBase):
     ) -> bool:
         """Park one RUNNING row; returns whether it parked.
 
-        ``False`` means a pending cancel request won instead: the row
-        went terminal ``cancelled`` with the reason of the last request
-        — parking it would leave a cancelled assignment waiting until
-        its TTL (memory-store parity).
+        A pending stop leaves the running attempt in charge of closing.
         """
         woken_parent: str | None = None
-        parked = False
         async with self._session(DEFAULT_TENANT) as session:
-            _locked, _root, access = await self._lock_execution_path_db(session, run_id)
-            if access is None:
+            path = await self._lock_execution_path_db(session, run_id)
+            if path.access is None:
                 raise AuthorizationRevoked(
                     "run wait discarded after execution authority changed"
                 )
@@ -4032,14 +4430,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     ),
                     active_started_at=None,
                 )
-                .returning(
-                    runs.c.snapshot,
-                    runs.c.tenant_id,
-                    runs.c.kind,
-                    runs.c.parent_run_id,
-                    runs.c.request_payload,
-                    runs.c.attempt,
-                )
+                .returning(runs.c.snapshot)
             )
             if fence_attempt is not None:
                 # Queue-worker park: a reclaimed zombie must not park a
@@ -4050,157 +4441,50 @@ class PostgresRunStore(DurableJobStoreBase):
                     runs.c.attempt == fence_attempt,
                 )
             row = (await session.execute(query)).first()
-            if row is not None:
-                parked = True
-                waiting_payload = {
-                    "status": waiting.value,
-                    "snapshot": dict(row[0] or {}),
-                }
-                _, events = expand_run_event(
-                    RUN_WAITING_EVENT,
-                    waiting_payload,
-                    status=waiting.value,
+            if row is None:
+                # The path is locked through the update. A stale claim cannot
+                # turn another worker's stop into its own successful close.
+                current = path.target
+                if current["status"] != RunStatus.RUNNING.value:
+                    raise RunActive(f"run {run_id} cannot wait from status {current['status']}")
+                if fence_attempt is not None and (
+                    current["claimed_by"] != self._worker_id or current["attempt"] != fence_attempt
+                ):
+                    raise RunActive(f"run {run_id} is owned by another worker attempt")
+                return False
+            if self.budget_transitions is not None and waiting in HUMAN_WAIT_STATUSES:
+                await change_human_wait(session, path.target["tenant_id"], self.budget_transitions, run_id, now, entering=True, budget_extension=None)
+            waiting_payload = {
+                "status": waiting.value,
+                "snapshot": dict(row[0] or {}),
+            }
+            # A CHILD's park is the parent's gate signal: the
+            # waiting event is on the projection whitelist, so it
+            # projects or a parked child stays invisible on every
+            # parent surface.
+            await append_events(
+                session,
+                path,
+                [PendingEvent(RUN_WAITING_EVENT, waiting_payload)],
+                status=waiting.value,
+                project=True,
+            )
+            if waiting is RunStatus.WAITING_FOR_CHILDREN:
+                # Lost-wakeup self-heal, in the SAME transaction as
+                # the park: the last child may have gone terminal
+                # while this run was still unwinding towards the
+                # park — its wake probe then found the parent
+                # RUNNING and no-oped. Re-probing here closes the
+                # window: either the terminal write commits first
+                # (this probe sees zero outstanding and flips
+                # straight back to queued) or the park commits
+                # first (the terminal probe sees the waiting row).
+                woken_parent = await self._maybe_wake_parent_db(
+                    session, parent_run_id=run_id
                 )
-                await self._append_events_db(session, run_id, row[1], events)
-                # A CHILD's park is the parent's gate signal: the
-                # waiting event is on the projection whitelist, and the
-                # memory twin projects it through its emit chokepoint —
-                # this write path appends directly, so it must project
-                # explicitly or a parked child stays invisible on every
-                # parent surface.
-                await self._project_child_progress_db(
-                    session,
-                    child_run_id=run_id,
-                    kind=str(row[2] or "standard"),
-                    parent_run_id=row[3],
-                    request_payload=dict(row[4] or {}),
-                    run_status=waiting.value,
-                    event_type=RUN_WAITING_EVENT,
-                    payload=waiting_payload,
-                    snapshot=dict(row[0] or {}),
-                    attempt=int(row[5]),
-                )
-                if waiting is RunStatus.WAITING_FOR_CHILDREN:
-                    # Lost-wakeup self-heal, in the SAME transaction as
-                    # the park: the last child may have gone terminal
-                    # while this run was still unwinding towards the
-                    # park — its wake probe then found the parent
-                    # RUNNING and no-oped. Re-probing here closes the
-                    # window: either the terminal write commits first
-                    # (this probe sees zero outstanding and flips
-                    # straight back to queued) or the park commits
-                    # first (the terminal probe sees the waiting row).
-                    woken_parent = await self._maybe_wake_parent_db(
-                        session, parent_run_id=run_id
-                    )
-                if woken_parent is None:
-                    return True
-                # Self-heal hit: fall out of the session block so the
-                # transaction commits, then hand the id to the
-                # post-commit dispatch below.
-            else:
-                woken_parent = await self._resolve_waiting_miss_db(
-                    session, run_id, fence_attempt
-                )
-                if woken_parent is None:
-                    return False
-        # The self-heal and cancelled-child paths both wake only after their
-        # transaction committed. A root cancellation has no parent handoff.
         if woken_parent:
             self._parents_to_wake.put(woken_parent)
-        return parked
-
-    async def _resolve_waiting_miss_db(
-        self,
-        session: "AsyncSession",
-        run_id: str,
-        fence_attempt: int | None,
-    ) -> str | None:
-        """Resolve a missed park CAS: cancel, fence violation, or bug.
-
-        Returns the parent id when cancelling an agent child woke its parent,
-        otherwise ``None``. Every non-cancel miss raises loudly.
-        """
-        # The summary view (_row_db) omits the fencing pair, so the
-        # fresh read selects it directly.
-        current = (
-            await session.execute(
-                select(runs.c.status, runs.c.claimed_by, runs.c.attempt).where(
-                    runs.c.run_id == run_id
-                )
-            )
-        ).first()
-        if current is None:
-            raise RunNotFound(run_id)
-        if (
-            fence_attempt is not None
-            and current.status == RunStatus.RUNNING.value
-            and (
-                current.claimed_by != self._worker_id
-                or current.attempt != fence_attempt
-            )
-        ):
-            # Fenced miss on a RUNNING row owned by ANOTHER attempt:
-            # a zombie must not fall through into the (unfenced)
-            # cancel resolution below — that would kill the LIVE
-            # attempt's execution. A fenced miss on the OWN attempt
-            # means cancel_requested blocked the park; that case
-            # falls through and resolves as cancel (memory parity).
-            raise RunActive(f"run {run_id} is owned by another worker attempt")
-        if current.status == RunStatus.RUNNING.value:
-            # RUNNING but cancel_requested: resolve the pending
-            # cancel now instead of parking.
-            now = time.time()
-            cancelled = (
-                await session.execute(
-                    update(runs)
-                    .where(
-                        runs.c.run_id == run_id,
-                        runs.c.status == RunStatus.RUNNING.value,
-                    )
-                    .values(
-                        status=RunStatus.CANCELLED.value,
-                        finished_at=now,
-                        **_terminal_timing_values(now),
-                    )
-                    .returning(
-                        runs.c.snapshot,
-                        runs.c.tenant_id,
-                        runs.c.kind,
-                        runs.c.parent_run_id,
-                        runs.c.request_payload,
-                        runs.c.attempt,
-                    )
-                )
-            ).first()
-            if cancelled is not None:
-                payload = {
-                    "status": "cancelled",
-                    "reason": (
-                        await self._requested_cancel_reason_db(session, run_id)
-                        or "cancelled_while_waiting"
-                    ),
-                    "snapshot": dict(cancelled[0] or {}),
-                }
-                # The request took the subtree along when it was made, and
-                # no child is admitted below a run asked to stop.
-                return await self._record_terminal_run_db(
-                    session,
-                    run_id=run_id,
-                    tenant_id=cancelled[1],
-                    kind=str(cancelled[2] or "standard"),
-                    parent_run_id=cancelled[3],
-                    request_payload=dict(cancelled[4] or {}),
-                    status=RunStatus.CANCELLED.value,
-                    event_type=RUN_CANCELLED_EVENT,
-                    payload=payload,
-                    snapshot=dict(cancelled[0] or {}),
-                    attempt=int(cancelled[5] or 0) or None,
-                )
-            current = await self._row_db(session, run_id)
-        # Not RUNNING (terminal or a caller bug) — loud, memory
-        # parity: RunNotFound came from _row_db above if missing.
-        raise RunActive(f"run {run_id} cannot wait from status {current.status}")
+        return True
 
     async def _resume_db(
         self,
@@ -4208,9 +4492,11 @@ class PostgresRunStore(DurableJobStoreBase):
         actor_user_id: uuid.UUID | None,
         execution_scopes: frozenset[str],
         control_write: Any = None,
+        budget_extension: BudgetExtension | None = None,
     ) -> dict[str, Any]:
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
+            # A decision is admitted only while the wait has not run out.
+            await self._expire_db(session)
             access = await lock_resource_access(
                 session,
                 tenant_id=DEFAULT_TENANT,
@@ -4271,23 +4557,32 @@ class PostgresRunStore(DurableJobStoreBase):
                 raise RunActive(
                     f"run {run_id} is not waiting (status {current['status']})"
                 )
+            await self._end_wait_db(
+                session, row[0], run_id, current["status"], now, current["waiting_since"],
+                current["request_payload"], budget_extension=budget_extension,
+            )
             if control_write is not None:
                 # The control-store decision commits or rolls back
                 # together with the status flip above.
                 await control_write(session)
             position = await self._queue_position_db(session, row[1])
-            _, events = expand_run_event(
-                RUN_QUEUED_EVENT,
-                {
-                    "status": "queued",
-                    "queue_position": position,
-                    "resumed": True,
-                    "segment_id": segment_id,
-                    "segment_ordinal": segment_ordinal,
-                },
+            await append_events(
+                session,
+                LockedRunPath.of_written_run(run_id),
+                [
+                    PendingEvent(
+                        RUN_QUEUED_EVENT,
+                        {
+                            "status": "queued",
+                            "queue_position": position,
+                            "resumed": True,
+                            "segment_id": segment_id,
+                            "segment_ordinal": segment_ordinal,
+                        },
+                    )
+                ],
                 status=RunStatus.QUEUED.value,
             )
-            await self._append_events_db(session, run_id, row[0], events)
             await append_resource_effects(
                 session,
                 tenant_id=current["tenant_id"],
@@ -4303,12 +4598,14 @@ class PostgresRunStore(DurableJobStoreBase):
 
     async def _children_db(self, run_id: str) -> list[dict[str, Any]]:
         async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             rows = (
                 (
                     await session.execute(
                         _summary_select()
-                        .where(runs.c.parent_run_id == run_id)
+                        .where(
+                            runs.c.parent_run_id == run_id,
+                            ~self._incognito_expired(time.time()),
+                        )
                         .order_by(runs.c.created_at.desc())
                     )
                 )
@@ -4340,227 +4637,105 @@ class PostgresRunStore(DurableJobStoreBase):
         run_id: str,
         workspace_id: str | None,
         visible_to: "UserContext | None",
-    ) -> tuple[str, list[dict[str, Any]]]:
+        *,
+        after: int,
+        limit: int,
+        every_page: bool,
+        on_visible: Callable[[Mapping[str, Any]], None] | None = None,
+    ) -> _ReplayPage:
+        """The stored events after *after*: one page of *limit*, or with *every_page* all of them, page by page.
+
+        The run's row is read before its events, in the same transaction. A
+        terminal status there was committed together with the terminal
+        event, so the reads after it see that event; a terminal event that
+        commits between the two reads ends the replay just as well. Rows are
+        appended in sequence order under the run row's lock, so a read after
+        the last sequence seen never skips one. *on_visible* gets the row once
+        it passed the visibility check, before the first event is read.
+        """
         async with self._denials_audited(visible_to), self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
             row, _shared = await self._visible_row_db(
                 session, run_id, workspace_id, visible_to
             )
-            events = await self._fetch_events(session, run_id, 0)
-            return row["tenant_id"], events
-
-    async def _events_after_db(
-        self, run_id: str, tenant_id: str, after_sequence: int
-    ) -> list[dict[str, Any]]:
-        async with self._session(tenant_id) as session:
-            return await self._fetch_events(session, run_id, after_sequence)
+            if on_visible is not None:
+                on_visible(row)
+            events: list[dict[str, Any]] = []
+            while True:
+                cursor = events[-1]["sequence"] if events else after
+                page = await self._fetch_events(session, run_id, cursor, limit + 1)
+                has_more = len(page) > limit
+                events.extend(page[:limit])
+                if not (has_more and every_page):
+                    break
+            ended = row["status"] in _TERMINAL_VALUES or bool(
+                events and events[-1]["type"] in _TERMINAL_EVENT_TYPES
+            )
+            return _ReplayPage(events, has_more, ended and not has_more)
 
     async def _fetch_events(
-        self, session: "AsyncSession", run_id: str, after_sequence: int
+        self,
+        session: "AsyncSession",
+        run_id: str,
+        after_sequence: int,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        rows = (
-            (
-                await session.execute(
-                    select(run_events)
-                    .where(
-                        run_events.c.run_id == run_id,
-                        run_events.c.sequence > after_sequence,
-                    )
-                    .order_by(run_events.c.sequence)
-                )
+        """The run's stored events after *after_sequence* in order; at most *limit* of them when given."""
+        query = (
+            select(run_events)
+            .where(
+                run_events.c.run_id == run_id,
+                run_events.c.sequence > after_sequence,
             )
-            .mappings()
-            .all()
+            .order_by(run_events.c.sequence)
         )
+        if limit is not None:
+            query = query.limit(limit)
+        rows = (await session.execute(query)).mappings().all()
         return [
-            {
-                "type": row["type"],
-                "run_id": run_id,
-                "sequence": row["sequence"],
-                "created_at": row["created_at"],
-                "data": row["data"],
-            }
+            stored_event(
+                event_type=row["type"],
+                run_id=run_id,
+                sequence=row["sequence"],
+                created_at=row["created_at"],
+                schema_version=row["schema_version"],
+                segment_id=row["segment_id"],
+                attempt=row["attempt"],
+                invocation_id=row["invocation_id"],
+                data=row["data"],
+            )
             for row in rows
         ]
 
-    async def _emit_db(
-        self,
-        run_id: str,
-        event_type: str,
-        payload: dict[str, Any],
-        fence_attempt: int | None = None,
-    ) -> bool:
-        async with self._session(DEFAULT_TENANT) as session:
-            row, _root, access = await self._lock_execution_path_db(session, run_id)
-            if access is None:
-                raise AuthorizationRevoked(
-                    "run event discarded after execution authority changed"
-                )
-            if fence_attempt is not None:
-                # Atomic fence: the sequence allocation itself carries
-                # the ownership condition, so a takeover between a
-                # check and the write cannot interleave zombie events.
-                fenced_seq = (
-                    await session.execute(
-                        update(runs)
-                        .where(
-                            runs.c.run_id == run_id,
-                            runs.c.claimed_by == self._worker_id,
-                            runs.c.attempt == fence_attempt,
-                        )
-                        .values(event_seq=runs.c.event_seq + 0)
-                        .returning(runs.c.event_seq)
-                    )
-                ).scalar_one_or_none()
-                if fenced_seq is None:
-                    log.warning(
-                        "Event %s for run %s discarded; the run now belongs to another "
-                        "worker attempt.",
-                        event_type,
-                        run_id,
-                    )
-                    return False
-            if row["status"] in _TERMINAL_VALUES:
-                # The log's ends-terminal invariant is what stops SSE
-                # streams; post-terminal signals are dropped LOUDLY
-                # (memory parity) — finished-run clients reconcile via
-                # the REST reads.
-                log.warning(
-                    "Event %s for run %s discarded: the run is already terminal (%s), "
-                    "and the event log ends with the terminal event.",
-                    event_type,
-                    run_id,
-                    row["status"],
-                )
-                return False
-            new_snapshot, events = expand_run_event(
-                event_type, payload, status=row["status"]
-            )
-            if new_snapshot is not None:
-                await session.execute(
-                    update(runs)
-                    .where(runs.c.run_id == run_id)
-                    .values(snapshot=new_snapshot)
-                )
-            await self._append_events_db(session, run_id, row["tenant_id"], events)
-            await self._project_child_progress_db(
-                session,
-                child_run_id=run_id,
-                kind=str(row["kind"] or "standard"),
-                parent_run_id=row["parent_run_id"],
-                request_payload=dict(row["request_payload"] or {}),
-                run_status=str(row["status"]),
-                event_type=event_type,
-                payload=payload,
-                snapshot=(
-                    new_snapshot
-                    if new_snapshot is not None
-                    else dict(row["snapshot"] or {})
-                ),
-                attempt=int(row["attempt"] or 0) or None,
-            )
-            return True
-
-    async def _append_events_db(
-        self,
-        session: "AsyncSession",
-        run_id: str,
-        tenant_id: str,
-        events: list[tuple[str, dict[str, Any]]],
+    @staticmethod
+    async def _hold_unfinished_inputs_db(
+        session: "AsyncSession", tenant_id: str, run_id: str, authority: Any, status: str, *, eligible: bool,
     ) -> None:
-        for event_type, data in events:
-            sequence = (
-                await session.execute(
-                    update(runs)
-                    .where(runs.c.run_id == run_id)
-                    .values(event_seq=runs.c.event_seq + 1)
-                    .returning(runs.c.event_seq)
-                )
-            ).scalar_one()
-            await session.execute(
-                insert(run_events).values(
-                    run_id=run_id,
-                    tenant_id=tenant_id,
-                    sequence=sequence,
-                    type=event_type,
-                    created_at=time.time(),
-                    data=data,
-                )
+        """End pending delivery with the root. A failed link also holds every unscheduled sibling."""
+        hint = agent_inputs.c.delivery == "next_step"
+        claimed = agent_inputs.c.state == "claimed"
+        targets = [
+            and_(hint, agent_inputs.c.target_run_id == run_id),
+            and_(claimed, agent_inputs.c.followup_run_id == run_id),
+        ]
+        if not eligible:
+            targets.append(and_(agent_inputs.c.delivery == "next_turn", agent_inputs.c.state == "pending"))
+        changed = await session.execute(
+            update(agent_inputs).where(
+                agent_inputs.c.tenant_id == tenant_id, agent_inputs.c.session_id == authority.session_id,
+                agent_inputs.c.author_user_id.is_not_distinct_from(authority.created_by_user_id),
+                agent_inputs.c.state.in_(("pending", "claimed")), agent_inputs.c.hold_reason.is_(None),
+                or_(*targets),
+            ).values(hold_reason=case(
+                (claimed, "unconfirmed"),
+                (hint, input_hold_reason(status, authority.cancel_requested, hint=True, eligible=eligible)),
+                else_=input_hold_reason(status, authority.cancel_requested, hint=False, eligible=eligible),
+            ))
+        )
+        if changed.rowcount and authority.created_by_user_id is not None:
+            await append_user_invalidation(
+                session, tenant_id=tenant_id, target_user_id=authority.created_by_user_id, scope="agent_inputs",
+                resource_type="agent_session", resource_id=authority.session_id,
             )
-
-    async def _project_child_progress_db(
-        self,
-        session: "AsyncSession",
-        *,
-        child_run_id: str,
-        kind: str,
-        parent_run_id: str | None,
-        request_payload: dict[str, Any],
-        run_status: str,
-        event_type: str,
-        payload: dict[str, Any],
-        snapshot: dict[str, Any],
-        attempt: int | None = None,
-    ) -> None:
-        """Append one bounded child projection to its parent event log."""
-        body = request_payload.get("body") or {}
-        parent_task_id = (
-            str(body.get("parent_task_id") or "") if isinstance(body, dict) else ""
-        )
-        logical_attempt = (
-            int(body.get("parent_task_attempt", 0) or 0)
-            if isinstance(body, dict)
-            else 0
-        )
-        if (
-            kind != "agent_child"
-            or not parent_run_id
-            or not parent_task_id
-            # `payload` is the child EVENT's payload; `body` is the child
-            # run's request body (parent ids, work profile) — the gate reads
-            # the event and whether the child is a kernel role run.
-            or not should_project_child_event(
-                event_type,
-                payload,
-                work_profile=(
-                    str(body.get("work_profile") or "") or None
-                    if isinstance(body, dict)
-                    else None
-                ),
-            )
-        ):
-            return
-        parent = (
-            await session.execute(
-                select(runs.c.status, runs.c.tenant_id)
-                .where(
-                    runs.c.run_id == parent_run_id,
-                    runs.c.status.notin_(_TERMINAL_VALUES),
-                )
-                .with_for_update()
-            )
-        ).first()
-        if parent is None:
-            return
-        projected = build_child_progress_payload(
-            child_run_id=child_run_id,
-            parent_task_id=parent_task_id,
-            run_status=run_status,
-            event_type=event_type,
-            payload=payload,
-            snapshot=snapshot,
-            attempt=logical_attempt or attempt,
-        )
-        await self._append_events_db(
-            session,
-            parent_run_id,
-            parent[1],
-            expand_run_event(
-                CHILD_PROGRESS_EVENT,
-                projected,
-                status=parent[0],
-            )[1],
-        )
 
     async def _record_terminal_run_db(
         self,
@@ -4577,6 +4752,7 @@ class PostgresRunStore(DurableJobStoreBase):
         snapshot: dict[str, Any],
         attempt: int | None,
         audit_detail: dict[str, Any] | None = None,
+        eligible: bool = False,
         audit_correlation: dict[str, str] | None = None,
     ) -> str | None:
         """Persist one terminal signal, child projection, and parent wake.
@@ -4588,33 +4764,28 @@ class PostgresRunStore(DurableJobStoreBase):
         execution path passes tokens/duration/trace via the two audit
         parameters. One row per terminal, never two.
         """
-        await self._append_events_db(
+        await append_events(
             session,
-            run_id,
-            tenant_id,
-            expand_run_event(event_type, payload, status=status)[1],
-        )
-        await self._project_child_progress_db(
-            session,
-            child_run_id=run_id,
-            kind=kind,
-            parent_run_id=parent_run_id,
-            request_payload=request_payload,
-            run_status=status,
-            event_type=event_type,
-            payload=payload,
-            snapshot=snapshot,
-            attempt=attempt,
+            LockedRunPath.of_written_run(run_id),
+            [PendingEvent(event_type, payload)],
+            status=status,
+            project=True,
         )
         authority = (
             await session.execute(
                 select(
                     runs.c.created_by_user_id,
                     runs.c.execution_actor_user_id,
+                    runs.c.session_id,
+                    runs.c.cancel_requested,
                 ).where(runs.c.run_id == run_id)
             )
         ).first()
         if authority is not None:
+            if kind == "agent" and not parent_run_id and authority.session_id:
+                await self._hold_unfinished_inputs_db(
+                    session, tenant_id, run_id, authority, status, eligible=eligible,
+                )
             await append_resource_effects(
                 session,
                 tenant_id=tenant_id,
@@ -4624,15 +4795,22 @@ class PostgresRunStore(DurableJobStoreBase):
                 resource_type="run",
                 resource_id=run_id,
                 scope="runs",
-                outcome=(
-                    "success" if status == "completed" else "failure"
-                ),
+                outcome=terminal_audit_outcome(status, payload.get("reason")),
                 detail=audit_detail,
                 correlation={
                     "run_id": run_id,
                     **(audit_correlation or {}),
                 },
             )
+        if self.budget_transitions is not None:
+            parents = await end_budget(session, tenant_id, self.budget_transitions, run_id)
+            for account, parent_status, previous in parents:
+                reading = BudgetView.after_child(account, previous, now=time.time())
+                await append_events(
+                    session, LockedRunPath.of_written_run(account.run_id),
+                    [PendingEvent(BUDGET_UPDATED_EVENT, reading.model_dump(mode="json"))],
+                    status=parent_status, project=True,
+                )
         if kind == "agent_child" and parent_run_id:
             return await self._maybe_wake_parent_db(
                 session, parent_run_id=parent_run_id
@@ -4649,6 +4827,7 @@ class PostgresRunStore(DurableJobStoreBase):
         result: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
         snapshot: dict[str, Any] | None = None,
+        full_answer: bool = False,
         warn_on_noop: bool = True,
         exclude_waiting: bool = False,
     ) -> bool:
@@ -4687,6 +4866,29 @@ class PostgresRunStore(DurableJobStoreBase):
                     "the attempted execution result was discarded.",
                     run_id,
                 )
+            # A new submit locks the session before inserting its active root.
+            # Take that lock before changing the unique index of active roots.
+            predecessor_session = None
+            if (full_answer and status is RunStatus.COMPLETED and _locked["kind"] == "agent"
+                    and _locked["mode"] == "agent_kernel" and not _locked["parent_run_id"]
+                    and _locked["session_id"] and not _locked["cancel_requested"]):
+                predecessor_session = await session.scalar(
+                    select(agent_sessions.c.id).where(
+                        agent_sessions.c.id == _locked["session_id"],
+                        agent_sessions.c.tenant_id == _locked["tenant_id"],
+                        agent_sessions.c.created_by_user_id.is_not_distinct_from(_locked["created_by_user_id"]),
+                        agent_sessions.c.workspace_id.is_not_distinct_from(_locked["workspace_id"]),
+                        agent_sessions.c.lifecycle_status == "active",
+                        or_(
+                            agent_sessions.c.created_by_user_id.is_(None),
+                            exists(select(users.c.id).where(
+                                users.c.tenant_id == agent_sessions.c.tenant_id,
+                                users.c.id == agent_sessions.c.created_by_user_id,
+                                active_account(),
+                            )),
+                        ),
+                    ).with_for_update()
+                )
             now = time.time()
             values: dict[str, Any] = {
                 "status": status.value,
@@ -4698,7 +4900,7 @@ class PostgresRunStore(DurableJobStoreBase):
             if error is not None:
                 values["error"] = error
             if snapshot is not None:
-                values["snapshot"] = snapshot
+                values["snapshot"] = snapshot_with_budget(_locked["snapshot"] or {}, snapshot)
             query = (
                 update(runs)
                 .where(
@@ -4743,6 +4945,11 @@ class PostgresRunStore(DurableJobStoreBase):
                         run_id,
                     )
                 return False
+            await self._end_wait_db(session, row[1], run_id, _locked["status"], now, _locked["waiting_since"], row[4])
+            if predecessor_session is not None:
+                await session.execute(update(agent_sessions).where(
+                    agent_sessions.c.id == predecessor_session, agent_sessions.c.tenant_id == row.tenant_id,
+                ).values(followup_after_run_id=run_id))
             event_type, payload = event_builder(dict(row[0] or {}))
             if status is RunStatus.CANCELLED:
                 requested = await self._requested_cancel_reason_db(session, run_id)
@@ -4800,6 +5007,7 @@ class PostgresRunStore(DurableJobStoreBase):
                 snapshot=dict(row[0] or {}),
                 attempt=int(row[5] or 0) or None,
                 audit_detail=audit_detail,
+                eligible=predecessor_session is not None,
                 audit_correlation=audit_correlation,
             )
             if status is not RunStatus.COMPLETED:
@@ -4856,7 +5064,7 @@ class PostgresRunStore(DurableJobStoreBase):
         """
         locked = (
             await session.execute(
-                select(runs.c.run_id, runs.c.segment_count)
+                select(runs.c.run_id, runs.c.segment_count, runs.c.waiting_since, runs.c.request_payload[TELEMETRY_FIELD])
                 .where(runs.c.run_id == parent_run_id)
                 .with_for_update(key_share=True)
             )
@@ -4899,19 +5107,28 @@ class PostgresRunStore(DurableJobStoreBase):
         ).first()
         if row is None:
             return None
+        await self._end_wait_db(
+            session, row[0], parent_run_id, RunStatus.WAITING_FOR_CHILDREN.value, now,
+            locked[2], {TELEMETRY_FIELD: locked[3]},
+        )
         position = await self._queue_position_db(session, row[1])
-        _, events = expand_run_event(
-            RUN_QUEUED_EVENT,
-            {
-                "status": "queued",
-                "queue_position": position,
-                "resumed": True,
-                "segment_id": segment_id,
-                "segment_ordinal": segment_ordinal,
-            },
+        await append_events(
+            session,
+            LockedRunPath.of_written_run(parent_run_id),
+            [
+                PendingEvent(
+                    RUN_QUEUED_EVENT,
+                    {
+                        "status": "queued",
+                        "queue_position": position,
+                        "resumed": True,
+                        "segment_id": segment_id,
+                        "segment_ordinal": segment_ordinal,
+                    },
+                )
+            ],
             status=RunStatus.QUEUED.value,
         )
-        await self._append_events_db(session, parent_run_id, row[0], events)
         return parent_run_id
 
     async def _terminalize_authorization_revoked_db(
@@ -4919,6 +5136,8 @@ class PostgresRunStore(DurableJobStoreBase):
         session: "AsyncSession",
         *,
         run_id: str,
+        status: str,
+        since: float | None,
     ) -> str | None:
         """Fail one already lineage-locked run without requiring its share.
 
@@ -4956,6 +5175,7 @@ class PostgresRunStore(DurableJobStoreBase):
         ).first()
         if row is None:
             return None
+        await self._end_wait_db(session, row[1], run_id, status, now, since, row[4])
         woken_parent = await self._record_terminal_run_db(
             session,
             run_id=run_id,
@@ -4981,13 +5201,20 @@ class PostgresRunStore(DurableJobStoreBase):
         )
         return woken_parent
 
+    def _pop_pending(self, deferred: set[str]) -> str | None:
+        return self._schedule.pop(self._pending, lambda rid: None if rid in deferred else self._local[rid].lane)
+
     async def _claim_local_db(self, run_id: str) -> ClaimedRun | None:
         # In-process execution runs work this process accepted and stamped
         # with its own registry, so its binding holds by construction. Only
         # a claim from the queue can meet a run another process accepted.
-        return await self._claim_db(
+        claimed = await self._claim_db(
             run_id, DEFAULT_TENANT, allow_takeover=False, workflow_contracts=None
         )
+        # A run the claim ended may have been a parent's last open child: the
+        # dispatcher running this claim starts the woken parent next.
+        await self._dispatch_woken_parents(kick=False)
+        return claimed
 
     async def _claim_db(
         self,
@@ -4996,17 +5223,25 @@ class PostgresRunStore(DurableJobStoreBase):
         *,
         allow_takeover: bool,
         workflow_contracts: Mapping[str, int] | None,
+        restart_inputs: Mapping[str, type[BaseModel]] | None = None,
     ) -> ClaimedRun | None:
-        """Claim one run; ``workflow_contracts=None`` only for in-process work."""
+        """Claim one run; ``workflow_contracts=None`` only for in-process work.
+
+        The locked row's status picks the branch; whether a running row may be
+        taken, its lease decides by the database clock, in the statement of
+        each branch.
+        """
         woken_parent: str | None = None
         claimed: ClaimedRun | None = None
         verdict: BindingVerdict | None = None
         ended_mode: str | None = None
         ended_never_claimed = False
-        claimable = (
-            (RunStatus.QUEUED.value, RunStatus.RUNNING.value)
-            if allow_takeover
-            else (RunStatus.QUEUED.value,)
+        claimable = claim_condition(
+            runs.c.status,
+            runs.c.lease_until,
+            queued=RunStatus.QUEUED.value,
+            running=(RunStatus.RUNNING.value,),
+            allow_takeover=allow_takeover,
         )
         async with self._session(tenant_id) as session:
             # Cutover fence, FIRST statement of the claim transaction: a
@@ -5017,34 +5252,31 @@ class PostgresRunStore(DurableJobStoreBase):
             # and the queue entry stays unacked for an upgraded worker.
             await assert_schema_head(session)
             try:
-                _locked, _root, access = await self._lock_execution_path_db(
+                (_locked, _root, access), ancestors = await self._lock_execution_lineage_db(
                     session, run_id
                 )
             except RunNotFound:
                 return None
+            pending = str(_locked["status"]) in _CLAIM_STATUSES
             if access is None:
                 woken_parent = await self._terminalize_authorization_revoked_db(
-                    session, run_id=run_id
+                    session, run_id=run_id, status=_locked["status"], since=_locked["waiting_since"]
                 )
                 row = None
-            elif bool(_locked["cancel_requested"]) and str(
-                _locked["status"]
-            ) in claimable:
+            elif bool(_locked["cancel_requested"]) and pending:
                 # A cancel arrived while no live worker was watching this
                 # row (its owner crashed before the poller observed it, or
                 # the run re-queued with the request pending). Resolve the
                 # cancel here instead of opening a doomed attempt that
-                # would re-execute cancelled work. The RUNNING half is
-                # takeover-only: without takeover authority this claim
-                # must not touch a row a live owner still resolves.
+                # would re-execute cancelled work. A running row only as
+                # its lease lets this claim take it: under a living lease
+                # its owner still resolves the cancel.
                 now = time.time()
                 cancelled = (
                     await session.execute(
                         update(runs)
-                        .where(
-                            runs.c.run_id == run_id,
-                            runs.c.status.in_(claimable),
-                        )
+                        .where(runs.c.run_id == run_id)
+                        .where(claimable)
                         .values(
                             status=RunStatus.CANCELLED.value,
                             finished_at=now,
@@ -5087,8 +5319,12 @@ class PostgresRunStore(DurableJobStoreBase):
                 row = None
             elif (
                 workflow_contracts is not None
-                and str(_locked["status"]) in claimable
-                and (verdict := self._binding_verdict(_locked, workflow_contracts))
+                and pending
+                and (
+                    verdict := await self._claim_verdict_db(
+                        session, _locked, workflow_contracts, claimable, restart_inputs
+                    )
+                )
                 in _BINDING_END_REASONS
             ):
                 # Nothing of the run's mode executes: its stored state belongs
@@ -5101,7 +5337,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     tenant_id=tenant_id,
                     verdict=verdict,
                     workflow_contracts=workflow_contracts,
-                    statuses=claimable,
+                    condition=claimable,
                 )
                 if ended:
                     ended_mode = str(_locked["mode"])
@@ -5142,14 +5378,27 @@ class PostgresRunStore(DurableJobStoreBase):
                     "segment_count": segment_ordinal,
                     "current_segment_id": segment_id,
                     "current_segment_reason": segment_reason,
+                    "lease_until": self._claimed_lease(),
                 }
                 if previous_status == RunStatus.QUEUED.value and not initial_start:
                     values["queued_seconds"] = runs.c.queued_seconds + _elapsed_sql(
                         runs.c.queued_since, now
                     )
+                actor = _locked["execution_actor_user_id"]
+                check_slot = (
+                    previous_status == RunStatus.QUEUED.value and actor is not None
+                    and _locked["parent_run_id"] is None and self._max_concurrent_per_user is not None
+                )
+                if check_slot:
+                    active = runs.alias("active_roots")
+                    full = select(1).select_from(active).where(
+                        active.c.execution_actor_user_id == actor,
+                        active.c.parent_run_id.is_(None),
+                        active.c.status == RunStatus.RUNNING.value,
+                    ).offset(self._max_concurrent_per_user - 1).exists()
+                    claimable = and_(claimable, ~full)
                 if verdict is BindingVerdict.RESTAMP:
-                    # It never ran, so nothing stored binds it to its old
-                    # contract: it runs under the one this worker carries.
+                    # There is no checkpoint to migrate, including for a validated restart.
                     values["workflow_contract"] = workflow_contracts[
                         str(_locked["mode"])
                     ]
@@ -5157,10 +5406,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     (
                         await session.execute(
                             update(runs)
-                            .where(
-                                runs.c.run_id == run_id,
-                                runs.c.status.in_(claimable),
-                            )
+                            .where(runs.c.run_id == run_id, claimable)
                             .values(**values)
                             .returning(
                                 runs.c.attempt,
@@ -5182,9 +5428,12 @@ class PostgresRunStore(DurableJobStoreBase):
                     .mappings()
                     .first()
                 )
+                # The locked queued row was otherwise claimable. No attempt has started.
+                if row is None and check_slot:
+                    raise ClaimDeferred
                 if row is not None and verdict is BindingVerdict.RESTAMP:
                     log.info(
-                        "Run %s never ran under %s contract %d; it runs under "
+                        "Run %s has no checkpoint under %s contract %d and runs under "
                         "contract %d.",
                         run_id,
                         _locked["mode"],
@@ -5207,27 +5456,12 @@ class PostgresRunStore(DurableJobStoreBase):
                         "segment_ordinal": int(row["segment_count"] or 0),
                         "reason": row["current_segment_reason"],
                     }
-                    await self._append_events_db(
+                    await append_events(
                         session,
-                        run_id,
-                        tenant_id,
-                        expand_run_event(
-                            lifecycle_event,
-                            lifecycle_payload,
-                            status=RunStatus.RUNNING.value,
-                        )[1],
-                    )
-                    await self._project_child_progress_db(
-                        session,
-                        child_run_id=run_id,
-                        kind=str(row["kind"] or "standard"),
-                        parent_run_id=row["parent_run_id"],
-                        request_payload=dict(row["request_payload"] or {}),
-                        run_status=RunStatus.RUNNING.value,
-                        event_type=lifecycle_event,
-                        payload=lifecycle_payload,
-                        snapshot=dict(row["snapshot"] or {}),
-                        attempt=int(row["attempt"]),
+                        LockedRunPath.of_written_run(run_id),
+                        [PendingEvent(lifecycle_event, lifecycle_payload)],
+                        status=RunStatus.RUNNING.value,
+                        project=True,
                     )
                 claimed = ClaimedRun(
                     run_id=run_id,
@@ -5240,7 +5474,17 @@ class PostgresRunStore(DurableJobStoreBase):
                     workspace_id=row["workspace_id"],
                     execution_actor_user_id=row["execution_actor_user_id"],
                     execution_scopes=tuple(row["execution_scopes"] or ()),
+                    queued_at=(
+                        (_locked["queued_since"] or _locked["created_at"])
+                        if previous_status == RunStatus.QUEUED.value else None
+                    ),
+                    previous_budget=(row["snapshot"] or {}).get("budget"),
                     segment_id=row["current_segment_id"],
+                    progress_route=ProgressRoute(
+                        tenant_id=tenant_id,
+                        ancestor_run_ids=ancestors,
+                        incognito=incognito_request(row["request_payload"]),
+                    ),
                 )
         if ended_mode is not None:
             await self._delete_checkpoint_of_ended_run(
@@ -5254,8 +5498,8 @@ class PostgresRunStore(DurableJobStoreBase):
     def _locked_binding(locked: Mapping[str, Any]) -> tuple[RunBinding, bool]:
         """A locked run's binding, and whether it has stored state to resume from.
 
-        Stored state is ``attempt > 0`` for every mode: a run that never ran has
-        nothing a changed contract could misread.
+        A prior attempt may have left a checkpoint. Only a declared restart with
+        validated input can disregard it on claim.
         """
         binding = RunBinding(
             mode=str(locked["mode"]),
@@ -5292,6 +5536,51 @@ class PostgresRunStore(DurableJobStoreBase):
             )
         return verdict
 
+    async def _claim_verdict_db(
+        self,
+        session: "AsyncSession",
+        locked: Mapping[str, Any],
+        workflow_contracts: Mapping[str, int],
+        claimable: Any,
+        restart_inputs: Mapping[str, type[BaseModel]] | None,
+    ) -> BindingVerdict | None:
+        """The binding verdict a claim acts on; ``None`` for a run held elsewhere that this worker could not run.
+
+        A run bound to a newer contract or to a mode this process has not
+        registered stops this worker's run claims (:meth:`_binding_verdict`
+        raises), but only when this claim could take it: a run under a living
+        lease belongs to its holder, and the claim takes nothing. Whether it
+        could, *claimable* says by the database clock.
+
+        Raises:
+            RunBindingNewer: The run, which this claim could take, is bound to
+                a newer contract.
+            WorkflowUnavailable: The run, which this claim could take, belongs
+                to a mode not registered here.
+        """
+        binding, stored = self._locked_binding(locked)
+        schema = (restart_inputs or {}).get(binding.mode)
+        if schema is not None and binding.workflow_contract < workflow_contracts.get(binding.mode, 0):
+            body = (locked["request_payload"] or {}).get("body", {})
+            try:
+                schema.model_validate(body.get("workflow_input", {}))
+            except ValidationError:
+                return BindingVerdict.RETIRE_OLDER
+            stored = False
+        verdict = check_run_binding(
+            binding, workflow_contracts, has_checkpoint_state=stored
+        )
+        if verdict in (BindingVerdict.DEFER_NEWER, BindingVerdict.UNAVAILABLE):
+            takeable = await session.scalar(
+                select(runs.c.run_id).where(
+                    runs.c.run_id == str(locked["run_id"]), claimable
+                )
+            )
+            if takeable is None:
+                return None
+            self._binding_verdict(locked, workflow_contracts)
+        return verdict
+
     async def _end_for_binding_db(
         self,
         session: "AsyncSession",
@@ -5300,7 +5589,7 @@ class PostgresRunStore(DurableJobStoreBase):
         tenant_id: str,
         verdict: BindingVerdict,
         workflow_contracts: Mapping[str, int],
-        statuses: Sequence[str],
+        condition: Any,
     ) -> tuple[bool, str | None]:
         """End a run whose binding this worker cannot execute, with its children.
 
@@ -5309,7 +5598,7 @@ class PostgresRunStore(DurableJobStoreBase):
         running child gets the cancel request its worker acts on.
 
         Returns:
-            Whether the run ended (it still had one of *statuses*) and the
+            Whether the run ended (its row still met *condition*) and the
             parent its terminal write woke, if any.
         """
         run_id = str(locked["run_id"])
@@ -5317,7 +5606,7 @@ class PostgresRunStore(DurableJobStoreBase):
         ended = (
             await session.execute(
                 update(runs)
-                .where(runs.c.run_id == run_id, runs.c.status.in_(statuses))
+                .where(runs.c.run_id == run_id, condition)
                 .values(
                     status=RunStatus.CANCELLED.value,
                     finished_at=now,
@@ -5334,6 +5623,7 @@ class PostgresRunStore(DurableJobStoreBase):
         ).first()
         if ended is None:
             return False, None
+        await self._end_wait_db(session, tenant_id, run_id, locked["status"], now, locked["waiting_since"], ended[2])
         mode = str(locked["mode"])
         payload: dict[str, Any] = {
             "status": "cancelled",
@@ -5401,7 +5691,7 @@ class PostgresRunStore(DurableJobStoreBase):
             # other workers wait at most for one lineage.
             async with self._session(DEFAULT_TENANT) as session:
                 try:
-                    locked, _root = await self._lock_system_run_path_db(
+                    locked, _root, _access = await self._lock_system_run_path_db(
                         session, candidate_id
                     )
                 except RunNotFound:
@@ -5420,7 +5710,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     tenant_id=str(locked["tenant_id"]),
                     verdict=verdict,
                     workflow_contracts=workflow_contracts,
-                    statuses=_WAITING_VALUES,
+                    condition=runs.c.status.in_(_WAITING_VALUES),
                 )
                 if landed:
                     ended.append((candidate_id, binding.mode, not stored))
@@ -5469,7 +5759,7 @@ class PostgresRunStore(DurableJobStoreBase):
             # under the lock, as the wait sweep does.
             async with self._session(DEFAULT_TENANT) as session:
                 try:
-                    locked, root = await self._lock_system_run_path_db(
+                    locked, root, _access = await self._lock_system_run_path_db(
                         session, candidate_id
                     )
                 except RunNotFound:
@@ -5494,7 +5784,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     session,
                     candidate_id,
                     str(locked["tenant_id"]),
-                    str(locked["status"]),
+                    str(locked["status"]), locked["waiting_since"],
                     cascade_reason=ADMIN_CANCEL_REASON,
                 )
                 subtree = await self._cancel_live_subtree_db(
@@ -5536,8 +5826,6 @@ class PostgresRunStore(DurableJobStoreBase):
         """
         if self._checkpoint_cleanup is None:
             return
-        from inqtrix.exceptions import RunCleanupFailed
-
         try:
             await self._checkpoint_cleanup(run_id, mode, never_claimed=never_claimed)
         except RunCleanupFailed:
@@ -5573,43 +5861,57 @@ class PostgresRunStore(DurableJobStoreBase):
                 )
             ).scalar_one_or_none()
 
-    async def _stale_queued_db(
-        self, older_than_seconds: float
-    ) -> list[tuple[str, str]]:
-        async with self._session(DEFAULT_TENANT) as session:
-            rows = (
-                await session.execute(
-                    select(runs.c.run_id, runs.c.tenant_id).where(
-                        runs.c.status == RunStatus.QUEUED.value,
-                        # Age since the row last ENTERED the queue, not
-                        # since submission: a resumed segment is fresh
-                        # again, only rows predating the column fall back.
-                        func.coalesce(
-                            runs.c.queued_since, runs.c.created_at
-                        )
-                        < time.time() - older_than_seconds,
-                    )
-                )
-            ).all()
-            return [(row[0], row[1]) for row in rows]
+    async def _queued_capacity(self, session, condition) -> list[tuple[str, str, bool, TierLane]]:
+        """Choose at most the free slots per actor without locking or claiming work."""
+        from inqtrix.storage.budget_orm import run_budget_accounts as accounts
 
-    async def _cleanup_pass_db(self) -> None:
-        """Run the run store's lazy cleanup once in its own transaction.
+        actor = runs.c.execution_actor_user_id
+        queued = and_(runs.c.status == RunStatus.QUEUED.value, condition)
+        active = (
+            select(actor.label("actor"), func.count().label("occupied"))
+            .where(runs.c.status == RunStatus.RUNNING.value, runs.c.parent_run_id.is_(None),
+                   actor.in_(select(actor).where(queued)))
+            .group_by(actor).subquery()
+        )
+        # A stop or a lost grant must reach the locked claim even while all
+        # slots are occupied. This read only selects deliveries, never authorizes.
+        permissions = [p.value for p in share_permissions_satisfying("run", SharePermission.EDIT)]
+        authorized = and_(
+            exists(select(1).where(
+                users.c.tenant_id == runs.c.tenant_id, users.c.id == actor, users.c.disabled_at.is_(None),
+            )),
+            or_(actor == runs.c.created_by_user_id,
+                self._share_permission_expr(runs.c.tenant_id, actor).in_(permissions)),
+        )
+        rows = await session.execute(
+            select(runs.c.run_id, runs.c.tenant_id, actor, runs.c.parent_run_id, runs.c.cancel_requested, authorized,
+                   func.coalesce(active.c.occupied, 0), runs.c.started_at, func.coalesce(accounts.c.tier, runs.c.mode))
+            .select_from(runs)
+            .outerjoin(active, active.c.actor == actor)
+            .outerjoin(accounts, and_(accounts.c.tenant_id == runs.c.tenant_id, accounts.c.run_id == runs.c.run_id))
+            .where(queued)
+            .order_by(runs.c.started_at.is_(None), func.coalesce(runs.c.queued_since, runs.c.created_at), runs.c.run_id)
+        )
+        assigned: dict[uuid.UUID, int] = {}
+        result = []
+        for rid, tenant, user, parent, cancelling, allowed, occupied, started, tier in rows:
+            ready = True
+            if allowed and user is not None and parent is None and not cancelling and self._max_concurrent_per_user is not None:
+                used = assigned.get(user, occupied)
+                ready = used < self._max_concurrent_per_user
+                if ready:
+                    assigned[user] = used + 1
+            result.append((rid, tenant, ready, lane_for(tier, continuing=parent is not None or started is not None)))
+        return result
 
-        Covers the restart sweep (first pass only) plus this store's
-        waiting-TTL sweep, terminal retention, and the stuck-row failsafe.
+    async def _expire_db(self, session: "AsyncSession") -> None:
+        """End what expired, in *session*'s transaction: waits past their TTL, queued runs nobody took, stuck rows.
+
+        The sweep runs it, and so do the writes whose admission counts what
+        it ends (submit, resume). A lineage whose root another transaction
+        holds is skipped, never waited for: the next pass takes it.
         """
-        async with self._session(DEFAULT_TENANT) as session:
-            await self._cleanup_db(session)
-
-    async def _cleanup_db(self, session: "AsyncSession") -> None:
         woken_parents: list[str] = []
-        if self._sweep_orphans and self._restart_sweep_due():
-            # The flag clears once THIS transaction committed: a pass that
-            # rolls back (a failed statement, a failed commit, the caller's
-            # own error) leaves the sweep to a later cleanup pass.
-            woken_parents.extend(await self._recover_orphans_db(session))
-            self._retire_restart_sweep_after_commit(session)
         # Waiting TTL: a parked run is auto-cancelled with a visible
         # reason naming WHAT was awaited — a human decision
         # (``approval_timeout``) or child runs that never all ended
@@ -5651,7 +5953,9 @@ class PostgresRunStore(DurableJobStoreBase):
             )
             for candidate_id in candidate_ids:
                 try:
-                    await self._lock_system_run_path_db(session, candidate_id)
+                    path = await self._lock_system_run_path_db(
+                        session, candidate_id, skip_locked=True
+                    )
                 except RunNotFound:
                     continue
                 now = time.time()
@@ -5683,6 +5987,7 @@ class PostgresRunStore(DurableJobStoreBase):
                     )
                 ).first()
                 if swept is not None:
+                    await self._end_wait_db(session, swept[1], candidate_id, path.target["status"], now, path.target["waiting_since"], path.target["request_payload"])
                     timed_out.append((swept, reason))
         for waited, reason in timed_out:
             waited_id = waited[0]
@@ -5729,9 +6034,9 @@ class PostgresRunStore(DurableJobStoreBase):
         )
         # Queued-TTL failsafe: a run nobody consumed within the generous
         # window fails with a typed error instead of waiting for the
-        # hard age cap. This sweep runs inline on API paths, so it fires
-        # precisely in the deployment shape that has ZERO workers; the
-        # window is sized far above any legitimate backlog wait.
+        # hard age cap. The API process sweeps, so it fires precisely in
+        # the deployment shape that has ZERO workers; the window is sized
+        # far above any legitimate backlog wait.
         queued_expired = list(
             (
                 await session.execute(
@@ -5784,27 +6089,6 @@ class PostgresRunStore(DurableJobStoreBase):
                 swept_run_ids=[],
                 woken_parent_ids=queued_woken,
             )
-        await self._delete_retained_runs_db(
-            session,
-            criteria=(
-                runs.c.status.in_(_TERMINAL_VALUES),
-                runs.c.finished_at.isnot(None),
-                runs.c.finished_at < time.time() - self._completed_ttl_seconds,
-            ),
-            action="run.retention_deleted",
-        )
-        # An incognito knowledge ask leaves after its own short window; the
-        # ordinary retention above would keep it for months.
-        await self._delete_retained_runs_db(
-            session,
-            criteria=(
-                runs.c.incognito.is_(True),
-                runs.c.status.in_(_TERMINAL_VALUES),
-                runs.c.finished_at.isnot(None),
-                runs.c.finished_at < time.time() - self._incognito_ttl_seconds,
-            ),
-            action="run.retention_deleted",
-        )
         # Stuck-row failsafe: rows still non-terminal after the hard age
         # cap are force-FAILED, in every queue mode — after this long no
         # worker legitimately owns them, and attempt fencing absorbs any
@@ -5819,7 +6103,11 @@ class PostgresRunStore(DurableJobStoreBase):
                     select(runs.c.run_id).where(
                         runs.c.status.notin_(_TERMINAL_VALUES),
                         runs.c.status.notin_(_WAITING_VALUES),
-                        runs.c.created_at
+                        func.coalesce(
+                            runs.c.active_started_at,
+                            runs.c.queued_since,
+                            runs.c.created_at,
+                        )
                         < time.time() - _STUCK_ROW_MAX_AGE_SECONDS,
                     )
                 )
@@ -5849,101 +6137,112 @@ class PostgresRunStore(DurableJobStoreBase):
                 woken_parent_ids=stuck_woken,
             )
 
-    async def _delete_retained_runs_db(
-        self,
-        session: "AsyncSession",
-        *,
-        criteria: tuple[Any, ...],
-        action: str,
-    ) -> list[str]:
-        """Delete retention candidates with shares and effects atomically."""
-        if action == "run.retention_deleted":
-            # A saved private conversation owns its originals until explicit
-            # aggregate deletion. Registry rows in deletion/retry states remain
-            # owned by that saga, never by the generic run TTL sweeper.
-            retained_session = and_(
-                runs.c.kind.in_(("agent", "agent_child")),
-                exists(select(agent_sessions.c.id).where(
-                    agent_sessions.c.id == runs.c.session_id,
-                    agent_sessions.c.tenant_id == runs.c.tenant_id,
-                    agent_sessions.c.created_by_user_id.is_not_distinct_from(runs.c.created_by_user_id),
-                    agent_sessions.c.workspace_id.is_not_distinct_from(runs.c.workspace_id),
-                )),
-            )
-            criteria = (*criteria, ~retained_session)
-        candidate_ids = (
-            (
+    async def _sweep_retained_runs(self, *criteria: Any) -> None:
+        """Delete what one retention rule lets go, batch by batch, each candidate with its subtree.
+
+        A batch reads its candidates without a lock and deletes their
+        checkpoint threads outside every lock and transaction; then one
+        transaction per batch deletes the rows and takes each lineage root
+        with ``FOR UPDATE SKIP LOCKED``: a root another transaction (a second
+        sweep) holds is skipped for a later pass, never waited for. A failed
+        cleanup keeps its rows as anchors for a later pass.
+        """
+        # A saved private conversation owns its originals until explicit
+        # aggregate deletion. Registry rows in deletion/retry states remain
+        # owned by that saga, never by the generic run TTL sweeper.
+        retained_session = and_(
+            runs.c.kind.in_(("agent", "agent_child")),
+            exists(select(agent_sessions.c.id).where(
+                agent_sessions.c.id == runs.c.session_id,
+                agent_sessions.c.tenant_id == runs.c.tenant_id,
+                agent_sessions.c.created_by_user_id.is_not_distinct_from(runs.c.created_by_user_id),
+                agent_sessions.c.workspace_id.is_not_distinct_from(runs.c.workspace_id),
+            )),
+        )
+        criteria = (*criteria, ~retained_session)
+        after = ""
+        while True:
+            batch = await self._retention_batch_db(criteria, after)
+            if not batch:
+                return
+            after = batch[-1][0]
+            cleaned: list[str] = []
+            for run_id, subtree in batch:
+                if any(child["status"] not in _TERMINAL_VALUES for child in subtree):
+                    continue
+                try:
+                    await self._cleanup_checkpoints(subtree)
+                except RunCleanupFailed:
+                    # The callback reported its failure; the rows stay.
+                    continue
+                cleaned.append(run_id)
+            if cleaned:
+                await self._delete_retained_batch_db(cleaned, criteria)
+
+    async def _retention_batch_db(
+        self, criteria: tuple[Any, ...], after: str
+    ) -> list[tuple[str, list[dict[str, Any]]]]:
+        """The next retention candidates after *after* in id order, each with its subtree, read without a lock."""
+        async with self._session(DEFAULT_TENANT) as session:
+            candidate_ids = (
                 await session.execute(
                     select(runs.c.run_id)
-                    .where(*criteria)
-                    .order_by(
-                        func.coalesce(runs.c.root_run_id, runs.c.run_id),
-                        runs.c.root_run_id.isnot(None),
-                        runs.c.run_id,
-                    )
+                    .where(*criteria, runs.c.run_id > after)
+                    .order_by(runs.c.run_id)
+                    .limit(_RETENTION_BATCH_SIZE)
                 )
-            )
-            .scalars()
-            .all()
-        )
-        deleted: list[str] = []
-        for candidate_id in candidate_ids:
-            try:
-                await self._lock_system_run_path_db(session, candidate_id)
-            except RunNotFound:
-                continue
-            row = (
-                await session.execute(
-                    select(
-                        runs.c.run_id,
-                        runs.c.tenant_id,
-                        runs.c.created_by_user_id,
-                    ).where(runs.c.run_id == candidate_id, *criteria)
-                )
-            ).first()
-            if row is None:
-                continue
-            subtree = await self._lock_run_subtree_db(session, row.run_id)
-            if action == "run.retention_deleted" and any(
-                child["status"] not in _TERMINAL_VALUES for child in subtree
-            ):
-                continue
-            if action == "run.retention_deleted" and self._checkpoint_cleanup is not None:
-                from inqtrix.exceptions import RunCleanupFailed
+            ).scalars().all()
+            return [
+                (run_id, await self._lock_run_subtree_db(session, run_id, for_update=False))
+                for run_id in candidate_ids
+            ]
 
+    async def _delete_retained_batch_db(
+        self, run_ids: list[str], criteria: tuple[Any, ...]
+    ) -> None:
+        """Delete one batch of retention candidates with their subtrees, shares and effects, in one transaction."""
+        async with self._session(DEFAULT_TENANT) as session:
+            for run_id in run_ids:
                 try:
-                    for child in subtree:
-                        await self._checkpoint_cleanup(
-                            child["run_id"],
-                            child["mode"],
-                            never_claimed=_never_claimed(child),
-                        )
-                except RunCleanupFailed:
-                    # The cleanup callback reports its failure. Keep the
-                    # terminal anchors so a later sweep can retry safely.
+                    await self._lock_system_run_path_db(session, run_id, skip_locked=True)
+                except RunNotFound:
                     continue
-            for child in subtree:
-                recipients = await revoke_resource_shares(
-                    session,
-                    tenant_id=child["tenant_id"],
-                    resource_type="run",
-                    resource_id=child["run_id"],
-                    revoked_by_user_id=None,
-                )
-                await append_resource_effects(
-                    session,
-                    tenant_id=child["tenant_id"],
-                    actor_user_id=None,
-                    owner_user_id=child["created_by_user_id"],
-                    action=action,
-                    resource_type="run",
-                    resource_id=child["run_id"],
-                    scope="runs",
-                    additional_targets=recipients,
-                )
-            await session.execute(delete(runs).where(runs.c.run_id == row.run_id))
-            deleted.extend(child["run_id"] for child in subtree)
-        return deleted
+                still_due = (
+                    await session.execute(
+                        select(runs.c.run_id).where(runs.c.run_id == run_id, *criteria)
+                    )
+                ).first()
+                if still_due is None:
+                    continue
+                subtree = await self._lock_run_subtree_db(session, run_id)
+                if any(child["status"] not in _TERMINAL_VALUES for child in subtree):
+                    continue
+                await self._delete_retained_tree_db(session, run_id, subtree)
+
+    async def _delete_retained_tree_db(
+        self, session: "AsyncSession", run_id: str, subtree: list[dict[str, Any]]
+    ) -> None:
+        """Revoke the shares of a retained tree, record its deletion, delete it; its lineage and subtree are locked."""
+        for child in subtree:
+            recipients = await revoke_resource_shares(
+                session,
+                tenant_id=child["tenant_id"],
+                resource_type="run",
+                resource_id=child["run_id"],
+                revoked_by_user_id=None,
+            )
+            await append_resource_effects(
+                session,
+                tenant_id=child["tenant_id"],
+                actor_user_id=None,
+                owner_user_id=child["created_by_user_id"],
+                action="run.retention_deleted",
+                resource_type="run",
+                resource_id=child["run_id"],
+                scope="runs",
+                additional_targets=recipients,
+            )
+        await session.execute(delete(runs).where(runs.c.run_id == run_id))
 
     async def _recover_orphans_db(
         self,
@@ -5969,7 +6268,9 @@ class PostgresRunStore(DurableJobStoreBase):
         parents and children of an earlier process end in one pass, each
         with its own error, and no parent is woken. Once every candidate
         failed, what is left alive below one is cancelled with
-        ``parent_failed``.
+        ``parent_failed``. The explicit branch skips a lineage whose root
+        another transaction holds (a later pass takes it); the restart sweep
+        waits for it, since its flag clears with its commit.
 
         The restart selection assumes a SINGLE API process in no-queue
         durable mode (the documented deployment shape): a second process
@@ -5982,7 +6283,8 @@ class PostgresRunStore(DurableJobStoreBase):
                 "message": "A server restart interrupted the run.",
                 "type": "server_restarted",
             }
-        if candidate_ids is None:
+        restart = candidate_ids is None
+        if restart:
             # Without a queue worker the work of every open run an earlier
             # process created, a parked one's included, lived in that
             # process. A row this process created is never a candidate.
@@ -6027,7 +6329,9 @@ class PostgresRunStore(DurableJobStoreBase):
         rows = []
         for candidate_id in candidate_ids:
             try:
-                await self._lock_system_run_path_db(session, candidate_id)
+                path = await self._lock_system_run_path_db(
+                    session, candidate_id, skip_locked=not restart
+                )
             except RunNotFound:
                 continue
             now = time.time()
@@ -6053,6 +6357,7 @@ class PostgresRunStore(DurableJobStoreBase):
                 )
             ).first()
             if row is not None:
+                await self._end_wait_db(session, row[1], candidate_id, path.target["status"], now, path.target["waiting_since"], path.target["request_payload"])
                 rows.append(row)
         woken_parents: list[str] = []
         for row in rows:

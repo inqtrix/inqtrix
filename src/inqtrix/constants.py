@@ -1,14 +1,20 @@
-""" Static default constants for agent behavior.
+""" Static default constants for agent behavior, and the values of the wire contract.
 
-These are the single definition point for the settings defaults that
+The defaults are the single definition point for the settings defaults that
 carry the same name in lower case. ``settings.py`` reads them rather
 than spelling the literal again -- three of them had silently drifted
 to a stale value while the real default lived only in the ``Field()``
 call, and the documentation dutifully copied the dead constant.
-``tests/test_documented_contracts.py`` pins the pairing.
+``tests/test_config.py`` pins the pairing of the integer constants.
+
+The wire-contract values at the end appear on several correlated wire
+surfaces; one definition here keeps those surfaces from drifting apart.
+They have no settings twin.
 """
 
 from __future__ import annotations
+
+DEFAULT_LANE_WEIGHTS = (4, 2, 1)
 
 # Optional conversation labels must never occupy the answer executor.
 SESSION_TITLE_CONCURRENCY = 2
@@ -56,3 +62,41 @@ RUN_INCOGNITO_RETENTION_SECONDS = 900
 """How long an incognito knowledge ask stays in the run store after it
 ended. The browser that asked has fetched its answer by then; the run, its
 events and its result are deleted at the first cleanup after this window."""
+
+
+# Values of the wire contract, shared across serving layers
+
+MODEL_NAME = "research-agent"
+"""Public model identifier on the OpenAI-compatible surface.
+
+Appears in three correlated places clients match on: the ``model``
+field of non-streaming chat completions, the ``model`` field of every
+streaming chunk, and the ``id`` of the single ``/v1/models`` entry.
+"""
+
+AGENT_MODE_IDS = ("agent_kernel",)
+"""Registry ids a submission may name to start an AGENT run (``kind="agent"``).
+
+Gates the agent-only request surface (autonomy, document_id,
+response_form, session run-guard) in the runs router; a new agent-grade
+algorithm joins here so every correlated surface widens together."""
+
+AGENT_RUN_MODE_IDS = ("agent_kernel", "workspace_agent")
+"""Every mode whose runs are or were agent runs, retired modes included.
+
+Decides which runs take their checkpoint thread with them when they are
+deleted, and is the twin of the desk's list of agent runs. A mode joins
+when it starts agent runs and never leaves: its runs outlive its
+retirement."""
+
+AGENT_TOOL_DIRECTIVES = ("web_research", "rag_query")
+"""Composer ``/``-function tokens: hard tool hints the
+runs router whitelists (unknown directive = 400) and the kernel prompt
+honors. Both the wire admission and the prompt injection read
+THIS tuple."""
+
+AGENT_SOURCE_IDS = ("web", "knowledge")
+"""Source controls published by the Agent Desk capability manifest."""
+
+AGENT_SOURCE_ACCESS = ("available", "disabled")
+"""Allowed values of each source-control entry on the run wire."""

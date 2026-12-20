@@ -16,12 +16,13 @@ of those have a token list price. A total that quietly dropped the rest
 would be believed precisely because it looks exact.
 
 Prices are never stored. Cost is derived at read time from the model and
-embedding cards, so a price correction applies to history as well.
+embedding cards and reported search units, so a price correction applies to history as well.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 import uuid
 from typing import TYPE_CHECKING
 
@@ -35,7 +36,7 @@ from inqtrix.usage.grouping import (
     costing_group_by,
     normalize_usage_group_by,
 )
-from inqtrix.usage.models import summarize_usage_cost, usage_cost_usd
+from inqtrix.usage.models import summarize_usage_cost
 
 if TYPE_CHECKING:
     from inqtrix.server.container import AppContainer
@@ -76,9 +77,9 @@ def _body(rows: list[dict], group_by: tuple[str, ...]) -> dict:
     something else — pricing folds the fine rows up into the display rows
     rather than re-deriving from a projection that may have dropped the model.
     """
-    summary = summarize_usage_cost(rows)
     display: dict[tuple[str, ...], dict] = {}
-    for row in rows:
+
+    def add_to_display(row: Mapping[str, object], cost: float, complete: bool) -> None:
         key = tuple(str(row.get(k, "")) for k in group_by)
         bucket = display.setdefault(key, {
             **{k: str(row.get(k, "")) for k in group_by},
@@ -93,16 +94,10 @@ def _body(rows: list[dict], group_by: tuple[str, ...]) -> dict:
         bucket["input_tokens"] += row["input_tokens"]
         bucket["output_tokens"] += row["output_tokens"]
         bucket["request_count"] += row["request_count"]
-        cost = usage_cost_usd(
-            str(row.get("operation") or ""),
-            str(row.get("model") or ""),
-            row["input_tokens"],
-            row["output_tokens"],
-        )
-        if cost is None:
-            bucket["cost_complete"] = False
-        else:
-            bucket["cost_usd"] += cost
+        bucket["cost_usd"] += cost
+        bucket["cost_complete"] &= complete
+
+    summary = summarize_usage_cost(rows, on_priced=add_to_display)
     return {
         "object": "usage_report",
         "group_by": list(group_by),

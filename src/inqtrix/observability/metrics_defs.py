@@ -77,6 +77,10 @@ RUN_DURATION_BUCKETS = (
     2400.0,
 )
 QUEUE_WAIT_BUCKETS = (0.05, 0.25, 1.0, 5.0, 15.0, 60.0, 300.0, 900.0)
+EVENT_FLUSH_EVENT_BUCKETS = (1, 2, 4, 8, 16, 32, 64)
+EVENT_FLUSH_LOCK_BUCKETS = (0.001, 0.005, 0.02, 0.1, 0.5, 2.0)
+# A bundle of answer text waits up to 0.1 s at its writer and a frame up to 2 s for its stored events.
+ANSWER_FORWARDING_BUCKETS = (0.025, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0)
 
 # Bounded outcome vocabulary for provider calls; anything unexpected
 # collapses to "error" instead of minting new series. "incomplete" is a
@@ -215,7 +219,11 @@ class CallMetrics:
     search_duration: Any
     retrieval_duration: Any
     run_duration: Any
+    capacity_wait: Any
+    provider_throttles: Any
     run_queue_wait: Any
+    event_flush_events: Any
+    event_flush_lock_wait: Any
     worker_jobs: Any
     indexing_documents: Any
     stream_viewers: Any
@@ -224,8 +232,39 @@ class CallMetrics:
     gateway_rejections: Any
     jwks_refresh_failures: Any
     blocked_checkpoint_types: Any
+    narration_references_dropped: Any
+    live_publish_failures: Any
+    answer_forwarding_delay: Any
 
     # ---- recording helpers (fail-safe, never fail-silent) ---------- #
+
+    def count_live_publish_failure(self) -> None:
+        """Count one write to the live channel that its Valkey did not take: wakes, progress or answer frames.
+
+        The log warns once per outage; this counts every write it cost.
+        """
+        try:
+            self.live_publish_failures.inc()
+        except Exception:  # noqa: BLE001 -- metrics never break the call
+            _warn_once("live_publish_failures")
+
+    def observe_answer_forwarding(self, seconds: float) -> None:
+        """One answer frame handed to its viewer: the time since its first text reached the answer writer."""
+        try:
+            self.answer_forwarding_delay.observe(max(0.0, seconds))
+        except Exception:  # noqa: BLE001 -- metrics never break the call
+            _warn_once("answer_forwarding_delay")
+
+    def count_dropped_narration_reference(self, kind: str) -> None:
+        """Count one reference a transcript line named that its run does not know.
+
+        ``kind`` is what the reference names (``invocation``, ``phase`` or
+        ``entity``); the key itself stays in the WARNING only.
+        """
+        try:
+            self.narration_references_dropped.labels(kind=kind).inc()
+        except Exception:  # noqa: BLE001 -- metrics never break the call
+            _warn_once("narration_references_dropped")
 
     def count_gateway_rejection(self, outcome: str) -> None:
         """Count one rejected gateway sign-in by its outcome class.
@@ -352,11 +391,33 @@ class CallMetrics:
         except Exception:  # noqa: BLE001
             _warn_once("run")
 
+    def observe_capacity_wait(self, admission_class: str, seconds: float) -> None:
+        """Time actually spent waiting for provider capacity, including cancelled waits."""
+        try:
+            self.capacity_wait.labels(admission_class).observe(max(0.0, seconds))
+        except Exception:
+            _warn_once("capacity_wait")
+
+    def count_throttle(self, provider: str) -> None:
+        """Count each temporary upstream refusal regardless of log aggregation."""
+        try:
+            self.provider_throttles.labels(provider).inc()
+        except Exception:
+            _warn_once("provider_throttles")
+
     def observe_queue_wait(self, *, seconds: float) -> None:
         try:
             self.run_queue_wait.observe(max(0.0, seconds))
         except Exception:  # noqa: BLE001
             _warn_once("queue_wait")
+
+    def observe_event_flush(self, *, events: int, lock_wait_seconds: float) -> None:
+        """One flush of a run's event bundle: its size and the time it waited for the path lock."""
+        try:
+            self.event_flush_events.observe(max(0, events))
+            self.event_flush_lock_wait.observe(max(0.0, lock_wait_seconds))
+        except Exception:  # noqa: BLE001
+            _warn_once("event_flush")
 
     def count_worker_job(self, *, loop: str, outcome: str) -> None:
         try:
@@ -498,10 +559,30 @@ def build_call_metrics(registry: Any) -> CallMetrics:
         buckets=RUN_DURATION_BUCKETS,
         registry=registry,
     )
+    capacity_wait = Histogram(
+        "inqtrix_provider_capacity_wait_seconds", "Provider admission wait by request class.",
+        labelnames=("class",), buckets=QUEUE_WAIT_BUCKETS, registry=registry,
+    )
+    provider_throttles = Counter(
+        "inqtrix_provider_throttles_total", "Temporary provider rejections by adapter.",
+        labelnames=("provider",), registry=registry,
+    )
     run_queue_wait = Histogram(
         "inqtrix_run_queue_wait_seconds",
         "Time between enqueue and worker claim.",
         buckets=QUEUE_WAIT_BUCKETS,
+        registry=registry,
+    )
+    event_flush_events = Histogram(
+        "inqtrix_event_flush_events",
+        "Events written by one flush of a run's event bundle.",
+        buckets=EVENT_FLUSH_EVENT_BUCKETS,
+        registry=registry,
+    )
+    event_flush_lock_wait = Histogram(
+        "inqtrix_event_flush_lock_wait_seconds",
+        "Time one event flush waited for the run's path lock.",
+        buckets=EVENT_FLUSH_LOCK_BUCKETS,
         registry=registry,
     )
     worker_jobs = Counter(
@@ -561,6 +642,26 @@ def build_call_metrics(registry: Any) -> CallMetrics:
         registry=registry,
     )
 
+    narration_references_dropped = Counter(
+        "inqtrix_narration_references_dropped",
+        "References a transcript line named that its run does not know; the line goes out without them.",
+        labelnames=("kind",),
+        registry=registry,
+    )
+
+    live_publish_failures = Counter(
+        "inqtrix_live_publish_failures",
+        "Writes to the live channel its Valkey did not take: wakes, progress or answer frames.",
+        registry=registry,
+    )
+
+    answer_forwarding_delay = Histogram(
+        "inqtrix_answer_forwarding_delay_seconds",
+        "Time from the answer writer to the API's viewer, per live answer frame.",
+        buckets=ANSWER_FORWARDING_BUCKETS,
+        registry=registry,
+    )
+
     return CallMetrics(
         llm_requests=llm_requests,
         llm_duration=llm_duration,
@@ -569,7 +670,11 @@ def build_call_metrics(registry: Any) -> CallMetrics:
         search_duration=search_duration,
         retrieval_duration=retrieval_duration,
         run_duration=run_duration,
+        capacity_wait=capacity_wait,
+        provider_throttles=provider_throttles,
         run_queue_wait=run_queue_wait,
+        event_flush_events=event_flush_events,
+        event_flush_lock_wait=event_flush_lock_wait,
         worker_jobs=worker_jobs,
         indexing_documents=indexing_documents,
         stream_viewers=stream_viewers,
@@ -578,6 +683,9 @@ def build_call_metrics(registry: Any) -> CallMetrics:
         gateway_rejections=gateway_rejections,
         jwks_refresh_failures=jwks_refresh_failures,
         blocked_checkpoint_types=blocked_checkpoint_types,
+        narration_references_dropped=narration_references_dropped,
+        live_publish_failures=live_publish_failures,
+        answer_forwarding_delay=answer_forwarding_delay,
     )
 
 

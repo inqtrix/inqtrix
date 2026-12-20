@@ -1,9 +1,8 @@
 """The kernel's gates decide as the frozen raster holds: every tool, every mode, a fixed matrix.
 
-The raster was taken from the table of gates the kernel wrote by hand, before the rules moved
-into the operations' manifests. Whatever builds the table for the approval middleware has to
-answer every cell the same way: a changed cell is a call that asks where it did not, or a call
-that runs where it asked.
+Each cell pins whether a call may ask for approval. A document analysis asks in strict mode
+when it can run. A turn that would start several child calls or ask a question holds the
+analysis before approval, so no approval card promises work the turn cannot start.
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from inqtrix.agents.kernel.middleware import decided_as_shown
+from inqtrix.harness.runtime.middleware.approval import decided_as_shown
 from tests._catalog import gate_table
 from tests.agents import gate_raster
 
@@ -26,7 +25,7 @@ def test_every_gate_decides_as_the_frozen_raster_holds():
     # while no turn is being resumed.
     current = gate_raster.decisions(lambda mode: decided_as_shown(gate_table(mode)), tools)
 
-    assert current["cells_per_tool"] == frozen["cells_per_tool"] == 512
+    assert current["cells_per_tool"] == frozen["cells_per_tool"] == 256
     assert set(current["decisions"]) == set(frozen["decisions"]) == set(gate_raster.MODES)
     for mode in gate_raster.MODES:
         assert set(current["decisions"][mode]) == set(frozen["decisions"][mode]), mode

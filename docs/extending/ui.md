@@ -80,6 +80,63 @@ The events stream is `text/event-stream`; each `data:` frame is a JSON event
 events arrive promptly — if you proxy the API, keep `proxy_buffering off` for
 `/v1/`.
 
+## Starting and continuing an agent conversation
+
+The empty conversation places the input above a few suggested questions.
+Selecting a suggestion fills the input for editing. In an existing conversation,
+focus the input to show its controls. Choose permissions beside the sources,
+the model and working tier beside Send, and the optional response form under
+Add. Only models that advertise reasoning levels show a depth slider.
+Each tick marks a selectable level. Drag to a mark or use Left and Right.
+Auto clears the override. Turning reasoning off leaves the agent's working tier
+and permissions in effect.
+
+Usage appears in the account menu when metering is enabled. The percentage
+belongs to the most constrained limit. Open it for all limits in General settings.
+
+Unsent text and attachments stay with their original conversation in the
+current page. After switching conversations, return to that draft or discard
+it explicitly. Copy the text before discarding it if the conversation was
+removed elsewhere. Reloading the page loses unsent input.
+
+## Following an agent answer
+
+The Agent Desk follows new text while the reader is at the end of the
+conversation. Scrolling up or opening the history keeps the reading position.
+Scroll back to the bottom or use **Jump to end** to resume following.
+
+A live answer is a draft. The activity line announces changes of task. The
+clock and individual text fragments stay silent. A completed answer shows
+the available date, time, main model and step count. Open its history for
+the recorded steps, settings, working time and time spent waiting for input.
+Waiting for one decision while another branch is working counts as work.
+Partial answers and review limitations remain visible with the answer.
+A document shown on its own carries the review. Beside the same reviewed
+answer it keeps its statement marks and shares the answer's review line.
+During a run, tools stay in request order. In the finished history, each
+tool result takes the position of its recorded completion. Other steps
+keep their original sequence. If earlier steps are hidden, the count
+describes the loaded portion until the user expands the full history.
+Keep the stage and the latest activity under the tool's icon. An instant
+web search reports retrieval while it is running. It has no percentage.
+Align approval requests and decisions with the other steps. Their labels
+carry the meaning even without icons. Keep written replies on the user's side.
+A run-wide approval states its scope on the decision. Expand a review to
+read each flagged passage or the reason a change was left out.
+Use the elapsed time from a finished run for its history. A duration
+sampled while the run was active applies only to that point in time.
+
+Transient answer frames can add text without moving the stored event cursor.
+A client that follows only the cursor can leave new lines outside the
+viewport. Keep wide equations, tables, code and diagrams scrollable inside
+their own column. A focused wide equation supports Home and End as well as
+horizontal scrolling.
+
+Use paired dollar signs for inline math and double dollar signs on separate
+lines for display math. Short inline arithmetic may include spaces between
+operands and operators. For currency, prefer an explicit
+currency code to avoid ambiguity with math delimiters.
+
 ## OpenAI-compatible chat
 
 For a synchronous, drop-in path, `POST /v1/chat/completions` speaks the

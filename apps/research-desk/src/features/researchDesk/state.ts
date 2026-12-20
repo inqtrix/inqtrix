@@ -59,7 +59,7 @@ import {
   mergeRunSummary,
   VECTOR_INDEX_HISTORY_LIMIT,
 } from '@/features/project/types'
-import { applyAgentRunEvent } from '@/features/agent/events'
+import { applyRunEnvelope } from '@/features/agent/events'
 import {
   agentApprovalFromWire,
   sessionArtifactMetaFromWire,
@@ -70,12 +70,14 @@ import {
   DERIVED_AGENT_SESSION_UPDATED_AT,
   isAgentRunSummary,
   mergeAgentRunSummary,
+  restoredAgentSessionId,
+  withAnswerDraftText,
   type AgentRunRecord,
   type AgentSessionArtifactMeta,
   type AgentSessionGroupRecord,
   type AgentSessionRecord,
 } from '@/features/agent/model'
-import { agentSessionMetadataFromJson } from '@/features/agent/agentSessionSync'
+import { agentSessionFingerprint, agentSessionMetadataFromJson } from '@/features/agent/agentSessionSync'
 import { agentDemoSessions } from '@/features/agent/demoSessions'
 import {
   agentModelSelectionKey,
@@ -153,7 +155,7 @@ export type ResearchDeskAction =
     type: 'adoptExplorerOrder'
   }
   | { type: 'deleteJob'; jobId: string }
-  | { folderId?: string | null; type: 'createEditorDocument' }
+  | { folderId?: string | null; title?: string; type: 'createEditorDocument' }
   | { title: string; type: 'createEditorFolder' }
   | { documentId: string; type: 'deleteEditorDocument' }
   | { documentId: string; type: 'promoteEditorRecoveryDocument' }
@@ -258,10 +260,13 @@ export type ResearchDeskAction =
     runId: string
     type: 'setAgentChildGates'
   }
+  | { childRunId: string; runId: string; type: 'markAgentChildCancelRequested' }
   | { artifacts: AgentArtifactMetaWire[]; runId: string; type: 'setAgentRunArtifacts' }
   | { artifacts: AgentArtifactMetaWire[]; sessionId: string; type: 'setAgentSessionArtifacts' }
   | { message: string; sessionId: string; type: 'markAgentSessionArtifactsError' }
   | { artifact: AgentArtifactDetailWire; runId: string; type: 'setAgentRunArtifactDetail' }
+  /** The text of the revision a run's draft names, as the run hook read it. */
+  | { markdown: string; revision: number; runId: string; type: 'setAgentAnswerDraftText' }
   | { childRunId?: string; message: string; runId: string; surface?: 'approvals' | 'clarifications' | 'artifacts' | 'answer' | 'child_gates'; type: 'markAgentRunError' }
   | { session: AgentSessionRecord; type: 'createAgentSession' }
   | { sessionId: string; sourcePolicy: AgentSourcePolicy; type: 'setAgentSessionSourcePolicy' }
@@ -280,6 +285,9 @@ export type ResearchDeskAction =
   | { groupId: string; type: 'deleteAgentSessionGroup' }
   | {
       groups: ServerAgentSessionGroup[]
+      /** Only a successful full listing can retire previously confirmed rows.
+       * Keep the original records to detect edits since the list was requested. */
+      missing?: AgentSessionRecord[]
       selectSessionId?: string
       sessions: ServerAgentSession[]
       type: 'upsertServerAgentSessions'
@@ -309,6 +317,7 @@ export type ResearchDeskAction =
       type: 'adoptImportedApiRun'
     }
   | { summaries: ResearchRunSummary[]; type: 'replaceApiRunSummaries' }
+  | { sessionId: string; type: 'restoreAgentSessionChoice' }
   | { enabled: boolean; persistLocal?: boolean; type: 'setServerSyncEnabled' }
   | { documents: EditorDocumentRecord[]; type: 'upsertServerEditorDocuments' }
   | {
@@ -493,7 +502,6 @@ export type ResearchDeskAction =
   // the session's own stored pick from ever loading.
   | { type: 'seedAgentModelTierFromPreference'; tier: ChatModelTier }
   | { type: 'setSelectedAgentModel'; model: string | null }
-  | { type: 'setSelectedAgentEffort'; effort: string | null }
   | { type: 'setSelectedStack'; stack: string }
   | { rule: ChatRuleRecord; type: 'upsertChatRule' }
   | { assets: FileAssetRecord[]; type: 'ingestFileAssets' }
@@ -762,13 +770,11 @@ export function researchDeskReducer(
     return { ...state, ui: { ...state.ui, selectedChatModelTier: action.tier } }
   }
   if (action.type === 'setSelectedAgentModelTier') {
-    // Same exclusivity contract as the chat picker: a tier pick clears
-    // the explicit model AND the effort (effort is model-dependent).
+    // A model tier and a concrete model are mutually exclusive.
     return withAgentSessionModelSelection(state, {
       ...state.ui,
       selectedAgentModelTier: action.tier,
       selectedAgentModel: null,
-      selectedAgentEffort: null,
     })
   }
   if (action.type === 'setSelectedAgentModel') {
@@ -776,13 +782,6 @@ export function researchDeskReducer(
       ...state.ui,
       selectedAgentModel: action.model,
       selectedAgentModelTier: null,
-      selectedAgentEffort: null,
-    })
-  }
-  if (action.type === 'setSelectedAgentEffort') {
-    return withAgentSessionModelSelection(state, {
-      ...state.ui,
-      selectedAgentEffort: action.effort,
     })
   }
   if (action.type === 'seedAgentModelTierFromPreference') {
@@ -911,6 +910,8 @@ export function researchDeskReducer(
     const document = createEditorDocument({
       folderId: action.folderId ?? null,
       source: 'blank',
+      // The surface brings the name in the language the person reads.
+      title: action.title,
     })
     return withEditorDocument(state, document, { activeView: 'editor' })
   }
@@ -1460,6 +1461,12 @@ export function researchDeskReducer(
       },
     }
   }
+  if (action.type === 'restoreAgentSessionChoice') {
+    // The session opened last before a reload, written back as the remembered
+    // choice that every restore reads; a choice made meanwhile stands.
+    if (state.selectedAgentSessionId || state.ui.selectedAgentSessionId) return state
+    return { ...state, ui: { ...state.ui, selectedAgentSessionId: action.sessionId } }
+  }
   if (action.type === 'replaceApiRunSummaries') {
     return replaceApiRunSummaries(state, action.summaries)
   }
@@ -1573,6 +1580,18 @@ export function researchDeskReducer(
       }
     })
   }
+  if (action.type === 'markAgentChildCancelRequested') {
+    // The stop of one child, at once on the PARENT record (children never
+    // become desk records); the request in the parent's log confirms it.
+    return updateAgentRun(state, action.runId, (run) => {
+      const child = run.children[action.childRunId]
+      if (!child) return run
+      return {
+        ...run,
+        children: { ...run.children, [action.childRunId]: { ...child, cancelRequested: true } },
+      }
+    })
+  }
   if (action.type === 'setAgentSessionArtifacts') {
     // Anchor-independent index: the rows carry each artifact's
     // CURRENT run anchor; server-derived, never dirty — except a body
@@ -1636,12 +1655,8 @@ export function researchDeskReducer(
         // fetch (still triggered by `publicationNeedsReconcile`) replaces
         // references and status. Dropping the streamed body here blanked
         // the answer for one round trip at the very moment it settled.
-        // A body with a delta gap is NOT the finalized text: it is dropped
-        // (the old, honest behaviour) and the detail fetch brings the whole
-        // answer.
         const keepBody =
           existing?.contentMarkdown !== undefined
-          && existing.publicationGap !== true
           && (
             existing.revision >= record.revision
             || existing.publicationNeedsReconcile === true
@@ -1649,6 +1664,11 @@ export function researchDeskReducer(
         artifacts[record.artifactId] = keepBody
           ? {
             ...record,
+            // A list row carries no revisions: at the same revision, a text
+            // the detail showed unfinished stays unfinished.
+            status: existing.status === 'interrupted' && existing.revision === record.revision
+              ? existing.status
+              : record.status,
             contentMarkdown: existing.contentMarkdown,
             payload: existing.payload,
             refs: existing.refs,
@@ -1717,6 +1737,9 @@ export function researchDeskReducer(
       }
     })
   }
+  if (action.type === 'setAgentAnswerDraftText') {
+    return updateAgentRun(state, action.runId, (run) => withAnswerDraftText(run, action.revision, action.markdown))
+  }
   if (action.type === 'markAgentRunError') {
     // A failed control fetch clears its stale flag: retrying on the next
     // render would hammer the endpoint in a tight loop — the next SSE
@@ -1746,6 +1769,11 @@ export function researchDeskReducer(
   }
   if (action.type === 'createAgentSession') {
     const exists = state.agentSessions[action.session.id]
+    const agentSessions = {
+      ...state.agentSessions,
+      // Local creation has no subsequent detail read to supply the pick.
+      [action.session.id]: { ...action.session, metadataHydrated: true },
+    }
     return {
       ...state,
       dirty: true,
@@ -1756,13 +1784,8 @@ export function researchDeskReducer(
       agentSessionOrder: exists
         ? state.agentSessionOrder
         : [action.session.id, ...state.agentSessionOrder],
-      agentSessions: {
-        ...state.agentSessions,
-        // A locally created session is fully known — there is no pending
-        // detail fetch whose absence should hold back preference seeding.
-        [action.session.id]: { ...action.session, metadataHydrated: true },
-      },
-      ...withSelectedAgentSession(state, action.session.id),
+      agentSessions,
+      ...withSelectedAgentSession(state, action.session.id, agentSessions),
     }
   }
   if (action.type === 'renameAgentSession') {
@@ -2060,12 +2083,25 @@ export function researchDeskReducer(
     }
   }
   if (action.type === 'upsertServerAgentSessions') {
-    // Server hydrate: additive, local-newer-wins, NEVER dirty (re-save loop).
-    if (action.sessions.length === 0 && action.groups.length === 0) {
+    // A detail read carries no negative information. A complete list may
+    // retire a confirmed session without issuing a deletion or removing runs.
+    if (!action.missing?.length && action.sessions.length === 0 && action.groups.length === 0) {
       return state
     }
     const agentSessions = { ...state.agentSessions }
     let agentSessionOrder = state.agentSessionOrder
+    if (action.missing?.length) {
+      for (const previous of action.missing) {
+        const current = agentSessions[previous.id]
+        // A parallel run-list refresh rebuilds records even when their
+        // persisted metadata has not changed.
+        if (current && !current.deletion && current.persistable !== false
+          && agentSessionFingerprint(current) === agentSessionFingerprint(previous)) {
+          delete agentSessions[previous.id]
+        }
+      }
+      agentSessionOrder = agentSessionOrder.filter((id) => agentSessions[id])
+    }
     for (const wire of action.sessions) {
       if (state.agentSessionDeletionReceipts?.[wire.id]) continue
       const existing = agentSessions[wire.id]
@@ -2148,7 +2184,9 @@ export function researchDeskReducer(
       && !agentSessions[action.selectSessionId].deletion
       ? action.selectSessionId
       : null
-    const selection = selectSessionId
+    const lostSelection = state.selectedAgentSessionId && state.agentSessions[state.selectedAgentSessionId]
+      && !agentSessions[state.selectedAgentSessionId]
+    const selection = selectSessionId || lostSelection
       ? withSelectedAgentSession(state, selectSessionId, agentSessions)
       : null
     // Project a freshly hydrated stored pick into an UNTOUCHED working value.
@@ -2162,7 +2200,6 @@ export function researchDeskReducer(
     const ui = storedPick && uiUntouched
       ? {
         ...baseUi,
-        selectedAgentEffort: storedPick.effort,
         selectedAgentModel: storedPick.model,
         selectedAgentModelTier: storedPick.tier,
       }
@@ -2177,7 +2214,13 @@ export function researchDeskReducer(
       agentSessionGroups,
       agentSessionOrder,
       agentSessions,
-      ui,
+      ui: action.missing?.length ? {
+        ...ui,
+        pinnedExplorer: {
+          ...ui.pinnedExplorer,
+          agentSessionIds: ui.pinnedExplorer.agentSessionIds.filter((id) => agentSessions[id]),
+        },
+      } : ui,
     }
   }
   if (action.type === 'openAgentCanvasView') {
@@ -3149,9 +3192,9 @@ export function researchDeskReducer(
   }
   if (action.type === 'failFileAssetUpload') {
     // Upload failed: the transient error drives the badge + retry; the
-    // persisted trace goes into parseWarning (same wording contract as
-    // the batch ingest path), so a reload shows the same local-only
-    // warning. Bumps updatedAt + dirty for the warning only.
+    // persisted trace goes into parseWarning (one wording through
+    // `serverUploadFailureMessage`), so a reload shows the same warning.
+    // Bumps updatedAt + dirty for the warning only.
     const asset = state.fileAssets[action.assetId]
     if (!asset || (asset.lifecycleStatus ?? 'active') !== 'active') return state
     const warning = asset.parseWarning
@@ -5029,10 +5072,13 @@ function appendApiRunEventToState(
   // records: demo asks have no run record, live asks have both.
   const withKnowledge = applyEventToKnowledgeItem(state, event)
   // Agent runs own their events entirely (separate record model);
-  // server-derived state never marks the project dirty.
-  const agentRun = withKnowledge.agentRuns[event.run_id]
+  // server-derived state never marks the project dirty. A run's stream also
+  // brings the progress of every run below it: such a frame reaches the
+  // record of the run whose stream brought it, keyed there by the run it
+  // comes from.
+  const agentRun = withKnowledge.agentRuns[event.stream_run_id ?? event.run_id]
   if (agentRun) {
-    const applied = applyAgentRunEvent(agentRun, event, options)
+    const applied = applyRunEnvelope(agentRun, event, options)
     if (applied === agentRun) return withKnowledge
     // The session artifact index invalidates alongside the run's
     // artifact surface: an update may have RE-ANCHORED a session
@@ -5068,6 +5114,7 @@ function appendApiRunEventToState(
   const current = withKnowledge.researchRuns[event.run_id]
   if (!current) return withKnowledge
   const run = applyRunEvent(current, event, options)
+  if (run === current) return withKnowledge
 
   return {
     ...withKnowledge,
@@ -5498,7 +5545,9 @@ function resolveVisibleSelection(
  * Atomically reconcile the complete run listing. Server-backed rows absent
  * from the successful listing are removed (including revoked shares), while
  * imported/mock rows remain local. Incoming summaries still merge onto live
- * event/result state through the normal reducer path.
+ * event/result state through the normal reducer path. Without a chosen agent
+ * session, the remembered one (`ui.selectedAgentSessionId`, the session opened
+ * last before a reload) is chosen when it still exists, else the newest.
  */
 export function replaceApiRunSummaries(
   state: ProjectState,
@@ -5573,7 +5622,7 @@ export function replaceApiRunSummaries(
   const selectedAgentSessionId = merged.selectedAgentSessionId
     && agentSessions[merged.selectedAgentSessionId]
     ? merged.selectedAgentSessionId
-    : agentSessionOrder[0] ?? null
+    : restoredAgentSessionId(merged.ui.selectedAgentSessionId, agentSessionOrder, agentSessions, agentRuns)
 
   return {
     ...merged,
@@ -5745,7 +5794,6 @@ function withSelectedAgentSession(
     ui: {
       ...state.ui,
       selectedAgentSessionId: sessionId,
-      selectedAgentEffort: selection?.effort ?? null,
       selectedAgentModel: selection?.model ?? null,
       selectedAgentModelTier: selection?.tier ?? null,
     },
@@ -5777,13 +5825,12 @@ function withAgentSessionModelSelection(
   if (!session || !sessionId || session.deletion || session.persistable === false) {
     return { ...state, dirty: true, ui }
   }
-  const cleared = ui.selectedAgentEffort === null
-    && ui.selectedAgentModel === null
+  const cleared = ui.selectedAgentModel === null
     && ui.selectedAgentModelTier === null
   const next = cleared
     ? undefined
     : {
-      effort: ui.selectedAgentEffort,
+      effort: null,
       model: ui.selectedAgentModel,
       tier: ui.selectedAgentModelTier,
     }
@@ -5858,7 +5905,14 @@ function withAgentRunSummary(
         : {}),
     }
     agentSessions = { ...agentSessions, [sessionId]: session }
-    agentSessionOrder = [sessionId, ...agentSessionOrder]
+    // Newest first: a live run's session leads, and a listing that arrives
+    // newest first puts the session of each older run behind the newer ones.
+    const older = agentSessionOrder.findIndex(
+      (id) => (agentSessions[id]?.createdAt ?? '') < session.createdAt,
+    )
+    agentSessionOrder = older === -1
+      ? [...agentSessionOrder, sessionId]
+      : [...agentSessionOrder.slice(0, older), sessionId, ...agentSessionOrder.slice(older)]
   } else if (!existing.runIds.includes(run.runId)) {
     // Run membership never stamps updatedAt (server-derived). The ONE
     // exception is the placeholder retitle on a LIVE submit: it must

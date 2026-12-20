@@ -14,10 +14,11 @@ from typing import Any
 
 import pytest
 
-from inqtrix.exceptions import AgentToolArgumentsError
+from inqtrix.harness.contracts.errors import AgentToolArgumentsError
 from inqtrix.providers import _anthropic_messages, _bedrock_messages
 from inqtrix.providers import base as provider_base
-from inqtrix.providers.base import PROVIDER_STATE_FIELD, without_provider_state
+from inqtrix.providers.base import without_provider_state
+from inqtrix.harness.contracts.model import PROVIDER_STATE_FIELD
 from tests.providers._sdk_transport import sdk_async_client
 
 USAGE: dict[str, Any] = {"model": "claude-opus-5-5", "prompt_tokens": 1, "completion_tokens": 1, "cache": {}}
@@ -177,6 +178,7 @@ def test_each_pair_of_providers_is_said_once(fresh_drop_count: None, caplog: pyt
     assert [message.split(" to ")[0].rsplit(" ", 1)[1] for message in said] == ["bedrock", "azure"]
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_the_openai_adapter_sends_no_state_and_says_so(
     fresh_drop_count: None, caplog: pytest.LogCaptureFixture
 ) -> None:

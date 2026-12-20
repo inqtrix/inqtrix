@@ -16,9 +16,11 @@ import { chromium, firefox, webkit } from '@playwright/test'
 import {
   assertFixture as assert,
   fetchActorJson as fetchJson,
+  fetchRunEvents,
 } from '../../tests/verification/fixtures/api.mjs'
+import { verifySynthesis } from '../../tests/verification/fixtures/conversation-synthesis.mjs'
 import { attemptCleanup } from '../../tests/verification/fixtures/cleanup-step.mjs'
-import { judgeCompleteReading, judgeRoleRelease } from '../../tests/verification/fixtures/document-reading.mjs'
+import { judgeCompleteReading, judgeRoleRelease, sourceReference, toolSucceeded } from '../../tests/verification/fixtures/document-reading.mjs'
 import { judgeReviewBand, judgeReviewOutcome } from '../../tests/verification/fixtures/review-outcome.mjs'
 import { createScenarioBook, writeScenarioSidecar } from '../../tests/verification/fixtures/scenario-sidecar.mjs'
 import {
@@ -122,7 +124,7 @@ let defaultTierId = null
 // in the visible UI is saved as the account's last choice, like any user's
 // pick; the run chooses the noted one again through the UI at its end.
 let lastChoicesAtStart = null
-const TIER_LABELS = { schnell: 'Schnell', gruendlich: 'Gründlich', tief: 'Tief' }
+const TIER_LABELS = { schnell: 'Schnell', standard: 'Standard', gruendlich: 'Gründlich', tief: 'Tief' }
 // Answers the stopped turn rendered before it ended; the replay counts them.
 let stoppedTurnAnswers = 0
 // A stop that did not hold may have left an answer of its own, uncounted.
@@ -190,21 +192,17 @@ try {
       + `(state=${kernelStatus?.state ?? 'unset'}, `
       + `reason=${kernelStatus?.reason_code ?? 'none'}).`,
   )
-  // Published == enforced: every Stufe promises a report-quality level, and
-  // the rounds below check that the engine delivers exactly what this table
-  // says. The composer starts on the account's last choice while the server
-  // still publishes it, so the opening turn chooses the published default
-  // explicitly; the turns after it keep that choice until R10 picks Tief.
+  // The opening turn needs a review even when the default workload only checks labels.
   publishedTiers = capabilities.agent?.tiers ?? []
   defaultTierId = capabilities.agent?.default_tier ?? null
-  const defaultTier = publishedTiers.find((tier) => tier.id === defaultTierId)
-  assert(
-    defaultTier?.verify && defaultTier.verify !== 'labels',
-    'The published default tier claims no verification '
-      + `(${defaultTier?.verify ?? 'unset'}); the review rounds below would `
-      + 'pass vacuously.',
-  )
-  assert(TIER_LABELS[defaultTier.id], `The run setup offers no label for the default Stufe ${defaultTier.id}.`)
+  const reviewTier = publishedTiers.find(tier => tier.id === 'gruendlich')
+  assert(reviewTier?.available && reviewTier.verify === 'standard', 'The review scenario requires Gründlich.')
+  assert(publishedTiers.some(tier => tier.id === 'tief' && tier.available && tier.verify === 'escalating'),
+    'The final review scenario requires Tief.')
+  for (const id of [defaultTierId, lastChoicesAtStart.agentTier || defaultTierId]) {
+    assert(TIER_LABELS[id] && publishedTiers.some(tier => tier.id === id && tier.available),
+      'The original account choice and server default must be available before changing the selection.')
+  }
   // The composer submits the published default engine — this profile
   // verifies the kernel answer experience, so any other default would
   // silently test something else.
@@ -272,7 +270,7 @@ try {
 
   progress('Kernel-Lauf einreichen')
   measuring = 'agent.kernel-run-submits'
-  runId = await submitTurn(question, 'R1', true, null, { tier: defaultTier.id })
+  runId = await submitTurn(question, 'R1', true, null, { tier: reviewTier.id })
   assert(typeof runId === 'string' && runId.length > 0, 'No run id returned.')
 
   verdicts.pass('agent.kernel-run-submits')
@@ -610,6 +608,7 @@ async function endRun(id) {
 }
 
 async function submitTurn(prompt, marker, webEnabled, materialKind = null, { tier = null, autonomy = null } = {}) {
+  await tester.page.getByTestId('agent-composer-input').getByRole('textbox').focus()
   const web = tester.page.locator('[data-source="web"]')
   if (await web.getAttribute('aria-pressed') !== String(webEnabled)) await web.click()
   await tester.page.locator(`[data-source="web"][aria-pressed="${webEnabled}"]`)
@@ -636,8 +635,8 @@ async function submitTurn(prompt, marker, webEnabled, materialKind = null, { tie
         && expectedQuestions.some((expected) => row.question?.startsWith(expected.slice(0, 120))))
     }, 300_000, `${marker} in-app submission`)
   } else {
-    if (tier) await selectRunSetup(tester.page, 'Tempo & Tiefe', TIER_LABELS[tier])
-    if (autonomy) await selectRunSetup(tester.page, 'Berechtigung', { strict: 'Strikt', balanced: 'Standard', autonomous: 'Auto' }[autonomy])
+    if (tier) await selectRunSetup(tester.page, 'Arbeitsweise', TIER_LABELS[tier])
+    if (autonomy) await selectRunSetup(tester.page, 'Berechtigung', { strict: 'Strikt', balanced: 'Nachfragen', autonomous: 'Auto' }[autonomy])
     // The question is typed after what the input already holds: the editing
     // target stands in the input as a chip, and replacing the whole text
     // (`fill`) would delete it and with it the target.
@@ -665,8 +664,8 @@ async function submitTurn(prompt, marker, webEnabled, materialKind = null, { tie
   const durable = await fetchJson(tester, 'GET', `/v1/runs/${submitted.run_id}`)
   assert(expectedQuestions.includes(durable.question_full ?? durable.question), 'The saved conversation question differs from the submitted prompt.')
   if (tier) {
-    assert(durable.agent_overrides?.agent_tier === tier,
-      `${marker} was submitted in tier ${durable.agent_overrides?.agent_tier ?? 'default'} instead of ${tier}.`)
+    assert(durable.agent_overrides?.tier === tier,
+      `${marker} was submitted in tier ${durable.agent_overrides?.tier ?? 'default'} instead of ${tier}.`)
   }
   assert(durable.mode === 'agent_kernel', `${marker} was submitted as ${durable.mode} instead of agent_kernel.`)
   return submitted.run_id
@@ -681,7 +680,7 @@ async function captureTurn(marker, question, state) {
     }
   }
   const artifacts = await fetchJson(tester, 'GET', `/v1/runs/${runId}/artifacts`)
-  const events = await fetchJson(tester, 'GET', `/v1/runs/${runId}/events?format=json`)
+  const events = await fetchRunEvents(tester, runId)
   await writeFile(join(reportDirectory, `events-${marker}.json`), JSON.stringify(events, null, 2), { mode: 0o600 })
   const details = []
   for (const item of artifacts.data ?? []) {
@@ -740,8 +739,10 @@ async function captureTurn(marker, question, state) {
     // read from either.
     assert(!started.some((tool) => ['read_project_document', 'analyze_document', 'read_editor_document', 'search_editor_document', 'search_project_knowledge'].includes(tool)),
       'R8 opened a document instead of the saved conversation.')
-    assert(started.includes('search_context') && started.includes('read_context'),
-      'R8 did not search and read the conversation originals.')
+    for (const tool of ['search_context', 'read_context']) {
+      assert(started.includes(tool) && toolSucceeded(events.data, tool),
+        `R8 did not successfully complete ${tool}.`)
+    }
     const documentTurns = new Set(conversation.filter((turn) => ['R6', 'R7'].includes(turn.case)).map((turn) => turn.run_id))
     const coverage = state.snapshot?.execution?.source_coverage ?? []
     const carriers = coverage.filter((row) => {
@@ -798,11 +799,8 @@ async function captureTurn(marker, question, state) {
  * The Stufe table publishes a report-quality level per Stufe, and the
  * engines gate their review on it. A turn's outcome record therefore
  * states how its review ended, and WHICH state follows from the level the
- * composer's Stufe published — not from the engine that happened to run,
- * and not from the depth flag the Stufe maps onto: `completed` where the
- * level owes a review, `waived` where the Stufe skips it, and `not_run`
- * for a request without a Stufe whose depth owes none. Returns whether the
- * turn was judged.
+ * selected tier published: completed where a review is owed and waived
+ * for labels only. Returns whether the turn was judged.
  */
 async function assertReviewMatchesTier(marker, state, events) {
   // A redelivered segment repeats its record; the last one is the run's end.
@@ -813,9 +811,9 @@ async function assertReviewMatchesTier(marker, state, events) {
   if (state.snapshot?.execution?.effective_mode !== 'agent_kernel') return false
   // The Stufe of record is the one the run was SUBMITTED with.
   const durable = await fetchJson(tester, 'GET', `/v1/runs/${state.run_id ?? runId}`)
-  const tier = durable.agent_overrides?.agent_tier ?? ''
-  const level = publishedVerifyLevel(tier, durable.agent_overrides?.depth ?? durable.depth ?? '')
-  const expected = level !== 'labels' ? 'completed' : tier ? 'waived' : 'not_run'
+  const tier = durable.agent_overrides?.tier ?? ''
+  const level = publishedVerifyLevel(tier)
+  const expected = level !== 'labels' ? 'completed' : 'waived'
   // Status, basis and reason are the record's; the rule that reads them is
   // one function, tested without a stack.
   const verdict = judgeReviewOutcome(record, expected)
@@ -863,9 +861,8 @@ function runErrorText(error) {
   return String(error)
 }
 
-/** The level a turn owes: its Stufe's published one, else legacy depth. */
-function publishedVerifyLevel(tier, depth) {
-  if (!tier) return depth === 'deep' ? 'standard' : 'labels'
+/** Read the verification level of the tier recorded at admission. */
+function publishedVerifyLevel(tier) {
   const entry = (publishedTiers ?? []).find((item) => item.id === tier)
   assert(entry?.verify, `The stack publishes no verify level for Stufe ${tier}.`)
   return entry.verify
@@ -915,7 +912,7 @@ async function assertReviewRole(state, events, started, takenIn) {
   assert(result.answer === '' && result.execution?.work_profile === 'review', 'The role run published an answer or lost its profile.')
   const roleArtifacts = (await fetchJson(tester, 'GET', `/v1/runs/${role.run_id}/artifacts`)).data ?? []
   assert(!roleArtifacts.some((item) => item.kind === 'answer'), 'The role run created an answer artifact.')
-  const roleEvents = await fetchJson(tester, 'GET', `/v1/runs/${role.run_id}/events?format=json`)
+  const roleEvents = await fetchRunEvents(tester, role.run_id)
   await writeFile(join(reportDirectory, 'events-R10-review-role.json'), JSON.stringify(roleEvents, null, 2), { mode: 0o600 })
   assert(!roleEvents.data.some((item) => item.type.includes('answer')), 'The role run emitted answer events.')
   const profileTools = ['read_evidence', 'read_canvas', 'read_project_document', 'read_editor_document',
@@ -953,15 +950,6 @@ async function assertReviewRole(state, events, started, takenIn) {
     `The parent shows the review role as ${JSON.stringify(rows)}.`)
 }
 
-function sourceReference(sourceId) {
-  // The conversation source reference is base64url JSON [kind, run, local, version].
-  try {
-    return JSON.parse(Buffer.from(String(sourceId).replace(/^src_/, ''), 'base64url').toString('utf8'))
-  } catch {
-    return []
-  }
-}
-
 function answeredTurn(page, state) {
   // The bubble shows the question of the run row, which the server clips at
   // its column limit (the full text stays one click away). A turn is found
@@ -972,22 +960,18 @@ function answeredTurn(page, state) {
 }
 
 async function selectRunSetup(page, row, choice) {
-  // The run setup keeps its menu open on a choice; Escape closes it. Some
-  // rows are sections whose choices stand in the menu itself (Berechtigung,
-  // Arbeitsweise); others open a submenu (Tempo & Tiefe). A choice is the one
-  // option whose label reads exactly so ("Auto" is not "Automatisch"); a row
-  // that opens a submenu shows its current value and is never the choice.
-  // The menu closes with an animation. A trigger click before it is gone is
-  // swallowed, and a lookup at that moment reads the menu that is leaving:
-  // the trigger's own expanded state says the menu opened, and each call
-  // ends only once its menu is gone.
-  await page.locator('.agent-run-setup-trigger').click()
-  await page.locator('.agent-run-setup-trigger[aria-expanded="true"]').waitFor({ state: 'visible' })
-  const option = page.locator('[role="menuitem"]:not([aria-haspopup])')
-    .filter({ has: page.getByText(choice, { exact: true }) })
-  if (await option.count() === 0) {
-    await page.locator('[role="menuitem"][aria-haspopup]').filter({ hasText: row }).click()
-  }
+  // Each setting has its own trigger. Open the compact composer first.
+  await page.getByTestId('agent-composer-input').getByRole('textbox').focus()
+  const trigger = row === 'Berechtigung'
+    ? page.getByRole('button', { name: /^Berechtigung/ })
+    : page.locator('.agent-run-setup-trigger')
+  await trigger.click()
+  await page.getByRole('menu').waitFor({ state: 'visible' })
+  const option = page.getByRole('menuitem').filter({
+    has: row === 'Berechtigung'
+      ? page.getByText(choice, { exact: true })
+      : page.getByText(new RegExp(`^${choice} · `)),
+  })
   await option.click()
   await page.keyboard.press('Escape')
   await page.getByRole('menu').first().waitFor({ state: 'detached', timeout: 10_000 })
@@ -1021,11 +1005,11 @@ async function restoreLastTier() {
   assert(TIER_LABELS[target], `The run setup offers no label for the Stufe ${target}.`)
   progress(`Restore the account's last Stufe: ${target}`)
   await tester.page.getByRole('button', { name: 'Agent Desk', exact: true }).click()
-  await tester.page.locator('.agent-run-setup-trigger').waitFor({ state: 'visible', timeout: 20_000 })
+  await tester.page.getByTestId('agent-composer-input').getByRole('textbox').waitFor({ state: 'visible', timeout: 20_000 })
   const saved = tester.page.waitForResponse((response) => response.request().method() === 'PUT'
     && new URL(response.url()).pathname === '/v1/account/preferences'
     && jsonBody(response.request())?.last_agent_tier === target, { timeout: 30_000 })
-  await selectRunSetup(tester.page, 'Tempo & Tiefe', TIER_LABELS[target])
+  await selectRunSetup(tester.page, 'Arbeitsweise', TIER_LABELS[target])
   const response = await saved
   assert(response.status() === 200, `Saving the restored Stufe returned HTTP ${response.status()}.`)
   const restored = await readLastChoices(tester)
@@ -1082,7 +1066,7 @@ async function stopRunningTurn() {
   // Stopped only once the turn really works: a queued run would test
   // admission, not stopping.
   await waitFor(async () => {
-    const events = await fetchJson(tester, 'GET', `/v1/runs/${id}/events?format=json`)
+    const events = await fetchRunEvents(tester, id)
     return events.data.some((item) => item.type === 'inqtrix.agent.tool.started')
   }, 180_000, 'a started tool in the turn to stop')
   await tester.page.locator('.agent-composer-actions').getByRole('button', { name: 'Stoppen', exact: true }).click()
@@ -1097,7 +1081,7 @@ async function stopRunningTurn() {
     ownedRuns.push(child.run_id)
     await lifecycle.register({ retainForReview, credential: 'user', id: child.run_id, kind: 'agent_run', ownerEmail: testerEmail, sessionTitle: activeTitle })
   }
-  const events = await fetchJson(tester, 'GET', `/v1/runs/${id}/events?format=json`)
+  const events = await fetchRunEvents(tester, id)
   await writeFile(join(reportDirectory, 'events-RS.json'), JSON.stringify(events, null, 2), { mode: 0o600 })
   assert(state.status === 'cancelled', `The stopped turn ended ${state.status}.`)
   const ended = await waitFor(async () => {
@@ -1114,6 +1098,7 @@ async function stopRunningTurn() {
   const turn = tester.page.getByTestId('agent-timeline-panel').locator('div.space-y-2')
     .filter({ has: tester.page.getByText(state.question, { exact: true }) }).last()
   await turn.getByText('Abgebrochen', { exact: true }).waitFor({ state: 'visible', timeout: 15_000 })
+  await tester.page.getByTestId('agent-composer-input').getByRole('textbox').focus()
   await tester.page.getByTestId('agent-submit').waitFor({ state: 'visible', timeout: 15_000 })
   stoppedTurnAnswers = await turn.getByTestId('agent-answer').count()
   await turn.scrollIntoViewIfNeeded()
@@ -1210,10 +1195,8 @@ async function verifyPersistedConversation(name, browserType) {
       return count === expected || (stopTurnUncertain && count === expected + 1)
     }, 30_000, `${name} persisted conversation answers`)
     const synthesis = answeredTurn(reader.page, conversation.find((turn) => turn.case === 'R4').state)
-    assert(/12[.,\s]?500/.test(await synthesis.getByTestId('agent-answer').innerText()),
-      `${name} synthesis omitted the revised budget.`)
-    assert((await synthesis.getByTestId('agent-run-settings').innerText()).includes('Web aus'),
-      `${name} synthesis did not display its disabled web policy.`)
+    await verifySynthesis(synthesis, name)
+    await synthesis.screenshot({ path: join(screenshotDirectory, `conversation-${name}-synthesis.png`) })
     // The conversation holds more than one document by now. "Bericht ansehen"
     // opens the latest one; the report under review is the file of ITS turn.
     const reportTurn = answeredTurn(reader.page, conversation.find((turn) => turn.case === 'R5').state)

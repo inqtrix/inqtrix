@@ -92,7 +92,8 @@ def apply_edits(
     * ``replace`` substitutes ``text`` for ``find`` (empty ``text`` is a
       deletion); ``before``/``after`` insert ``text`` with a blank-line
       separation adjacent to the anchor; ``append`` (empty ``find``)
-      appends ``text`` after a blank line at the document end.
+      appends ``text`` after a blank line at the document end. An
+      inserted block is trimmed at its edges, as the editor shows it.
     * Edits apply SEQUENTIALLY against the evolving document — later
       anchors resolve against the already-updated text.
 
@@ -113,6 +114,11 @@ def apply_edits(
         position = edit.get("position")
         find = str(edit.get("find", "") or "")
         text = str(edit.get("text", "") or "")
+        if position in ("before", "after", "append"):
+            # The insert brings its own blank-line separation; blank lines
+            # the model put around the new block would stand as empty
+            # paragraphs.
+            text = text.strip()
         if position == "append" and not find:
             if not text:
                 continue

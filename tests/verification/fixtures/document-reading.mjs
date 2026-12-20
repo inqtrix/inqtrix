@@ -6,6 +6,20 @@
  */
 export const HANDOVER_REFUSAL = 'not part of your handover'
 
+export function toolSucceeded(events, tool) {
+  return events.some(({ type, data }) => type === 'inqtrix.agent.tool.finished'
+    && data.tool === tool && data.outcome === 'ok')
+}
+
+export function sourceReference(sourceId) {
+  // The conversation source reference is base64url JSON [kind, run, local, version].
+  try {
+    return JSON.parse(Buffer.from(String(sourceId).replace(/^src_/, ''), 'base64url').toString('utf8'))
+  } catch {
+    return []
+  }
+}
+
 /**
  * Whether a document turn took in the WHOLE source it was asked about.
  *

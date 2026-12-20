@@ -20,7 +20,6 @@ the composition root, and the capabilities manifest without cycles.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -43,19 +42,12 @@ budget (``_render_evidence_block``) remains the real backstop on top of this.
 
 
 class KnowledgeProfile(StrEnum):
-    """User-selectable retrieval profile names.
-
-    ``AUTO`` is a meta profile: a zero-cost heuristic picks one of the
-    concrete profiles per question (never :attr:`TIEF` — decomposition
-    plus multiple retrievals on a heuristic guess would be the exact
-    flat tax the heuristic router exists to avoid).
-    """
+    """Retrieval profiles for an explicit request or an agent assignment."""
 
     SCHNELL = "schnell"
     STANDARD = "standard"
     GRUENDLICH = "gruendlich"
     TIEF = "tief"
-    AUTO = "auto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,14 +119,9 @@ class KnowledgeRunPlan:
     state must never live on ``self``.
 
     Attributes:
-        profile: The concrete profile that runs (never ``AUTO``).
+        profile: The concrete profile that runs.
         requested_profile: What the request asked for; ``None`` when
             the request named no profile (legacy behaviour).
-        auto_selected: Whether the heuristic router picked
-            :attr:`profile` on behalf of an ``auto`` request.
-        auto_reason: Short machine-readable reason for the heuristic
-            choice (telemetry seam for a later LLM escalation);
-            empty when not auto-selected.
         rerank: Effective rerank stage state.
         rerank_candidate_depth: Effective candidate-pool depth.
         final_k_factor: Effective multiplier on ``top_k`` for the final
@@ -153,8 +140,6 @@ class KnowledgeRunPlan:
 
     profile: KnowledgeProfile
     requested_profile: KnowledgeProfile | None
-    auto_selected: bool
-    auto_reason: str
     rerank: bool
     rerank_candidate_depth: int
     final_k_factor: float
@@ -236,58 +221,9 @@ def parse_knowledge_profile(raw: object) -> KnowledgeProfile:
     )
 
 
-# Auto-routing heuristics. Deliberately crude and zero-cost (v1): the
-# chosen profile and reason are emitted as telemetry, and only if that
-# telemetry shows systematic misroutes does an LLM escalation replace
-# the unclear branch. Thresholds:
-_SHORT_QUESTION_CHARS = 80
-"""Below this, a single-clause question is a lookup — `schnell`."""
-_LONG_QUESTION_CHARS = 240
-"""Above this, the question almost surely carries several aspects."""
-
-_STRONG_ENUMERATION = re.compile(
-    r"\b(sowie|jeweils|bzw\.?|au(?:ss|ß)erdem|sowohl"
-    r"|vergleich\w*|unterschied\w*)\b",
-    re.IGNORECASE,
-)
-"""Markers that practically always join distinct aspects.
-
-``und`` is deliberately NOT in this set — ordinary German compounds
-("Sicherheits- und Risikomanagement") would route nearly every
-question to `gruendlich`. Repeated ``und`` is counted separately.
-"""
-
-_UND = re.compile(r"\bund\b", re.IGNORECASE)
-
-
-def choose_auto_profile(question: str) -> tuple[KnowledgeProfile, str]:
-    """Pick a concrete profile for an ``auto`` request, with a reason.
-
-    Returns:
-        The chosen profile (never ``TIEF``) and a short
-        machine-readable reason string that travels into the
-        ``profile.resolved`` event — the telemetry on which a later
-        LLM-escalation decision will be grounded.
-    """
-    text = question.strip()
-    question_marks = text.count("?")
-    if _STRONG_ENUMERATION.search(text):
-        return KnowledgeProfile.GRUENDLICH, "strong_enumeration_marker"
-    if question_marks >= 2:
-        return KnowledgeProfile.GRUENDLICH, "multiple_questions"
-    if len(text) > _LONG_QUESTION_CHARS:
-        return KnowledgeProfile.GRUENDLICH, "long_question"
-    if len(_UND.findall(text)) >= 2:
-        return KnowledgeProfile.GRUENDLICH, "repeated_und"
-    if len(text) < _SHORT_QUESTION_CHARS and question_marks <= 1:
-        return KnowledgeProfile.SCHNELL, "short_simple"
-    return KnowledgeProfile.STANDARD, "default"
-
-
 def resolve_run_plan(
     requested: KnowledgeProfile | None,
     *,
-    question: str,
     ceiling: KnowledgeStageCeiling,
 ) -> KnowledgeRunPlan:
     """Resolve the effective plan: requested profile ∩ operator ceiling.
@@ -296,12 +232,7 @@ def resolve_run_plan(
     named no profile) resolves to ``STANDARD``, which encodes the
     pre-profile pipeline exactly.
     """
-    auto_selected = False
-    auto_reason = ""
     profile = requested or KnowledgeProfile.STANDARD
-    if profile is KnowledgeProfile.AUTO:
-        profile, auto_reason = choose_auto_profile(question)
-        auto_selected = True
     spec = PROFILE_SPECS[profile]
 
     degraded: list[str] = []
@@ -339,8 +270,6 @@ def resolve_run_plan(
     return KnowledgeRunPlan(
         profile=profile,
         requested_profile=requested,
-        auto_selected=auto_selected,
-        auto_reason=auto_reason,
         rerank=rerank,
         rerank_candidate_depth=rerank_depth,
         final_k_factor=spec.final_k_factor,
@@ -361,17 +290,11 @@ def build_profile_manifest(
 
     All concrete profiles are ALWAYS listed; ceiling degradation is
     shown per profile, never hidden — the UI renders what would
-    actually run. ``auto`` appears as a delegating entry so pickers
-    can offer it without hardcoding its existence.
+    actually run.
     """
     entries: list[dict[str, object]] = []
-    for profile in (
-        KnowledgeProfile.SCHNELL,
-        KnowledgeProfile.STANDARD,
-        KnowledgeProfile.GRUENDLICH,
-        KnowledgeProfile.TIEF,
-    ):
-        plan = resolve_run_plan(profile, question="", ceiling=ceiling)
+    for profile in KnowledgeProfile:
+        plan = resolve_run_plan(profile, ceiling=ceiling)
         entries.append(
             {
                 "id": profile.value,
@@ -390,14 +313,4 @@ def build_profile_manifest(
                 "degraded": list(plan.degraded_stages),
             }
         )
-    entries.append(
-        {
-            "id": KnowledgeProfile.AUTO.value,
-            "delegates_to": [
-                KnowledgeProfile.SCHNELL.value,
-                KnowledgeProfile.STANDARD.value,
-                KnowledgeProfile.GRUENDLICH.value,
-            ],
-        }
-    )
     return entries

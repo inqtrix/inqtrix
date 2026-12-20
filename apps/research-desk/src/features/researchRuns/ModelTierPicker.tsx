@@ -139,7 +139,7 @@ export function ModelTierPicker({
       >
         <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
           <span className="t-meta-sm font-medium text-muted-foreground">{title}</span>
-          <span className="ml-auto t-hint tabular-nums text-muted-foreground/50">
+          <span className="ml-auto t-hint tabular-nums text-muted-foreground">
             {optionsStatus === 'available' ? options.length : 0}
           </span>
         </div>
@@ -161,7 +161,7 @@ export function ModelTierPicker({
               <div key={tier}>
                 <div className="flex items-center gap-1.5 px-2.5 pb-0.5 pt-1.5">
                   <span className={cn('size-1.5 rounded-full', tierVisual[tier].dot)} />
-                  <span className="t-caption text-muted-foreground/60">{tier.toUpperCase()}</span>
+                  <span className="t-caption text-muted-foreground">{modelTierLabel(tier, t.chat)}</span>
                 </div>
                 <ModelMenuRow
                   active={selectedTier === tier}
@@ -244,34 +244,38 @@ function CatalogPicker({
   // Surface the picked reasoning level at the composer so it can be verified
   // without re-opening the picker (only when an explicit effort is set).
   const triggerLabel = selectedEffort
-    ? `${baseTriggerLabel} · ${effortLevelLabel(selectedEffort)}`
+    ? `${baseTriggerLabel} · ${effortLevelLabel(selectedEffort, t.agent.timeline.effortLevels)}`
     : baseTriggerLabel
 
   const uncategorized = catalog.filter((entry) => entry.card == null)
 
   return (
-    <DropdownMenu>
+    <DropdownMenu modal={false}>
       <ModelPickerTrigger
         activeLabel={triggerLabel}
+        catalog
         disabled={disabled}
         title={pickerTitle}
         triggerPrefix={triggerPrefix}
         variant={triggerVariant}
       />
       <DropdownMenuContent
-        align="start"
+        aria-label={pickerTitle}
+        aria-orientation={undefined}
+        role="dialog"
+        align={triggerVariant === 'agent-capsule' ? 'end' : 'start'}
         className="w-80 max-w-[calc(100vw-2rem)] overflow-x-hidden p-0"
         side="top"
         sideOffset={8}
       >
         <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
           <span className="t-meta-sm font-medium text-muted-foreground">{pickerTitle}</span>
-          <span className="ml-auto t-hint tabular-nums text-muted-foreground/50">
+          <span className="ml-auto t-hint tabular-nums text-muted-foreground">
             {catalog.length}
           </span>
         </div>
 
-        <div className="max-h-80 overflow-x-hidden overflow-y-auto py-1">
+        <div aria-label={pickerTitle} className="max-h-80 overflow-x-hidden overflow-y-auto py-1" role="menu">
           <ModelMenuRow
             active={selectedModel == null}
             description={
@@ -296,7 +300,7 @@ function CatalogPicker({
               <div key={category}>
                 <div className="flex items-center gap-1.5 px-2.5 pb-0.5 pt-1.5">
                   <span className={cn('size-1.5 rounded-full', tierVisual[category].dot)} />
-                  <span className="t-caption text-muted-foreground/60">{category.toUpperCase()}</span>
+                  <span className="t-caption text-muted-foreground">{modelTierLabel(category, t.chat)}</span>
                 </div>
                 {entries.map((entry) => (
                   <CatalogRow
@@ -314,7 +318,7 @@ function CatalogPicker({
             <div>
               <div className="flex items-center gap-1.5 px-2.5 pb-0.5 pt-1.5">
                 <span className="size-1.5 rounded-full bg-muted-foreground/40" />
-                <span className="t-caption text-muted-foreground/60">
+                <span className="t-caption text-muted-foreground">
                   {t.chat.modelUncategorized}
                 </span>
               </div>
@@ -331,12 +335,12 @@ function CatalogPicker({
           ) : null}
         </div>
 
-        {selectedCard ? (
+        {selectedCard && onEffortChange ? (
           <ReasoningEffortControl
             key={selectedModel ?? 'default'}
             label={t.chat.modelReasoningLabel}
             levels={selectedCard.reasoning_levels}
-            onEffortChange={(effort) => onEffortChange?.(effort)}
+            onEffortChange={onEffortChange}
             selectedEffort={selectedEffort}
           />
         ) : null}
@@ -347,12 +351,14 @@ function CatalogPicker({
 
 function ModelPickerTrigger({
   activeLabel,
+  catalog = false,
   disabled,
   title,
   triggerPrefix,
   variant,
 }: {
   activeLabel: string
+  catalog?: boolean
   disabled: boolean
   title: string
   triggerPrefix: string
@@ -362,6 +368,7 @@ function ModelPickerTrigger({
   const trigger = (
     <Button
       aria-label={accessibleLabel}
+      aria-haspopup={catalog ? 'dialog' : 'menu'}
       className={cn(
         'min-w-0 max-w-[min(48vw,17rem)] shrink px-1.5 text-xs font-semibold text-muted-foreground hover:bg-accent/70 hover:text-foreground',
         'data-[state=open]:bg-accent data-[state=open]:text-foreground',
@@ -443,7 +450,7 @@ function CatalogRow({
             </span>
           ) : null}
         </span>
-        <span className="block t-meta-sm text-muted-foreground line-clamp-2">{detail}</span>
+        <span className="sr-only">{detail}</span>
       </span>
       <ModelInfoTooltip card={card} />
       <span className="flex size-4 shrink-0 items-center justify-center">

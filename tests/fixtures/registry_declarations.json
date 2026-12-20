@@ -269,7 +269,7 @@
  },
  {
   "id": "documents.analyze",
-  "version": 1,
+  "version": 2,
   "effect": "read",
   "idempotent": true,
   "source_kind": "knowledge",
@@ -288,7 +288,7 @@
    "skill_restrictable": false,
    "skill_exempt": false,
    "skill_check_as": "read_project_document",
-   "interrupts": "none",
+   "interrupts": "children",
    "arguments": "eaa715061b7b62ef"
   }
  },
@@ -376,9 +376,9 @@
   "counts_source_use": true,
   "approval": {
    "strict": "gate",
-   "balanced": "gate",
-   "autonomous": "gate",
-   "always": true,
+   "balanced": "free",
+   "autonomous": "free",
+   "always": false,
    "when": "inqtrix.plugins.editor.manifest._proposal_needs_review",
    "consented": null,
    "user_conditional": false

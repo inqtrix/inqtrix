@@ -7,6 +7,8 @@
  * the approval of its web search or its batch; the user's answer plays on.
  */
 
+import { DEMO_COST_LIMIT, demoBudget } from './budget/demo'
+import { demoInputs } from './demoInputs'
 import type { Dispatch } from 'react'
 
 import type { ResearchDeskAction } from '@/features/researchDesk/state'
@@ -33,22 +35,31 @@ export const DEMO_AGENT_RUN_PREFIX = 'RA-demo-'
 
 /** Demo mirror of `capabilities.agent.tiers`, so the Stufen ladder shows
  * in the demo. */
+function demoTier(
+  id: AgentTierCapability['id'], default_effort: string | null, clarification_rounds: number, verify: string,
+  models: [number, number], tools: [number, number], reason_code: string | null = null,
+): AgentTierCapability {
+  return {
+    id, default_effort, clarification_rounds, verify, reason_code, available: !reason_code,
+    limits: {
+      limits: {
+        model_calls: models[0], tool_calls: tools[0],
+        cost_micros: Math.floor(DEMO_COST_LIMIT * {
+          direkt: 0.02, schnell: 0.05, standard: 0.15, gruendlich: 0.3, tief: 0.6, ultra: 1,
+        }[id]),
+      },
+      ceilings: { model_calls: models[1], tool_calls: tools[1], cost_micros: DEMO_COST_LIMIT },
+    },
+  }
+}
+
 export const DEMO_AGENT_TIERS: AgentTierCapability[] = [
-  {
-    id: 'schnell',
-    clarification_rounds: 0,
-    verify: 'labels',
-  },
-  {
-    id: 'gruendlich',
-    clarification_rounds: 1,
-    verify: 'standard',
-  },
-  {
-    id: 'tief',
-    clarification_rounds: 2,
-    verify: 'escalating',
-  },
+  demoTier('direkt', null, 0, 'labels', [2, 2], [0, 0], 'direct_session_unavailable'),
+  demoTier('schnell', 'low', 0, 'labels', [12, 12], [30, 30]),
+  demoTier('standard', 'medium', 1, 'labels', [30, 60], [30, 60]),
+  demoTier('gruendlich', 'medium', 1, 'standard', [90, 120], [30, 60]),
+  demoTier('tief', 'high', 2, 'escalating', [150, 300], [60, 120]),
+  demoTier('ultra', 'high', 2, 'escalating', [300, 600], [120, 240], 'ultra_unavailable'),
 ]
 
 /** Demo mirror of `capabilities.agent.report_requirement`: without it the
@@ -76,6 +87,7 @@ export const DEMO_AGENT_ATTACHED_REPORTS: AttachedReportsCapability = {
  * purpose: the demo simulates a server, it never imports server code.
  */
 export const DEMO_AGENT_OVERVIEW_SOURCE: AgentOverviewSource = {
+  budget: { max_cost_micros_per_run: DEMO_COST_LIMIT, unpriced_exclusions: ['search', 'embedding', 'rerank'] },
   default_mode: 'agent_kernel',
   durable: true,
   limits: {
@@ -86,11 +98,6 @@ export const DEMO_AGENT_OVERVIEW_SOURCE: AgentOverviewSource = {
       recoverable: false,
       extendable: false,
       reason: 'operator_ceiling_exactly_once_required',
-    },
-    kernel: {
-      schnell: { tool_calls: 30, tool_calls_ceiling: 30, steps: 96, steps_ceiling: 96 },
-      normal: { tool_calls: 30, tool_calls_ceiling: 60, steps: 120, steps_ceiling: 240 },
-      deep: { tool_calls: 60, tool_calls_ceiling: 120, steps: 120, steps_ceiling: 240 },
     },
   },
   tools: DEMO_OPERATION_DESCRIPTORS,
@@ -108,17 +115,17 @@ export const DEMO_AGENT_OVERVIEW_SOURCE: AgentOverviewSource = {
         'web_instant',
       ],
       kernel_conditional_tools: ['search_project_knowledge'],
-      kernel_always_gated: ['propose_editor_patch'],
+      kernel_always_gated: [],
     },
     autonomous: {
       kernel_gated_tools: [],
       kernel_conditional_tools: [],
-      kernel_always_gated: ['propose_editor_patch'],
+      kernel_always_gated: [],
     },
   },
 }
 
-type DemoStep = { delayMs: number; actions: ResearchDeskAction[] }
+type DemoStep = { delayMs: number; actions: ResearchDeskAction[]; completesChild?: string }
 
 type DemoRuntime = {
   dispatch: Dispatch<ResearchDeskAction>
@@ -145,7 +152,32 @@ function playSteps(runtime: DemoRuntime, steps: DemoStep[]) {
       runtime.timeouts.delete(id)
       for (const action of step.actions) {
         const runId = actionRunId(action)
-        if (runId === null || !runtime.stopped.has(runId)) runtime.dispatch(action)
+        if (runId !== null && runtime.stopped.has(runId)) continue
+        if (action.type === 'appendApiRunEvent') {
+          const { stream_run_id, data, type } = action.event
+          if (stream_run_id && runtime.stopped.has(stream_run_id)) continue
+          if (type === 'inqtrix.agent.tool.finished' && step.completesChild && runtime.stopped.has(step.completesChild)) {
+            runtime.dispatch({
+              ...action,
+              event: { ...action.event, created_at: Date.now() / 1000, data: { ...data, status: 'cancelled' } },
+            })
+            continue
+          }
+          if (type === 'inqtrix.agent.child.progress' && runtime.stopped.has(String(data.child_run_id))) {
+            runtime.dispatch({
+              ...action,
+              event: {
+                ...action.event, created_at: Date.now() / 1000,
+                data: { ...data, run_status: 'cancelled', event_type: 'inqtrix.run.cancelled' },
+              },
+            })
+            continue
+          }
+        }
+        // Stored rows happen when their step plays. Live frames have no event clock.
+        runtime.dispatch(action.type === 'appendApiRunEvent' && typeof action.event.sequence === 'number'
+          ? { ...action, event: { ...action.event, created_at: Date.now() / 1000 } }
+          : action)
       }
     }, at)
     runtime.timeouts.add(id)
@@ -190,24 +222,20 @@ export function demoRunSummary(
   question: string,
   autonomy: string,
   status: ResearchRunSummary['status'],
-  depth: string = 'normal',
   responseForm: string = 'auto',
   sourcePolicy: AgentSourcePolicy = {
     web: 'available',
     knowledge: 'available',
   },
   modelSelection?: DemoModelSelection,
-  agentTier: string = '',
+  agentTier: string = 'standard',
 ): ResearchRunSummary {
   const effectiveSourcePolicy = { ...sourcePolicy }
-  const effectiveResponseForm = responseForm === 'chat' || responseForm === 'canvas'
-    ? responseForm
-    : 'chat'
   return {
     access: { mode: 'owner' },
     run_id: runId,
     status,
-    queue_position: null,
+    queue_position: status === 'queued' ? 1 : null,
     question,
     stack: 'demo',
     mode: 'agent_kernel',
@@ -215,26 +243,24 @@ export function demoRunSummary(
     session_id: sessionId,
     agent_overrides: {
       autonomy,
-      ...(agentTier ? { agent_tier: agentTier } : {}),
-      ...(depth === 'deep' ? { depth } : {}),
+      tier: agentTier,
       ...(responseForm !== 'auto' ? { response_form: responseForm } : {}),
       source_policy: effectiveSourcePolicy,
       ...(modelSelection?.model ? { model: modelSelection.model } : {}),
-      ...(modelSelection?.effort ? { effort: modelSelection.effort } : {}),
       ...(!modelSelection?.model && modelSelection?.tier
         ? { model_tier: modelSelection.tier }
         : {}),
     },
     created_at: Date.now() / 1000,
-    started_at: Date.now() / 1000,
+    started_at: status === 'queued' ? null : Date.now() / 1000,
     finished_at: null,
     elapsed_seconds: null,
     snapshot: {
       execution: demoExecutionBlock({
         autonomy,
-        depth,
+        tier: agentTier,
         modelSelection,
-        responseForm: effectiveResponseForm,
+        responseForm,
         sourcePolicy: effectiveSourcePolicy,
         toolUseCounts: { web: 0, knowledge: 0 },
       }),
@@ -252,7 +278,7 @@ type DemoModelSelection = {
 
 type DemoExecutionBlockInput = {
   autonomy: string
-  depth: string
+  tier: string
   modelSelection?: DemoModelSelection
   responseForm: string
   sourcePolicy: AgentSourcePolicy
@@ -264,7 +290,7 @@ type DemoExecutionBlockInput = {
 /** Canonical server-shape projection used by every demo run state. */
 export function demoExecutionBlock({
   autonomy,
-  depth,
+  tier,
   modelSelection,
   responseForm,
   sourcePolicy,
@@ -274,7 +300,7 @@ export function demoExecutionBlock({
   return {
     effective_mode: 'agent_kernel',
     response_form: responseForm,
-    depth,
+    tier,
     model: modelSelection?.model ?? 'claude-sonnet-4-6',
     reasoning_effort: modelSelection?.effort ?? '',
     source_policy: sourcePolicy,
@@ -292,20 +318,61 @@ export function demoExecutionBlock({
   }
 }
 
+function demoReviewNarration(runId: string, sequence: number, final: boolean): ResearchDeskAction {
+  const related = [{ kind: 'phase', key: 'review' }]
+  if (final) related.push({ kind: 'entity', key: `${runId}:outcome` })
+  return makeEvent(runId, sequence, 'inqtrix.agent.narration', {
+    narration_id: 'kernel_deep_review', kind: final ? 'finding' : 'change',
+    template_key: final ? 'kernel_review_finished' : 'kernel_review_running',
+    params: {}, language: 'de', phase_id: 'review', related, final,
+  }, 2)
+}
+
+function completedSummary(base: ResearchRunSummary, canvas: boolean, select = false): ResearchDeskAction {
+  const snapshot = base.snapshot
+  return {
+    type: 'upsertAgentRunSummary',
+    select,
+    summary: {
+      ...base,
+      status: 'completed',
+      snapshot: {
+        ...snapshot,
+        execution: { ...snapshot?.execution, response_form: canvas ? 'canvas' : 'chat' },
+      },
+    },
+  }
+}
+
 function makeEvent(
   runId: string,
   sequence: number,
   type: string,
   data: Record<string, unknown>,
+  schemaVersion?: number,
 ): ResearchDeskAction {
   const event: ResearchRunEvent = {
     type,
     run_id: runId,
     sequence,
     created_at: Date.now() / 1000,
+    ...(schemaVersion === undefined ? {} : { schema_version: schemaVersion }),
     data,
   }
   return { event, type: 'appendApiRunEvent' }
+}
+
+/** Where a demo child's row stands in its parent's tree, as the server names
+ * it: the child's task, the child alone on its path, and the parent's call
+ * its branch hangs at, the part of the task id before its first `:`. */
+function childPlace(taskId: string, childRunId: string): Record<string, unknown> {
+  return {
+    task_id: taskId,
+    child_run_id: childRunId,
+    path: [childRunId],
+    depth: 1,
+    parent_invocation_id: taskId.split(':')[0],
+  }
 }
 
 /** Demo collection the rag task narrows to when the user picked none —
@@ -625,12 +692,14 @@ function answerDetailAction(
   runId: string,
   revision: number,
   status: 'writing' | 'ready',
+  draftRevision?: number,
+  partial?: string,
 ): ResearchDeskAction {
   return {
     artifact: {
       ...answerMeta(runId, revision, status),
-      content_markdown: ANSWER_MARKDOWN,
-      refs: [
+      content_markdown: partial ?? ANSWER_MARKDOWN,
+      refs: partial ? [] : [
         demoKnowledgeRefWire('K1'),
         demoKnowledgeRefWire('K2'),
         demoWebRefWire('W1', runId),
@@ -641,13 +710,29 @@ function answerDetailAction(
         created_by: 'agent',
         created_at: Date.now() / 1000,
         // The demo memo streams like the real one: only the last flush
-        // of a pass is a version the reader can pick.
-        status: index + 1 < revision ? 'writing' : 'ready',
+        // of a pass is a version the reader can pick. A reviewed answer
+        // starts from its draft.
+        status: index + 1 === draftRevision ? 'draft' : index + 1 < revision ? 'writing' : 'ready',
       })),
     },
     runId,
     type: 'setAgentRunArtifactDetail',
   }
+}
+
+/** The answer a reviewed run shows before its review: the event names the
+ * draft's revision of the answer, and the demo hands the run its text as the
+ * run hook does once it has read that revision. */
+function draftActions(runId: string, sequence: number): ResearchDeskAction[] {
+  return [
+    makeEvent(runId, sequence, 'inqtrix.answer.draft', {
+      artifact_id: `answer-${runId}`,
+      draft_id: `drf-${runId}`,
+      revision: 1,
+      reference_labels: ['K1', 'K2', 'W1', 'W2'],
+    }, 2),
+    { markdown: DEMO_DEEP_REVIEW_DRAFT, revision: 1, runId, type: 'setAgentAnswerDraftText' },
+  ]
 }
 
 /** The report the demo writes into the canvas: the output form of the
@@ -709,8 +794,11 @@ function reportDetailAction(
  * flushes, with the evidence bundle its citations open on. */
 function demoReportSteps(runId: string, next: () => number): DemoStep[] {
   return [
+    // The model writes the call that writes the document: the head of the
+    // run says so, without naming the tool.
+    { delayMs: 500, actions: [demoModelTurnFrame(runId, 1, 'writing_document')] },
     {
-      delayMs: 1300,
+      delayMs: 800,
       actions: [
         makeEvent(runId, next(), 'inqtrix.agent.tool.started', {
           tool: 'write_canvas', tool_call_id: `demo-canvas-${runId}`, args_preview: REPORT_TITLE,
@@ -759,8 +847,7 @@ export function demoDeepLane(
 ): DemoStep[] {
   const reviewRole = (data: Record<string, unknown>, runStatus = 'running') =>
     makeEvent(runId, next(), 'inqtrix.agent.child.progress', {
-      task_id: 'role-review',
-      child_run_id: `${runId}-review`,
+      ...childPlace('role-review', `${runId}-review`),
       run_status: runStatus,
       ...data,
     })
@@ -791,21 +878,14 @@ export function demoDeepLane(
       delayMs: 900,
       actions: [
         // The answer is read while the review runs (`inqtrix.answer.draft`).
-        makeEvent(runId, next(), 'inqtrix.answer.draft', {
-          artifact_id: `answer-${runId}`,
-          draft_id: `drf-${runId}`,
-          markdown: DEMO_DEEP_REVIEW_DRAFT,
-          reference_labels: ['K1', 'K2', 'W1', 'W2'],
-        }),
-        makeEvent(runId, next(), 'inqtrix.agent.narration', {
-          narration_id: 'kernel_deep_review', kind: 'synthesis', phase: 'execution',
-          text: 'Verifikations-Durchlauf: Prüfung läuft.', final: false,
-        }),
+        ...draftActions(runId, next()),
+        demoReviewNarration(runId, next(), false),
         makeEvent(runId, next(), 'inqtrix.agent.tool.started', {
           tool: 'review_role', tool_call_id: 'role-review', invocation_id: 'role-review', args_preview: '',
         }),
         { select: true, summary: waiting, type: 'upsertAgentRunSummary' },
-        reviewRole({ event_type: 'inqtrix.agent.phase.changed', snapshot: { phase: 'execution' } }),
+        // The role's snapshot as its segment begins, then a change of its phases as it ends.
+        reviewRole({ event_type: 'inqtrix.run.snapshot', snapshot: { phase: 'execution' } }),
         // The role's settled steps cross like the server's projection:
         // the tool's name and the call count, first call and every fifth.
         reviewRole({ event_type: 'inqtrix.agent.tool.finished', tool: 'read_evidence', tool_calls: 1 }),
@@ -820,42 +900,48 @@ export function demoDeepLane(
     {
       delayMs: 1300,
       actions: [
-        reviewRole({ event_type: 'inqtrix.agent.phase.changed', snapshot: { phase: 'done' } }, 'completed'),
+        reviewRole({ event_type: 'inqtrix.budget.updated', ...demoBudget(true) }, 'completed'),
+        makeEvent(runId, next(), 'inqtrix.budget.updated', demoBudget()),
+        reviewRole({ event_type: 'inqtrix.agent.phase.changed', phase_id: 'write', state: 'done', counts: {} }, 'completed'),
         makeEvent(runId, next(), 'inqtrix.agent.tool.finished', {
           tool: 'review_role', tool_call_id: 'role-review', invocation_id: 'role-review',
           status: 'success', result_preview: '2 Befunde gemeldet',
         }),
         { select: true, summary: { ...initialSummary, status: 'running' as const }, type: 'upsertAgentRunSummary' },
-        makeEvent(runId, next(), 'inqtrix.agent.activity', {
-          kind: 'deep_review_findings', scope: 'run', phase: 'execution',
-          label: 'Verifikation: 2 Befunde',
-          detail: `Die Frist der Kennzeichnungspflicht steht ohne ihre Bedingung.; ${DEMO_DEEP_REVIEW_MARKED_FINDING}`,
+        makeEvent(runId, next(), 'inqtrix.agent.review.findings', {
           findings: [
-            { quote: 'ab August 2026 [K1]', finding: 'Die Frist der Kennzeichnungspflicht steht ohne ihre Bedingung.', target: 'chat' },
-            { quote: DEMO_DEEP_REVIEW_MARKED, finding: DEMO_DEEP_REVIEW_MARKED_FINDING, target: 'chat', marked: true },
+            {
+              target: 'chat', marked: false, quote: 'ab August 2026 [K1]',
+              finding: 'Die Frist der Kennzeichnungspflicht steht ohne ihre Bedingung.',
+            },
+            {
+              target: 'chat', marked: true, quote: DEMO_DEEP_REVIEW_MARKED,
+              finding: DEMO_DEEP_REVIEW_MARKED_FINDING,
+            },
           ],
+          unapplied: [],
+          revision: null,
         }),
-        // The final narration after a verdict is the record's summary.
-        makeEvent(runId, next(), 'inqtrix.agent.narration', {
-          narration_id: 'kernel_deep_review', kind: 'synthesis', phase: 'execution',
-          text: `Verifikations-Durchlauf: ${DEMO_DEEP_REVIEW_SUMMARY}`, final: true,
-        }),
+        // The final narration after a verdict names the record, and says its summary.
+        demoReviewNarration(runId, next(), true),
       ],
     },
     {
       delayMs: 900,
       actions: [
         makeEvent(runId, next(), 'inqtrix.agent.phase.changed', { phase: 'done', previous_phase: 'execution' }),
+        // The published answer revises the draft: its empty start, then the
+        // reviewed text, the draft one version below.
         {
           artifacts: canvas
-            ? [reportMeta(runId, 2, 'ready'), answerMeta(runId, 1, 'ready')]
-            : [answerMeta(runId, 1, 'ready')],
+            ? [reportMeta(runId, 2, 'ready'), answerMeta(runId, 3, 'ready')]
+            : [answerMeta(runId, 3, 'ready')],
           runId,
           type: 'setAgentRunArtifacts',
         },
-        answerDetailAction(runId, 1, 'ready'),
-        makeEvent(runId, next(), 'inqtrix.agent.artifact.created', {
-          artifact_id: `answer-${runId}`, kind: 'answer', revision: 1, updated_by: 'agent',
+        answerDetailAction(runId, 3, 'ready', 1),
+        makeEvent(runId, next(), 'inqtrix.agent.artifact.updated', {
+          artifact_id: `answer-${runId}`, kind: 'answer', revision: 3, updated_by: 'agent',
         }),
         todos(['completed', 'completed', 'completed']),
         makeEvent(runId, next(), 'inqtrix.agent.outcome', {
@@ -891,13 +977,14 @@ export function demoDeepLane(
           details: DEMO_DEEP_REVIEW_DETAILS,
         }),
         makeEvent(runId, next(), 'inqtrix.run.completed', { status: 'completed' }),
-        { select: true, summary: { ...initialSummary, status: 'completed' as const }, type: 'upsertAgentRunSummary' },
+        completedSummary(initialSummary, canvas, true),
       ],
     },
   ]
 }
 
 export type AgentDemoActions = {
+  inputs: ReturnType<typeof demoInputs>
   answerClarification: (
     runId: string,
     clarificationId: string,
@@ -913,6 +1000,7 @@ export type AgentDemoActions = {
     },
   ) => Promise<unknown>
   submit: (input: {
+    budgetCheckpoint?: import('@/features/researchRuns').BudgetCheckpoint
     autonomy: string
     question: string
     /** A Deep Research: its research reports rounds, figures and progress
@@ -925,12 +1013,6 @@ export type AgentDemoActions = {
      * the project's own rules) and recorded with the same event. */
     ruleIds?: string[]
     sourcePolicy?: AgentSourcePolicy
-    /** Thoroughness: 'deep' plays the verification narration
-     * and stamps the Deep badge onto the run summary. */
-    depth?: string
-    /** Selected Stufe: echoed as agent_overrides.agent_tier and played as
-     * that Stufe (its clarification rounds, its review, and the deep lane
-     * for Tief). */
     agentTier?: string
     /** Model-picker selection: feeds the fabricated model_resolution
      * event so the answer chip is demo-visible. */
@@ -940,6 +1022,7 @@ export type AgentDemoActions = {
       tier: string | null
     }
   }) => void
+  cancelChild: (parentRunId: string, childRunId: string) => void
   cancel: (runId: string) => void
   dispose: () => void
 }
@@ -974,16 +1057,32 @@ export function createAgentDemo(
   dispatch: Dispatch<ResearchDeskAction>,
   resolveRule: DemoRuleResolver = () => null,
 ): AgentDemoActions {
-  const runtime: DemoRuntime = { dispatch, stopped: new Set(), timeouts: new Set() }
+  const inputs = demoInputs((sessionId, message) => {
+    const options = message.options!
+    const overrides = options.agentOverrides
+    submit({
+      sessionId, question: message.text, autonomy: options.autonomy!,
+      budgetCheckpoint: overrides?.budgetCheckpoint, agentTier: overrides?.tier, responseForm: options.responseForm,
+      sourcePolicy: options.sourcePolicy,
+      modelSelection: { tier: overrides?.modelTier ?? null, model: overrides?.model ?? null, effort: overrides?.effort ?? null },
+    })
+  })
+  const runtime: DemoRuntime = {
+    dispatch(action) {
+      dispatch(action)
+      if (action.type === 'appendApiRunEvent') inputs.event(action.event)
+    },
+    stopped: new Set(), timeouts: new Set(),
+  }
   const responseForms = new Map<string, string>()
   const sourcePolicies = new Map<string, AgentSourcePolicy>()
   const acceptedSummaries = new Map<string, ResearchRunSummary>()
   /** The runs that are a Deep Research: an answer to their question starts
    * the research. */
   const researchRuns = new Set<string>()
-  // Runs whose Stufe skips the review — same closure rule as `depths`.
+  // Runs whose Stufe skips the review.
   const waivedReviews = new Set<string>()
-  // Model-picker selection per run — same closure rule as `depths`.
+  // Model-picker selection per run.
   const modelSelections = new Map<
     string,
     { model: string | null; effort: string | null; tier: string | null }
@@ -1011,34 +1110,43 @@ export function createAgentDemo(
     responseForm,
     ruleIds = [],
     sourcePolicy = { web: 'available', knowledge: 'available' },
-    depth = 'normal',
-    agentTier = '',
+    agentTier = 'standard',
+    budgetCheckpoint,
     research = false,
     modelSelection,
   }) => {
     demoRunCounter += 1
     const runId = `${DEMO_AGENT_RUN_PREFIX}${demoRunCounter}`
+    const continuing = inputs.started(runId, sessionId)
     const effectiveSourcePolicy = { ...sourcePolicy }
     sourcePolicies.set(runId, effectiveSourcePolicy)
     if (demoTierWaivesReview(agentTier)) waivedReviews.add(runId)
     if (modelSelection) modelSelections.set(runId, modelSelection)
     // The kernel answers in the chat unless the run asks for a canvas.
     responseForms.set(runId, responseForm === 'canvas' ? 'canvas' : 'chat')
+    const queueExample = question.trim() === 'Demo: Warteschlange'
     const initialSummary = demoRunSummary(
       runId,
       sessionId,
       question,
       autonomy,
-      'running',
-      depth,
+      queueExample ? 'queued' : 'running',
       responseForm ?? 'auto',
       sourcePolicy,
       modelSelection,
       agentTier,
     )
+    if (budgetCheckpoint) {
+      initialSummary.agent_overrides = { ...initialSummary.agent_overrides, budget_checkpoint: budgetCheckpoint }
+    }
+    const timeExample = question.trim() === 'Demo: Zeitlimit'
+    if (timeExample) {
+      initialSummary.created_at -= 2 * 3600
+      initialSummary.started_at = initialSummary.created_at
+    }
     acceptedSummaries.set(runId, initialSummary)
     dispatch({
-      select: true,
+      select: !continuing,
       summary: initialSummary,
       type: 'upsertAgentRunSummary',
     })
@@ -1062,6 +1170,35 @@ export function createAgentDemo(
         review: demoTierWaivesReview(agentTier) ? 'none' : 'per_rule',
         rules,
       }))
+    }
+    if (question.trim() === 'Demo: Anbieterkapazität') {
+      const firstStepMs = 2000
+      playSteps(runtime, [
+        { delayMs: firstStepMs, actions: [demoProgressFrame(runId, {
+          scope: 'run', scope_id: 'model_turn', operation_id: null, seq: 1, stage: 'thinking',
+          liveness: { provider_calls: 0, retries: 0, waiting_for: 'capacity', waiting_since: initialSummary.created_at + firstStepMs / 1000 },
+        })] },
+        { delayMs: 6500, actions: [demoModelTurnFrame(runId, 2, 'thinking')] },
+        ...kernelAnswerSteps(runId, next),
+      ])
+      return
+    }
+    if (queueExample) {
+      playSteps(runtime, [
+        { delayMs: 8000, actions: [makeEvent(runId, next(), 'inqtrix.run.started', {})] },
+        ...kernelAnswerSteps(runId, next),
+      ])
+      return
+    }
+    if (timeExample) {
+      playSteps(runtime, [{
+        delayMs: 400,
+        actions: [
+          { clarifications: [demoTimeQuestion(runId)], runId, type: 'setAgentRunClarifications' },
+          makeEvent(runId, next(), 'inqtrix.run.waiting', { status: 'waiting_for_input' }),
+        ],
+      }])
+      return
     }
     if (research) {
       // A Deep Research goes at least "Gründlich": a run that asks at its
@@ -1087,7 +1224,7 @@ export function createAgentDemo(
       playSteps(runtime, demoResearchLane(runId, next, initialSummary))
       return
     }
-    if (agentTier === 'tief' || depth === 'deep') {
+    if (agentTier === 'tief') {
       // Stufe Tief: the kernel delegates a batch of subtasks, analyses a
       // whole document with project knowledge, writes its report into the
       // canvas and lets its review role re-read the evidence. The batch
@@ -1204,10 +1341,13 @@ export function createAgentDemo(
     clarificationId,
     answer,
   ) => {
+    const timed = clarificationId === `time-${runId}`
+    const choice = timed ? demoTimeChoice(answer) : null
+    if (timed && !choice) return Promise.reject(new Error('Choose a time limit option.'))
     dispatch({
       clarifications: [
         {
-          ...demoClarification(runId),
+          ...(timed ? demoTimeQuestion(runId) : demoClarification(runId)),
           clarification_id: clarificationId,
           status: 'answered',
           answer: answer.answer ?? '',
@@ -1242,6 +1382,24 @@ export function createAgentDemo(
         makeEvent(runId, next(), 'inqtrix.run.started', {}),
       ],
     }
+    if (timed) {
+      if (choice === 'cancel') {
+        cancel(runId)
+      } else if (choice === 'partial') {
+        playSteps(runtime, [answered, {
+          delayMs: 100,
+          actions: [
+            { artifacts: [answerMeta(runId, 1, 'ready')], runId, type: 'setAgentRunArtifacts' },
+            answerDetailAction(runId, 1, 'ready', undefined, '## Teilstand\n\nDie Arbeitszeit ist abgelaufen. Es liegen noch keine gesicherten Belege vor.'),
+            makeEvent(runId, next(), 'inqtrix.run.completed', {}),
+            completedSummary(requireSummary(runId), false),
+          ],
+        }])
+      } else {
+        playSteps(runtime, [answered, ...kernelAnswerSteps(runId, next)])
+      }
+      return Promise.resolve()
+    }
     if ((sourcePolicies.get(runId)?.web ?? 'available') !== 'available') {
       playSteps(runtime, [answered, ...kernelAnswerSteps(runId, next)])
       return Promise.resolve()
@@ -1263,7 +1421,12 @@ export function createAgentDemo(
   }
 
   return {
+    inputs,
     answerClarification,
+    cancelChild(runId, childRunId) {
+      runtime.stopped.add(childRunId)
+      dispatch({ childRunId, runId, type: 'markAgentChildCancelRequested' })
+    },
     cancel,
     decideApproval,
     dispose: () => {
@@ -1286,14 +1449,17 @@ export function createAgentDemo(
       : demoCleanReviewOutcome(runId, citedByOutput(runId))
   }
 
+  function requireSummary(runId: string): ResearchRunSummary {
+    const base = acceptedSummaries.get(runId)
+    if (!base) throw new Error(`Missing accepted demo summary for ${runId}`)
+    return base
+  }
+
   function demoUsedSummaryAction(
     runId: string,
     used: { web: number; knowledge: number },
   ): ResearchDeskAction {
-    const base = acceptedSummaries.get(runId)
-    if (!base) {
-      throw new Error(`Missing accepted demo summary for ${runId}`)
-    }
+    const base = requireSummary(runId)
     const snapshot = base.snapshot ?? {}
     const execution = snapshot.execution && typeof snapshot.execution === 'object'
       ? snapshot.execution as Record<string, unknown>
@@ -1310,7 +1476,7 @@ export function createAgentDemo(
       },
     }
     acceptedSummaries.set(runId, updated)
-    return { select: true, summary: updated, type: 'upsertAgentRunSummary' }
+    return { select: false, summary: updated, type: 'upsertAgentRunSummary' }
   }
 
   /** The run parks at the approval of its web search, which shows the
@@ -1320,6 +1486,9 @@ export function createAgentDemo(
       delayMs: 700,
       actions: [
         { approvals: [demoToolApproval(runId)], runId, type: 'setAgentRunApprovals' },
+        makeEvent(runId, next(), 'inqtrix.agent.approval.requested', {
+          approval_id: `apr-tool-${runId}`, kind: 'tool',
+        }),
         makeEvent(runId, next(), 'inqtrix.run.waiting', { status: 'waiting_for_approval' }),
       ],
     }
@@ -1351,6 +1520,7 @@ export function createAgentDemo(
         {
           delayMs: 200,
           actions: [
+            makeEvent(runId, next(), 'inqtrix.run.resumed', {}),
             makeEvent(runId, next(), 'inqtrix.agent.approval.decided', {
               approval_id: `apr-tool-${runId}`,
               status,
@@ -1374,13 +1544,15 @@ export function createAgentDemo(
     const knowledge = policy.knowledge === 'available'
     const searched = policy.web === 'available' && !refusedQuickWeb.has(runId)
     const canvas = responseForms.get(runId) === 'canvas'
-    const tool = (name: string, callId: string, preview: string): DemoStep[] => [
+    const webCall = `call-web-${runId}`
+    const tool = (name: string, callId: string, preview: string, progress?: ResearchDeskAction): DemoStep[] => [
       {
         delayMs: 500,
         actions: [
           makeEvent(runId, next(), 'inqtrix.agent.tool.started', {
             tool: name, tool_call_id: callId, args_preview: preview,
           }),
+          ...(progress ? [progress] : []),
         ],
       },
       {
@@ -1397,9 +1569,17 @@ export function createAgentDemo(
         ? tool('search_project_knowledge', `call-knowledge-${runId}`, 'Pflichten für Hochrisiko-Systeme im EU AI Act')
         : []),
       ...(searched
-        ? tool('web_instant', `call-web-${runId}`, DEMO_QUICK_WEB_ACTION.args.query)
+        ? tool('web_instant', webCall, DEMO_QUICK_WEB_ACTION.args.query,
+          demoProgressFrame(runId, { scope: 'invocation', scope_id: webCall, operation_id: 'web.search.instant', seq: 1, stage: 'retrieve' }))
         : []),
       ...(canvas ? demoReportSteps(runId, next) : []),
+      // An answer in the chat shows while the model writes it; a document
+      // has no live text.
+      ...(canvas ? [] : demoLiveAnswerSteps(runId)),
+      ...(waivedReviews.has(runId) ? [] : [
+        { delayMs: 200, actions: [demoReviewNarration(runId, next(), false)] },
+        { delayMs: 1600, actions: [demoReviewNarration(runId, next(), true)] },
+      ]),
       {
         delayMs: 900,
         actions: [
@@ -1424,6 +1604,7 @@ export function createAgentDemo(
           makeEvent(runId, next(), 'inqtrix.agent.phase.changed', { phase: 'done', previous_phase: 'execution' }),
           makeEvent(runId, next(), 'inqtrix.agent.outcome', endOutcome(runId)),
           makeEvent(runId, next(), 'inqtrix.run.completed', {}),
+          completedSummary(requireSummary(runId), canvas),
         ],
       },
     ]
@@ -1444,27 +1625,96 @@ function toolDecisionPayload(decision: {
 }
 
 /** The document analysis a deep demo run with project knowledge runs after
- * its batch of subtasks, before it writes its report: the tool row with what the analysis is for, then one live row
- * per document that counts its windows. The server sends the first and every
- * fifth processed window and the settled row; the demo shows three of them. */
+ * its batch of subtasks, before it writes its report: the tool row with what
+ * the analysis is for, and under it the call's progress, as the server sends
+ * it: frames of the call's scope that read, map and verify the document's
+ * windows, the document it opened among their references. The demo shows
+ * four of them. */
 export const DEMO_ANALYSIS_CALL = 'demo-analysis-1'
 export const DEMO_ANALYSIS_OBJECTIVE =
   'Pflichten für Betreiber von Hochrisiko-Systemen aus der KI-Verordnung herausziehen'
 const DEMO_ANALYSIS_DOCUMENT = { id: 'kd-demo-ki-verordnung', title: 'KI-Verordnung (EU) 2024/1689', windows: 32 }
 
-function demoAnalysisRow(runId: string, sequence: number, status: 'started' | 'completed', current: number): ResearchDeskAction {
-  return makeEvent(runId, sequence, 'inqtrix.agent.activity', {
-    scope: 'run',
-    phase: 'execution',
-    kind: 'reading',
-    operation: 'document_analysis',
-    activity_id: `${DEMO_ANALYSIS_CALL}:document-analysis:${DEMO_ANALYSIS_DOCUMENT.id}`,
-    status,
-    detail: DEMO_ANALYSIS_DOCUMENT.title,
-    document_id: DEMO_ANALYSIS_DOCUMENT.id,
-    current,
-    total: DEMO_ANALYSIS_DOCUMENT.windows,
+/* Transient progress has a sequence within its scope, never a stored event sequence. */
+function demoProgressFrame(runId: string, frame: {
+  scope: 'phase' | 'invocation' | 'run'
+  scope_id: string
+  operation_id: string | null
+  seq: number
+  stage: string
+  done?: number
+  total?: number
+  unit?: string
+  liveness?: { provider_calls: number; retries: number; waiting_for: 'capacity'; waiting_since: number }
+  latest?: { kind: string; ref_id: string; title: string }[]
+}, parent?: string): ResearchDeskAction {
+  const event = {
+    ...(parent ? { parent_run_id: parent, stream_run_id: parent } : {}),
+    type: 'inqtrix.operation.progress',
+    run_id: runId,
+    segment_id: `${runId}-segment-1`,
+    attempt: 1,
+    data: { facts: {}, latest: [], warnings: [], final: false, ...frame },
+  } as unknown as ResearchRunEvent
+  return { event, type: 'appendApiRunEvent' }
+}
+
+function demoAnalysisFrame(runId: string, seq: number, stage: 'read' | 'map' | 'verify', done: number) {
+  return demoProgressFrame(`${runId}-reading`, {
+    scope: 'phase', scope_id: 'document_analysis', operation_id: 'documents.analyze',
+    seq, stage, done, total: DEMO_ANALYSIS_DOCUMENT.windows, unit: 'window',
+    latest: [{ kind: 'document', ref_id: DEMO_ANALYSIS_DOCUMENT.id, title: DEMO_ANALYSIS_DOCUMENT.title }],
+  }, runId)
+}
+
+/** The parts the demo's model writes a text in, as the run's writer bundles
+ * them: about 160 characters each, cut after a space. */
+function writtenParts(text: string, size = 160): string[] {
+  const parts: string[] = []
+  let rest = text
+  while (rest.length > size) {
+    const cut = rest.lastIndexOf(' ', size)
+    const end = cut > 0 ? cut + 1 : size
+    parts.push(rest.slice(0, end))
+    rest = rest.slice(end)
+  }
+  if (rest) parts.push(rest)
+  return parts
+}
+
+/**
+ * The live text of the demo's answer turn: its frames as the hub delivers
+ * them, without a sequence, from the run's segment, the last one saying the
+ * turn wrote the answer. They come before the answer is published, as an
+ * agent run's do.
+ */
+export function demoLiveAnswerSteps(runId: string, text: string = ANSWER_MARKDOWN): DemoStep[] {
+  const encoder = new TextEncoder()
+  const parts = writtenParts(text)
+  let offset = 0
+  return parts.map((delta, ordinal) => {
+    const event = {
+      type: 'inqtrix.answer.delta',
+      run_id: runId,
+      segment_id: `${runId}-segment-1`,
+      attempt: 1,
+      data: {
+        message: { message_id: `msg_${runId.slice(-12)}_1_7`, attempt: 1 },
+        ordinal,
+        offset,
+        delta,
+        after_sequence: 0,
+        ...(ordinal === parts.length - 1 ? { turn_outcome: 'answer' } : {}),
+        received_at: Date.now() / 1000,
+      },
+    } as unknown as ResearchRunEvent
+    offset += encoder.encode(delta).byteLength
+    return { delayMs: ordinal === 0 ? 600 : 140, actions: [{ event, type: 'appendApiRunEvent' as const }] }
   })
+}
+
+function demoModelTurnFrame(runId: string, seq: number, stage: 'thinking' | 'writing_document'): ResearchDeskAction {
+  return demoProgressFrame(runId, { scope: 'run', scope_id: 'model_turn', operation_id: null, seq, stage })
 }
 
 export function demoDocumentAnalysis(runId: string, next: () => number): DemoStep[] {
@@ -1476,15 +1726,24 @@ export function demoDocumentAnalysis(runId: string, next: () => number): DemoSte
           tool: 'analyze_document', tool_call_id: DEMO_ANALYSIS_CALL, invocation_id: DEMO_ANALYSIS_CALL,
           args_preview: DEMO_ANALYSIS_OBJECTIVE,
         }),
-        demoAnalysisRow(runId, next(), 'started', 1),
+        makeEvent(runId, next(), 'inqtrix.agent.child.progress', {
+          ...childPlace(DEMO_ANALYSIS_CALL, `${runId}-reading`), run_status: 'running',
+          event_type: 'inqtrix.agent.phase.changed', phase_id: 'document_analysis', state: 'active',
+        }),
+        demoAnalysisFrame(runId, 1, 'read', DEMO_ANALYSIS_DOCUMENT.windows),
       ],
     },
-    { delayMs: 900, actions: [demoAnalysisRow(runId, next(), 'started', 15)] },
-    { delayMs: 900, actions: [demoAnalysisRow(runId, next(), 'started', 30)] },
+    { delayMs: 900, actions: [demoAnalysisFrame(runId, 2, 'map', 15)] },
+    { delayMs: 900, actions: [demoAnalysisFrame(runId, 3, 'map', 30)] },
     {
       delayMs: 700,
+      completesChild: `${runId}-reading`,
       actions: [
-        demoAnalysisRow(runId, next(), 'completed', DEMO_ANALYSIS_DOCUMENT.windows),
+        demoAnalysisFrame(runId, 4, 'verify', DEMO_ANALYSIS_DOCUMENT.windows),
+        makeEvent(runId, next(), 'inqtrix.agent.child.progress', {
+          ...childPlace(DEMO_ANALYSIS_CALL, `${runId}-reading`), run_status: 'completed',
+          event_type: 'inqtrix.run.completed', snapshot: { done: true },
+        }),
         makeEvent(runId, next(), 'inqtrix.agent.tool.finished', {
           tool: 'analyze_document', tool_call_id: DEMO_ANALYSIS_CALL, invocation_id: DEMO_ANALYSIS_CALL,
           status: 'success',
@@ -1501,10 +1760,10 @@ export function demoDocumentAnalysis(runId: string, next: () => number): DemoSte
  * show. It then hands over to the deep lane: the report in the canvas and the
  * review. Pure: returns the steps. */
 export function demoResearchSteps(runId: string, next: () => number): DemoStep[] {
+  const callId = 'demo-research'
   const progress = (data: Record<string, unknown>, runStatus = 'running') =>
     makeEvent(runId, next(), 'inqtrix.agent.child.progress', {
-      task_id: 'demo-research',
-      child_run_id: `${runId}-recherche`,
+      ...childPlace(callId, `${runId}-recherche`),
       run_status: runStatus,
       ...data,
     })
@@ -1518,9 +1777,10 @@ export function demoResearchSteps(runId: string, next: () => number): DemoStep[]
         makeEvent(runId, next(), 'inqtrix.run.started', {}),
         makeEvent(runId, next(), 'inqtrix.agent.phase.changed', { phase: 'execution' }),
         makeEvent(runId, next(), 'inqtrix.agent.tool.started', {
-          tool: 'run_web_research', tool_call_id: `demo-research-${runId}`, args_preview: REPORT_TITLE,
+          tool: 'run_web_research', tool_call_id: callId, args_preview: REPORT_TITLE,
         }),
         progress({ event_type: 'inqtrix.run.started', current_node: 'analyze', message: 'Frage wird eingeordnet',
+          research_question: `${REPORT_TITLE}. Welche Pflichten gelten für Anbieter und Betreiber? Nenne für jede Frist die Fundstelle im Original.`,
           snapshot: { current_node: 'analyze', last_message: 'Frage wird eingeordnet', max_rounds: 3, progress_estimate: 0.05 } }),
       ],
     },
@@ -1573,7 +1833,7 @@ export function demoResearchSteps(runId: string, next: () => number): DemoStep[]
           source_tier_counts: tiers(5, 5, 2, 2, 1), total_citations: 11, total_queries: 7, total_sources: 15,
         } }, 'completed'),
         makeEvent(runId, next(), 'inqtrix.agent.tool.finished', {
-          tool: 'run_web_research', tool_call_id: `demo-research-${runId}`, status: 'success',
+          tool: 'run_web_research', tool_call_id: callId, status: 'success',
         }),
       ],
     },
@@ -1628,16 +1888,10 @@ export const DEMO_BATCH_KNOWLEDGE_SCOPE = ['EU-Recht']
 
 const DEMO_BATCH_CALL = 'demo-batch-1'
 
-/** What the child of an assignment is called and what it hands back. */
-const DEMO_BATCH_CHILD: Record<string, { name: string; found: string }> = {
-  knowledge: {
-    name: 'wissen',
-    found: 'Anbieter müssen ein Risikomanagement führen, die technische Dokumentation pflegen und Vorfälle melden. [K1]',
-  },
-  research: {
-    name: 'recherche',
-    found: 'Die Kommission hat im letzten Monat Leitlinien zur Kennzeichnungspflicht veröffentlicht. [W1]',
-  },
+/** What the child of an assignment is called. */
+const DEMO_BATCH_CHILD: Record<string, { name: string }> = {
+  knowledge: { name: 'wissen' },
+  research: { name: 'recherche' },
 }
 
 /** The batch under the source switches of the run: an assignment whose
@@ -1720,8 +1974,7 @@ function demoBatchSettled(
   }))
   const progress = (place: number, name: string, data: Record<string, unknown>, runStatus = 'running') =>
     makeEvent(runId, next(), 'inqtrix.agent.child.progress', {
-      task_id: `${DEMO_BATCH_CALL}:${place}`,
-      child_run_id: `${runId}-${name}`,
+      ...childPlace(`${DEMO_BATCH_CALL}:${place}`, `${runId}-${name}`),
       run_status: runStatus,
       ...data,
     })
@@ -1763,9 +2016,10 @@ function demoBatchSettled(
       delayMs: 200,
       actions: [
         { select: true, summary: { ...initialSummary, status: 'running' as const }, type: 'upsertAgentRunSummary' },
-        ...children.map(({ assignment, name, found }) => makeEvent(runId, next(), 'inqtrix.agent.narration', {
-          narration_id: `n-child-${runId}-${name}`, kind: 'task', phase: 'execution',
-          text: `${assignment.objective}: ${found}`, final: true,
+        ...children.map(({ assignment, name }) => makeEvent(runId, next(), 'inqtrix.agent.narration', {
+          narration_id: `n-child-${runId}-${name}`, kind: 'finding', template_key: 'kernel_child_finished',
+          params: { title: assignment.objective, coverage: 'complete' }, language: 'de',
+          related: [{ kind: 'invocation', key: DEMO_BATCH_CALL }], final: true,
         })),
         makeEvent(runId, next(), 'inqtrix.agent.tool.finished', {
           tool: 'delegate_batch', tool_call_id: DEMO_BATCH_CALL, status: 'success',
@@ -1810,6 +2064,29 @@ function demoApprovalBase(runId: string): AgentApprovalWire {
     decided_by_user_id: null,
     created_at: Date.now() / 1000,
     decided_at: null,
+  }
+}
+
+function demoTimeChoice(answer: AgentClarificationAnswerRequest) {
+  const value = (answer.option_id || answer.answer || '').trim().toLowerCase()
+  if (['extend', 'erweitern', 'weitermachen', 'continue'].includes(value)) return 'extend'
+  if (['cancel', 'abbrechen', 'lauf abbrechen', 'cancel the run'].includes(value)) return 'cancel'
+  if (['partial', 'teilstand übernehmen', 'take the partial result'].includes(value)) return 'partial'
+  return null
+}
+
+function demoTimeQuestion(runId: string): AgentClarificationWire {
+  return {
+    ...demoClarification(runId),
+    clarification_id: `time-${runId}`,
+    question: 'Weitermachen? Der Auftrag läuft seit 2 h. Wartezeiten auf dich sind abgezogen.',
+    questions: [],
+    options: [
+      { id: 'extend', label: 'Auf 4 h erweitern', description: 'Am gespeicherten Stand fortsetzen.' },
+      { id: 'partial', label: 'Teilstand übernehmen', description: 'Die gesicherten Ergebnisse anzeigen.' },
+      { id: 'cancel', label: 'Lauf abbrechen', description: 'Den Auftrag beenden.' },
+    ],
+    default_assumption: '',
   }
 }
 

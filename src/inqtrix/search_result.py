@@ -25,6 +25,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+SEARCH_TOOL_MICROS = {"bing_grounding": 14_000}
+"""Reference price in microdollars per reported tool call, independent of the model."""
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderNotice:
     """A non-fatal fact about one provider call, carried in its result.

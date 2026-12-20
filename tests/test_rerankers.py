@@ -23,6 +23,9 @@ from inqtrix.services.knowledge_service import KnowledgeService
 from tests.test_knowledge_engine import StubEmbeddings
 
 
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
+
 def make_cohere(transport: httpx.MockTransport) -> CohereRerank:
     reranker = CohereRerank(
         api_key="stub-key",
@@ -516,7 +519,7 @@ def test_llm_reranker_caps_per_document_chars():
 
 def test_llm_reranker_passes_a_cancelled_run_through():
     """A cancelled run ends the call the reranker waits for; that is no broken rerank."""
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
     from inqtrix.providers.rerankers import LLMReranker
 
     class CancelledLLM(RankingLLM):

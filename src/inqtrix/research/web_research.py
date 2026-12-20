@@ -26,6 +26,7 @@ from inqtrix.harness.contracts.workflows import WorkflowDefinition
 from inqtrix.harness.contracts.results import RunResult, RunRequest
 from inqtrix.graph import run as run_web_graph
 from inqtrix.graph import run_test as run_web_graph_test  # noqa: F401  — /v1/test/run seam
+from inqtrix.state import RESEARCH_PHASES
 
 if TYPE_CHECKING:
     from inqtrix.core.context import RunContext, RuntimeContext
@@ -42,12 +43,13 @@ def _execute_graph(
     effective even when patched after app construction.
 
     Optional seams (``progress_queue``, ``cancel_event``, ``run_id``,
-    ``run_event_sink``, ``web_recency``, ``time_zone``) are only passed when set, preserving
-    the exact historical call shape per protocol path: request/response chat
-    passes none of them, the native run worker passes the cancel/event
-    trio. Omitting a ``None`` is semantically identical for the graph
-    (all optional seams default to ``None``) and keeps strict test fakes that
-    pin the per-path signature working.
+    ``run_event_sink`` with the run's ``phases``, ``web_recency``,
+    ``time_zone``) are only passed when set, preserving the exact historical
+    call shape per protocol path: request/response chat passes none of them,
+    the native run worker passes the cancel/event trio and the run's phases.
+    Omitting a ``None`` is semantically identical for the graph (all optional
+    seams default to ``None``) and keeps strict test fakes that pin the
+    per-path signature working.
     """
     optional_kwargs: dict[str, Any] = {}
     if context.progress_queue is not None:
@@ -58,8 +60,8 @@ def _execute_graph(
         optional_kwargs["run_id"] = context.run_id
     if context.event_sink is not None:
         optional_kwargs["run_event_sink"] = context.event_sink
-    if context.token_budget > 0:
-        optional_kwargs["token_budget"] = context.token_budget
+        # Where the run's events go somewhere, its graph runs each node as a block of its phase.
+        optional_kwargs["phases"] = context.phases(RESEARCH_PHASES)
     if request.web_recency is not None:
         optional_kwargs["web_recency"] = request.web_recency
     if request.time_zone:
@@ -122,6 +124,8 @@ def research_workflow() -> WorkflowDefinition:
         supports_chat_completions=True,
         terminal_node="answer",
         runner=WebResearchAlgorithm(),
+        # The nodes of its graph, each running as one block of its phase.
+        phases=RESEARCH_PHASES,
     )
 
 

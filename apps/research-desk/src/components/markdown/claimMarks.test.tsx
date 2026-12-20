@@ -47,6 +47,12 @@ describe('the claim marks in a rendered text', () => {
     expect(marked(html)).toEqual(['Der Bonus beträgt 16 Prozent'])
   })
 
+  it('keeps the mark across an inline page number and its source', () => {
+    const html = render('The first [[1, p. 7]](#kref-K2) and second.',
+      [mark('The first [K2] and second.')])
+    expect(marked(html)).toEqual(['The first ', ' and second.'])
+  })
+
   it('marks a statement across emphasis and a list item', () => {
     const html = render(
       '- Der **Klimabonus** sinkt auf 16 Prozent [W1]\n- Rest bleibt [W2]',

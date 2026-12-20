@@ -50,6 +50,9 @@ from tests._answer_form_search import NOT_HANDED, FormSearch, PlainSearch
 from tests.test_providers_azure_web_search import _provider, _response, _url_citation
 from tests._segments import SegmentsHost
 
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
+
 HOST = SegmentsHost()
 
 ANON = HOST.open(principal=Principal(user_id=None, kind="anonymous"))
@@ -86,7 +89,7 @@ def _azure_request(**search_arguments: Any) -> dict[str, Any]:
 
 
 def _instant(search: Any, *, context: ExecutionContext = ANON, **payload: Any) -> Any:
-    registry = catalog(host=HOST, search=search)
+    registry = catalog(search=search)
     return asyncio.run(call(registry, "web.search.instant", {"query": _QUESTION, **payload}, context))
 
 
@@ -117,7 +120,7 @@ def test_the_approval_card_offers_the_forms_the_search_takes() -> None:
     descriptors = _DESCRIPTORS.read_text(encoding="utf-8")
     assert re.findall(r"export const ANSWER_FORM_CONTEXT = '([^']*)'", descriptors) == [ANSWER_FORM_PARAMETER]
     # The server names the same argument as the fact the search's card shows.
-    published = json.loads(_PUBLISHED.read_text(encoding="utf-8"))
+    published = json.loads(_PUBLISHED.read_text(encoding="utf-8"))["tools"]
     (search,) = [entry for entry in published if entry["id"] == "web.search.instant"]
     assert ANSWER_FORM_PARAMETER in search["gate_context"]
     texts = _CARD_TEXTS.read_text(encoding="utf-8")
@@ -417,7 +420,7 @@ def test_no_question_text_stands_in_for_a_form() -> None:
     a question that ends in a bar and a form's name would be the same
     search as the question in that form."""
     run = HOST.open(principal=Principal(user_id=None, kind="anonymous"), run_id="run_1")
-    registry = catalog(host=HOST, search=FormSearch())
+    registry = catalog(search=FormSearch())
     in_form = asyncio.run(call(registry, "web.search.instant", {"query": "X", "answer_form": "table"}, run))
     as_text = asyncio.run(call(registry, "web.search.instant", {"query": "X|table"}, run))
     assert in_form.query_id != as_text.query_id

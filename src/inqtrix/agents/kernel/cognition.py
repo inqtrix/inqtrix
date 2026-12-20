@@ -3,7 +3,7 @@
 The ONE home for cheap metacognitive LLM calls the kernel makes about
 its own progress. Today that is the adaptive
 evidence-sufficiency judgement behind
-:class:`~inqtrix.agents.kernel.middleware.KernelSufficiencyMiddleware`;
+:class:`~inqtrix.harness.runtime.middleware.sufficiency.KernelSufficiencyMiddleware`;
 a later judge-before-delegate check joins HERE instead of growing a
 second judge path.
 
@@ -23,17 +23,14 @@ from typing import TYPE_CHECKING
 
 from inqtrix.agents.document_table import digest_lines
 from inqtrix.agents.evidence import evidence_digest, run_sufficiency_judgement
-from inqtrix.model_routing import (
-    describe_resolution,
-    describe_unresolved_resolution,
-)
+from inqtrix.providers.gateway import resolution_event
 
 if TYPE_CHECKING:
     from inqtrix.agents.kernel.deps import KernelDeps
     from inqtrix.harness.contracts.model import StructuredOutcome
 
 
-def judge_kernel_sufficiency(deps: "KernelDeps") -> "StructuredOutcome":
+async def judge_kernel_sufficiency(deps: "KernelDeps") -> "StructuredOutcome":
     """One fast-tier coverage verdict over the segment's evidence.
 
     Mirrors the deep-review call pattern: the ``agent_sufficiency``
@@ -47,20 +44,11 @@ def judge_kernel_sufficiency(deps: "KernelDeps") -> "StructuredOutcome":
         reply never validated — the caller degrades VISIBLY (event
         without nudge), never silently.
     """
-    provider_models = getattr(deps.llm, "models", None)
-    if provider_models is None:
-        desc = describe_unresolved_resolution("agent_sufficiency", "")
-    else:
-        desc = describe_resolution(
-            "agent_sufficiency",
-            provider_models,
-            "",
-            requested_model="",
-            requested_effort="",
-        )
-    deps.emit("inqtrix.node.model_resolution", desc)
-    outcome = run_sufficiency_judgement(
-        deps.llm,
+    route = deps.model_gateway.tier_route("agent_sufficiency")
+    await deps.aemit("inqtrix.node.model_resolution", resolution_event(route))
+    return await run_sufficiency_judgement(
+        deps.model_gateway,
+        route,
         success_criteria=[deps.question] if deps.question else [],
         evidence_digest=evidence_digest(list(deps.evidence_refs.values())),
         clarified_context="\n".join(deps.clarified_answers),
@@ -79,12 +67,4 @@ def judge_kernel_sufficiency(deps: "KernelDeps") -> "StructuredOutcome":
             )
             if line
         ),
-        model=desc.get("model") or None,
-        reasoning_effort=desc.get("effort") or None,
-        timeout=deps.timeout,
     )
-    deps.book_usage(
-        outcome.usage.get("prompt_tokens", 0),
-        outcome.usage.get("completion_tokens", 0),
-    )
-    return outcome

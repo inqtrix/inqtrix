@@ -570,20 +570,17 @@ class SkillCatalogAdapter:
 
     Args:
         skills: The skill service.
-        host: The host of the segment that runs a call; it names the segment's actor, the actor's
-            visibility, whether another editor continues the run, and the skills the run was started with.
     """
 
-    def __init__(self, skills: SkillService, host: Any) -> None:
+    def __init__(self, skills: SkillService) -> None:
         self._skills = skills
-        self._host = host
 
     async def get_activatable(self, skill_id: str, ctx: Any) -> "SkillView":
         """The skill the model may load in *ctx*'s segment; raises ``SkillRefused`` with the reason it reads."""
         from inqtrix.content.skills import model_may_activate
         from inqtrix.plugins.skills.ports import SkillRefused
 
-        subjects = self._host.subjects(ctx)
+        subjects = ctx.host.subjects(ctx)
         if (subjects is None or len(subjects) > 1) and skill_id not in ctx.pins.skill_revisions:
             # Another editor continues the run: their private skills are not the owner's, so only the
             # skills attached to the run stay open.
@@ -593,12 +590,12 @@ class SkillCatalogAdapter:
                 "attached to it stay available. Continue without it and name the gap where relevant.",
                 unavailable=False,
             )
-        principal = self._host.principal(ctx)
+        principal = ctx.host.principal(ctx)
         try:
             record, access = await self._skills.get_visible(
                 skill_id,
                 tenant_id=principal.tenant_id if principal is not None else "default",
-                visible_to=self._host.visible_to(ctx),
+                visible_to=ctx.host.visible_to(ctx),
             )
         except Exception:  # noqa: BLE001 — absence and denial read alike
             log.warning("load_skill: %s is not visible or does not exist.", skill_id)
@@ -620,7 +617,7 @@ class SkillCatalogAdapter:
 
     def attached(self, ctx: Any) -> tuple["SkillView", ...]:
         """The skills *ctx*'s run was started with, as the segment admitted them before its first turn."""
-        return tuple(_view(record) for record in self._host.attached_skills(ctx))
+        return tuple(_view(record) for record in ctx.host.attached_skills(ctx))
 
     def input_round(
         self, points: Sequence[Mapping[str, Any]], *, run_id: str, clarification_id: str
@@ -656,7 +653,7 @@ class SkillCatalogAdapter:
         """The delimited block of *skill* with *answers*, framed for the segment's actor."""
         from inqtrix.agents.skills_runtime import build_skills_block
 
-        principal = self._host.principal(ctx)
+        principal = ctx.host.principal(ctx)
         return build_skills_block(
             [skill.record], {skill.skill_id: dict(answers)}, viewer_user_id=getattr(principal, "user_id", None)
         )

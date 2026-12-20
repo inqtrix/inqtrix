@@ -166,12 +166,11 @@ def test_a_mission_submission_is_refused_as_retired() -> None:
 
 def test_the_kernel_has_no_tool_that_delegates_to_the_mission() -> None:
     from tests._catalog import StandIn, catalog, kernel_tools
-    from tests.test_capabilities import HOST
 
     # The batch tool is generated from its operation: the kernel's tools are those of a server.
     names = {
         tool.name
-        for tool in kernel_tools(catalog(host=HOST, search=StandIn("search"), knowledge=StandIn("knowledge")))
+        for tool in kernel_tools(catalog(search=StandIn("search"), knowledge=StandIn("knowledge")))
     }
 
     assert "run_deep_mission" not in names
@@ -207,13 +206,13 @@ def test_capabilities_publish_no_field_of_the_mission() -> None:
     assert {"max_parallel_children", "discovery_max_tool_calls", "max_plan_tasks"} & set(
         agent
     ) == set()
-    assert "kernel" in agent["limits"] and "document_analysis" in agent["limits"]
+    assert "kernel" not in agent["limits"] and "document_analysis" in agent["limits"]
     assert "mission" not in agent["limits"]
     assert set(agent["permission_modes"]) == {"strict", "balanced", "autonomous"}
     for mode, entry in agent["permission_modes"].items():
         assert "kernel_gated_tools" in entry, mode
         assert {"plan_gate", "web_replan_regate", "patch_gate"} & set(entry) == set(), mode
-    assert [tier["id"] for tier in agent["tiers"]] == ["schnell", "gruendlich", "tief"]
+    assert [tier["id"] for tier in agent["tiers"]] == ["direkt", "schnell", "standard", "gruendlich", "tief", "ultra"]
     for tier in agent["tiers"]:
         assert "clarification_rounds" in tier, tier["id"]
         assert {"plan_gate", "section_register", "web_child_ceiling"} & set(tier) == set(), (
@@ -251,12 +250,10 @@ def test_a_configured_default_mode_stops_the_start_and_names_its_replacement(
 
 
 def test_no_routing_node_of_the_mission_is_left() -> None:
-    from inqtrix.agents.telemetry import _MODEL_RETRY_CONTEXT
     from inqtrix.model_routing import NODE_TIER_ASSIGNMENT
 
-    assert "agent_kernel" in NODE_TIER_ASSIGNMENT and "agent_kernel" in _MODEL_RETRY_CONTEXT
+    assert "agent_kernel" in NODE_TIER_ASSIGNMENT
     assert sorted(set(RETIRED_NODES) & set(NODE_TIER_ASSIGNMENT)) == []
-    assert sorted(set(RETIRED_NODES) & set(_MODEL_RETRY_CONTEXT)) == []
 
 
 def test_no_event_constant_of_the_mission_is_left() -> None:

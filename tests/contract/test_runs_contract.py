@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import threading
 
+from inqtrix.harness.contracts.budget import BudgetLimits, RootBudget
 import inqtrix.research.web_research as web_research_module
 
 from tests.contract._app import (
     make_contract_client,
+    record_model_attempt,
     minimal_agent_result,
     wait_for_run_status,
 )
@@ -38,6 +40,7 @@ RUN_SUMMARY_KEYS = {
     "error",
     "events_url",
     "result_url",
+    "last_event_sequence",
 }
 
 NOT_FOUND_ENVELOPE = {
@@ -254,12 +257,24 @@ def test_result_before_completion_returns_409_with_status(monkeypatch):
         wait_for_run_status(client, run_id, "completed")
 
 
+def test_a_short_native_deadline_still_allows_research_to_start(monkeypatch):
+    def research(*args, **kwargs):
+        record_model_attempt(purpose="classify")
+        return minimal_agent_result()
+
+    monkeypatch.setenv("INQTRIX_BUDGET_MAX_WALL_SECONDS_PER_RUN", "600")
+    monkeypatch.setattr(web_research_module, "run_web_graph", research)
+    with make_contract_client() as client:
+        created = client.post("/v1/runs", json={"question": "Frage", "mode": "research"}).json()
+        wait_for_run_status(client, created["run_id"], "completed")
+
+
 def test_completed_result_payload_injects_run_id_status_and_usage(monkeypatch):
-    monkeypatch.setattr(
-        web_research_module,
-        "run_web_graph",
-        lambda *a, **kw: minimal_agent_result(prompt_tokens=11, completion_tokens=7),
-    )
+    def measured(*args, **kwargs):
+        record_model_attempt()
+        return minimal_agent_result(prompt_tokens=11, completion_tokens=7)
+
+    monkeypatch.setattr(web_research_module, "run_web_graph", measured)
 
     with make_contract_client() as client:
         created = client.post("/v1/runs", json={"question": "Frage"}).json()
@@ -301,10 +316,8 @@ def test_completed_result_payload_injects_run_id_status_and_usage(monkeypatch):
         "prompt_tokens": 11,
         "completion_tokens": 7,
         "total_tokens": 18,
-        # This engine keeps no cumulative count, so the number is one
-        # segment's - and the payload says so rather than leaving the
-        # reader of an exported file to guess which it is.
-        "scope": "segment",
+        # The account includes all completed segments of the run.
+        "scope": "run",
     }
     assert "metrics" in payload
 
@@ -430,6 +443,7 @@ def test_child_events_and_polling_enforce_inherited_workspace() -> None:
             stack_name="default",
             workspace_id="workspace-a",
             kind="agent",
+            root_budget=RootBudget(tier="tief", limits=BudgetLimits()),
             work=on_lane(run_parent),
         )
         assert parent_started.wait(timeout=2)
@@ -478,3 +492,78 @@ def test_child_events_and_polling_enforce_inherited_workspace() -> None:
     assert polling_denied.json() == NOT_FOUND_ENVELOPE
     assert stream_denied.status_code == 404
     assert stream_denied.json() == NOT_FOUND_ENVELOPE
+
+
+EXECUTION = {"effective_mode": "agent_kernel", "model": "listed-model"}
+
+
+def _agent_family_with_execution(client) -> tuple[str, str]:
+    """A finished agent run and its finished child, both with an execution part in their snapshot."""
+    store = client.app.state.container.run_store
+    parent_started = threading.Event()
+    parent_release = threading.Event()
+
+    def report_execution(handle) -> None:
+        handle.emit(
+            "inqtrix.node.started",
+            {"node": "plan", "snapshot": {"phase": "research", "execution": dict(EXECUTION)}},
+        )
+
+    def run_parent(handle) -> None:
+        report_execution(handle)
+        parent_started.set()
+        assert parent_release.wait(timeout=5)
+        handle.complete({"answer": "parent", "metrics": {}})
+
+    def run_child(handle) -> None:
+        report_execution(handle)
+        handle.complete({"answer": "child", "metrics": {}})
+
+    parent = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="Agent",
+        stack_name="default",
+        kind="agent",
+        root_budget=RootBudget(tier="tief", limits=BudgetLimits()),
+        work=on_lane(run_parent),
+    )
+    assert parent_started.wait(timeout=2)
+    try:
+        child = store.submit(
+            mode="research",
+            workflow_contract=1,
+            question="Child",
+            stack_name="default",
+            kind="agent_child",
+            parent_run_id=parent["run_id"],
+            root_run_id=parent["run_id"],
+            request_payload={"body": {"parent_task_id": "task-a"}},
+            work=on_lane(run_child),
+        )
+    finally:
+        parent_release.set()
+    wait_for_run_status(client, child["run_id"], "completed")
+    wait_for_run_status(client, parent["run_id"], "completed")
+    return parent["run_id"], child["run_id"]
+
+
+def test_the_run_list_leaves_out_the_execution_part_of_the_snapshot() -> None:
+    with make_contract_client() as client:
+        parent_id, _child_id = _agent_family_with_execution(client)
+        listing = client.get("/v1/runs").json()["data"]
+
+    [listed] = [run for run in listing if run["run_id"] == parent_id]
+    assert listed["snapshot"]["phase"] == "research"
+    assert "execution" not in listed["snapshot"]
+
+
+def test_the_single_run_and_its_children_keep_the_execution_part() -> None:
+    with make_contract_client() as client:
+        parent_id, child_id = _agent_family_with_execution(client)
+        single = client.get(f"/v1/runs/{parent_id}").json()
+        children = client.get(f"/v1/runs/{parent_id}/children").json()["data"]
+
+    assert single["snapshot"]["execution"] == EXECUTION
+    [child] = [run for run in children if run["run_id"] == child_id]
+    assert child["snapshot"]["execution"] == EXECUTION

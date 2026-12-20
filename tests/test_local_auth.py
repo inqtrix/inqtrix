@@ -322,6 +322,20 @@ def test_the_built_provider_checks_tokens_under_the_local_issuer():
     assert provider.pats.sign_in_issuer == SignInIssuer(LOCAL_ISSUER)
 
 
+def test_the_built_provider_has_no_token_bounds():
+    # The admin disable ends local tokens at once; the bounds of the identity
+    # provider modes do not apply here, whatever they are set to.
+    settings = _local_settings()
+    settings.auth.gateway_pat_max_ttl_days = 90
+    settings.auth.gateway_pat_inactive_days = 30
+
+    provider = build_local_provider(settings)
+
+    assert provider.pats.max_ttl_seconds == 0
+    assert provider.pats.owner_inactive_seconds == 0
+    assert provider.pat_service.max_ttl_days == 0
+
+
 def test_the_owner_token_counts_and_a_token_of_another_issuer_does_not():
     # The owner is created the way every local account is; an account bound
     # under an identity provider cannot sign in here, so its token stops.

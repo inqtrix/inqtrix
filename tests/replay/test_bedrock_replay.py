@@ -32,7 +32,7 @@ from tests.fixtures.bedrock_responses import (
     make_validation_error,
 )
 
-pytestmark = pytest.mark.replay
+pytestmark = [pytest.mark.replay, pytest.mark.usefixtures("standalone_provider_calls")]
 
 
 @pytest.fixture()
@@ -71,15 +71,12 @@ def test_complete_success_stub(stubbed_provider) -> None:
     provider, stubber = stubbed_provider
     stubber.add_response("converse", load_bedrock_response("success"))
 
-    state: dict = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
-    response = provider.complete_with_metadata("Test", state=state)
+    response = provider.complete_with_metadata("Test")
 
     assert "Bedrock-Converse-Replay" in response.content
     assert response.prompt_tokens == 14
     assert response.completion_tokens == 18
     assert response.finish_reason == "end_turn"
-    assert state["total_prompt_tokens"] == 14
-    assert state["total_completion_tokens"] == 18
 
     stubber.assert_no_pending_responses()
 
@@ -131,8 +128,9 @@ def test_throttling_then_success_stub(stubbed_provider) -> None:
     stubber.assert_no_pending_responses()
 
 
-def test_throttling_terminal_stub(stubbed_provider) -> None:
-    """All retry attempts throttle → ``AgentRateLimited`` (graph-fatal)."""
+def test_throttling_terminal_stub(stubbed_provider, monkeypatch) -> None:
+    """The final throttle requires a longer wait than the remaining allowance."""
+    monkeypatch.setattr("inqtrix.providers.base._retry_delay_seconds", lambda attempt, *_args: 0.0 if attempt < 2 else 3600.0)
     provider, stubber = stubbed_provider
 
     for _ in range(MAX_PROVIDER_ATTEMPTS):

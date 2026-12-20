@@ -10,6 +10,10 @@ model weights.
 
 from __future__ import annotations
 
+from inqtrix.harness.contracts.budget import BudgetContextMissing
+from inqtrix.harness.contracts.errors import BudgetExhausted
+from inqtrix.providers.tracing import meter_rerank
+from inqtrix.providers.base import close_loop_client
 from inqtrix.providers.headers import check_extra_headers
 
 import asyncio
@@ -25,8 +29,8 @@ from typing import Any, Mapping
 import httpx
 
 from inqtrix.constants import REASONING_TIMEOUT
-from inqtrix.exceptions import AgentCancelled
-from inqtrix.providers.attempts import call_on_loop, call_with_retries, estimate_request_tokens
+from inqtrix.harness.contracts.errors import AgentCancelled
+from inqtrix.providers.attempts import AttemptSettlement, call_on_loop, call_with_retries, estimate_request_tokens
 from inqtrix.providers.base import (
     _operation_deadline,
 )
@@ -168,6 +172,10 @@ class CohereRerank(RerankerProvider):
             self._clients[loop] = client
         return client
 
+    async def aclose(self) -> None:
+        """Close the client of the running loop; a serving process calls it at shutdown."""
+        await close_loop_client(self._clients)
+
     def rerank(
         self,
         query: str,
@@ -202,30 +210,31 @@ class CohereRerank(RerankerProvider):
         deadline = _operation_deadline(self._timeout, None)
         client = self._async_client()
 
-        async def send() -> Any:
+        async def send(settlement: AttemptSettlement) -> Any:
             response = await client.post(
                 self._url,
                 headers=self._headers,
                 json=request_body,
-                timeout=max(0.001, deadline - time.monotonic()),
+                timeout=max(0.001, settlement.deadline - time.monotonic()),
             )
             response.raise_for_status()
             return response.json()
 
         try:
-            payload = await call_with_retries(
-                send,
-                provider_label="CohereRerank",
-                model=active_model,
-                operation="rerank",
-                deadline=deadline,
-                outer_deadline=None,
-                timeout_label="Rerank call",
-                configured_timeout_seconds=float(self._timeout),
-                kind="rerank",
-                estimated_input_tokens=estimate_request_tokens(request_body),
-            )
-        except AgentCancelled:
+            with meter_rerank("CohereRerank"):
+                payload = await call_with_retries(
+                    send,
+                    provider_label="CohereRerank",
+                    model=active_model,
+                    operation="rerank",
+                    deadline=deadline,
+                    outer_deadline=None,
+                    timeout_label="Rerank call",
+                    configured_timeout_seconds=float(self._timeout),
+                    kind="rerank",
+                    estimated_input_tokens=estimate_request_tokens(request_body),
+                )
+        except (AgentCancelled, BudgetContextMissing, BudgetExhausted):
             # Run cancellation (a probe bound via provider_cancel_scope)
             # must unwind as-is, never be misclassified as a broken
             # rerank endpoint.
@@ -308,7 +317,7 @@ class LLMReranker(RerankerProvider):
         top_n: int,
         model: str | None = None,
     ) -> list[RerankResult]:
-        from inqtrix.observability.context import bind_purpose
+        from inqtrix.providers.gateway import ModelGateway
         from inqtrix.prompts import build_knowledge_rerank_prompt
 
         if len(documents) > self._max_candidates:
@@ -328,11 +337,9 @@ class LLMReranker(RerankerProvider):
         )
         active_model = (model or self._default_model or "").strip() or None
         try:
-            with bind_purpose("knowledge_rerank"):
-                response = self._llm.complete_with_metadata(
-                    prompt, model=active_model, timeout=self._timeout
-                )
-        except AgentCancelled:
+            gateway = ModelGateway(self._llm, requested_model=active_model or "", timeout_seconds=self._timeout)
+            response = call_on_loop(gateway.complete_text("knowledge_rerank", prompt))
+        except (AgentCancelled, BudgetContextMissing, BudgetExhausted):
             # A cancelled run ends the call it waits for; that is the run's
             # end, never a broken rerank (as on the Cohere path).
             raise

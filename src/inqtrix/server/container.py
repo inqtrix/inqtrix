@@ -15,6 +15,8 @@ import logging
 import os
 import uuid
 
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -30,7 +32,7 @@ from inqtrix.auth.memory_authority import MemoryAuthorityCoordinator
 from inqtrix.auth.permissions import AuthorizationService
 from inqtrix.content.memory import MemoryFileRegistry
 from inqtrix.harness import PluginRegistry, always_gated_tools
-from inqtrix.plugins import PluginPorts, bootstrap, declarations
+from inqtrix.plugins import PluginPorts, bootstrap, declarations, document_workflow
 from inqtrix.services.file_service import FileService
 from inqtrix.auth.principal import (
     COOKIE_SESSION_MODES,
@@ -284,6 +286,7 @@ def build_run_store(settings: Settings, engine: "AsyncEngine | None" = None, *, 
         worker_id=f"api-{socket.gethostname()}-{os.getpid()}",
         audit=audit,
         max_concurrent_per_user=settings.server.run_max_concurrent_per_user,
+        lane_weights=settings.server.run_lane_weights,
         restrict_to_workspace_members=(
             settings.sharing.restrict_to_workspace_members
         ),
@@ -966,7 +969,7 @@ def build_knowledge_context(
                 "CONFIG: INQTRIX_RERANKER_EXTRA_HEADERS is set but the llm reranker "
                 "calls the LLM provider, which carries its profile's INQTRIX_<PROVIDER>_EXTRA_HEADERS; ignoring."
             )
-        from inqtrix.model_routing import resolve_model
+        from inqtrix.model_routing import describe_resolution
         from inqtrix.providers.rerankers import LLMReranker
 
         if llm is None:
@@ -977,7 +980,7 @@ def build_knowledge_context(
         reranker = LLMReranker(
             llm,
             default_model=(
-                (resolve_model("knowledge_rerank", provider_models, None) or "")
+                (describe_resolution("knowledge_rerank", provider_models, None)["model"] or "")
                 if provider_models is not None
                 else ""
             ),
@@ -1110,10 +1113,9 @@ class AppContainer:
     execution_lanes: "ExecutionLanes"
     agent_checkpointer: Any = None
     kernel_gate_reason: str = ""
-    """Which gate keeps ``mode=agent_kernel`` unregistered while the
-    operator asked for it; empty when none does. The registration path is
-    the only place that judges the gate, so the capability surface reports
-    THIS verdict instead of deriving a second one."""
+    """Why the configured agent kernel could not be registered.
+    Empty when no gate blocks registration. Capabilities report this
+    verdict directly."""
     knowledge_service: KnowledgeService | None = None
     file_service: FileService | None = None
     knowledge_ceiling: "KnowledgeStageCeiling | None" = None
@@ -1149,6 +1151,9 @@ class AppContainer:
     upload_reconciler: Any = None
     indexing_auto_resumer: Any = None
     run_retention_sweep: Any = None
+    run_recovery_sweep: Any = None
+    indexing_retention_sweep: Any = None
+    indexing_recovery_sweep: Any = None
     account_preferences_service: Any = None
     user_event_store: Any = None
     session_factory: Any | None = None
@@ -1166,9 +1171,85 @@ class AppContainer:
     database_engine: Any = None
     """The one engine of this process. Whoever serves the process disposes it,
     last, after everything that uses it has stopped."""
+    live_channel: Any = None
+    """What a commit's wakes travel over to the viewers of its runs. Whoever
+    serves the process starts it (a channel across processes reads then) and
+    closes it after the stores, whose last commits still publish."""
     object_store_backend: str = "none"
     stacks: dict[str, Any] | None = None
     default_stack: str = ""
+
+
+def _recovery_sweep(store: Any, *, name: str, label: str) -> Any:
+    """The clock of a durable job store's recovery step; ``None`` for a store without one."""
+    recover = getattr(store, "arecover", None)
+    if recover is None:
+        return None
+    from inqtrix.periodic_sweep import PeriodicSweep
+    from inqtrix.runs.durable_store import _EXECUTION_LOST_CHECK_INTERVAL_SECONDS
+
+    return PeriodicSweep(
+        name=name,
+        label=label,
+        sweep=recover,
+        interval_seconds=_EXECUTION_LOST_CHECK_INTERVAL_SECONDS,
+    )
+
+
+def set_run_event_catalog(settings: Settings) -> None:
+    """Make the event types of the harness and of every plugin the catalog this process writes run logs against.
+
+    Every store of the process writes against them, whether a plugin is built here or not: a row records the
+    version of its type, and a child's event crosses to its parent as its type says. They come from the
+    plugins' declarations alone, so a composition root sets them before it builds its first store.
+    """
+    from inqtrix.agents.kernel.segment_host import KernelAnalysisSources
+    from inqtrix.runs.shared import set_event_catalog
+
+    nothing_built = PluginRegistry()
+    nothing_built.freeze()
+    # The documents plugin names the documents one analysis reads in its tool, so its declaration needs the port.
+    ports = PluginPorts(
+        analysis_sources=KernelAnalysisSources(settings.agent_platform.document_analysis_max_documents)
+    )
+    set_event_catalog(declarations(ports, nothing_built).event_catalog())
+
+
+@asynccontextmanager
+async def provider_capacity(settings: Settings, *, service: str = "api") -> AsyncIterator[None]:
+    """Own one admission gate and, in worker mode, its shared broker client."""
+    from inqtrix.observability.capacity import capacity_history
+    from inqtrix.harness import InMemoryCapacityGate, install_capacity
+    from inqtrix.harness.contracts.capacity import CapacityKey, CapacityLimits
+
+    limits = {}
+    for provider, deployments in settings.providers.provider_limits.items():
+        for deployment, bounds in deployments.items():
+            key = (
+                CapacityKey.foundry(settings.providers.azure_ai_project_endpoint, deployment)
+                if provider == "AzureFoundryWebSearch" else CapacityKey(provider, deployment)
+            )
+            limits[key] = CapacityLimits(**bounds)
+    local = InMemoryCapacityGate(limits)
+    if settings.queue.backend == "memory":
+        async with capacity_history(service):
+            with install_capacity(local):
+                yield
+        return
+
+    from valkey.asyncio import Valkey
+    from inqtrix.runs.capacity_valkey import ValkeyCapacityGate
+
+    async with Valkey.from_url(
+        settings.queue.valkey_url, decode_responses=True, socket_timeout=5, socket_keepalive=True,
+    ) as client:
+        shared = ValkeyCapacityGate(client, limits, fallback=local)
+        async with capacity_history(service, client):
+            with install_capacity(shared):
+                try:
+                    yield
+                finally:
+                    await shared.aclose()
 
 
 def build_container(
@@ -1216,6 +1297,8 @@ def build_container(
     ``serves_http`` is ``False`` for the queue worker: it has no auth provider,
     so what depends on the auth mode of the deployment is judged from settings.
     """
+    # Before the first store: every store of this process writes its run logs against it.
+    set_run_event_catalog(settings)
     if database_engine is None:
         from inqtrix.storage.db import resolve_process_engine
 
@@ -1251,6 +1334,10 @@ def build_container(
         document_parser = MarkItDownParser()
     knowledge_service = None
 
+    if settings.agent_platform.max_cost_micros_per_run:
+        from inqtrix.services.provider_budget import warn_unpriced_models
+
+        warn_unpriced_models(providers, stacks)
     active_registry = registry or build_default_registry()
     knowledge_ceiling: KnowledgeStageCeiling | None = None
     if active_knowledge is not None:
@@ -1287,7 +1374,7 @@ def build_container(
         stacks=stacks,
         default_stack=default_stack,
     )
-    from inqtrix.agents.checkpointing import (
+    from inqtrix.runs.checkpointing import (
         acleanup_run_checkpoint,
         build_checkpointer_handle,
         cleanup_run_checkpoint,
@@ -1310,18 +1397,37 @@ def build_container(
         if isinstance(active_run_store, RunStore)
         else checkpoint_cleanup
     )
-    # Retention windows (the incognito one above all) hold while nobody
-    # reads the store: the API process sweeps it on a clock in every tier,
-    # on top of the cleanup every access runs. Without the queue the API
-    # executes the runs; with it, API and workers share one database.
+    # A commit that wrote run events wakes the viewers of those runs: with the
+    # Valkey queue over a stream on that Valkey, so that a worker's commit
+    # reaches every API process, otherwise inside this process. Only a process
+    # that serves viewers listens, with the store's tail, which reads each
+    # run's progress and answer stream from the same channel (and, once the
+    # knowledge engine is wired below, the tail of the indexing store); the
+    # worker only publishes. Whoever serves the process starts and closes it.
+    from inqtrix.runs.live_channel import LocalLiveChannel, set_active_live_channel
+
+    if settings.queue.backend == "valkey":
+        from inqtrix.runs.live_channel_valkey import ValkeyLiveChannel
+
+        live_channel: Any = ValkeyLiveChannel(url=settings.queue.valkey_url)
+    else:
+        live_channel = LocalLiveChannel()
+    run_tail = getattr(active_run_store, "tail", None)
+    if run_tail is not None and serves_http:
+        run_tail.follow(live_channel, progress=live_channel, answers=live_channel)
+    set_active_live_channel(live_channel)
+    # No read expires, deletes or recovers anything: the API process sweeps
+    # each job store on a clock in every tier, so retention windows (the
+    # incognito one above all) hold while nobody reads. The recovery of lost
+    # executions keeps a shorter clock of its own, so a run nobody executes
+    # ends without a reader or an open stream. Without the queue the API
+    # executes the runs; with it, API and workers share one database. The run
+    # store's sweep is built once the control service exists (below).
     from inqtrix.periodic_sweep import PeriodicSweep
     from inqtrix.runs.shared import RETENTION_SWEEP_SECONDS
 
-    run_retention_sweep = PeriodicSweep(
-        name="run-retention",
-        label="Run retention",
-        sweep=active_run_store.asweep,
-        interval_seconds=RETENTION_SWEEP_SECONDS,
+    run_recovery_sweep = _recovery_sweep(
+        active_run_store, name="run-recovery", label="Run recovery"
     )
     injected_file_service = file_service is not None
     needs_persistence = permissions is None or file_service is None
@@ -1866,12 +1972,10 @@ def build_container(
             session_factory=bundle.session_factory,
             app_role=settings.storage.app_role,
         )
-    # Quota service: only when enabled AND a multi-user mode
-    # (local, oidc, gateway). The single-operator none/apikey/demo modes are
-    # never metered — unscoped principals would bypass anyway, and not
-    # constructing it keeps them byte-identical. Store mirrors the backend.
+    # Workers also settle work already attributed to a user, even without
+    # an HTTP identity provider. New starts require a scoped deployment.
     quota_service = None
-    if settings.quota.enabled and auth_provider.mode in COOKIE_SESSION_MODES:
+    if settings.quota.enabled and (cookie_auth_available or not serves_http):
         from inqtrix.services.quota_service import QuotaService
 
         if settings.storage.backend == "postgres":
@@ -1896,6 +2000,8 @@ def build_container(
     # without knowledge byte-identical (no reindex surface).
     indexing_service = None
     indexing_auto_resumer = None
+    indexing_retention_sweep = None
+    indexing_recovery_sweep = None
     active_indexing_store = None
     if knowledge_service is not None:
         from inqtrix.services.execution_dependency_authority import (
@@ -1904,6 +2010,25 @@ def build_container(
         from inqtrix.services.indexing_service import IndexingService
 
         active_indexing_store = indexing_store or build_indexing_store(settings, database_engine)
+        # The same channel wakes the indexing store's tail. Each tail holds
+        # only its own store's ids (``run_`` and ``ix_``), so a wake finds a
+        # viewer in one of them at most. A job keeps no progress, so this
+        # tail reads none.
+        index_tail = getattr(active_indexing_store, "tail", None)
+        if index_tail is not None and serves_http:
+            index_tail.follow(live_channel, progress=None)
+        # The durable indexing store is swept like the run store; the memory
+        # one keeps its records in this process and cleans them itself.
+        if hasattr(active_indexing_store, "asweep"):
+            indexing_retention_sweep = PeriodicSweep(
+                name="indexing-retention",
+                label="Indexing retention",
+                sweep=active_indexing_store.asweep,
+                interval_seconds=RETENTION_SWEEP_SECONDS,
+            )
+        indexing_recovery_sweep = _recovery_sweep(
+            active_indexing_store, name="indexing-recovery", label="Indexing recovery"
+        )
         contextualizer = active_knowledge.contextualizer
         circuit = getattr(
             active_indexing_store,
@@ -2104,6 +2229,7 @@ def build_container(
         assets=asset_records_service,
         quota=quota_service,
         max_attempts=settings.queue.worker_max_attempts,
+        heartbeat_seconds=settings.queue.worker_heartbeat_seconds,
         # file.uploaded index rows — one chokepoint for sync
         # and worker-deferred uploads alike. getattr-defensive: injected
         # permission doubles (enterprise seams) carry no sink, and
@@ -2183,14 +2309,25 @@ def build_container(
         store=agent_control_store,
         run_store=active_run_store,
         audit=active_workspace_admin,
+        knowledge=knowledge_service,
         editor_persistence=editor_persistence_service,
         durable=settings.storage.backend == "postgres",
     )
-    agent_sessions_service = AgentSessionsService(
-        store=build_agent_session_store(settings, database_engine),
-        run_store=active_run_store,
-        durable=settings.storage.backend == "postgres",
+
+    async def sweep_runs() -> None:
+        """The run store's pass, then the control rows of every run that has ended."""
+        await active_run_store.asweep()
+        if settings.queue.backend != "valkey":
+            await run_service.start_followups()
+        await agent_control_service.reconcile_ended_runs()
+
+    run_retention_sweep = PeriodicSweep(
+        name="run-retention",
+        label="Run retention",
+        sweep=sweep_runs,
+        interval_seconds=RETENTION_SWEEP_SECONDS,
     )
+    session_store = build_agent_session_store(settings, database_engine)
     from inqtrix.services.execution_dependency_authority import (
         ExecutionDependencyAuthorizer,
     )
@@ -2199,7 +2336,11 @@ def build_container(
         registry=active_registry,
         runtime=runtime,
         run_store=active_run_store,
-        quota_service=quota_service,
+        session_store=session_store,
+        resolver=resolver,
+        knowledge_service=knowledge_service,
+        scoped_accounts=cookie_auth_available,
+        quota_service=quota_service if cookie_auth_available else None,
         answer_artifact_store=agent_control_store,
         dependency_authorizer=ExecutionDependencyAuthorizer(
             authorization=active_permissions,
@@ -2212,15 +2353,21 @@ def build_container(
             editor_service=editor_persistence_service,
         ),
     )
-    from inqtrix.agents.kernel.segment_host import KernelAnalysisSources, KernelSegmentHost
+    agent_sessions_service = AgentSessionsService(
+        store=session_store,
+        control_store=agent_control_store,
+        run_store=active_run_store,
+        durable=settings.storage.backend == "postgres",
+        start_followups=run_service.start_followups,
+    )
+    from inqtrix.agents.kernel.segment_host import KernelAnalysisSources
     from inqtrix.services.agent_source_service import AgentSourceService
 
-    # One host answers what a capability still asks per segment: the kernel
-    # segment that runs the call holds its subjects and its search provider.
-    segment_host = KernelSegmentHost()
+    # What a capability still asks per segment comes with the call's context: the
+    # kernel puts the host of each segment into it.
     agent_source_service = AgentSourceService(
         sessions=agent_sessions_service, run_store=active_run_store,
-        control=agent_control_store, host=segment_host, knowledge=knowledge_service,
+        control=agent_control_store, knowledge=knowledge_service,
         skills=skill_service, editor=editor_persistence_service,
         prompt_templates=prompt_template_service,
     )
@@ -2230,13 +2377,12 @@ def build_container(
     # and a plugin left out says so in the log.
     plugin_registry = PluginRegistry()
     plugin_ports = PluginPorts(
-        segment_host=segment_host,
         context_sources=agent_source_service,
         knowledge=knowledge_service,
         search=default_search_provider,
         editor_documents=editor_persistence_service,
         editor_patches=editor_patch_service,
-        skills=SkillCatalogAdapter(skill_service, segment_host),
+        skills=SkillCatalogAdapter(skill_service),
         # The kernel answers the document analysis's port; its reads need the knowledge plugin.
         analysis_sources=KernelAnalysisSources(settings.agent_platform.document_analysis_max_documents),
     )
@@ -2269,7 +2415,7 @@ def build_container(
     if settings.agent_platform.kernel_enabled and "agent_kernel" not in (
         active_registry.ids()
     ):
-        from inqtrix.agents.harness import runtime_available
+        from inqtrix.harness.runtime.graph_build import runtime_available
 
         from inqtrix.providers.base import reported_capability
 
@@ -2301,10 +2447,16 @@ def build_container(
                 "ok" if harness_ready else "missing",
             )
         else:
-            from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm, kernel_workflow
+            from inqtrix.runs.checkpointing import blocked_checkpoint_types
+            from inqtrix.harness.runtime.graph_build import KernelGraphs
+            from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm, kernel_chat, kernel_stream, kernel_workflow
+            from inqtrix.harness.runtime.segment import KernelSegmentRunner
             from inqtrix.agents.kernel.tool_host import KERNEL_OPERATIONS, KernelToolHost, build_kernel_tools
-            from inqtrix.agents.prompts import HARNESS_NOTE_PREFIX
-            from inqtrix.harness.runtime import build_model_tools, build_turn_middleware
+            from inqtrix.agents.prompts import HARNESS_NOTE_PREFIX, KERNEL_TODO_TEXTS
+            from inqtrix.harness.runtime.tool_binding import build_model_tools
+            from inqtrix.harness.runtime.middleware.turn_hooks import build_turn_middleware
+            from inqtrix.harness.runtime.segment import segment_of_call
+            from inqtrix.observability.langsmith_overrides import keep_trace_bookkeeping_in_place
             from inqtrix.services.child_runs import ServiceChildRunPort
             from inqtrix.services.interaction_port import ServiceInteractionPort
             from inqtrix.services.execution_context import SegmentOpener
@@ -2317,37 +2469,60 @@ def build_container(
                 for tool in build_model_tools(
                     plugin_registry,
                     set(KERNEL_OPERATIONS),
-                    KernelToolHost(),
+                    KernelToolHost,
                     declared=tool_catalog,
                 )
             }
             agent_control_service.bind_kernel_tools(lambda: build_kernel_tools(model_tools))
-            active_registry.register(
-                kernel_workflow(KernelAgentAlgorithm(
-                    control_store=agent_control_service.store,
-                    checkpointer=agent_checkpointer,
-                    platform=settings.agent_platform,
-                    plugin_registry=plugin_registry,
-                    model_tools=model_tools,
-                    # The plugins' steps before every model turn, from the same declarations.
-                    turn_middleware=build_turn_middleware(
-                        tool_catalog, KernelToolHost(), note_prefix=HARNESS_NOTE_PREFIX
-                    ),
-                    tool_catalog=tool_catalog,
-                    segment_opener=SegmentOpener(
-                        control_store=agent_control_service.store,
-                        run_store=active_run_store,
-                        permissions=active_permissions,
-                    ),
-                    run_service=run_service,
-                    resolver=resolver,
-                    child_ports=ServiceChildRunPort,
-                    interaction_ports=ServiceInteractionPort,
-                    skill_service=skill_service,
-                    agent_memory_service=agent_memory_service,
-                    source_service=agent_source_service,
-                ))
+            # LangSmith's bookkeeping around the framework's hooks stays on the calling thread for
+            # the process: a model call or a tool call of a segment takes no executor thread.
+            keep_trace_bookkeeping_in_place()
+            # The runtime compiles the kernel's graphs: the product's model turn, the plugins'
+            # steps before every model turn and the planner's texts are the same for each.
+            kernel_graphs = KernelGraphs(
+                chat=kernel_chat,
+                stream=kernel_stream,
+                segment_of=segment_of_call,
+                catalog=tool_catalog,
+                turn_middleware=build_turn_middleware(
+                    tool_catalog, KernelToolHost, note_prefix=HARNESS_NOTE_PREFIX
+                ),
+                todo_texts=KERNEL_TODO_TEXTS,
             )
+            kernel_runner = KernelAgentAlgorithm(
+                control_store=agent_control_service.store,
+                checkpointer=agent_checkpointer,
+                platform=settings.agent_platform,
+                plugin_registry=plugin_registry,
+                model_tools=model_tools,
+                tool_catalog=tool_catalog,
+                segment_opener=SegmentOpener(
+                    control_store=agent_control_service.store,
+                    run_store=active_run_store,
+                    permissions=active_permissions,
+                    event_catalog=plugin_registry.event_catalog(),
+                ),
+                run_service=run_service,
+                resolver=resolver,
+                child_ports=ServiceChildRunPort,
+                interaction_ports=ServiceInteractionPort,
+                skill_service=skill_service,
+                agent_memory_service=agent_memory_service,
+                source_service=agent_source_service,
+                graphs=kernel_graphs,
+                # The runtime runs each segment through those graphs; a checkpoint read is watched
+                # for raw data, and a fresh start asks the stores for traces of an earlier one.
+                segments=KernelSegmentRunner(
+                    graphs=kernel_graphs,
+                    checkpointer=agent_checkpointer,
+                    control=agent_control_service.store,
+                    run_store=run_service.run_store,
+                    probe=blocked_checkpoint_types,
+                ),
+            )
+            active_registry.register(kernel_workflow(kernel_runner))
+            if knowledge_service is not None:
+                active_registry.register(document_workflow(plugin_ports.analysis_sources, kernel_runner.open_analysis_segment))
     from inqtrix.auth.principal_generation import bind_principal_generation
 
     principal_dependency = bind_principal_generation(
@@ -2414,10 +2589,14 @@ def build_container(
         upload_reconciler=upload_reconciler,
         indexing_auto_resumer=indexing_auto_resumer,
         run_retention_sweep=run_retention_sweep,
+        run_recovery_sweep=run_recovery_sweep,
+        indexing_retention_sweep=indexing_retention_sweep,
+        indexing_recovery_sweep=indexing_recovery_sweep,
         account_preferences_service=account_preferences_service,
         user_event_store=(bundle.user_event_store if bundle is not None else None),
         session_factory=(bundle.session_factory if bundle is not None else None),
         database_engine=database_engine,
+        live_channel=live_channel,
         agent_memory_service=agent_memory_service,
         plugin_registry=plugin_registry,
         tool_catalog=tool_catalog,

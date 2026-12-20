@@ -256,7 +256,7 @@ function AuditSection({ settings }: { settings: SettingsContext }) {
     <AdminAuditSection
       demo={settings.isDemoMode}
       enabled={settings.instanceAdmin}
-      traceUiConfigured={runtime.state.runtime?.observability?.ui_link_configured ?? false}
+      runtime={runtime}
     />
   )
 }

@@ -1174,9 +1174,9 @@ def test_a_declared_absence_never_turns_a_quote_failure_into_a_refusal():
 def test_answer_retry_is_projected_and_forwarded_on_the_agent_path():
     # Review finding: deleting either allowlist entry kept the suite
     # green while silently hiding the retry from parent/mission streams.
-    from inqtrix.runs.shared import _CHILD_PROJECTED_EVENTS
+    from inqtrix.runs.shared import event_catalog
 
-    assert "inqtrix.knowledge.answer.retry" in _CHILD_PROJECTED_EVENTS
+    assert event_catalog().crosses_to_parent("inqtrix.knowledge.answer.retry", {}, role_child=False)
 
 
 def test_answer_retry_event_sanitizer_drops_quote_texts():
@@ -1504,7 +1504,7 @@ def test_an_incomplete_regeneration_keeps_the_first_attempts_grounding_verdict()
 
 def test_incomplete_finish_reasons_have_one_definition():
     from inqtrix.knowledge import contextualize
-    from inqtrix.providers.base import INCOMPLETE_FINISH_REASONS
+    from inqtrix.harness.contracts.model import INCOMPLETE_FINISH_REASONS
     from inqtrix.strategies import _claim_extraction
 
     assert {"length", "content_filter"} <= INCOMPLETE_FINISH_REASONS

@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Segmented, type SegmentedOption } from '@/components/ui/segmented'
 import { Switch } from '@/components/ui/switch'
 import type { ModelTierPreference } from '@/features/researchRuns/types'
+import { QuotaMeter } from '@/features/quota'
 import { useLocale } from '@/i18n/LocaleProvider'
 import type { Locale } from '@/i18n/translations'
 import { useTheme } from '@/theme/ThemeProvider'
@@ -54,6 +55,7 @@ export function GeneralSection({ settings }: { settings: SettingsContext }) {
       <SettingsRow description={t.settings.chatModelTierDescription} descriptionId={assistantId} title={t.settings.chatModelTier}>
         <Segmented label={t.settings.chatModelTier} onChange={setChatModelTier} options={tiers} value={chatModelTier} />
       </SettingsRow>
+      <QuotaMeter placement="settings" />
       <DemoRow settings={settings} />
     </SettingsSection>
   )

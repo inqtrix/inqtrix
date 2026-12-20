@@ -16,7 +16,7 @@ Design decisions:
   ``JSON`` (not JSONB) — both mirroring the runs schema so wire payloads
   round-trip byte-identically between the memory and Postgres stores.
 * Status/kind columns are text + CHECK built from the port's canonical
-  tuples in :mod:`inqtrix.agents.control_ports` (single vocabulary
+  tuples in :mod:`inqtrix.harness.contracts.control` (single vocabulary
   authority, no native PG enums — the 0003 precedent).
 * ``run_plans`` has a unique ``(run_id, version)``; ``run_artifacts`` keeps
   a memo-only session singleton index plus the run-local kind index. Kernel
@@ -47,6 +47,7 @@ from inqtrix.harness.contracts.ports import (
     ARTIFACT_STATUSES,
     CLARIFICATION_STATUSES,
     PLAN_STATUSES,
+    REVISION_STATUSES,
     TASK_STATUSES,
     TASK_TOOL_KINDS,
 )
@@ -269,9 +270,15 @@ run_artifact_revisions = Table(
         "created_by IN ('agent', 'user')",
         name="ck_run_artifact_revisions_created_by",
     ),
+    CheckConstraint(
+        f"status IN ({_values(REVISION_STATUSES)})",
+        name="ck_run_artifact_revisions_status",
+    ),
 )
 """Append-only full-body snapshots per revision (revision diff source).
 
-``status`` is the artifact status the write carried (``writing`` for a
-streaming section flush, ``ready`` otherwise): the reader's version list
-skips streaming snapshots, diffs and recovery keep them."""
+``status`` is what the write recorded (``REVISION_STATUSES``, checked since
+migration 0108): the artifact status it carried (``writing`` for a streaming
+section flush, ``ready`` otherwise), or the answer's ``draft`` and
+``interrupted``. The reader's version list skips streaming snapshots, diffs
+and recovery keep them."""

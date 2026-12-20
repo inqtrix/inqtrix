@@ -560,6 +560,51 @@ async def test_the_memory_store_says_whether_something_came() -> None:
     assert await store.wait_for_change(**arguments, timeout=1.0) is True
 
 
+def test_fifty_waiting_memory_streams_hold_no_thread_and_a_worker_thread_wakes_them() -> None:
+    """A waiting stream of the memory store is a future on the loop, not a thread of the pool.
+
+    The pool here refuses every task, so a wait that asked it for a thread fails; the appends come
+    from a worker thread, as they do from a job body.
+    """
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    class _NoThreads(ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            raise AssertionError("a waiting stream asked the thread pool for a thread")
+
+    store = MemoryUserEventStore()
+    users = [uuid.uuid4() for _ in range(50)]
+
+    async def scenario() -> list[bool]:
+        asyncio.get_running_loop().set_default_executor(_NoThreads(max_workers=1))
+        threads = threading.active_count()
+        waits = [
+            asyncio.create_task(
+                store.wait_for_change(
+                    tenant_id="default", target_user_id=user_id, cursor=0, timeout=5.0
+                )
+            )
+            for user_id in users
+        ]
+        await asyncio.sleep(0)
+        assert threading.active_count() == threads, "a waiting stream took a thread"
+        writer = threading.Thread(
+            target=lambda: [
+                store.append_nowait(tenant_id="default", target_user_id=user_id, scope="runs")
+                for user_id in users
+            ]
+        )
+        writer.start()
+        try:
+            return await asyncio.wait_for(asyncio.gather(*waits), 5.0)
+        finally:
+            writer.join(timeout=5.0)
+
+    assert asyncio.run(scenario()) == [True] * 50
+
+
 def test_postgres_store_constructor_rejects_nonpositive_knobs() -> None:
     """All three sizing guards, offline: importing the store needs no DB.
 

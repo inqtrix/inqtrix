@@ -17,9 +17,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from inqtrix.exceptions import AgentStructuredOutputError
+from inqtrix.harness.contracts.errors import AgentStructuredOutputError, ErrorCode, OperationError
 from inqtrix.harness.contracts.context import ExecutionContext
-from inqtrix.harness.contracts.errors import ErrorCode, OperationError
 from inqtrix.harness.contracts.events import CLARIFICATION_REQUESTED_EVENT
 from inqtrix.harness.contracts.model import ModelReply, ModelRequest
 from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT, ClarificationNotFound, ClarificationRecord
@@ -121,10 +120,12 @@ async def resolve_inputs(
     if interaction is None:
         raise OperationError(ErrorCode.RESOURCE_UNAVAILABLE, INPUTS_UNAVAILABLE)
     clarification_id = skill_round_id(ctx.run_id, scope, batch)
+    # The round is its own write: the events before it are in the log first.
+    await ctx.events.flush()
     record = await interaction.ensure_clarification(
         catalog.input_round(missing, run_id=ctx.run_id, clarification_id=clarification_id)
     )
-    await ctx.events.emit(
+    ctx.events.emit(
         CLARIFICATION_REQUESTED_EVENT,
         {
             "clarification_id": record.clarification_id,

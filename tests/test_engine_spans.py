@@ -155,7 +155,7 @@ def test_knowledge_search_span_names_the_searched_boundary(recording):
         async def search_reported(self, *args, **kwargs):  # noqa: ANN002, ANN003
             raise VectorStoreUnavailable("refused")
 
-    search = build_handlers(_Service(), HOST)["knowledge.search"]  # type: ignore[arg-type]
+    search = build_handlers(_Service())["knowledge.search"]  # type: ignore[arg-type]
     context = HOST.open(
         principal=Principal(user_id=None, kind="anonymous"),
         knowledge_collection_ids=frozenset({"kc_b", "kc_a"}),

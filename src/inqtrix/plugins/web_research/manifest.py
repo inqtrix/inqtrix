@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, create_model
 
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.evidence import SourceKind
 from inqtrix.harness.contracts.operations import (
     ApprovalRule,
@@ -16,18 +17,28 @@ from inqtrix.harness.contracts.operations import (
     ModelToolSpec,
     OperationSpec,
     Presentation,
+    TrustedArtifact,
 )
-from inqtrix.plugins.web_research.operations import WebInstantInput, WebInstantOutput, as_operation, build_handlers
+from inqtrix.harness.contracts.progress import ProgressSpec
+from inqtrix.plugins.web_research.operations import (
+    RETRIEVE,
+    WebInstantInput,
+    WebInstantOutput,
+    as_operation,
+    build_handlers,
+    search_facts,
+)
 from inqtrix.search_form import DEFAULT_ANSWER_FORM, AnswerForm
 from inqtrix.harness.contracts.plugins import (
     PLUGIN_CONTRACT_VERSION,
     PluginFactory,
     PluginManifest,
 )
+from inqtrix.plugins.web_research.plan import resolve_plan
 from inqtrix.version import __display_version__
 
 PLUGIN_ID = "web_research"
-REQUIRES = ("search", "segment_host")
+REQUIRES = ("search",)
 
 _GATED_UNLESS_GRANTED = ApprovalRule(
     strict=GateMode.GATE,
@@ -91,6 +102,7 @@ WEB_INSTANT_GUIDANCE = (
 
 WEB_INSTANT_TOOL = ModelToolSpec(
     name="web_instant",
+    trusted_artifacts=frozenset({TrustedArtifact.EVIDENCE_IDS}),
     description=WEB_INSTANT_DESCRIPTION,
     prompt_guidance=WEB_INSTANT_GUIDANCE,
     args_model=WebInstantArgs,
@@ -99,11 +111,12 @@ WEB_INSTANT_TOOL = ModelToolSpec(
 )
 
 
-def build_manifest(search: Any, segment_host: Any) -> PluginManifest:
-    """The web research plugin over the provider *search*; *segment_host* names the run."""
-    handlers = build_handlers(search, segment_host)
+def build_manifest(search: Any) -> PluginManifest:
+    """The web research plugin over the provider *search*; the segment's host names the run."""
+    handlers = build_handlers(search)
     return PluginManifest(
         plugin_id=PLUGIN_ID,
+        plan_resolver=resolve_plan,
         version=__display_version__,
         contract_version=PLUGIN_CONTRACT_VERSION,
         namespaces=("web",),
@@ -111,6 +124,7 @@ def build_manifest(search: Any, segment_host: Any) -> PluginManifest:
         operations=(
             OperationSpec(
                 operation_id="web.search.instant",
+                budget_purpose=BudgetPurpose.SEARCH,
                 version=1,
                 summary="Run one grounded web search (no research graph).",
                 input_model=WebInstantInput,
@@ -119,7 +133,7 @@ def build_manifest(search: Any, segment_host: Any) -> PluginManifest:
                 idempotent=True,
                 execution_kind=ExecutionKind.INLINE,
                 approval=_GATED_UNLESS_GRANTED,
-                handler=as_operation(handlers["web.search.instant"]),
+                handler=as_operation(handlers["web.search.instant"], facts=search_facts),
                 presentation=Presentation(
                     label_key="agent.tools.webInstant",
                     icon_key=IconKey.WEB,
@@ -127,6 +141,8 @@ def build_manifest(search: Any, segment_host: Any) -> PluginManifest:
                     gate_hint_key="agent.timeline.gateWebInstantHint",
                     approval_row="web_search",
                     gate_context=frozenset({"answer_form"}),
+                    progress=ProgressSpec(stages=(RETRIEVE,)),
+                    phase_hint="research",
                 ),
                 source_kind=SourceKind.WEB,
                 model_tool=WEB_INSTANT_TOOL,
@@ -138,5 +154,5 @@ def build_manifest(search: Any, segment_host: Any) -> PluginManifest:
 FACTORY = PluginFactory(
     plugin_id=PLUGIN_ID,
     requires=REQUIRES,
-    build=lambda ports: build_manifest(ports.search, ports.segment_host),
+    build=lambda ports: build_manifest(ports.search),
 )

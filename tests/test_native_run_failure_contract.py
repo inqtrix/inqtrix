@@ -10,20 +10,21 @@ import time
 from types import SimpleNamespace
 from typing import Callable
 
+from inqtrix.harness.contracts.budget import BudgetLimits, RootBudget
+
+from inqtrix.harness.contracts.budget import BudgetMeter
 import pytest
 
 from inqtrix.harness.contracts.workflows import ChildOutcome
 from inqtrix.harness.contracts.results import RunResult
 from inqtrix.exceptions import (
-    AgentCancelled,
     AgentPolicyDenied,
     AgentProviderTimeout,
     AgentRateLimited,
-    AgentTokenBudgetExceeded,
     AgentTimeout,
     AzureOpenAIAPIError,
 )
-from inqtrix.harness.contracts.errors import AuthorizationRevoked
+from inqtrix.harness.contracts.errors import AgentCancelled, BudgetExhausted, AuthorizationRevoked
 from inqtrix.execution_failures import classify_execution_failure
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.services.run_service import RunService
@@ -120,6 +121,26 @@ def test_explicit_failure_codes_beat_ambiguous_http_and_builtin_types() -> None:
     assert classify_execution_failure(http_timeout) == "provider_timeout"
 
 
+@pytest.mark.parametrize(
+    ("original", "code"),
+    [
+        (ConnectionError("connection reset"), "temporary_transport"),
+        (AzureOpenAIAPIError(model="deployment", status_code=503, message="unavailable"), "upstream_5xx"),
+        (type("ReadTimeout", (RuntimeError,), {})(), "provider_timeout"),
+        (None, "temporary_transport"),
+    ],
+    ids=["connection", "status", "timeout", "unnamed"],
+)
+def test_a_stream_broken_after_its_answer_began_is_typed_by_what_broke_it(original, code) -> None:
+    """The retries of a turn whose stream broke ran out: the run fails with the code of the failure that broke the
+    stream, and a break nothing names is a transport failure, never a server error."""
+    from inqtrix.harness.contracts.errors import StreamInterrupted
+
+    broken = StreamInterrupted("Azure call (chat) broke after its answer began.", original=original)
+
+    assert classify_execution_failure(broken) == code
+
+
 class _Registry:
     def __init__(self, algorithm: object) -> None:
         self._algorithm = algorithm
@@ -188,6 +209,7 @@ def _submit_child(algorithm: object) -> tuple[RunService, dict]:
         stack_name="default",
         work=on_lane(lambda handle: handle.wait("waiting_for_input")),
         kind="agent",
+        root_budget=RootBudget(tier="tief", limits=BudgetLimits()),
     )
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
@@ -257,9 +279,9 @@ def _submit_child(algorithm: object) -> tuple[RunService, dict]:
             "provider_error",
         ),
         (
-            lambda: AgentTokenBudgetExceeded("budget"),
+            lambda: BudgetExhausted(BudgetMeter.INPUT_TOKENS, 100, 101),
             "failed",
-            "token_budget_exceeded",
+            "budget_exhausted",
         ),
         (
             lambda: AgentCancelled("client"),
@@ -287,6 +309,8 @@ def test_native_child_terminal_type_reaches_the_parent_as_its_failure_code(
 
     assert child["status"] == status
     if status == "failed":
+        if error_type == "budget_exhausted":
+            assert child["error"]["meter"] == "input_tokens"
         assert child["error"]["type"] == error_type
     else:
         assert child["error"] is None

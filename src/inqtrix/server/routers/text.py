@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from functools import partial
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from inqtrix import aio
 from inqtrix.auth.principal import Principal
-from inqtrix.observability.context import bound_thread_call
+from inqtrix.harness.contracts.budget import BudgetPurpose
+from inqtrix.observability.context import bind_feature, bind_usage_subject, clear_usage_subject, reset_feature
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.quota.models import QuotaDimension
 from inqtrix.server.routers import (
     quota_admission,
@@ -29,6 +31,7 @@ from inqtrix.server.text_improvements import (
     parse_text_improvement_response,
 )
 from inqtrix.services.agent_context import StackResolutionError
+from inqtrix.services.provider_budget import standalone_budget
 from inqtrix.services.request_parsing import (
     error_response,
     read_json_object,
@@ -48,7 +51,6 @@ def build_router(container: "AppContainer") -> APIRouter:
     router = APIRouter()
     resolver = container.resolver
     quota_service = container.quota_service
-    lanes = container.execution_lanes
 
     @router.post("/v1/text/improvements")
     async def improve_text(
@@ -89,35 +91,24 @@ def build_router(container: "AppContainer") -> APIRouter:
             )
 
         prompt = build_text_improvement_prompt(improvement_request)
-        # state= captures the provider's REAL token usage (prompt +
-        # completion, including reasoning tokens a char estimate misses);
-        # track_tokens accumulates with +=, so the counters pre-exist.
-        usage_state = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
-        async with sem:
-            loop = asyncio.get_running_loop()
+        gateway = ModelGateway(resolved.providers.llm, timeout_seconds=resolved.agent_settings.claim_extract_timeout)
+
+        async def improve():
+            feature = bind_feature("editor")
+            bind_usage_subject(principal.tenant_id, principal.user_id)
             try:
-                raw_response = await asyncio.wait_for(
-                    loop.run_in_executor(
-                        lanes.ai,
-                        bound_thread_call(
-                            partial(
-                                resolved.providers.llm.complete,
-                                prompt,
-                                max_output_tokens=2500,
-                                timeout=resolved.agent_settings.claim_extract_timeout,
-                                state=usage_state,
-                            ),
-                            feature="editor",
-                            usage_subject=(
-                                principal.tenant_id,
-                                principal.user_id,
-                                None,
-                            ),
-                        ),
-                    ),
-                    timeout=text_wait_seconds(resolved.agent_settings),
+                with await standalone_budget(principal, BudgetPurpose.ANSWER):
+                    return await gateway.complete_text("editor_assist", prompt, max_output_tokens=2500, text_only=True)
+            finally:
+                clear_usage_subject()
+                reset_feature(feature)
+
+        async with sem:
+            try:
+                response = await asyncio.wait_for(
+                    aio.on_process_loop(improve()), timeout=text_wait_seconds(resolved.agent_settings),
                 )
-                result = parse_text_improvement_response(raw_response)
+                result = parse_text_improvement_response(response.content)
             except asyncio.TimeoutError:
                 log.warning(
                     "Text improvement timed out (consider increasing "
@@ -149,8 +140,7 @@ def build_router(container: "AppContainer") -> APIRouter:
             quota_service,
             principal,
             QuotaDimension.LLM_TOKENS,
-            int(usage_state["total_prompt_tokens"])
-            + int(usage_state["total_completion_tokens"]),
+            response.prompt_tokens + response.completion_tokens,
         )
         return result.to_payload()
 

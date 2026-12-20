@@ -24,7 +24,7 @@ export type LastResearchProfile = '' | NonNullable<AgentOverrides['reportProfile
 
 /** The Stufe last picked in the Agent Desk composer, where `''` means no pick
  * yet and the composer starts on the published default. */
-export type LastAgentTier = '' | AgentTierId
+export type LastAgentTier = '' | TierId
 
 export type ChatModelOption = NodeModelResolution & {
   tier: ChatModelTier | string
@@ -154,14 +154,12 @@ export type KnowledgeChatFilters = {
   /** Surfaced-evidence count override (`final_k`). Omitted = the profile's
    * factor applies. Serialized to `knowledge_filters.final_k`. */
   finalK?: number
-  /** Retrieval profile id (`schnell` | `standard` | `gruendlich` | `tief`
-   * | `auto`). Omitted = server default. Valid ids come from the
+  /** Retrieval profile id (`schnell` | `standard` | `gruendlich` | `tief`). Omitted = server default. Valid ids come from the
    * capability manifest (`knowledge.profiles`), never a hardcoded list. */
   profile?: string
 }
 
-/** One entry of `capabilities.knowledge.profiles`. Concrete profiles
- * carry `stages` + `degraded`; the `auto` entry only `delegates_to`. */
+/** One entry of `capabilities.knowledge.profiles`. Each entry describes its effective stages. */
 export type KnowledgeProfileManifestEntry = {
   id: string
   /** Multiplier on the request `top_k` for the FINAL surfaced-evidence count;
@@ -177,7 +175,6 @@ export type KnowledgeProfileManifestEntry = {
     report: boolean
   }
   degraded?: string[]
-  delegates_to?: string[]
 }
 
 /** One retrieval hit from `POST /v1/knowledge/search`. */
@@ -275,11 +272,35 @@ export type EmbeddingCatalogEntry = {
   model_id: string
 }
 
+/** One phase a workflow declares, as its manifest entry publishes it: the
+ * text key of its three tenses (`<label_key>.upcoming|running|done`) and
+ * whether a run may leave it out. */
+export type WorkflowPhaseEntry = {
+  phase_id: string
+  label_key: string
+  optional: boolean
+}
+
 export type AlgorithmManifestEntry = {
   display_name: string
   id: string
   supports_chat_completions?: boolean
+  /** The phases its runs go through, in the order their list shows them;
+   * absent on older servers. */
+  phases?: WorkflowPhaseEntry[]
   [key: string]: unknown
+}
+
+/** Where one phase of a run stands, as a change of it (`phase.changed` in
+ * its second version) and the run's snapshot (`phases`) say it. A stop of
+ * the run ends the phase it stopped in `stopped`; `failed` is an error's. */
+export type RunPhaseEntry = {
+  phase_id: string
+  state: 'active' | 'done' | 'failed' | 'skipped' | 'stopped'
+  count?: number | null
+  total?: number | null
+  started_at?: number | null
+  finished_at?: number | null
 }
 
 /** One operation as `capabilities.agent.tools` publishes it: its facts, and
@@ -306,10 +327,41 @@ export type AgentToolManifestEntry = {
   renderer_id: string
   timeline: 'row' | 'hidden'
   gate_context: string[]
+  /** The stages and the unit a call's progress reports in, each stage with the
+   * translation key of its words; null where the operation declares none.
+   * Absent from older servers. */
+  progress?: { stages: { stage_id: string; label_key: string }[]; unit: string | null } | null
   skill_restrictable: boolean
   always_gated: boolean
   /** Whether this server built the tool's plugin; absent in the snapshot. */
   available?: boolean
+}
+
+/** One run event type as `capabilities.events` publishes it from the
+ * server's catalog (the register in
+ * `features/agent/presentation/eventRenderers.ts` reads it). A type the
+ * desk has no handler of its own for shows as `presentation` says, one row
+ * per `entity_key`; a type the catalog does not name is not applied. */
+export type RunEventCatalogEntry = {
+  type: string
+  owner: string
+  durability: 'durable' | 'transient'
+  /** The version of the type's payload model; a row records it as its own. */
+  schema_version: number
+  schema_hash: string
+  /** The payload field the desk keeps one row per entity by, or none. */
+  entity_key: string | null
+  /** Whether a child run's event of the type crosses into its parent's log. */
+  child_visible: boolean
+  /** The fields that cross with it: a name, `group.key` for one key of a
+   * group, `group.key=field` for a field placed in a group. */
+  projected_fields: string[]
+  presentation: {
+    /** `step` and `notice` show a row; `control` and `hidden` none. */
+    timeline: 'step' | 'notice' | 'control' | 'hidden'
+    label_key: string | null
+    detail_fields: string[]
+  }
 }
 
 /** What ONE permission mode gates (`capabilities.agent.permission_modes`).
@@ -348,6 +400,11 @@ export type AgentSourceControl = {
 export type InqtrixCapabilities = {
   session_titles?: { enabled: boolean; available: boolean; model: string | null; reason: string | null; max_chars: number; max_words: number }
   algorithms: AlgorithmManifestEntry[]
+  /** The run event contract the server speaks (see `eventContract.ts`).
+   * Absent on older servers: then nothing is compared. */
+  event_contract_version?: number
+  /** Every run event type of the server's catalog. Absent on older servers. */
+  events?: RunEventCatalogEntry[]
   features: {
     embedding_provider: boolean
     knowledge: boolean
@@ -412,23 +469,18 @@ export type InqtrixCapabilities = {
   /** Workspace-agent limits + vocabulary. Absent on backends without
    * the agent platform -> the Agent Desk stays hidden. */
   agent?: {
+    inputs?: import('@/features/agent/types').AgentInputLimits
     autonomy_modes: string[]
     default_autonomy: string
     /** The desk's mode: `agent_kernel` once the kernel registered, `null`
      * when it did not (the reason is `feature_status.agent_kernel`). */
     default_mode?: string | null
     /** Two-mode UI presets: the composer
-     * shows Standard/Auto mapped onto the unchanged wire vocabulary.
+     * shows Ask/Auto mapped onto the unchanged wire vocabulary.
      * Absent on older servers -> legacy three-way control. */
     mode_presets?: { id: string; autonomy: string }[]
-    depth_modes?: { id: string }[]
-    default_depth?: string
-    /** Stufen ladder (speed/depth tiers), published from the server's
-     * tier policy table (published == enforced). A tiers-aware composer
-     * renders the Stufe control instead of the depth toggle; absent on
-     * older servers -> legacy depth toggle. */
     tiers?: AgentTierCapability[]
-    default_tier?: AgentTierId
+    default_tier?: TierId
     /** True republishes the legacy three-way control (incl. strict). */
     advanced_autonomy?: boolean
     /** Result requirement limits: published == enforced, so the
@@ -450,6 +502,7 @@ export type InqtrixCapabilities = {
     /** Server-enforced Agent Desk boundaries. Values are descriptive facts,
      * never client-authored budget inputs. */
     limits?: AgentLimitCapabilities
+    budget?: { max_cost_micros_per_run?: number; unpriced_exclusions?: string[] }
     durable: boolean
     tools: AgentToolManifestEntry[]
     /** The composer's source controls (web, knowledge), as the server
@@ -458,6 +511,11 @@ export type InqtrixCapabilities = {
     /** The server accepts `knowledge_filters.scope = "all"` (session
      * knowledge switch); absent on older servers. */
     knowledge_scope_all?: boolean
+    /** By stack name (a run that names no stack runs on `default`): whether
+     * the stack's model writes an agent run's answer while the run shows it
+     * live; `false` where the answer comes only once it is written. Absent on
+     * older servers. */
+    live_text?: Record<string, boolean>
     /** Per-mode gating facts for the run overview; absent on older
      * servers -> the overview hides its approvals group (never guesses). */
     permission_modes?: Record<string, AgentPermissionModeEntry>
@@ -479,12 +537,7 @@ export type AgentLimitCapabilities = {
     extendable: false
     reason: string
   }
-  kernel: Record<'schnell' | 'normal' | 'deep', {
-    tool_calls: number
-    tool_calls_ceiling: number
-    steps: number
-    steps_ceiling: number
-  }>
+
 }
 
 export type KnowledgeCollectionInfo = {
@@ -507,16 +560,32 @@ export type KnowledgeDocumentInfo = {
   title: string
 }
 
-export type AgentTierId = 'schnell' | 'gruendlich' | 'tief'
+export const tierIds = ['direkt', 'schnell', 'standard', 'gruendlich', 'tief', 'ultra'] as const
+export type TierId = typeof tierIds[number]
 
 /** One published Stufe (wire projection of the server's tier policy). */
 export type AgentTierCapability = {
-  id: AgentTierId
+  id: TierId
+  available: boolean
+  reason_code: string | null
+  default_effort: string | null
+  limits: {
+    limits: { tool_calls: number; model_calls: number; cost_micros?: number }
+    ceilings: { tool_calls: number; model_calls: number; cost_micros?: number }
+    run_token_ceiling?: number
+    token_extension_ceiling?: number
+  }
   clarification_rounds: number
   verify: string
 }
 
+export type BudgetCheckpoint = {
+  meter: 'model_calls' | 'tool_calls' | 'cost_micros'
+  value: number
+}
+
 export type AgentOverrides = {
+  budgetCheckpoint?: BudgetCheckpoint
   maxRounds?: number
   minRounds?: number
   confidenceStop?: number
@@ -529,13 +598,7 @@ export type AgentOverrides = {
   model?: string
   /** Reasoning effort for the picked model (model-dependent). */
   effort?: string
-  /** Thoroughness: 'deep' = high effort, raised budgets,
-   * DEEP child research and one verification pass. Legacy knob — a
-   * tiers-aware composer sends `agentTier` instead (never both). */
-  depth?: 'normal' | 'deep'
-  /** Agent-Desk Stufe (speed/depth ladder); the server bridges it into
-   * depth and reads the budgets from its tier policy table. */
-  agentTier?: 'schnell' | 'gruendlich' | 'tief'
+  tier?: TierId
 }
 
 export type CreateResearchRunRequest = {
@@ -551,9 +614,6 @@ export type CreateResearchRunRequest = {
   autonomy?: string
   /** Saved Agent or Knowledge session that owns this run. */
   sessionId?: string
-  /** An incognito knowledge ask: no content in the server's traces, and the
-   * server deletes the run shortly after it ended. Never with `sessionId`. */
-  incognito?: boolean
   /** Interface language of a `mode: 'agent_kernel'` run (and of a
    * `mode: 'knowledge'` ask): the language of the answer, its checks and the
    * server's words where the question leaves its own language open. */
@@ -600,7 +660,18 @@ export type ResearchRunStatus =
   | 'failed'
   | 'cancelled'
 
+export type RunBudget = {
+  run_token_ceiling?: number | null
+  meters: Record<string, { committed: number; limit: number | null; held: number; leased: number }>
+  cost_known: boolean
+  unknown_calls: number
+  unknown_leases: number
+  children: { active: number; started: number }
+}
+
 export type ResearchRunSnapshot = {
+  stop_reason?: string
+  budget?: RunBudget
   current_node?: string
   completed_rounds?: number
   active_round?: number
@@ -630,6 +701,8 @@ export type ResearchRunSnapshot = {
   /** A delegated kernel run reports its phase here (a stored run's
    * delegated mission did, too); research runs do not. */
   phase?: string
+  /** The phases the run entered, as its workflow's reporter last wrote them. */
+  phases?: RunPhaseEntry[]
   /** The section a research run's writer is on, counted in write order
    * (k of n); present only while it writes. */
   writing_section?: number
@@ -638,7 +711,8 @@ export type ResearchRunSnapshot = {
   execution?: {
     effective_mode?: string
     response_form?: string
-    depth?: string
+    tier?: TierId
+    live_text?: boolean
     model?: string | null
     reasoning_effort?: string | null
     source_policy?: {
@@ -699,16 +773,20 @@ export type ResearchRunSummary = {
     total_seconds: number | null
     active_seconds: number
     waiting_seconds: number
+    /** Start of the current queue interval only, in server seconds. */
+    queued_since?: number | null
     queued_seconds: number
     segment_count: number
     resume_count: number
     current_segment_id: string | null
   }
-  /** The run's event position when this summary was read. Present for
-   * runs that park and resume (the same rule as `timing`). A summary is a
-   * snapshot of the row while the event stream keeps moving, so a client
-   * that consumes both needs this to tell which of the two is ahead. */
+  /** The run's event position when this summary was read, on every run's
+   * summary (older servers send it for agent runs only). A summary is a snapshot of the row
+   * while the event stream keeps moving, so a client that consumes both
+   * needs this to tell which of the two is ahead. */
   last_event_sequence?: number
+  /** The run list (`GET /v1/runs`) leaves out `execution`; the single-run
+   * read, `/children`, the event stream and its replay carry it. */
   snapshot: ResearchRunSnapshot
   error: InqtrixError | null
   events_url: string
@@ -727,7 +805,29 @@ export type ResearchRunEvent = {
   type: string
   run_id: string
   sequence: number
+  /** The sequence of the frame the same response delivered before this one
+   * (the first frame of a response to `after=N` names `N`). A property of the
+   * delivery, never stored; absent from servers that do not send it. */
+  prev_sequence?: number
   created_at: number
+  /** The version of the payload model of the event's type; events stored
+   * before the field existed read 1. Absent from servers that do not send it. */
+  schema_version?: number
+  /** The execution segment and its claim attempt that wrote the event, and the
+   * call it belongs to; `null` where no segment wrote it (a change of the
+   * run's state, a user's own write), where it belongs to no call, and on
+   * events stored before the fields existed. Absent from servers that do not
+   * send them. */
+  segment_id?: string | null
+  attempt?: number | null
+  invocation_id?: string | null
+  /** The parent of the run a progress frame comes from; `null` for a run
+   * without one. Only progress frames carry it. */
+  parent_run_id?: string | null
+  /** The run whose stream delivered the event, where that is not the run the
+   * event comes from: a run's stream also brings the progress of every run
+   * below it. A property of the delivery, set where the stream is read. */
+  stream_run_id?: string
   data: Record<string, unknown>
 }
 
@@ -897,6 +997,8 @@ export type ResearchRunResult = {
 }
 
 export type InqtrixError = {
+  reason?: string
+  code?: string
   available_stacks?: string[]
   message: string
   status?: string

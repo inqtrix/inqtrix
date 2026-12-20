@@ -18,6 +18,8 @@ import logging
 import re
 
 import pytest
+from pydantic import ValidationError
+
 from inqtrix.harness.contracts.events import ANSWER_DRAFT_EVENT
 
 pytest.importorskip("langchain")
@@ -40,7 +42,7 @@ from tests.agents.test_review_pass import _fenced, unquoted
 from inqtrix.prompt_language import resolve_answer_language
 from tests._run_bodies import on_lane
 from tests._process_loop import run_on_configured_loop
-from tests.agents._agent_helpers import awaited
+from tests.agents._agent_helpers import awaited, closing_review_words, review_lines, rows
 from tests._catalog import kernel_system_prompt
 
 
@@ -311,29 +313,24 @@ def test_deep_run_reviews_and_revises_once(monkeypatch):
         assert "Faktische Aussagen tragen keine Belege." in revision["prompt"]
         # The deep prompt line reached the model's user message.
         first_user = str(llm.chat_calls[0]["messages"])
-        assert "Deep mode" in first_user
+        assert "Tier: tief." in first_user
         events = client.get(
             f"/v1/runs/{run_id}/events",
             params={"format": "json"},
         ).json()["data"]
-        review_narrations = [
-            event
-            for event in events
-            if event.get("data", {}).get("narration_id")
-            == "kernel_deep_review"
+        # One narration_id for the pass (clients upsert): the running state,
+        # the revision with its count, then the actual OUTCOME — never a
+        # promised revision that silently failed.
+        assert [
+            (line["template_key"], line["params"], line["final"]) for line in review_lines(rows(events))
+        ] == [
+            ("kernel_review_running", {}, False),
+            ("kernel_review_findings_revising", {"count": 1}, False),
+            ("kernel_review_finished", {}, True),
         ]
-        # Same narration_id twice (clients upsert): first the running
-        # state, then the actual OUTCOME — never a promised revision
-        # that silently failed.
-        assert [n["data"]["final"] for n in review_narrations] == [
-            False,
-            False,
-            True,
-        ]
-        assert "1 Befund" in review_narrations[1]["data"]["text"]
         assert recorded_verdicts == [(1, True, False, True)]
         # A heading cites no source, so its edit stays unverified.
-        assert "überarbeitet, nicht nachgeprüft" in review_narrations[2]["data"]["text"]
+        assert "überarbeitet, nicht nachgeprüft" in closing_review_words(rows(events))
 
 
 @pytest.mark.parametrize("overrides, model, effort, source", [
@@ -358,7 +355,7 @@ def test_deep_review_uses_selected_settings_without_kernel_effort_fallback(
     with client:
         response = client.post("/v1/runs", json={
             "question": "Antworte kurz.", "mode": "agent_kernel",
-            "agent_overrides": {"depth": "deep", **overrides},
+            "agent_overrides": {"tier": "tief", **overrides},
         })
         assert response.status_code == 202, response.text
         run_id = response.json()["run_id"]
@@ -401,7 +398,7 @@ def test_deep_review_respects_skill_pins_and_explicit_request_priority(overrides
         )
         response = client.post("/v1/runs", json={
             "question": "Antworte kurz.", "mode": "agent_kernel", "skill_ids": [skill_id],
-            "agent_overrides": {"depth": "deep", **overrides},
+            "agent_overrides": {"tier": "tief", **overrides},
         })
         assert response.status_code == 202, response.text
         summary = wait_status(client, response.json()["run_id"], {"completed", "failed"})
@@ -446,7 +443,7 @@ def test_deep_revision_receives_every_review_finding():
             json={
                 "question": "Pruefe alles.",
                 "mode": "agent_kernel",
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         ).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
@@ -473,7 +470,7 @@ def test_deep_run_without_findings_keeps_the_answer():
             json={
                 "question": "Kurzfrage?",
                 "mode": "agent_kernel",
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         ).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
@@ -542,7 +539,7 @@ def test_deep_review_pulls_the_retained_material_and_the_revision_gets_the_named
             _text_turn("Fünf Jahre Garantie [W1].")]
         run = client.post("/v1/runs", json={
             "question": "Prüfe die Bedingung.", "mode": "agent_kernel", "autonomy": "autonomous",
-            "session_id": "sess-deep-retained", "report_ids": [origin], "agent_overrides": {"depth": "deep"},
+            "session_id": "sess-deep-retained", "report_ids": [origin], "agent_overrides": {"tier": "tief"},
         }).json()
         assert wait_status(client, run["run_id"], {"completed", "failed"})["status"] == "completed"
         assert client.get(f"/v1/runs/{run['run_id']}/result").json()["answer"] == (
@@ -603,10 +600,51 @@ def _deep_run_over_a_report(client, llm, payload: dict, answer: str, session_id:
     llm._turns = [_report_read_turn(origin), _text_turn(answer)]
     run = client.post("/v1/runs", json={
         "question": "Prüfe die Bedingung.", "mode": "agent_kernel", "autonomy": "autonomous",
-        "session_id": session_id, "report_ids": [origin], "agent_overrides": {"depth": "deep"},
+        "session_id": session_id, "report_ids": [origin], "agent_overrides": {"tier": "tief"},
     }).json()
     assert wait_status(client, run["run_id"], {"completed", "failed"})["status"] == "completed"
     return run["run_id"]
+
+
+def test_the_review_reads_what_the_run_proposed_to_an_editor_document():
+    """A Deep run that proposed an edit: its review reads the edits of the call that ran and the
+    content mode its read found, so what the proposal adds is no open point."""
+    added = "Zweiter Absatz mit Schulungsterminen."
+    edit = {"find": "Erster Absatz mit Kennwert.", "position": "after", "text": added, "note": "Absatz ergänzen."}
+
+    def call(call_id: str, name: str, arguments: dict[str, Any]) -> ChatTurn:
+        return ChatTurn(text="", tool_calls=(ToolCallRequest(id=call_id, name=name, arguments=arguments),),
+                        finish_reason="tool_calls", model="high-model", prompt_tokens=10, completion_tokens=5,
+                        raw=None)
+
+    llm = StructuredScriptedLLM(
+        [
+            call("call_read", "read_editor_document", {"document_id": "ed_doc"}),
+            call("call_propose", "propose_editor_patch", {"document_id": "ed_doc", "edits": [edit]}),
+            _text_turn("Ich schlage einen zweiten Absatz vor."),
+        ],
+        [{"complete": True, "grounded": True, "contradictions_named": True, "findings": []}],
+    )
+    client = make_client(llm)
+    with client:
+        seeded = client.put("/v1/editor/documents/ed_doc", json={
+            "title": "Bericht", "content_markdown": "Erster Absatz mit Kennwert.", "source": "blank",
+            "revision": 3, "created_at": 1.0, "updated_at": 1.0,
+        })
+        assert seeded.status_code == 200, seeded.text
+        run_id = client.post("/v1/runs", json={
+            "question": "Ergänze einen Absatz.", "mode": "agent_kernel", "document_id": "ed_doc",
+            "agent_overrides": {"tier": "tief"},
+        }).json()["run_id"]
+        # The proposal asks no card outside the strict mode.
+        summary = wait_status(client, run_id, {"completed", "failed"})
+        assert summary["status"] == "completed", summary
+    [review] = llm.structured_calls
+    assert '"scope": "run_editor_proposal"' in review["prompt"]
+    assert '"content_mode": "markdown"' in review["prompt"]
+    assert f'"text": "{added}"' in review["prompt"]
+    # The document the run read stands under its title, not as a record without one.
+    assert t({"language": "de"}, "review_diagnostic_run_reading", title="Bericht") in review["prompt"]
 
 
 def _reference_ids(prompt: str) -> list[str]:
@@ -721,8 +759,9 @@ def test_a_basis_outside_the_runs_ledger_opens_that_finding_and_keeps_the_rest()
             ("finding", ["basis_unconfirmed"]),
         ]
         assert "Die Zahl steht so nicht in der Zweitquelle." in record["lines"][0]["text"]
-        applied = next(e["data"] for e in events if e["data"].get("kind") == "deep_review_findings")
-        assert [item["finding"] for item in applied["findings"]] == ["Der Satz ist als Frage formuliert."]
+        assert [entry["finding"] for entry in _review_findings(events)] == [
+            "Der Satz ist als Frage formuliert."
+        ]
 
 
 def test_deep_negative_verdict_without_findings_is_fail_closed():
@@ -744,7 +783,7 @@ def test_deep_negative_verdict_without_findings_is_fail_closed():
             json={
                 "question": "Pruefe vollstaendig.",
                 "mode": "agent_kernel",
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         ).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
@@ -758,17 +797,11 @@ def test_deep_negative_verdict_without_findings_is_fail_closed():
             f"/v1/runs/{run['run_id']}/events",
             params={"format": "json"},
         ).json()["data"]
-        terminal = [
-            item["data"]["text"]
-            for item in events
-            if item.get("data", {}).get("narration_id")
-            == "kernel_deep_review"
-            and item["data"].get("final")
-        ]
         # The fixture question carries no resolvable language, so the review
         # line reads in the neutral fallback rather than silently in German;
         # it names the flag the verdict gave no reason for.
-        assert "Verification pass: Review verdict contradictory: completeness without a reason" in terminal
+        assert review_lines(rows(events))[-1]["language"] == "en"
+        assert closing_review_words(rows(events)) == "Review verdict contradictory: completeness without a reason"
 
 
 def test_deep_chat_finding_with_unchanged_revision_is_rejected():
@@ -800,7 +833,7 @@ def test_deep_chat_finding_with_unchanged_revision_is_rejected():
             json={
                 "question": "Vollstaendig antworten.",
                 "mode": "agent_kernel",
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         ).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
@@ -812,12 +845,9 @@ def test_deep_chat_finding_with_unchanged_revision_is_rejected():
             params={"format": "json"},
         ).json()["data"]
         # The fixture question resolves to the neutral fallback language.
-        assert any(
-            item.get("data", {}).get("text", "").endswith(
-                "Reviewed from general knowledge, without sources · 1 finding not applied"
-            )
-            and item.get("data", {}).get("final")
-            for item in events
+        assert review_lines(rows(events))[-1]["language"] == "en"
+        assert closing_review_words(rows(events)) == (
+            "Reviewed from general knowledge, without sources · 1 finding not applied"
         )
 
 
@@ -844,7 +874,7 @@ def test_deep_review_receives_effective_source_policy():
                     "web": "disabled",
                     "knowledge": "available",
                 },
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         ).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
@@ -869,7 +899,7 @@ def test_the_review_reads_that_the_run_called_no_tool():
         run = client.post("/v1/runs", json={
             "question": "Was ist 2 + 3? Antworte ohne Websuche.",
             "mode": "agent_kernel",
-            "agent_overrides": {"depth": "deep"},
+            "agent_overrides": {"tier": "tief"},
         }).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
         assert summary["status"] == "completed", summary
@@ -943,7 +973,7 @@ def test_a_kernel_review_after_ask_user_carries_the_users_answer():
             json={
                 "question": "Stell mir zuerst eine Rückfrage und fasse dann die Fristen zusammen.",
                 "mode": "agent_kernel",
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         ).json()["run_id"]
         wait_status(client, run_id, {"waiting_for_input"})
@@ -987,7 +1017,7 @@ def test_deep_canvas_finding_updates_the_target_with_batch_cas():
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "session_id": "sess-deep-canvas",
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         ).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
@@ -1041,7 +1071,7 @@ def test_deep_canvas_revision_leaves_chat_out_of_the_edit_contract():
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "session_id": "sess-deep-drift",
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         ).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
@@ -1061,21 +1091,35 @@ def test_deep_canvas_revision_leaves_chat_out_of_the_edit_contract():
         events = client.get(
             f"/v1/runs/{run['run_id']}/events?format=json"
         ).json()["data"]
-        terminal = [
-            item["data"]["text"]
-            for item in events
-            if item.get("data", {}).get("narration_id") == "kernel_deep_review"
-            and item["data"].get("final")
-        ]
-        assert terminal == [
-            "Verifikations-Durchlauf: Geprüft aus Modellwissen, ohne Quellen · 1 Befund überarbeitet"
-        ]
+        assert [line["final"] for line in review_lines(rows(events))].count(True) == 1
+        assert closing_review_words(rows(events)) == "Geprüft aus Modellwissen, ohne Quellen · 1 Befund überarbeitet"
 
 
-def test_deep_review_findings_are_visible_as_activity():
-    """The findings themselves (text + target) reach the run stream as one
-    activity row BEFORE the revision call — a narration carries only
-    their count, and a failed revision must not hide what was found."""
+REVIEW_FINDINGS = "inqtrix.agent.review.findings"
+
+
+def _review_findings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The findings a review sent, in the order it sent them."""
+    return [
+        entry for item in events if item["type"] == REVIEW_FINDINGS
+        for entry in item["data"]["findings"]
+    ]
+
+
+def _unapplied(events: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """The findings a revision left standing, each with its reason code."""
+    return [
+        (entry["finding"], entry["reason"]) for item in events if item["type"] == REVIEW_FINDINGS
+        for entry in item["data"]["unapplied"]
+    ]
+
+
+def test_deep_review_findings_reach_the_stream_as_their_own_type():
+    """The findings themselves (quote + target) reach the run stream as one
+    ``inqtrix.agent.review.findings`` row BEFORE the revision call — a
+    narration carries only their count, and a failed revision must not hide
+    what was found. The row is data: no label and no line, and no activity
+    carries the findings any more."""
     llm = CanvasReviewLLM(
         [_canvas_turn(), _text_turn("Chat bleibt unveraendert.")],
         [],
@@ -1089,7 +1133,7 @@ def test_deep_review_findings_are_visible_as_activity():
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "session_id": "sess-deep-findings",
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         ).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
@@ -1097,34 +1141,30 @@ def test_deep_review_findings_are_visible_as_activity():
         events = client.get(
             f"/v1/runs/{run['run_id']}/events?format=json"
         ).json()["data"]
-        rows = [
-            item
-            for item in events
+        rows = [item for item in events if item["type"] == REVIEW_FINDINGS]
+        assert len(rows) == 1
+        # The flagged passage, what is wrong with it and the output it
+        # stands in — and NOTHING that belongs to the edit machinery: the
+        # offsets, the basis ids and the verdict's numbers stay inside the pass.
+        assert rows[0]["data"] == {
+            "findings": [{
+                "target": llm.canvas_id,
+                "finding": "Canvas nennt die Unsicherheit nicht.",
+                "quote": "Unsicherheit fehlt.",
+                "marked": False,
+            }],
+            "unapplied": [],
+            "revision": None,
+        }
+        assert not [
+            item for item in events
             if item["type"] == "inqtrix.agent.activity"
             and item["data"].get("kind") == "deep_review_findings"
         ]
-        assert len(rows) == 1
-        data = rows[0]["data"]
-        # The flagged passage and what is wrong with it — and NOTHING that
-        # belongs to the edit machinery. Offsets and the internal finding
-        # and basis ids stay inside the pass; a payload that carries them
-        # invites a surface to show them to a reader.
-        assert data["findings"] == [
-            {
-                "quote": "Unsicherheit fehlt.",
-                "finding": "Canvas nennt die Unsicherheit nicht.",
-                "target": llm.canvas_id,
-            }
-        ]
-        assert data["label"] == "Verifikation: 1 Befund"
-        assert data["detail"].startswith("Canvas ")
-        assert data["detail"].endswith(": Canvas nennt die Unsicherheit nicht.")
-        assert llm.canvas_id not in data["detail"], "title, not id, faces the user"
-        assert data["scope"] == "run" and data["phase"] == "execution"
         running = next(
             index
             for index, item in enumerate(events)
-            if "Überarbeitung läuft" in item.get("data", {}).get("text", "")
+            if item.get("data", {}).get("template_key") == "kernel_review_findings_revising"
         )
         assert events.index(rows[0]) < running
 
@@ -1151,7 +1191,7 @@ def test_deep_store_failure_has_terminal_narration_and_preserves_outputs():
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "session_id": "sess-deep-store-failure",
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         ).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
@@ -1161,24 +1201,11 @@ def test_deep_store_failure_has_terminal_narration_and_preserves_outputs():
         events = client.get(
             f"/v1/runs/{run['run_id']}/events", params={"format": "json"}
         ).json()["data"]
-        assert any(
-            item.get("data", {}).get("text", "")
-            == "Verifikations-Durchlauf: Geprüft aus Modellwissen, ohne Quellen · 1 Befund nicht angewendet"
-            and item.get("data", {}).get("final")
-            for item in events
-        )
+        assert closing_review_words(rows(events)) == "Geprüft aus Modellwissen, ohne Quellen · 1 Befund nicht angewendet"
         # The findings were emitted before the store failed.
-        assert any(
-            item["type"] == "inqtrix.agent.activity"
-            and item["data"].get("kind") == "deep_review_findings"
-            for item in events
-        )
+        assert _review_findings(events)
         # The applied finding is named after all, with the store error as its reason.
-        assert [
-            item["data"]["detail"] for item in events
-            if item["type"] == "inqtrix.agent.activity"
-            and item["data"].get("kind") == "critic_revision_discarded"
-        ] == ["Befund nicht angewendet (Speicherfehler): Canvas nennt die Unsicherheit nicht."]
+        assert _unapplied(events) == [("Canvas nennt die Unsicherheit nicht.", "store_error")]
 
 
 def _deep_chat_run(llm, question: str = "Wie ist die Lage?", **body: Any) -> tuple[Any, str]:
@@ -1186,7 +1213,7 @@ def _deep_chat_run(llm, question: str = "Wie ist die Lage?", **body: Any) -> tup
     with client:
         run = client.post("/v1/runs", json={
             "question": question, "mode": "agent_kernel",
-            "agent_overrides": {"depth": "deep"}, **body,
+            "agent_overrides": {"tier": "tief"}, **body,
         }).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
         assert summary["status"] == "completed", summary
@@ -1197,11 +1224,8 @@ def _deep_chat_run(llm, question: str = "Wie ist die Lage?", **body: Any) -> tup
 
 
 def _final_review_narration(events: list[dict[str, Any]]) -> str:
-    return [
-        event["data"]["text"] for event in events
-        if event.get("data", {}).get("narration_id") == "kernel_deep_review"
-        and event["data"].get("final")
-    ][-1]
+    """The words of the review's closing line: the summary of the outcome record it names."""
+    return closing_review_words(rows(events))
 
 
 def _chat_finding(quote: str) -> dict[str, Any]:
@@ -1275,8 +1299,10 @@ def test_the_kernel_review_narration_is_the_records_summary():
             f"/v1/runs/{run_id}/events", params={"format": "json"}
         ).json()["data"]
     [record] = [event["data"] for event in events if event["type"] == "inqtrix.agent.outcome"]
-    assert (_final_review_narration(events), record["summary"], record["details"]) == (
-        t({"language": "de"}, "kernel_review_prefix", text=record["summary"]),
+    [closing] = [line for line in review_lines(rows(events)) if line["final"]]
+    # The closing line names the record; the desk words it from the record.
+    assert {"kind": "entity", "key": record["outcome_id"]} in closing["related"]
+    assert (_final_review_narration(events), record["details"]) == (
         "Geprüft · 1 Aussage: 1 mit Quelltext",
         "1 Befund behoben und nachgeprüft · 1 Befund überarbeitet, nicht "
         "nachgeprüft (1 ohne eindeutiges Prüfergebnis) · 1 Befund nicht angewendet · "
@@ -1294,29 +1320,21 @@ def test_a_passing_review_with_unchecked_points_names_them():
     ])
     events, _ = _deep_chat_run(llm)
     assert _final_review_narration(events) == (
-        "Verifikations-Durchlauf: Geprüft aus Modellwissen, ohne Quellen · 2 Punkte nicht geprüft"
+        "Geprüft aus Modellwissen, ohne Quellen · 2 Punkte nicht geprüft"
     )
 
 
-def _unapplied_details(events: list[dict[str, Any]]) -> list[str]:
-    return [
-        event["data"]["detail"] for event in events
-        if event["type"] == "inqtrix.agent.activity"
-        and event["data"].get("kind") == "critic_revision_discarded"
-    ]
-
-
 def test_findings_that_cannot_be_located_are_narrated_as_open():
-    """"Als offen vermerkt" holds: the activity beside it names the finding."""
+    """"Als offen vermerkt" holds: the review's findings beside it name the
+    finding and why it was not applied."""
     llm = StructuredScriptedLLM([_text_turn("Erste Antwort.")], [
         {"complete": False, "grounded": True, "contradictions_named": True,
          "findings": [_chat_finding("Diesen Satz gibt es nicht.")]},
     ])
     events, _ = _deep_chat_run(llm)
-    assert (_final_review_narration(events), _unapplied_details(events)) == (
-        "Verifikations-Durchlauf: Geprüft aus Modellwissen, ohne Quellen · 1 Befund nicht angewendet",
-        ["Befund nicht angewendet (zitierte Stelle steht nicht im Text): "
-         "Diesen Satz gibt es nicht. gliedern."],
+    assert (_final_review_narration(events), _unapplied(events)) == (
+        "Geprüft aus Modellwissen, ohne Quellen · 1 Befund nicht angewendet",
+        [("Diesen Satz gibt es nicht. gliedern.", "anchor_missing")],
     )
 
 
@@ -1329,10 +1347,9 @@ def test_a_revision_that_breaks_the_rules_still_says_what_was_named_before_it():
         {"edits": [{"finding_id": "finding_1", "replacement": "Alpha."}]},
     ])
     events, _ = _deep_chat_run(llm)
-    assert (_final_review_narration(events), _unapplied_details(events)) == (
-        "Verifikations-Durchlauf: Geprüft aus Modellwissen, ohne Quellen · 2 Befunde nicht angewendet",
-        ["Befund nicht angewendet (Überarbeitung ließ die Stelle unverändert): Alpha. gliedern.; "
-         "Befund nicht angewendet (zitierte Stelle steht mehrfach im Text): Gamma. gliedern."],
+    assert (_final_review_narration(events), _unapplied(events)) == (
+        "Geprüft aus Modellwissen, ohne Quellen · 2 Befunde nicht angewendet",
+        [("Alpha. gliedern.", "edit_unchanged"), ("Gamma. gliedern.", "anchor_ambiguous")],
     )
 
 
@@ -1361,7 +1378,7 @@ def test_a_canvas_without_an_applied_edit_is_not_rewritten():
         run = client.post("/v1/runs", json={
             "question": "Erstelle und pruefe ein Canvas.", "mode": "agent_kernel",
             "autonomy": "autonomous", "session_id": "sess-deep-canvas-named",
-            "agent_overrides": {"depth": "deep"},
+            "agent_overrides": {"tier": "tief"},
         }).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
         assert summary["status"] == "completed", summary
@@ -1429,7 +1446,7 @@ def test_a_canvas_keeps_the_edit_the_recheck_rejects():
         run = client.post("/v1/runs", json={
             "question": "Erstelle und pruefe ein Canvas.", "mode": "agent_kernel",
             "autonomy": "autonomous", "session_id": "sess-deep-canvas-recheck",
-            "report_ids": [origin], "agent_overrides": {"depth": "deep"},
+            "report_ids": [origin], "agent_overrides": {"tier": "tief"},
         }).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
         assert summary["status"] == "completed", summary
@@ -1463,16 +1480,16 @@ def test_normal_run_never_touches_the_review_path():
         assert summary["status"] == "completed", summary
         assert llm.structured_calls == []
         first_user = str(llm.chat_calls[0]["messages"])
-        assert "Deep mode" not in first_user
+        assert "Tier: tief." not in first_user
 
 
 def test_deep_prompt_line_and_user_message_composition():
-    deep = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), depth="deep", answer_language=resolve_answer_language("Auftrag."))
-    assert "Deep mode" in deep
+    deep = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="tief", answer_language=resolve_answer_language("Auftrag."))
+    assert "Tier: tief." in deep
     assert "run_web_research (thorough)" in deep
     assert not MISSION_WORD.search(deep)
     normal = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), answer_language=resolve_answer_language("Auftrag."))
-    assert "Deep mode" not in normal
+    assert "Tier: tief." not in normal
     assert "Clarify doubtful statements with read_evidence" in deep
     assert "A word-count or format requirement is no research need" in deep
     assert "The final deep check itself starts no new research" in deep
@@ -1567,10 +1584,8 @@ def test_deep_canvas_bundle_paginates_beyond_fifty_outputs():
     ]
 
 
-def test_deep_child_research_uses_the_deep_wire_profile(monkeypatch):
-    """Deep forces the DEEP report profile on child research — as the
-    LITERAL ReportProfile value ('deep'); the German label 'gruendlich'
-    would 400 the child resolve and fail the whole run."""
+def test_deep_child_research_uses_the_selected_plugin_profile(monkeypatch):
+    """The workload tier and the child's report profile have distinct domains."""
     from tests.agents.test_kernel_child_runs import (
         ScriptedToolLLM as ChildScriptedLLM,
         _text_turn as child_text_turn,
@@ -1598,7 +1613,7 @@ def test_deep_child_research_uses_the_deep_wire_profile(monkeypatch):
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "session_id": "sess-deep-child",
-                "agent_overrides": {"depth": "deep"},
+                "agent_overrides": {"tier": "tief"},
             },
         )
         assert response.status_code == 202, response.text
@@ -1622,7 +1637,7 @@ def test_tier_prompt_sections_spell_out_the_ladder():
     """Gruendlich names its rungs; schnell keeps the chat answer but allows
     a document on explicit request."""
     gruendlich = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="gruendlich", answer_language=resolve_answer_language("Auftrag."))
-    assert "Tier: gruendlich (thorough) — the middle of the ladder" in gruendlich
+    assert "Tier: gruendlich. Subtasks: up to 3 at once, 3 in total." in gruendlich
     assert not MISSION_WORD.search(gruendlich)
     schnell = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="schnell", answer_language=resolve_answer_language("Auftrag."))
     assert "when the user explicitly asks for a file" in schnell
@@ -1642,19 +1657,19 @@ def test_tief_writes_a_canvas_unless_the_user_chose_a_form():
     and the kernel's message is where that default takes effect: a run
     without a chosen form writes its result as a canvas document, a chosen
     form wins, and the other tiers keep their own defaults."""
-    tief = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", answer_language=resolve_answer_language("Auftrag."))
+    tief = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="tief", answer_language=resolve_answer_language("Auftrag."))
     assert TIEF_CANVAS_DEFAULT in tief
     assert not MISSION_WORD.search(tief)
     chosen_chat = build_kernel_user_message(
-        "Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", response_form="chat", answer_language=resolve_answer_language("Auftrag.")
+        "Auftrag.", tool_names=declared_tool_names(), tier="tief", response_form="chat", answer_language=resolve_answer_language("Auftrag.")
     )
     assert TIEF_CANVAS_DEFAULT not in chosen_chat
     assert "The user demands the output form chat answer" in chosen_chat
     chosen_canvas = build_kernel_user_message(
-        "Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", response_form="canvas", answer_language=resolve_answer_language("Auftrag.")
+        "Auftrag.", tool_names=declared_tool_names(), tier="tief", response_form="canvas", answer_language=resolve_answer_language("Auftrag.")
     )
     assert TIEF_CANVAS_DEFAULT not in chosen_canvas
-    for tier in ("schnell", "gruendlich", ""):
+    for tier in ("schnell", "standard", "gruendlich"):
         assert TIEF_CANVAS_DEFAULT not in build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier=tier, answer_language=resolve_answer_language("Auftrag."))
 
 
@@ -1672,29 +1687,6 @@ def test_todo_doctrine_puts_write_todos_in_the_same_turn_as_the_work_tool():
     # wrong step as current.
     assert "NOT the preparation item before it" in prompt
     assert "that one is done with the assignment text" in prompt
-
-
-def test_normal_step_allowance_buys_fourteen_tool_turns():
-    """Normal and deep buy the same 14 tool turns: a Gruendlich report
-    with one research child, one follow-up search, todo bookkeeping and a
-    document needs 12, and a ceiling of 8 would park it for an extension
-    decision. Deep buys more tool calls and the verification pass
-    instead."""
-    from inqtrix.agents.kernel.algorithm import (
-        _ANSWER_TURN_SUPERSTEPS,
-        _SUPERSTEPS_PER_TOOL_TURN,
-    )
-    from inqtrix.settings import AgentPlatformSettings
-
-    platform = AgentPlatformSettings()
-    assert platform.kernel_max_iterations == (
-        _ANSWER_TURN_SUPERSTEPS + 14 * _SUPERSTEPS_PER_TOOL_TURN
-    )
-    assert platform.kernel_max_iterations == platform.kernel_max_iterations_deep
-    assert platform.kernel_max_iterations_extension_ceiling == (
-        platform.kernel_max_iterations_extension_ceiling_deep
-    )
-    assert platform.kernel_max_tool_calls < platform.kernel_max_tool_calls_deep
 
 
 def test_an_explicit_output_form_is_the_only_form_rule_the_kernel_states():
@@ -1732,7 +1724,7 @@ def test_a_skill_pins_the_output_form_after_the_request_and_before_the_tier():
     choice, then the surface an attached skill pins, then the tier's
     default. Each level states only its own line."""
     # The skill's surface replaces the tier's default ...
-    tief_chat = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", skill_form="chat", answer_language=resolve_answer_language("Auftrag."))
+    tief_chat = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="tief", skill_form="chat", answer_language=resolve_answer_language("Auftrag."))
     assert SKILL_CHAT in tief_chat and TIEF_CANVAS_DEFAULT not in tief_chat
     schnell_canvas = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="schnell", skill_form="canvas", answer_language=resolve_answer_language("Auftrag."))
     assert SKILL_CANVAS in schnell_canvas
@@ -1744,13 +1736,13 @@ def test_a_skill_pins_the_output_form_after_the_request_and_before_the_tier():
     # ... the user's explicit choice replaces the skill's surface ...
     for form in ("chat", "canvas"):
         chosen = build_kernel_user_message(
-            "Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", response_form=form, skill_form="chat", answer_language=resolve_answer_language("Auftrag.")
+            "Auftrag.", tool_names=declared_tool_names(), tier="tief", response_form=form, skill_form="chat", answer_language=resolve_answer_language("Auftrag.")
         )
         assert "The user demands the output form" in chosen
         assert SKILL_CHAT not in chosen and TIEF_CANVAS_DEFAULT not in chosen
     # ... and a form of the text names no surface: the tier's default stands.
     for value in ("", "email", "talking_points"):
-        message = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", skill_form=value, answer_language=resolve_answer_language("Auftrag."))
+        message = build_kernel_user_message("Auftrag.", tool_names=declared_tool_names(), tier="tief", skill_form=value, answer_language=resolve_answer_language("Auftrag."))
         assert TIEF_CANVAS_DEFAULT in message
         assert SKILL_CHAT not in message and SKILL_CANVAS not in message
 
@@ -1785,7 +1777,7 @@ def test_the_kernel_hands_the_attached_skills_surface_to_its_first_message(monke
         deps = SimpleNamespace(
             question="Auftrag.", answer_language=resolve_answer_language("Auftrag."),
             session_history="", artifact_registry=(), last_response_form="",
-            prior_evidence_count=0, memory_briefing="", autonomy="", depth="", tier="tief",
+            prior_evidence_count=0, memory_briefing="", autonomy="", tier="tief",
             collection_catalog=None, knowledge_scope_explicit=False, context_sources_available=False, skills=list(skills),
             attached_skills=tuple(skills), time_zone="",
         )
@@ -1822,7 +1814,7 @@ def test_a_skill_loaded_mid_run_leaves_the_form_rule_the_review_judges_against(m
     deps = SimpleNamespace(
         question="Auftrag.", answer_language=resolve_answer_language("Auftrag."),
         session_history="", artifact_registry=(), last_response_form="",
-        prior_evidence_count=0, memory_briefing="", autonomy="", depth="", tier="tief",
+        prior_evidence_count=0, memory_briefing="", autonomy="", tier="tief",
         collection_catalog=None, knowledge_scope_explicit=False, context_sources_available=False,
         skills=[attached], attached_skills=(attached,), time_zone="",
     )
@@ -1852,7 +1844,7 @@ def test_an_attached_skill_states_its_surface_to_the_writer_and_to_the_review():
         )
         response = client.post("/v1/runs", json={
             "question": "Antworte kurz.", "mode": "agent_kernel", "skill_ids": [skill_id],
-            "agent_overrides": {"depth": "deep"},
+            "agent_overrides": {"tier": "tief"},
         })
         assert response.status_code == 202, response.text
         summary = wait_status(client, response.json()["run_id"], {"completed", "failed"})
@@ -1875,34 +1867,83 @@ def _drafts(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [event["data"] for event in events if event["type"] == ANSWER_DRAFT_EVENT]
 
 
-def _published(events: list[dict[str, Any]]) -> str:
-    return "".join(
-        event["data"]["delta"] for event in events
-        if event["type"] == "inqtrix.output_text.delta"
+def _published(revisions: list[tuple[int, str, str]]) -> str:
+    """The text of the run's published answer: the newest ``ready`` revision of its answer."""
+    return [text for _revision, status, text in revisions if status == "ready"][-1]
+
+
+def _answer_revisions(client: Any, run_id: str) -> list[tuple[int, str, str]]:
+    """The revisions of the run's answer as a reader reads them: number, status and text, oldest first."""
+    path = f"/v1/runs/{run_id}/artifacts/{answer_artifact_id(run_id)}"
+    return sorted(
+        (row["revision"], row["status"], client.get(path, params={"revision": row["revision"]}).json()["content_markdown"])
+        for row in client.get(path).json()["revisions"]
     )
 
 
-def test_the_reader_reads_the_draft_while_the_review_runs():
-    """The answer is shown before the review starts, as one durable event.
-    The revision is published as the answer and leaves the draft its own
-    text, so the reader can see what the review changed."""
-    llm = StructuredScriptedLLM([_text_turn("Erste Antwort.")], [
+def _reviewed_chat_run(llm: Any, **body: Any) -> tuple[list[dict[str, Any]], str, list[tuple[int, str, str]]]:
+    """A deep chat run, with its answer's revisions read while its server still runs."""
+    client = make_client(llm)
+    with client:
+        run = client.post("/v1/runs", json={
+            "question": "Wie ist die Lage?", "mode": "agent_kernel", "agent_overrides": {"tier": "tief"}, **body,
+        }).json()
+        summary = wait_status(client, run["run_id"], {"completed", "failed"})
+        assert summary["status"] == "completed", summary
+        events = client.get(f"/v1/runs/{run['run_id']}/events", params={"format": "json"}).json()["data"]
+        revisions = _answer_revisions(client, run["run_id"])
+    return events, run["run_id"], revisions
+
+
+def _revised_by_the_review() -> StructuredScriptedLLM:
+    """A model that answers once, and a review that finds one point the revision then fixes."""
+    return StructuredScriptedLLM([_text_turn("Erste Antwort.")], [
         {"complete": False, "grounded": True, "contradictions_named": True,
          "findings": [_chat_finding("Erste Antwort.")]},
         {"edits": [{"finding_id": "finding_1", "replacement": "## Lage\n\nErste Antwort."}]},
     ])
-    events, run_id = _deep_chat_run(llm)
+
+
+def test_the_reader_reads_the_draft_while_the_review_runs():
+    """The answer is shown before the review starts: stored whole as a
+    revision of the answer, which one durable event names. The revision is
+    published as the answer and leaves the draft its own text, so the reader
+    can see what the review changed."""
+    events, run_id, revisions = _reviewed_chat_run(_revised_by_the_review())
     kinds = [event["type"] for event in events]
     review_starts = next(
         index for index, event in enumerate(events)
         if event.get("data", {}).get("narration_id") == "kernel_deep_review"
     )
-    assert (_drafts(events), _published(events)) == (
+    assert (_drafts(events), revisions[0], _published(revisions)) == (
         [{"artifact_id": answer_artifact_id(run_id), "draft_id": answer_draft_id(run_id),
-          "markdown": "Erste Antwort.", "reference_labels": []}],
+          "revision": 1, "reference_labels": []}],
+        (1, "draft", "Erste Antwort."),
         "## Lage\n\nErste Antwort.",
     )
     assert kinds.index(ANSWER_DRAFT_EVENT) < review_starts < kinds.index("inqtrix.answer.started")
+
+
+def test_the_draft_is_a_revision_of_the_answer(monkeypatch):
+    """The draft is the answer's first revision, ``draft``; the publication
+    stages its empty ``writing`` revision and finalizes ``ready``, and the
+    draft keeps its own text beside them. A segment that reaches the review
+    again with the same draft, a redelivered one, stores no second revision
+    and sends no second event."""
+    from inqtrix.agents.kernel import algorithm as kernel_algorithm
+
+    show = kernel_algorithm._show_answer_draft
+
+    def shown_twice(deps: Any, answer: str) -> None:
+        show(deps, answer)
+        show(deps, answer)
+
+    monkeypatch.setattr(kernel_algorithm, "_show_answer_draft", shown_twice)
+    events, _run_id, revisions = _reviewed_chat_run(_revised_by_the_review())
+    assert ([draft["revision"] for draft in _drafts(events)], revisions) == (
+        [1],
+        [(1, "draft", "Erste Antwort."), (2, "writing", ""), (3, "ready", "## Lage\n\nErste Antwort.")],
+    )
 
 
 def test_a_draft_the_review_passes_is_the_published_answer():
@@ -1920,10 +1961,12 @@ def test_a_draft_the_review_passes_is_the_published_answer():
         events = client.get(
             f"/v1/runs/{run_id}/events", params={"format": "json"}
         ).json()["data"]
+        revisions = _answer_revisions(client, run_id)
     [draft] = _drafts(events)
     [started] = [event["data"] for event in events if event["type"] == "inqtrix.answer.started"]
-    assert (draft["markdown"], draft["reference_labels"]) == (
-        _published(events), started["reference_labels"],
+    [drafted] = [text for revision, _status, text in revisions if revision == draft["revision"]]
+    assert (drafted, draft["reference_labels"]) == (
+        _published(revisions), started["reference_labels"],
     ) == ("Fünf Jahre Garantie [W1].", ["W1"])
 
 
@@ -1931,8 +1974,8 @@ def test_a_stufe_that_reviews_nothing_shows_no_draft():
     """Without a review the answer is published as it is; a draft would
     announce a check that never comes."""
     llm = StructuredScriptedLLM([_text_turn("Erste Antwort.")], [])
-    events, _ = _deep_chat_run(llm, agent_overrides={"agent_tier": "schnell"})
-    assert (_drafts(events), _published(events)) == ([], "Erste Antwort.")
+    events, _run_id, revisions = _reviewed_chat_run(llm, agent_overrides={"tier": "schnell"})
+    assert (_drafts(events), _published(revisions)) == ([], "Erste Antwort.")
 
 
 def test_a_draft_that_fails_its_citation_check_is_not_shown(monkeypatch, caplog):
@@ -1954,22 +1997,28 @@ def test_a_draft_that_fails_its_citation_check_is_not_shown(monkeypatch, caplog)
     monkeypatch.setattr(kernel_algorithm, "_validate_kernel_answer_citations", fail_the_first)
     llm = StructuredScriptedLLM([_text_turn("Erste Antwort.")], [dict(PASSING_VERDICT)])
     with caplog.at_level(logging.WARNING, logger="inqtrix"):
-        events, _ = _deep_chat_run(llm)
-    assert (_drafts(events), _published(events), checked) == (
+        events, _run_id, revisions = _reviewed_chat_run(llm)
+    assert (_drafts(events), _published(revisions), checked) == (
         [], "Erste Antwort.", ["Erste Antwort.", "Erste Antwort."],
     )
     assert any("answer draft is not shown" in record.getMessage() for record in caplog.records)
 
 
-def test_the_draft_crosses_the_event_boundary_whole_however_long():
-    """A draft is shown whole or not at all: the boundary's bound for audit
-    prose does not cut it, and its allowlist keeps every other field out."""
+def test_the_draft_event_names_its_revision_and_carries_no_text():
+    """The draft's text is a revision of the answer, whole, so its event
+    names that revision: the boundary keeps the four fields of the second
+    version and drops every other, a text included, and the event's model
+    refuses a text before it reaches the boundary."""
+    from inqtrix.harness.contracts.events import AnswerDraftPayload
+
     payload = {"artifact_id": "art_x_answer", "draft_id": "drf_x_answer",
-               "markdown": "Satz. " * 6000, "reference_labels": ["W1"]}
+               "revision": 1, "reference_labels": ["W1"]}
     _, [(event_type, stored)] = expand_run_event(
-        ANSWER_DRAFT_EVENT, {**payload, "usage": {"prompt_tokens": 1}}, status="running",
+        ANSWER_DRAFT_EVENT, {**payload, "markdown": "Satz. " * 6000, "usage": {"prompt_tokens": 1}},
     )
     assert (event_type, stored) == (ANSWER_DRAFT_EVENT, payload)
+    with pytest.raises(ValidationError):
+        AnswerDraftPayload.model_validate({**payload, "markdown": "Satz."})
 
 
 def test_the_draft_is_shown_after_its_citation_check():
@@ -1980,9 +2029,10 @@ def test_the_draft_is_shown_after_its_citation_check():
     llm = StructuredScriptedLLM([_text_turn("Erste Antwort [K9].")], [
         dict(repaired), dict(PASSING_VERDICT), dict(repaired),
     ])
-    events, _ = _deep_chat_run(llm)
+    events, _run_id, revisions = _reviewed_chat_run(llm)
     [draft] = _drafts(events)
-    assert ("[K9]" in draft["markdown"], draft["markdown"]) == (False, _published(events))
+    [drafted] = [text for revision, _status, text in revisions if revision == draft["revision"]]
+    assert ("[K9]" in drafted, drafted) == (False, _published(revisions))
 
 
 WARRANTY_LEDGER = {"searches": {"query_warranty": {
@@ -2071,13 +2121,8 @@ def test_a_finding_only_the_providers_summary_could_check_marks_the_answer_witho
         }, "Fünf Jahre Garantie [W1].", "sess-deep-marked")
         assert client.get(f"/v1/runs/{run_id}/result").json()["answer"] == "Fünf Jahre Garantie [W1]."
         events = client.get(f"/v1/runs/{run_id}/events", params={"format": "json"}).json()["data"]
-    kinds = [item["data"].get("kind") for item in events if item["type"] == "inqtrix.agent.activity"]
-    assert "critic_revision_discarded" not in kinds
-    [listed] = [
-        item["data"] for item in events
-        if item["type"] == "inqtrix.agent.activity" and item["data"].get("kind") == "deep_review_findings"
-    ]
-    assert [entry.get("marked") for entry in listed["findings"]] == [True]
+    [listed] = [item["data"] for item in events if item["type"] == REVIEW_FINDINGS]
+    assert ([entry["marked"] for entry in listed["findings"]], listed["unapplied"]) == ([True], [])
     assert "DeepRevisionBundle" not in [call["schema_name"] for call in llm.structured_calls]
     [record] = [item["data"] for item in events if item["type"] == "inqtrix.agent.outcome"]
     assert record["claims"] == {"chat": {
@@ -2151,26 +2196,24 @@ def _deep_turn(client: Any, session_id: str) -> str:
     return client.post("/v1/runs", json={
         "question": "Ändere nur die Überschrift. Lass alles andere unverändert.",
         "mode": "agent_kernel", "autonomy": "autonomous", "session_id": session_id,
-        "agent_overrides": {"depth": "deep"},
+        "agent_overrides": {"tier": "tief"},
     }).json()["run_id"]
 
 
 def _turn_outcome(client: Any, run_id: str, artifact_id: str) -> dict[str, Any]:
-    """What a reader of the run sees: the canvas, the findings activity, the
+    """What a reader of the run sees: the canvas, the review's findings, the
     outcome record and the review's last narration."""
     detail = client.get(f"/v1/runs/{run_id}/artifacts/{artifact_id}").json()
     events = client.get(f"/v1/runs/{run_id}/events", params={"format": "json"}).json()["data"]
-    activities = [item["data"] for item in events if item["type"] == "inqtrix.agent.activity"]
-    [listed] = [item for item in activities if item.get("kind") == "deep_review_findings"]
     [record] = [item["data"] for item in events if item["type"] == "inqtrix.agent.outcome"]
     return {
         "revision": detail["revision"],
         "content": detail["content_markdown"],
-        "listed": [(entry["quote"], entry.get("marked", False)) for entry in listed["findings"]],
+        "listed": [(entry["quote"], entry["marked"]) for entry in _review_findings(events)],
         "lines": [
             (line["kind"], line["reasons"]) for line in record["lines"] if line["kind"] == "finding"
         ],
-        "discarded": [item for item in activities if item.get("kind") == "critic_revision_discarded"],
+        "discarded": _unapplied(events),
         "narration": _final_review_narration(events),
     }
 
@@ -2344,7 +2387,7 @@ def test_a_canvas_the_turn_created_carries_no_base(monkeypatch):
         run = client.post("/v1/runs", json={
             "question": "Erstelle und pruefe ein Canvas.", "mode": "agent_kernel",
             "autonomy": "autonomous", "session_id": "sess-turn-new",
-            "agent_overrides": {"depth": "deep"},
+            "agent_overrides": {"tier": "tief"},
         }).json()
         assert wait_status(client, run["run_id"], {"completed", "failed"})["status"] == "completed"
         detail = client.get(f"/v1/runs/{run['run_id']}/artifacts/{llm.canvas_id}").json()
@@ -2466,8 +2509,8 @@ def _first_user_message(call: dict[str, Any]) -> str:
 
 
 @pytest.mark.parametrize(("ui", "decided", "opening", "narration"), [
-    ("de", ("de", "ui"), "Antworte in der Sprache der Frage", "Verifikations-Durchlauf"),
-    ("", (None, "unresolved"), "ALWAYS respond in the language of the user's question", "Verification pass"),
+    ("de", ("de", "ui"), "Antworte in der Sprache der Frage", "de"),
+    ("", (None, "unresolved"), "ALWAYS respond in the language of the user's question", "en"),
 ])
 def test_a_question_that_leaves_its_language_open_is_decided_once_for_the_whole_run(
     monkeypatch, ui, decided, opening, narration,
@@ -2487,7 +2530,7 @@ def test_a_question_that_leaves_its_language_open_is_decided_once_for_the_whole_
     with client:
         created = client.post("/v1/runs", json={
             "question": "Fasse Kapitel 3 zusammen.", "mode": "agent_kernel",
-            "autonomy": "autonomous", "agent_overrides": {"depth": "deep"},
+            "autonomy": "autonomous", "agent_overrides": {"tier": "tief"},
             **({"ui_language": ui} if ui else {}),
         })
         assert created.status_code == 202, created.text
@@ -2503,7 +2546,8 @@ def test_a_question_that_leaves_its_language_open_is_decided_once_for_the_whole_
     ]
     assert _first_user_message(llm.chat_calls[0]).startswith(opening)
     assert role_calls and _first_user_message(role_calls[0]).startswith(opening)
-    assert _final_review_narration(events).startswith(narration)
+    # The desk words the review's lines in the language they carry.
+    assert {line["language"] for line in review_lines(rows(events))} == {narration}
 
 
 @pytest.mark.parametrize(("ui", "summary"), [("de", "Ohne Prüfung (Stufe)"), ("", "No review (tier)")])
@@ -2515,7 +2559,7 @@ def test_a_run_that_owes_no_review_speaks_its_decided_language(ui, summary):
     with client:
         created = client.post("/v1/runs", json={
             "question": "Fasse Kapitel 3 zusammen.", "mode": "agent_kernel",
-            "autonomy": "autonomous", "agent_overrides": {"agent_tier": "schnell"},
+            "autonomy": "autonomous", "agent_overrides": {"tier": "schnell"},
             **({"ui_language": ui} if ui else {}),
         })
         assert created.status_code == 202, created.text
@@ -2525,3 +2569,26 @@ def test_a_run_that_owes_no_review_speaks_its_decided_language(ui, summary):
     [record] = [item["data"] for item in events if item["type"] == "inqtrix.agent.outcome"]
     assert record["summary"].startswith(summary), record["summary"]
     assert llm.structured_calls == []
+
+
+@pytest.mark.parametrize(("tier", "expected"), [("schnell", "low"), ("gruendlich", "medium"), ("tief", "high")])
+def test_the_tier_effort_is_local_to_the_main_model(tier, expected):
+    llm = StructuredScriptedLLM([_text_turn("Eine kurze Antwort.")], [{
+        "complete": True, "grounded": True, "contradictions_named": True, "findings": [],
+    }])
+    llm.models.tier_high_effort = "none"
+    with make_client(llm) as client:
+        response = client.post("/v1/runs", json={
+            "question": "Antworte kurz.", "mode": "agent_kernel", "agent_overrides": {"tier": tier},
+        })
+        rid = response.json()["run_id"]
+        final = wait_status(client, rid, {"completed", "failed"})
+        assert final["status"] == "completed", final.get("error")
+        events = client.get(f"/v1/runs/{rid}/events?format=json").json()["data"]
+        route = next(row["data"] for row in events if row["type"] == "inqtrix.node.model_resolution"
+                     and row["data"]["node"] == "agent_kernel")
+        assert route["effort"] == expected
+        if tier == "schnell":
+            assert not llm.structured_calls
+        else:
+            assert [call["reasoning_effort"] for call in llm.structured_calls] == ["none"]

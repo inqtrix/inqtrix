@@ -508,7 +508,7 @@ def test_the_record_crosses_the_event_boundary_whole():
     """Every store keeps and streams the payload the event boundary returns;
     its allowlist must know every field the record carries."""
     record = _built(_revised_and_named())
-    _, [(event_type, stored)] = expand_run_event(OUTCOME_EVENT, record, status="running")
+    _, [(event_type, stored)] = expand_run_event(OUTCOME_EVENT, record)
     assert (event_type, stored) == (OUTCOME_EVENT, record)
 
 
@@ -662,7 +662,7 @@ def test_a_marks_note_passes_the_reader_guard_and_its_quote_stays_the_texts_own(
 def test_the_statements_cross_the_event_boundary_whole():
     record = _built(_claimed())
     assert {"claims", "marks", "details"} <= set(record), "precondition: the record carries them"
-    _, [(event_type, stored)] = expand_run_event(OUTCOME_EVENT, record, status="running")
+    _, [(event_type, stored)] = expand_run_event(OUTCOME_EVENT, record)
     assert (event_type, stored) == (OUTCOME_EVENT, record)
 
 

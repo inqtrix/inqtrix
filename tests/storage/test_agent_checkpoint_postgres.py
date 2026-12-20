@@ -189,3 +189,154 @@ def test_checkpoint_wipe_fails_loudly_and_stays_restartable():
 
         fresh = _submit(client, "autonomous")
         _wait(client, fresh, {"completed"})
+
+
+def test_an_approval_cannot_resume_a_thread_with_unordered_checkpoint_ids(monkeypatch):
+    from langgraph.checkpoint.base import id as clock
+
+    client = _client([
+        _tool_turn("call_search", "web_instant", {"query": "EU AI Act"}),
+        _text_turn("Never reached."),
+    ])
+    with client:
+        run_id = _submit(client, "balanced")
+        _wait(client, run_id, {"waiting_for_approval"})
+        rows = asyncio.run(_checkpoint_rows(run_id))
+        assert rows > 0
+        approval = _pending_tool_approval(client, run_id)
+        calls = len(client.container.providers.llm.chat_calls)
+        monkeypatch.setattr(clock, "uuid6", lambda: SimpleNamespace(time=0))
+        response = client.post(
+            f"/v1/runs/{run_id}/approvals/{approval['approval_id']}", json={"decision": "approve"},
+        )
+        assert response.status_code == 200
+        summary = _wait(client, run_id, {"failed", "completed"})
+        assert summary["status"] == "failed"
+        assert summary["error"]["type"] == "checkpoint_order_unsafe"
+        assert not client.container.providers.search.queries
+        assert len(client.container.providers.llm.chat_calls) == calls
+    assert asyncio.run(_checkpoint_rows(run_id)) == rows
+
+
+def test_a_pending_hint_survives_approval_and_reaches_the_first_resumed_model_call():
+    import uuid
+
+    client = _client([
+        _tool_turn("call_search", "web_instant", {"query": "EU AI Act"}),
+        _text_turn("Antwort."),
+    ])
+    sid = f"as_{uuid.uuid4().hex}"
+    path = f"/v1/agent-sessions/{sid}/inputs"
+    with client:
+        response = client.post("/v1/runs", json={
+            "session_id": sid, "question": QUESTION, "mode": "agent_kernel", "autonomy": "balanced",
+        })
+        rid = response.json()["run_id"]
+        _wait(client, rid, {"waiting_for_approval"})
+        approval = _pending_tool_approval(client, rid)
+        text = "Bitte die Fristen getrennt ausweisen."
+        accepted = client.post(path, json={
+            "target_run_id": rid, "delivery": "next_step", "text": text, "client_key": str(uuid.uuid4()),
+        })
+        assert accepted.json()["state"] == "pending"
+        assert not client.container.providers.search.queries
+        assert _pending_tool_approval(client, rid)["approval_id"] == approval["approval_id"]
+        decided = client.post(f"/v1/runs/{rid}/approvals/{approval['approval_id']}", json={"decision": "approve"})
+        assert decided.status_code == 200
+        final = _wait(client, rid, {"completed", "failed"})
+        assert final["status"] == "completed", final
+        assert client.get(path).json()["data"][0]["state"] == "consumed"
+        calls = client.container.providers.llm.chat_calls
+        assert len(calls) == 2 and text not in str(calls[0])
+        assert sum(str(m["content"]).count(text) for m in calls[1]["messages"]) == 1
+        roles = [m["role"] for m in calls[1]["messages"]]
+        assert roles[-1] == "user" and "tool" in roles[:-1]
+
+
+@pytest.mark.parametrize("reason", ["preparation", "read", "stop"])
+def test_a_failed_or_stopped_resume_keeps_the_checkpoint_while_a_hint_is_unsettled(monkeypatch, reason):
+    import uuid
+
+    from inqtrix.harness.contracts.errors import AgentCancelled
+    from inqtrix.harness.runtime.segment import KernelSegmentRunner
+
+    client = _client([
+        _tool_turn("call_search", "web_instant", {"query": "EU AI Act"}),
+        _text_turn("Never reached."),
+    ])
+    sid = f"as_{uuid.uuid4().hex}"
+    path = f"/v1/agent-sessions/{sid}/inputs"
+    with client:
+        response = client.post("/v1/runs", json={
+            "session_id": sid, "question": QUESTION, "mode": "agent_kernel", "autonomy": "balanced",
+        })
+        rid = response.json()["run_id"]
+        _wait(client, rid, {"waiting_for_approval"})
+        approval = _pending_tool_approval(client, rid)
+        rows = asyncio.run(_checkpoint_rows(rid))
+        assert rows > 0
+        accepted = client.post(path, json={
+            "target_run_id": rid, "delivery": "next_step", "text": "Add dates.", "client_key": str(uuid.uuid4()),
+        })
+        assert accepted.json()["state"] == "pending"
+
+        async def interrupted(self, request):
+            inbox = request.context.inbox
+            await inbox.restore()
+            hint, = await inbox.claim_next_step()
+            if reason == "read":
+                raise OSError("fixed checkpoint unavailable")
+            await inbox.reconcile(frozenset(), frozenset({hint.message_id}))
+            raise AgentCancelled("Stopped before checkpoint confirmation.")
+
+        if reason == "preparation":
+            from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
+
+            async def fail_before_restore(self, deps, context):
+                raise OSError("preparation unavailable")
+
+            monkeypatch.setattr(KernelAgentAlgorithm, "_resolve_memory", fail_before_restore)
+        else:
+            monkeypatch.setattr(KernelSegmentRunner, "__call__", interrupted)
+        response = client.post(f"/v1/runs/{rid}/approvals/{approval['approval_id']}", json={"decision": "approve"})
+        assert response.status_code == 200
+        final = _wait(client, rid, {"failed", "cancelled"})
+        assert final["status"] == ("cancelled" if reason == "stop" else "failed")
+        expected = "pending" if reason == "preparation" else "claimed"
+        assert client.get(path).json()["data"][0]["state"] == expected
+    assert asyncio.run(_checkpoint_rows(rid)) == rows
+
+
+def test_followup_bound_in_postgres_survives_approval_without_duplicate_delivery():
+    import uuid
+
+    http = _client([
+        _text_turn("Erster Auftrag erledigt."),
+        _tool_turn("call_search", "web_instant", {"query": "EU AI Act"}),
+        _text_turn("Recherche erledigt."),
+    ])
+    sid = f"as_{uuid.uuid4().hex}"
+    path = f"/v1/agent-sessions/{sid}/inputs"
+    with http:
+        first = http.post("/v1/runs", json={
+            "session_id": sid, "question": QUESTION, "mode": "agent_kernel",
+        }).json()["run_id"]
+        _wait(http, first, {"completed"})
+        body = {"target_run_id": first, "delivery": "next_turn", "client_key": str(uuid.uuid4()),
+                "text": "Welche Fristen gelten jetzt?", "options": {"autonomy": "balanced"}}
+        result = http.post(path, json=body)
+        assert result.status_code == 200 and result.json()["followup_run_id"], result.text
+        rid = result.json()["followup_run_id"]
+        _wait(http, rid, {"waiting_for_approval"})
+        [receipt] = http.get(path).json()["data"]
+        assert receipt["state"] == "consumed"
+        assert http.post(path, json=body).json() == receipt
+        approval = _pending_tool_approval(http, rid)
+        approved = http.post(f"/v1/runs/{rid}/approvals/{approval['approval_id']}", json={"decision": "approve"})
+        assert approved.status_code == 200
+        assert _wait(http, rid, {"completed", "failed"})["status"] == "completed"
+        assert http.post(path, json=body).json() == receipt
+        assert len(http.get("/v1/runs").json()["data"]) == 2
+        calls = http.container.providers.llm.chat_calls
+        assert len(calls) == 3
+        assert [str(call["messages"]).count(body["text"]) for call in calls] == [0, 1, 1]

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from inqtrix.agents.tier_policy import AGENT_TIERS
+from inqtrix.harness.contracts.tiers import TierId
 from inqtrix.model_routing import TIER_NAMES
 from inqtrix.project.account_preferences_ports import (
     AccountPreferences,
@@ -27,10 +27,11 @@ tiers the resolver actually knows. ``''`` means "no preference"."""
 _VALID_LAST_RESEARCH_PROFILE = frozenset(profile.value for profile in ReportProfile) | {""}
 """The report profiles a research run accepts, plus ``''`` for no pick yet."""
 
-_VALID_LAST_AGENT_TIER = frozenset(AGENT_TIERS) | {""}
+_VALID_LAST_AGENT_TIER = frozenset(TierId) | {""}
+"""Stored preferences include tiers that are currently unavailable for new runs."""
+
 _MODEL_PROVIDER = re.compile(r"[a-z0-9_]{0,64}")
 """The shape of a provider stack name; ``''`` is no choice."""
-"""The Stufen of the tier table, plus ``''`` for no pick yet."""
 
 _VALID_CONTRAST = frozenset({"standard", "high"})
 _VALID_LOCALE = frozenset({"de", "en"})

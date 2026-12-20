@@ -55,7 +55,7 @@ legacy title once; later conflicting writes receive HTTP409
 Only an explicit first message creates a title intent, including a conversation
 opened empty beforehand. Desk changes do not cancel it. Renaming, deletion and
 account/project changes invalidate stale replies. Old conversations are not
-mass-retitled. Incognito chat retains its temporary label without a title call.
+mass-retitled.
 
 ### Native runs
 
@@ -64,20 +64,21 @@ Native runs are short-lived server resources addressed by an opaque `run_id`:
 | Route | Method | Purpose |
 |---|---|---|
 | `/v1/runs` | POST | Create a queued research run. Accepts either `question` or OpenAI-style `messages`. Agent runs additionally accept `response_form` (`"auto"`\|`"chat"`\|`"canvas"`) and `source_policy`; see below. A `mode: knowledge` ask accepts `"incognito": true` (only `true` or `false`, and never together with `session_id`; 400 otherwise): its spans carry no content whatever `INQTRIX_TRACE_CONTENT` says, and the run is deleted `RUN_INCOGNITO_RETENTION_SECONDS` after it ended. A `mode: knowledge` ask and a `mode: agent_kernel` run also accept `"ui_language"` (`"de"` or `"en"`; 400 for any other value and for any other mode, with a message that names the modes): the interface language, which the answer, every prompt that writes reader text and every server text of the run use only where the question's own language is unclear, under a directive that asks for the question's language first; a question with a clear language is answered in it. `/v1/chat/completions` accepts it for `mode: knowledge` only. Every run also accepts `"time_zone"`, an IANA name such as `"Europe/Berlin"`: the date in the run's prompts follows it, and the run's child runs take it over. A missing name, or one the server's zone database does not know, is no error: the run then dates its prompts in `INQTRIX_TIME_ZONE`, or by the server's own clock when that is empty. Returns HTTP 202 with the run summary. `knowledge_filters` carries either explicit `collection_ids` (chips) or `scope: "all"` (the session knowledge switch: every collection the signed-in caller may see, resolved and pinned at submission; an unscoped principal keeps its tenant-wide view; 400 for any other `scope` value, and 400 for a `collection_ids` list with a non-string or empty entry — chips win over the switch, and the persisted filters then carry no `scope`); the run's execution snapshot reports the choice as `knowledge_scope` (`all`, `pinned`, `inherited`) plus `knowledge_collection_count`. A request that pins knowledge collections, uses `scope: "all"` or is a `mode: knowledge` ask is refused with HTTP 503 `knowledge_store_unavailable` (`reason`: `operator_disabled` or `store_unreachable`) while the knowledge store is not configured or does not answer the availability probe. |
-| `/v1/runs` | GET | List visible queued, running, waiting, and retained terminal runs from the configured run store. |
+| `/v1/runs` | GET | List visible queued, running, waiting, and retained terminal runs from the configured run store. Each run's `snapshot` comes without its `execution` block (see [Run summary](#run-summary)). |
 | `/v1/runs/import` | POST | Persist a COMPLETED report carried in from a loaded project file — a terminal-run snapshot with no server-side execution, so it costs no run quota. `source_run_id` is required, but is provenance and an owner-scoped idempotency key only; the server always allocates the public `run_id`. `mode` names the kind of report and is `research` when the file leaves it out. Returns 200 with the run summary. |
 | `/v1/runs/{run_id}` | GET | Fetch the current run summary. |
-| `/v1/runs/{run_id}/events` | GET | Stream buffered and live events as Server-Sent Events. The server sends periodic SSE comment heartbeats (`: keepalive`) without allocating event sequences. The optional `?after=<sequence>` query parameter filters the REPLAY to events with a higher sequence (reconnect support); the live tail is unaffected. A non-integer value returns 400. With `?format=json` the SAME replay buffer returns immediately as a JSON page `{"object": "list", "data": [...], "terminal": bool}` instead of a stream — the polling fallback for clients behind SSE-buffering proxies. |
+| `/v1/runs/{run_id}/events` | GET | Stream stored and live events as Server-Sent Events. The server sends periodic SSE comment heartbeats (`: keepalive`) without allocating event sequences. The replay starts after a cursor: `?after=<sequence>`, else the `Last-Event-ID` header, else the beginning. A cursor that is not a whole number from 0 to 9223372036854775807 returns 400; a cursor past the newest event replays nothing. Every frame of a stored event carries `prev_sequence`, the sequence of the frame the same response delivered before it; the first frame of a response to `after=N` carries `N`, also when that event is no longer stored. A client whose last sequence is below a frame's `prev_sequence` missed a frame and reads again with `after`. The stream ends after its replay when the run has ended, also for a reconnect past the terminal event; otherwise one frame `{"type": "inqtrix.stream.live", "run_id", "event_contract_version"}` without a sequence follows the replay, and everything after it is live: first the answer the run is writing, from the first frame of its newest attempt on (`inqtrix.answer.delta`, see below), then the newest progress frame of each step of the run, and of its child runs, that is still running (`inqtrix.operation.progress`, see below); neither carries `sequence` nor `prev_sequence`. A live viewer that falls 1024 frames or 256 KiB behind gets one frame `{"type": "inqtrix.stream.gap", "run_id", "scope": "durable", "after": N}` without a sequence, and its stream ends; it resumes with `after=N`. A gap with `"scope": "live"` and a frame `inqtrix.stream.degraded` concern only the live text of the answer (see below) and end nothing. A viewer that takes no frame for 10 seconds is disconnected. `event_contract_version` is the version of the event contract the server speaks, also published in `/v1/capabilities`; a client built against another version should apply none of the frames. With `?format=json` the same replay returns immediately as one JSON page `{"object": "list", "data": [...], "terminal": bool, "has_more": bool, "next_after": int}` instead of a stream, the polling fallback for clients behind SSE-buffering proxies: at most `?limit` events (default and maximum 1000); `has_more` says the next page follows, read with `after=next_after`; `terminal` is true only on the page that ends with the run's last event and never together with `has_more`. |
+| `/v1/events/stream` | GET | One Server-Sent Events stream for several subscriptions at once, so a browser can hold one connection instead of one per run: `?runs=<run_id>:<after>,…&jobs=<job_id>:<after>,…&user_after=<cursor>` names each run, each indexing job and the caller's own invalidations (those of `/v1/user/events`; an empty `user_after` starts at the newest) with the cursor it resumes after, at most 64 subscriptions in all. More, none, an id named twice, or a cursor that is not a whole number from 0 to 9223372036854775807 returns 400. Each subscription is served as its own stream is, with the same visibility checks for the caller: the replay after its cursor (a run's frames with `prev_sequence`, then its `inqtrix.stream.live` frame), then its live frames. Every frame carries `stream` (`run:<run_id>`, `job:<job_id>` or `user`) and is otherwise the frame of that stream. A run or job the caller may not see, also one that stops being visible, gets one frame `{"type": "inqtrix.stream.unavailable", "stream"}` and nothing else, and the other subscriptions go on. The end of a run or job ends only its subscription; a stream with no subscription left ends. An `inqtrix.stream.gap` frame of stored events (`"scope": "durable"`) of one subscription ends the whole stream, a live gap nothing, and a revoked credential ends it too: within a quarter of a second, at the first frame after it, or at the next keepalive of a quiet stream. The client then connects again with the cursors of all its subscriptions, as it does whenever its set of subscriptions changes: the server keeps no record of them. |
 | `/v1/runs/{run_id}/children` | GET | List an agent run's direct child runs, newest first, as `{"object": "list", "data": [...]}`. Access is decided on the parent (a view share suffices); the children's own URLs stay owner-scoped. Standard runs return an empty list. |
 | `/v1/runs/{run_id}/approvals` | GET | The run's approval requests of every stored kind, newest first. A current run's approvals are `kind: "tool"`; an older mission run's carry the kinds `plan`, `replan`, `discovery` and `patch`, and a decided plan gate's `decision_payload` names an attached result requirement by its parts and typed text only, never by the composed rule bodies; see [Result requirement](#result-requirement). |
 | `/v1/runs/{run_id}/approvals/{approval_id}` | POST | Decide one tool approval: `{"decision": "approve"\|"reject"\|"edit", "note"?, "actions"?, "approval_scope"?}`. `edit` carries `actions`: exactly one action whose `args` replace the proposed ones, validated against the gated tool's input model; the tool itself cannot be swapped, and `actions` is allowed only with `edit`. `approval_scope` (`once` by default, or `run`) is allowed only with `approve`; `run` grants the gate's tools for the rest of the run ([Agent platform](../architecture/agent-platform.md#report-quality-pipeline)). A body that carries `plan`, `edited_tasks`, `report_guidance` or `report_rule_ids`, also as `null`, is refused with 400 `invalid_request_error` and the message `<field> is not part of an approval decision; send decision, note, actions or approval_scope.`. An unknown approval answers 404. A stored approval of another kind than `tool` (an older mission run's) answers 400 `{"error": {"message", "type": "invalid_request_error", "errors", "reason": "workflow_retired"}}`, also for a replay of the decision it stored, and stays as it is. The decision and the run's `waiting -> queued` resume commit atomically; replaying the SAME decision answers 200, a different one 409 `conflict`. Owner or edit share. |
 | `/v1/runs/{run_id}/clarifications` | GET | The run's clarification questions, newest first. |
 | `/v1/runs/{run_id}/clarifications/{clarification_id}` | POST | Answer one clarification with exactly one of `{"answer": ...}` (whole-round free text), `{"option_id": ...}` (legacy single option), or `{"answers": {question_id: {"option_ids": [...], "text": "..."}}}` for structured rounds — the map must resolve EVERY question of the round (partial maps 400). Resumes the run like a decision. Owner or edit share. |
 | `/v1/runs/{run_id}/artifacts` | GET | Artifact metadata page (no bodies), `?kind&limit&cursor` keyset pagination. |
-| `/v1/runs/{run_id}/artifacts/{artifact_id}` | GET | One artifact with body, refs, and revision history (`revisions[]`: `revision`, `created_by`, `created_at`, `status`); `?revision=` serves an older body. A revision's `status` is the artifact status its write carried: `writing` marks a write the agent has not finished (the empty answer artifact committed before its publication streams, and in an older mission run each streaming flush of its memo), which the canvas keeps for diffs but does not offer as a version to pick; `ready` marks a finished write or a user edit. |
+| `/v1/runs/{run_id}/artifacts/{artifact_id}` | GET | One artifact with body, refs, and revision history (`revisions[]`: `revision`, `created_by`, `created_at`, `status`); `?revision=` serves an older body. A revision's `status` is what its write recorded: `writing` marks a write the agent has not finished (the empty answer artifact committed before its publication streams, and in an older mission run each streaming flush of its memo), which the canvas keeps for diffs but does not offer as a version to pick; `ready` marks a finished write or a user edit; `draft` marks the answer a reviewed run shows before its review (see `inqtrix.answer.draft`), a version the canvas offers under its own name while the artifact's own `status` stays `writing`; `interrupted` marks an answer text that never became the published answer: the draft of a run that ended without publishing it, or the text a conversational kernel run had written when a stop cut its answer off. Only a `ready` revision is finished content: an artifact whose current revision is anything else is no source a later run reads. |
 | `/v1/runs/{run_id}/artifacts/{artifact_id}` | PUT | Optimistic user edit: `{"content_markdown", "expected_revision"}`. 409 `conflict` with `current_revision` on a revision miss; 409 with `locked_by: "agent"` while the agent streams (`status: "writing"`). Owner or edit share. |
 | `/v1/runs/{run_id}/artifacts/{artifact_id}` | PATCH | Metadata-only rename: `{"title"}` (non-empty, at most 200 characters). The `revision` does NOT advance and the content history never records a rename. Returns `{"id", "revision", "title", "updated_by"}`; 409 `conflict` with `locked_by: "agent"` while the agent streams. Owner or edit share. |
-| `/v1/runs/{run_id}/artifacts/{artifact_id}/export` | POST | Copy the artifact into a NEW editor document (`{"target": "editor_document", "title"?, "folder_id"?}`), 201 with the document. Not idempotent — every call creates a fresh copy. 502 when editor persistence is not wired. |
+| `/v1/runs/{run_id}/artifacts/{artifact_id}/export` | POST | Copy a ready artifact with its source list. `target: "markdown"` requires a positive integer `expected_revision` and returns 200 with `revision` and `content_markdown`, without creating a document. The default `editor_document` creates a fresh document (201) for each call and accepts optional `title`, `folder_id` and `expected_revision`. Omit the revision to use the current version. Both accept `language` (`en` or `de`) for source headings. A different revision or an unfinished artifact with a revision precondition returns 409. A missing source stays marked, and a failed visibility check returns 502. |
 | `/v1/agent-sessions*`, `/v1/agent-session-groups*` | GET/PUT/DELETE | Saved agent-desk sessions — a structural clone of the `/v1/knowledge-sessions` surface (private per user, groups); unlike knowledge sessions, the list rows carry the small `items_json` settings body. |
 | `/v1/agent/memory*` | GET/PATCH/POST/DELETE | Personal long-term agent memory: accepted memories, candidates, search (`GET /v1/agent/memory?q=`), clear, and feedback history. Auth derives ownership; client owner fields are rejected. |
 | `/v1/agent/runs/{run_id}/feedback` | POST | Store personal run feedback (`positive`/`negative`/`neutral`, optional `reason`, optional owner-checked `memory_id`). Shared run access does not grant personal memory access. |
@@ -102,6 +103,77 @@ reaches the model as data in a `client-history` fence: a system message
 inside a client-sent history describes the conversation, it does not
 instruct the run. A history that exceeds its budget is cut visibly, and
 every run of left-out messages stands as one line in its place.
+
+### Messages for a running agent
+
+Only the owner of the saved agent session can use these endpoints. Supply
+the same workspace as for the run. A share of the run, including edit access,
+does not grant access to the session. A missing or inaccessible session
+returns 404 before the server reads the message body.
+
+`POST /v1/agent-sessions/{session_id}/inputs` saves one message for a root
+run in that session. Generate a fresh UUIDv4 per intentional send and retain
+it until the server confirms the submission.
+
+```json
+{
+  "target_run_id": "run_example",
+  "client_key": "099bcf20-9e97-4ce8-84cf-c913fa28810c",
+  "delivery": "next_step",
+  "text": "Include the second quarter in the comparison."
+}
+```
+
+- `next_step` delivers a hint to the next model turn after the current group
+  of tool calls. A waiting run keeps the hint until it resumes. To prevent a
+  tool call, decline the approval or stop the run. A hint cannot grant
+  permission, answer a clarification or start a separate run. A hint that
+  misses the final turn stays on hold.
+- `next_turn` requests a separate follow-up assignment. Only this delivery
+  accepts `options` for the stack, agent overrides, autonomy, source policy,
+  knowledge filters, response form, interface language and time zone.
+  Orders run in session order after the previous full answer, one at a time.
+  The server checks the original choices, access and quotas again at start.
+  Missing permissions, an unavailable required review, a discarded revision,
+  a partial answer, a stop or a failed start put outstanding orders on hold.
+  A late message without a confirmed predecessor stays on hold.
+  A reserved order blocks a competing manual start in that session (409).
+  Once queued, an order counts as one new run. Replaying its receipt or
+  resuming its conversation does not charge a second run unit.
+- An optional `source_refs` array names a readable document of this session
+  using `{"kind":"canvas","id":"art_example","revision":1}`. The receipt
+  names the document by `artifact_id`. Collections and projects are refused
+  as message attachments (403). Choose knowledge collections in the
+  follow-up options.
+- Read `agent.inputs` from `GET /v1/capabilities` for the number of messages,
+  UTF-8 bytes per message and per target, document count and question limit.
+  Withdrawn messages release space. Consumed messages still count.
+
+HTTP 200 returns the current receipt, including `input_id`, `sequence`,
+`state` and `hold_reason`. A pending receipt acknowledges storage only.
+The server changes `pending` to `claimed` when the root takes a hint or
+the follow-up is queued. A bound order has a `followup_run_id` and becomes
+the opening assignment of that run. Its original `target_run_id` identifies
+the addressed conversation turn while that run exists.
+`consumed` means the conversation checkpoint contains the message. It does
+not certify that a provider finished the next call or that the agent acted
+on the message. If the checkpoint cannot establish delivery, the server
+retains the unresolved claim. Review the conversation before issuing new work.
+Retry the same request with the same key after a lost response. Changing the
+request under that key returns 409. A new key always means a separate send.
+
+`GET /v1/agent-sessions/{session_id}/inputs?after=0` lists receipts in session
+order. While `has_more` is true, use the last sequence as `after`. Filter by
+`target_run_id` to also receive the remaining message and byte allowance.
+State changes keep their sequence. Refresh earlier pending rows after
+reconnecting or receiving an `agent_inputs` invalidation.
+
+`POST /v1/agent-sessions/{session_id}/inputs/{input_id}/cancel` withdraws a
+pending message. Repeating the withdrawal returns the cancelled receipt.
+A claimed or consumed message returns 409. To replace a held message
+atomically, send a new follow-up with a new key and its predecessor's
+`input_id` in `replaces_input_id`. A refused replacement leaves the original
+message intact.
 
 ### Agent source and execution request
 
@@ -164,14 +236,14 @@ text last as
 folded to one line with their brackets — ASCII and fullwidth — turned
 into parentheses. Inside a body or the typed text, a frame marker has
 its opening bracket turned into `(` in every letter case, with an ASCII
-or a fullwidth bracket, with whitespace, soft hyphens or invisible
-format characters (zero-width space, joiners, word joiner, byte order
-mark) in its gaps, and with straight, typographic (single or double),
-low or single reversed quotes or a backtick around a skill label, so no
-contributed text can open or close a frame in these spellings. Letters
-from other scripts that look like Latin ones, a fullwidth colon, the
-double reversed quote and other invisible format characters (for
-example bidirectional controls) are not recognised. A
+or a fullwidth bracket, with whitespace or any character Unicode lists
+as default-ignorable in its gaps (soft hyphens, zero-width spaces and
+joiners, bidirectional controls, invisible operators, variation
+selectors, tag characters), with an ASCII or a fullwidth colon, and
+with straight, typographic (single or double), low or reversed quotes
+or a backtick around a skill label, so no contributed text can open or
+close a frame in these spellings. Letters from other scripts that look
+like Latin ones are not recognised. A
 composition longer than
 `report_requirement.max_composed_chars` is refused with 400 and its
 length named; it is never shortened.
@@ -259,9 +331,30 @@ writer's account was erased); recipients get no such field. The owner's
 
 ## Queue and lifecycle
 
-`RUN_MAX_CONCURRENT` (default 100) caps active native provider work. Additional
-`/v1/runs` jobs enter a bounded FIFO queue controlled by `RUN_QUEUE_MAX_SIZE`
-(default 100). With the in-memory store, terminal runs remain fetchable for
+New runs are admitted against `RUN_MAX_CONCURRENT` (default 100) and
+`RUN_QUEUE_MAX_SIZE` (default 100). A full queue with the active limit
+reached returns HTTP 429 and `error.reason=queue_full`. The personal limit
+`RUN_MAX_CONCURRENT_PER_USER` defaults to eight queued or running root
+runs per executing user, including agent roots. Parked roots and child runs
+do not count. Anonymous submissions have no personal limit. PostgreSQL uses
+a concurrent snapshot for this fairness check, so simultaneous admissions
+can briefly exceed the threshold.
+
+A rejected submission has no run or queue position. For `queue_full`
+and `per_user_limit`, keep the draft and use the `Retry-After` header
+as a minimum delay in seconds before trying again. A saved answer to a
+question is already accepted. If every personal slot is in use, its
+continuation waits automatically without occupying a worker.
+
+Children and continuations have priority over new roots. New interactive,
+standard and heavy roots share the remaining capacity with relative
+weights `RUN_LANE_WEIGHTS` (default `[4,2,1]`). Each worker skips empty
+lanes and carries its turn across batches. A queue position is a snapshot
+of the waiting list and cannot predict execution order. While an agent
+run is queued, `timing.queued_since` gives the start of this particular
+wait in Unix seconds. `timing.queued_seconds` includes earlier waits.
+
+With the in-memory store, terminal runs remain fetchable for
 `RUN_COMPLETED_TTL_SECONDS` (default 300). With the PostgreSQL run store,
 terminal rows, their event history, and result payloads survive process
 restarts and are retained for `RUN_DURABLE_RETENTION_SECONDS` (default 7776000,
@@ -318,9 +411,10 @@ run that was asked to stop ends with the reason of the latest request
 
 Every run is bound to its mode and to the workflow contract that mode
 carried when the run was accepted. A worker runs it only under that
-contract: a run that has not started yet takes the worker's contract, while
-a run that already ran under an older contract (or whose mode was taken
-out) ends as `cancelled` with the reason `workflow_contract_changed` (or
+contract. A new run can take the worker's contract. A read-only
+`document_analysis` child can restart under a newer contract if its
+stored input validates. A run with checkpoint state from an older
+contract or a retired mode ends as `cancelled` with the reason `workflow_contract_changed` (or
 `workflow_retired`) and loses its stored agent state. A parked run of that
 kind does not wait for its next claim: the worker ends it when it starts
 and then once a minute, so nobody answers an approval for a run that can no
@@ -343,9 +437,10 @@ queued and running runs, and parked ones waiting for an approval, an
 answer or their children, whatever their workflow binding. Each run of a
 family ends with its own error, so no parent is woken by a child that ends
 in the same pass, and the stored agent state stays until the run is
-removed. If that pass fails, a later database access retries it, at most
-every 15 seconds; until it lands, an answer to a parked run of the earlier
-process is refused. A run this process created is never part of the sweep.
+removed. If that pass fails, the recovery step the API process runs every
+15 seconds retries it; until it lands, an answer to a parked run of the
+earlier process is refused. A run this process created is never part of the
+sweep.
 A second API process without a queue on the same database would lose every
 open run it created before the other one started; run several replicas
 only with the queue backend. With in-memory storage no run outlives a
@@ -355,13 +450,11 @@ a worker that cannot run it stops claiming runs until the run is cancelled,
 ends or parks, and then claims again by itself.
 
 Agent runs also carry additive summary keys — `kind` (`agent` or `agent_child`), `children_url`,
-`parent_run_id`, `root_run_id`, `session_id`, `last_event_sequence` — emitted
-only when non-default, so standard run summaries keep the exact historical key
-set.
+`parent_run_id`, `root_run_id`, `session_id` — emitted only when non-default.
 
 `last_event_sequence` is the run's event position at the moment the summary was
-read, and it exists for clients that consume the summary **and** the event
-stream at once. A summary is a snapshot of the run row while the stream keeps
+read, and every run summary carries it, for clients that consume the summary
+**and** the event stream at once. A summary is a snapshot of the run row while the stream keeps
 moving, so the two can disagree, and only a position says which of them is
 ahead. The decision endpoints make this the normal case rather than a race:
 `POST /v1/runs/{id}/approvals/{id}` and `POST /v1/runs/{id}/clarifications/{id}`
@@ -375,7 +468,8 @@ highest event `sequence` consumed and keep the streamed `status`, `phase`,
 
 ## Run summary
 
-Every list/detail response returns the same summary shape:
+Every list/detail response returns the same summary shape; only the run list
+leaves `snapshot.execution` out:
 
 ```json
 {
@@ -427,21 +521,25 @@ Every list/detail response returns the same summary shape:
   },
   "error": null,
   "events_url": "/v1/runs/run_abc123/events",
-  "result_url": "/v1/runs/run_abc123/result"
+  "result_url": "/v1/runs/run_abc123/result",
+  "last_event_sequence": 41
 }
 ```
 
-These 16 keys are always present. `workspace_id` is `null` for a run created outside a workspace, and `agent_overrides` is an empty object when the request set none — the keys themselves never disappear.
+These 17 keys are always present. `workspace_id` is `null` for a run created outside a workspace, and `agent_overrides` is an empty object when the request set none — the keys themselves never disappear.
 
 `mode` is the id of the algorithm that executed the run: `research` for the normal graph path, `direct_llm` for the explicit direct-provider chat mode, and — when their gates pass — `knowledge` or `agent_kernel`; earlier runs of the retired mission engine keep the mode `workspace_agent`. The registry accepts custom ids too, so clients must tolerate a `mode` they do not know. `snapshot` is a compact derived view from `AgentState`. It deliberately omits raw provider responses, full evidence ledgers, and secrets. The source and claim quality fields are live counters for UI cards and diagnostics; the final authoritative report payload still comes from `/result`.
 
 Agent summaries additionally expose a `timing` object with
 `total_seconds`, `active_seconds`, `waiting_seconds`, `queued_seconds`,
 `segment_count`, `resume_count`, and `current_segment_id`. Standard run
-summaries retain their historical exact key set.
+summaries have no `timing`.
 
 Agent summaries and state-bearing agent events add one canonical
-`snapshot.execution` block with an exact, algorithm-independent key set:
+`snapshot.execution` block with an exact, algorithm-independent key set. It is
+the large part of an agent run's snapshot, so the run list (`GET /v1/runs`)
+leaves it out; the single-run read, `/children`, the decision routes, the event
+stream and its replay carry it:
 
 ```json
 {
@@ -535,9 +633,21 @@ absent rather than inventing effective values.
 `GET /v1/runs/{run_id}/events` returns SSE frames where the event name matches `event.type`:
 
 ```text
-event: inqtrix.node.started
-data: {"type":"inqtrix.node.started","run_id":"run_abc123","sequence":3,"created_at":1760000002.0,"data":{"node":"plan","snapshot":{"current_node":"plan"}}}
+event: inqtrix.agent.tool.started
+data: {"type":"inqtrix.agent.tool.started","run_id":"run_abc123","sequence":3,"created_at":1760000002.0,"schema_version":1,"segment_id":"seg_abc123_1","attempt":1,"invocation_id":"call_1","data":{"tool":"web_instant","tool_call_id":"call_1","invocation_id":"call_1","args_preview":"…"},"prev_sequence":2}
 ```
+
+Beside `type`, `run_id`, `sequence`, `created_at` and `data`, every stored
+event carries `schema_version`, the version of its type's payload model (1 for
+every type today, also for events stored before the field existed), and
+`segment_id`, `attempt` and `invocation_id`: the execution segment and its
+claim attempt that wrote the event, and the call it belongs to. Each of these
+three is `null` where no segment wrote the event (a change of the run's state,
+a user's own write), where the event belongs to no call, and on events stored
+before the fields existed. A child's row in its parent's stream
+(`inqtrix.agent.child.progress`) carries the values of the child's event it
+projects. The segments of `agent_kernel` runs fill them; the research,
+direct and knowledge workflows write their events without them.
 
 Event payloads are sanitized through the same recursive drop-list used by runtime logging. Unknown event types are allowed so future UI events can be added without changing the log schema.
 
@@ -548,17 +658,17 @@ Event payloads are sanitized through the same recursive drop-list used by runtim
 | `inqtrix.run.queued` | Run record created or a parked run is admitted for another segment. | `status`, `queue_position`, optional `resumed`, `segment_id`, `segment_ordinal` |
 | `inqtrix.run.started` | The first execution segment starts. | `status`, `snapshot`, `segment_id`, `segment_ordinal`, `reason` |
 | `inqtrix.run.resumed` | A later execution segment actually starts. | `status`, `snapshot`, `segment_id`, `segment_ordinal`, `reason` |
-| `inqtrix.run.snapshot` | A snapshot was updated for a state-bearing event. | `snapshot` |
+| `inqtrix.run.snapshot` | An `agent_kernel` segment begins: the run's snapshot with the execution it runs under and its phases. Every other event that carries a `snapshot` sets the run's snapshot itself and has no row of its own beside it; runs stored before v0.2.0.15 also hold one such row before each of those events, with `status` and `snapshot`. | `snapshot` |
+| `inqtrix.agent.phase.changed` | One declared phase of a run changed its state (schema version 2): the kernel's calls open the phase their tool serves, its answer turn runs `write` with `review` and `revise` inside it; each research node and each knowledge step runs as its phase. A change of state is one row; what a phase counts in between goes to the live channel only. A stop of the run inside a phase ends it `stopped`, with what it counted so far (a research phase also with its snapshot), so a parent counts the searches of the round its research child stopped in; `failed` is an error's, and a park writes no row. Rows of schema version 1 (stored runs) name the run's one phase in `phase` instead. | `phase_id`, `state` (`active`, `done`, `failed`, `skipped`, `stopped`), `count`, `total`, `started_at`, `finished_at`, `counts` (`rounds`, `queries`, `sources`, `claims` of a research run), `snapshot` (the run's snapshot with its `phases`, on a research or kernel row) |
 | `inqtrix.progress.message` | Existing `emit_progress(...)` message fires. | `message`, `phase`, `severity`, `snapshot` |
 | `inqtrix.node.model_resolution` | A node resolves its provider model and reasoning effort. | `node`, `model`, `tier`, `effort`, `verbosity` (the level a node that writes prose asks for, otherwise empty), `model_source`, `effort_source`, `requested_tier` |
-| `inqtrix.node.started` | LangGraph enters a node. | `node`, `snapshot` |
-| `inqtrix.node.finished` | Node returns normally. | `node`, `snapshot` |
-| `inqtrix.node.failed` | Node raises. | `node`, `snapshot` |
-| `inqtrix.answer.draft` | Since v0.2.0.10. A conversational kernel run whose review pass runs (the `verify` level of its Stufe, or the legacy rule without one) shows its answer before the review starts: once, after the draft passed the same citation check as the published answer. Runs without a review emit none. | `artifact_id` (the answer artifact the published answer will use), `draft_id`, `markdown` (the whole draft), `reference_labels` (the labels the draft cites) |
-| `inqtrix.answer.started` | One final-answer publication begins after the empty durable answer artifact is committed as `writing`. | `artifact_id`, `publication_id`, `status=writing`, and additively since v0.2.0.8 `reference_labels` — the evidence labels this answer WILL cite, announced before the first delta so a client can render `[W1]` as its final linked form from the outset instead of rewriting the block when the references land (absent = no labels announced; a client must still accept labels it was not told about) |
-| `inqtrix.output_text.delta` | Final Markdown is emitted in word-aligned chunks. | `artifact_id`, `publication_id`, UTF-8 byte `offset`, `delta` |
-| `inqtrix.answer.ready` | The publication completed without a gap. | `artifact_id`, `publication_id`, `bytes`, `status=ready` |
-| `inqtrix.answer.interrupted` | Publication stopped before completion. | `artifact_id`, `publication_id`, `offset`, `status=interrupted`, `stage` (`staging` / `streaming` / `finalizing` / `publishing_ready`) |
+| `inqtrix.node.started` | Retired since v0.2.0.15, in stored runs only: LangGraph entered a node. A node now runs as its phase (`inqtrix.agent.phase.changed`). | `node`, `snapshot` |
+| `inqtrix.node.finished` | Retired since v0.2.0.15, in stored runs only: the node returned normally. | `node`, `snapshot` |
+| `inqtrix.node.failed` | Retired since v0.2.0.15, in stored runs only: the node raised. Its phase now ends `failed`. | `node`, `snapshot` |
+| `inqtrix.answer.draft` | Since v0.2.0.10. A conversational kernel run whose review pass runs (the `verify` level of its Stufe, or the legacy rule without one) shows its answer before the review starts: once, after the draft passed the same citation check as the published answer. Runs without a review emit none. Since v0.2.0.15 the event is version 2 (`schema_version: 2`): the draft is a `draft` revision of the answer artifact, and the event names that revision instead of carrying the text. | `artifact_id` (the answer artifact, which the published answer revises too), `draft_id`, `revision` (the revision of the answer artifact that holds the whole draft; a stored version 1 row carries `markdown`, the whole draft, instead), `reference_labels` (the labels the draft cites) |
+| `inqtrix.answer.started` | One final-answer publication begins; for an agent run after the empty durable answer artifact is committed as `writing`. The log holds no row of the answer's text: since v0.2.0.15 (event contract version 3) the text reaches a stream as transient `inqtrix.answer.delta` frames, an agent run's while its model writes it, a research, knowledge or direct run's between this event and `inqtrix.answer.ready`, and the result (and an agent run's answer artifact) holds it whole. The text rows of runs stored before are deleted by the schema revision `0110_drop_output_text_delta`. | `artifact_id`, `publication_id`, `status=writing`, and additively since v0.2.0.8 `reference_labels` — the evidence labels this answer WILL cite, announced when the publication starts so a client can render `[W1]` as its final linked form from the outset instead of rewriting the block when the references land (absent = no labels announced; a client must still accept labels it was not told about) |
+| `inqtrix.answer.ready` | The publication completed. | `artifact_id`, `publication_id`, `bytes` (the answer's UTF-8 size), `status=ready` |
+| `inqtrix.answer.interrupted` | Publication stopped before completion. | `artifact_id`, `publication_id`, `offset` (the UTF-8 bytes of the answer's text the publication had handed the live answer stream; 0 for an agent run, whose text went out while its model wrote it), `status=interrupted`, `stage` (`staging` / `streaming` / `finalizing` / `publishing_ready`) |
 | `inqtrix.run.completed` | Result payload was stored. `metrics.prompt_tokens`/`completion_tokens` are run-cumulative across parked and resumed segments. | `metrics`, `result_url`, `snapshot` |
 | `inqtrix.run.waiting` | Agent run parked itself for an approval, user input, or its running children. | `status` (`waiting_for_approval` / `waiting_for_input` / `waiting_for_children`), `snapshot` |
 | `inqtrix.run.cancel_requested` | Cancellation was requested while running. | `status`, `reason` (`client_requested_cancel`, also for a running child when its parent's tree is cancelled; `cancelled_by_admin` when an instance admin cancelled runs this server cannot run; `parent_failed` / `parent_cancelled` for a running child of a run that failed / ended in another way than by cancelling its tree; `session_deleting` while its session is deleted) |
@@ -596,34 +706,55 @@ clients reconcile via the GET endpoints above):
 |---|---|---|
 | `inqtrix.agent.approval.decided` | A user decided an approval. | `approval_id`, `status`, `decided_by_user_id` |
 | `inqtrix.agent.clarification.answered` | A user answered a clarification. | `clarification_id` |
-| `inqtrix.agent.limit.reached` | A deterministic tool/step/token ceiling was reached. Recoverable ceilings park the run instead of silently returning a partial answer. | `kind`, `used`, `limit`, `ceiling`, `extendable`, `state`; a recoverable park adds `clarification_id`, `next_limit` and the supported `choices` (`extend`/`partial`/`cancel`), a hard stop adds `recoverable` and `reason` |
+| `inqtrix.agent.limit.reached` | A limit stopped the current work. A recoverable limit parks the run for a decision. | `kind`, `state`, `extendable` and the account `meter` where applicable. A recoverable limit supplies `used`, `limit`, `ceiling`, `clarification_id`, `next_limit` and `choices`. A terminal budget refusal sets `recoverable` to false and reports the meter without disclosing the actor's remaining allowance. |
 | `inqtrix.agent.limit.decided` | The user explicitly chose a terminal partial answer or cancellation after a recoverable limit. | `clarification_id`, `kind`, `choice`, `state` |
 | `inqtrix.agent.outcome` | A conversational `agent_kernel` run left its algorithm with a decision: once per algorithm decision, when the run completes, is cancelled while it executes, or fails inside its graph or after it; a redelivered segment can repeat it under the same `outcome_id`, readers take the last. A role run sends none. | `outcome_id` (`<run_id>:outcome`), `final`, `review`, `round`, `revision`, `accounting`, `basis`, `unavailable_reason` (only on an `unavailable` review), `unexplained` (only on an `inconsistent` one), `applied`, `verified` (how many applied findings the re-check held), `unverified_reasons` (per reason, how many applied findings the re-check left unverified), `reach` (`reread`, `cited`, `provider_only`), `codes`, `limits`, `open` (`by_code`, `by_kind`), `lines[]` (`kind`, `text`, `reasons`), `claims` (per output, its statements by state), `marks[]` (`output_id`, `quote`, `state`, `reason`, `note`), `summary`, `details` |
-| `inqtrix.agent.artifact.created` | An agent artifact was committed for the first time. For an answer this precedes `answer.started` and exposes only an empty `writing` body. All agent-side emitters share one payload builder. | `artifact_id`, `kind`, `revision`, `title`, `status`, `updated_by`, `from_revision`, and additively since v0.2.0.8 the write's line delta `lines_added`/`lines_removed` (absent = honestly not counted, e.g. events from before the change or the size guard) |
+| `inqtrix.agent.review.findings` | A conversational `agent_kernel` run's review returned findings: once before the revision call with the findings it located and those that ask for no revision, and once after it when the revision left counted findings standing. Data only, no label and no prose line; `finding` and `quote` pass the run's reader guard. Runs stored before carry these as activity rows. | `findings[]` (`target`, `finding`, `quote`, `marked`), `unapplied[]` (`target`, `finding`, `reason`), `revision` (`discarded` / `partially_discarded` beside `unapplied`, else `null`) |
+| `inqtrix.agent.artifact.created` | An agent artifact was committed for the first time. For an answer this precedes `answer.started` and exposes only an empty `writing` body; the text a stop kept of an answer is signalled with `status` `ready` instead (see the stop in the middle of the answer below). All agent-side emitters share one payload builder. | `artifact_id`, `kind`, `revision`, `title`, `status`, `updated_by`, `from_revision`, and additively since v0.2.0.8 the write's line delta `lines_added`/`lines_removed` (absent = honestly not counted, e.g. events from before the change or the size guard) |
 | `inqtrix.agent.artifact.updated` | An artifact revision advanced: agent-side writes (kernel `write_canvas`, the deep-revision batch) emit the shared agent payload; a user content PUT emits a deliberately kind-less signal (`artifact_id`, `revision`, `updated_by` only — it must never render as a file chip); a user rename adds `title` and `renamed: true` at an UNCHANGED revision. | agent writes: same columns as `created`; user PUT: `artifact_id`, `revision`, `updated_by`; rename: + `title`, `renamed` |
 | `inqtrix.agent.citation.validation` | A final kernel chat answer contained unknown citation labels or citation brackets no reader can parse (a range, a slash, a prose join) and completed its single bounded repair decision. | `status` (`repaired` / `degraded`), `unknown_labels`, `malformed_brackets`, `resolution` |
 | `inqtrix.agent.requirement.attached` | Emitted once per agent run that starts with a result requirement, when its first segment seeds the run: the transcript's record of which library rules at which frozen revision the run works under. Not repeated when a later segment resumes the run. The typed text appears by its length only; `free_text_chars` is `null` — with a server WARNING — when the stored requirement does not split into its stored parts (a run queued before the parts were kept). `review` is `per_rule` when the run's review pass judges each attached rule on its own, one criterion per rule (a kernel run that owes a review and carries rules), `assignment` when the pass checks the result against the assignment the requirement is part of as a whole (typed text without rules), and `none` when its tier skips the review. A client that does not know a value shows none. Rule labels, titles and template ids persist with the run's events (an event shows a title over 180 characters shortened with `...`; the stored part keeps it whole): everyone who can read the run's events keeps seeing them after the template is edited, deleted or unshared; the event never carries rule text. | `rules[]` (`template_id`, `label`, `title` when the part has one, `revision`), `free_text_chars`, `review` |
+| `inqtrix.agent.input.consumed` | The session root has saved a user input. The receipt and event commit together. The input text stays out of the event. | `input_id`, `message_id` |
 | `inqtrix.agent.canvas_context.attached` | Emitted exactly once per kernel run that carried a canvas attachment — the durable transcript record of which comments rode the submission (run summaries deliberately never carry the canvas context). Comment text travels in full; the quote is a visibly shortened 120-char preview whose full text stays reachable via the document. | `artifact_id`, `revision`, `comments[]` (`comment`, `quote_preview`) |
 
 The cognitive kernel (`mode=agent_kernel`) additionally
 emits `inqtrix.agent.tool.started` (`tool`, `tool_call_id`, redacted
-`args_preview`), `inqtrix.agent.tool.finished` (`tool`, `tool_call_id`,
-`status` (`success` or `error`; when the run is stopped, a call it had started
-and not ended gets `cancelled`, or `outcome_unknown` where its operation is not
-idempotent and may have taken effect before the stop; the Agent Desk shows
-both as stopped), `result_preview`, `result_call: true` on a role run's typed result
-call — the call that delivers its verdict, no step of its work —,
-`call_ordinal` (the call's position in the run's sequence of counted calls,
-taken when its start is emitted; absent on the typed result call and on a call
-that started in an earlier segment)
-and additively since v0.2.0.8 a `snapshot`
-carrying the complete canonical triple `{current_node, phase,
-execution}` described under "Run summary" — built at the tool boundary,
+`args_preview`), `inqtrix.agent.tool.finished` in its second version
+(`schema_version` 2: `invocation_id`, `tool`, `operation_id` (the operation
+the call reached; absent where it reached none: a tool the kernel answers
+itself, a role's typed result, the review role, a call the run answered
+before it ran), `outcome` (`ok`; `empty` where its result counts no
+results; `declined` where its user declined it at its approval card;
+`cancelled` when the run was stopped while the call ran, or
+`outcome_unknown` where its operation is not idempotent and may have taken
+effect before the stop; otherwise the code of its failure, such as
+`invalid_input`, `policy_denied`, `resource_unavailable` or
+`approval_required`; the Agent Desk shows a declined and a stopped call
+neutrally and every code as failed), `final_progress` (`stage`, `done`,
+`total` and `unit` of the call's last progress frame; absent where it sent
+none), `result_facts` (what its result counted, by fact: a web search its
+`results` and their distinct `sources`, a knowledge search its hits as
+`results` and their documents as `sources`; never what a frame counted),
+`warnings` (the codes of its result's remarks), `result_call: true` on a
+role run's typed result call — the call that delivers its verdict, no step
+of its work —, `call_ordinal` (the call's position in the run's sequence of
+counted calls, taken when its start is emitted; absent on the typed result
+call and on a call that started in an earlier segment) and, additively since
+v0.2.0.8, a `snapshot` carrying the complete canonical triple `{current_node,
+phase, execution}` described under "Run summary", since v0.2.0.15 with the
+run's `phases` — built at the tool boundary, after the call counted in its phase,
 so limit readouts advance per finished tool instead of only per phase
-change; both the graph lane and the quick-web lane attach it),
+change; both the graph lane and the quick-web lane attach it; rows stored
+before the second version carry `tool_call_id`, `status` (`success`,
+`error`, `cancelled` or `outcome_unknown`) and `result_preview` instead),
 `inqtrix.agent.todo.updated` (the
 `write_todos` task list as `{content, status}` items), and
-`phase.changed` (`execution` -> `done`) for timeline compatibility. A gate
+`phase.changed` in its second version for each change of the kernel's
+phases (`research`, `read_evidence`, `write`, `review`, `revise`): a call
+opens the phase its tool serves, two calls of one turn may hold two phases
+active at once, and a phase ends once its last call finished and another
+phase began; the answer turn runs `write`. The snapshot's `phase` reads
+`execution` until the answer is written and `done` from then on. A gate
 parks the run after `inqtrix.agent.approval.requested` (`approval_id`,
 `kind: "tool"` and the gate's payload with its proposed `actions`), and
 `ask_user` or a skill's missing input after
@@ -649,9 +780,11 @@ counterpart of the tool-limit narrowing it applies. Whether a run is
 reviewed follows the published `verify` level of its Stufe (`labels`
 waives the pass; a request without a Stufe keeps the legacy rule
 `depth=deep`), and the review reports as one narration with
-`narration_id=kernel_deep_review` — "running", then the located finding
-count while the revision runs, and after a verdict the run's outcome
-record `summary`; a stop before that ends the line as "stopped" — plus an
+`narration_id=kernel_deep_review` (template `kernel_review_running`, then
+`kernel_review_findings_revising` with the located finding count while the
+revision runs, and after a verdict `kernel_review_finished`, which names the
+run's outcome record and reads as its `summary`; a stop before that ends the
+line with `kernel_review_stopped`), plus an
 `inqtrix.node.model_resolution` event for the
 `agent_deep_review` node. Besides completeness, support and
 contradictions, the review asks the fidelity questions of every cited
@@ -662,14 +795,16 @@ factual claim about the documents: contradicted by material the review
 read it is an `evidence_error`; a reading limit alone makes no finding of
 it, and a claim the review cannot check is named as not checked. The revision keeps the same categories as writing
 rules. Findings are located, applied or named one by one: when the
-review returns findings, one `inqtrix.agent.activity` event
-(`kind=deep_review_findings`, `scope=run`, `label`, `detail`, `findings[]`
-with `quote`, `finding` and `target` — the flagged passage and what is
-wrong with it) lists the located ones before the revision call, and with
-them, flagged `marked: true`, the ones that ask for no revision: their
-passage stays as written. Why a finding asks for none is its reason in the
-outcome record (`provider_context_only` or `outside_turn`), not a field of
-the activity. The anchors, grounds and snapshot offsets that drive the
+review returns findings, one `inqtrix.agent.review.findings` event lists
+the located ones before the revision call in `findings[]` — each with
+`finding_id`, `target` (`chat` or the canvas artifact id), `finding` and
+`quote` (what is wrong, and the flagged passage, both through the run's
+reader guard) and `marked` — and with them, flagged `marked: true`, the
+ones that ask for no revision: their passage stays as written. Why a
+finding asks for none is its reason in the outcome record
+(`provider_context_only` or `outside_turn`), not a field of the event. The
+event carries data only, no label and no line of prose: a client words
+the row itself. The anchors, grounds and snapshot offsets that drive the
 edits stay server-side. The revision returns only replacement text for
 each finding.
 An edit cites only its passage's labels and its basis's labels in the
@@ -700,13 +835,19 @@ canvas the run created and wrote alone stay revisable everywhere.
 Unresolvable or overlapping anchors, invalid grounds, rule-breaking edits,
 context limits and refused writes name that finding with its reason code;
 they are visible outcomes, not successful corrections: the summary counts
-them, and a `critic_revision_discarded` activity lists each finding the
-revision decided against with its reason (a finding that asked for no
-revision is not among them).
+them, and a second `inqtrix.agent.review.findings` event lists each
+finding the revision decided against in `unapplied[]` (`finding_id`,
+`target`, `finding` through the reader guard, and its `reason` code), with
+`revision` saying whether the revision was `discarded` wholly or
+`partially_discarded` (a finding that asked for no revision is not among
+them).
 
-Every `inqtrix.agent.phase.changed` snapshot carries the canonical
+Every snapshot of a kernel run (`inqtrix.agent.phase.changed`,
+`tool.finished`, the segment's `inqtrix.run.snapshot`) carries the canonical
 `execution` projection described above, so clients can distinguish the
-source being available from the source actually being used.
+source being available from the source actually being used, and the run's
+`phases` (`phase_id`, `state`, `count`, `total`, `started_at`,
+`finished_at`), from which a resumed segment goes on.
 
 The outcome record (`inqtrix.agent.outcome`) says how an agent run's review
 ended and what stayed open: a conversational kernel run's (a kernel role
@@ -952,41 +1093,189 @@ outcome record, and the text stays the one the revision composed. A
 re-check that cannot run, or a confirmation that fails, leaves those
 edits applied and `unverified`.
 
-`inqtrix.agent.activity` is the compact live-status channel for
-short-lived runtime facts (rendered as the one-line status readout). A
-source operation adds the stable fields `scope`, `operation`, `status`
-(`started`, `completed`, or `failed`), and optional `task_id`, `query`,
-`purpose`, `current`, `total`, `metrics`, `attempt`, `error`, `fallback`,
-and `evidence_limit`. In a kernel run that is a provider retry of a search
-(`kind="searching"`, `scope="task"`, operation such as `web.search.instant`,
-with `attempt` and a `retry` block) and the refusal of a research child a
-Stufe does not allow (`operation="web.research"`, `status="failed"`, error
-code `research_tier_blocked`). Events bracket the real operation rather
-than announcing an entire batch before work starts. Additively since
-v0.2.0.8 the kernel brackets every model turn as
-`operation="agent.model.turn"` with the constant `activity_id="model-turn"`
-(`kind="working"`, `scope="run"`), so clients upsert ONE live row per run
-that flips `started` -> `completed` instead of stacking a row per turn, so
-the model boundary — the kernel's longest event-free stretch — is visible.
-A retried model call is a `working` row of its own, labelled with what the
-call does. The kernel's `analyze_document` reads its documents window by
-window as `operation="document_analysis"` (`kind="reading"`,
-`scope="run"`), one row per document:
-`activity_id="<tool_call_id>:document-analysis:<document_id>"`,
-`document_id`, `detail` (the document title), `current` (windows
-processed) and `total` (ALL windows planned for the document), `started`
-for the first and every fifth processed window, and one terminal
-`completed` (or `failed` for a document that could not be analysed or had
-no window analysed) with `current` = windows analysed — so a budget stop
-settles at, for example, 4 of 32.
+`inqtrix.agent.activity` is retired since v0.2.0.15: no run sends it any
+more. A stored run keeps its rows; a client shows
+each as the event catalog in `/v1/capabilities` presents it, a step with
+the row's `label` and `detail`. A stored row carries `kind`, `label` and `detail`, a source
+operation also `scope`, `operation`, `status` and optionally `task_id`,
+`query`, `purpose`, `current`, `total`, `metrics`, `attempt`, `error`,
+`fallback` and `evidence_limit`. What the type carried has its own home:
+
+- a model turn is the run's progress of `scope_id="model_turn"` below, from
+  its first frame until the run stores a row that ends it: the start of a
+  call, the answer's text, a park, or the run's end;
+- a provider retry counts in the `liveness` of the call or the model turn it
+  belongs to; a retry outside both (the sufficiency check before a turn, the
+  review and the revision in the prompt transport) reaches the server log
+  and the trace only;
+- a document analysis reports its progress on the child of the
+  `analyze_document` call. Only a parent can start it. The parent's stream
+  carries its progress. The child's public result excludes the internal
+  evidence handoff. A completed partial reading has a `snapshot.stop_reason`
+  naming the budget meter that prevented further work.
+- a review the run's Stufe leaves out is the `review` phase in state
+  `skipped` with the `decision` line `kernel_review_waived`
+  (`kernel_review_waived_legacy` for a run without a Stufe); a review owed
+  without a verdict is the `review` phase in state `failed` with the
+  review's own line, which names why;
+- a memory reflection that failed is the `decision` line
+  `agent_memory_candidates_failed`.
+
+`inqtrix.budget.updated` carries an absolute reading for the run at segment
+start and end, at 50, 80 and 100 percent of a limit and when child work
+returns. `snapshot.budget` holds the latest durable reading. A running
+step can report a fresher value in `liveness.budget`. Never sum these
+frames. The parent incorporates the child's shared usage when the child
+finishes. Tool counts and their limits belong to the individual agent.
+
+Each entry in `meters` gives the committed amount, the limit if configured,
+the capacity leased to the segment and the amount held for unknown usage.
+The optional `run_token_ceiling` is the public ceiling shared by the root task
+and its delegated work. The tier scales the initial monetary allowance only.
+A smaller explicit token limit still applies to the whole task.
+The actor's monthly allowance can constrain work further and stays private.
+The displayed token count uses measured input and output, excluding held
+estimates. Each new provider scope starts with the latest measured usage.
+A long generation can leave this count unchanged until the provider returns.
+
+Held amounts are already included in committed amounts. A lease is not a
+charge. `unknown_calls` and `unknown_leases` indicate missing measurements.
+Display monetary usage only when `cost_known` is true. The optional
+`cost_micros.limit` remains meaningful even if usage is unknown. A refusal
+before dispatch carries `error.type = budget_exhausted` and the affected
+`error.meter`. For `cost_micros`, `error.code = price_unknown` indicates
+that the request could not be priced under the configured allowance.
+The same detail appears in chat errors, including streaming. Input counts
+exclude cache reads. Active time excludes waits for human decisions.
+
+`inqtrix.operation.progress` is transient: it never becomes a row of the
+run's log, a replay never returns it, and it carries neither `sequence`
+nor `prev_sequence`. A frame
+`{"type": "inqtrix.operation.progress", "run_id", "parent_run_id", "segment_id", "attempt", "data"}`
+is the newest state of one running step of the run named in `run_id`; it
+reaches the stream of that run and the stream of each run above it, so a
+parent's stream also shows its children's steps. `data` holds `scope`
+(`invocation` for a tool call, `phase`, or `run`), `scope_id` (the call's
+id, the phase id, or `model_turn`), `operation_id`, `seq` (counted per
+step within one segment: a new `segment_id` or `attempt` counts anew), and
+what the step reports: `stage`, `done`, `total`, `unit`, `facts`, `latest`
+(up to three references; for an incognito run only where the channel keeps
+nothing on disk, see below), `warnings`
+(codes) and `liveness` (the provider calls and retries of the step so far).
+A step sends at most one frame a second, apart from its first frame, a new
+stage and a new warning; a frame a newer one replaced before the viewer
+took it is not sent. A step that ended sends nothing more: its stored
+`inqtrix.agent.tool.finished` (for a call) says how it ended. Each frame
+passes the same authorization check as a stored one. The kernel reports
+each model turn (`scope="run"`, `scope_id="model_turn"`, `stage`
+`thinking`, `compacting` while a compaction condenses the history, or
+`writing_document` from the first part of a call that writes a document,
+which names no tool; where a provider sends the parts of a turn's calls
+only at the turn's end, this stage shows only for a moment and the turn
+reads as `thinking` until then) and
+each tool call. The document child reports its phase in `unit="window"` through the
+stages `read`, `map` and `verify` and names the documents it opened in
+`latest`. A client words a call's stage from its operation's entry in
+`/v1/capabilities` (`agent.tools[].progress`: the declared `stages`, each
+with its `stage_id` and the `label_key` of its words, and the `unit`;
+`null` where the operation declares none), never from the stage id.
+
+With the in-process queue the frames stay in the API process, and an
+incognito run's carry their references too. With
+`INQTRIX_QUEUE_BACKEND=valkey` they travel over the job queue's Valkey: the
+worker writes the newest frame of each running step into the hash
+`inqtrix:progress:<tenant>:<run>` of the run and of each run above it, one
+field per step, keyed by the run the frame comes from, its `scope` and its
+`scope_id`, so a child's model turn never takes the place of its parent's.
+The API reads the hash when a stream connects and after each write. Each
+write gives the hash 900 seconds to live; a step's end removes its field,
+and the run's end the hash. A worker that died ended none of its steps: the
+worker that takes the run over removes their fields, in the hash of the run
+and of each run above it, before its own first frame. A Valkey that writes
+to disk would keep a title a frame carried in its files until its
+append-only file is rewritten, so an
+incognito run's frames carry titles and references only where that Valkey
+keeps nothing on disk, as the bundled one does. Each segment of an incognito
+run asks it where the segment starts (`CONFIG GET appendonly` and `save`); a
+Valkey that writes to disk, refuses the question or does not answer in time
+gets only counts, stages and codes from that segment.
+
+`inqtrix.answer.delta` is transient as well. A frame
+`{"type": "inqtrix.answer.delta", "run_id", "segment_id", "attempt", "data"}`
+carries the next bundle of the text the model of a kernel conversation writes,
+after the run's reader guard, while the model writes it: a bundle goes out
+once it reaches 512 bytes, else once its first part waited 0.1 seconds. A
+research, knowledge or direct run, which has no model turns of its own to
+follow, sends its finished answer the same way once its publication starts:
+one message (its `message_id` ends in `_final`, its `attempt` is 1 in the
+run's first execution) whose
+bundles go out as each reaches 512 bytes, between `inqtrix.answer.started`,
+which its frames follow, and `inqtrix.answer.ready`. It
+reaches the stream of that run alone, never the stream of a parent. `data`
+holds `message` (`message_id`, one per model turn, and its `attempt`: a turn
+that runs again after a broken stream is a later attempt of the same message,
+whose frames take the place of the earlier attempt's; so is a turn, or a
+finished answer, that runs again in the same step after another worker took
+the run over, since each execution of a segment numbers its attempts above
+every attempt of the executions before it. A later attempt has a higher
+number, and the numbers need not follow each other), `ordinal` (from 0
+within an attempt, without gaps), `offset` (the UTF-8 bytes of the attempt's
+text before the frame), `delta`, `after_sequence` (the stored event the frame
+follows), `turn_outcome` (`tool_call` or `answer`, on an attempt's last frame
+only) and `received_at`. A frame goes out only once the stream delivered the
+stored events up to its `after_sequence`; a frame that waits 2 seconds for
+them makes the server read the run once more. A stream that connects while
+the run writes gets the newest attempt from its first frame on, right after
+the `inqtrix.stream.live` frame; a client drops a frame it already holds by
+`message_id`, `attempt` and `ordinal`. Where the live text of an attempt
+cannot reach a viewer whole, the viewer gets a live gap
+`{"type": "inqtrix.stream.gap", "run_id", "scope": "live", "message", "requested_ordinal", "earliest_ordinal"}`
+and no further frame of that attempt: for a frame whose stored events that
+second read did not bring either, when more than 256 live frames wait for the
+viewer, or for an attempt whose first frames the server no longer holds, as
+after a restart of the live channel (`earliest_ordinal` then lies above
+`requested_ordinal`). The stream goes on, and the published answer
+(`inqtrix.answer.ready`, `/result`) is complete. The finished answer of a
+research, knowledge or direct run reaches the live answer stream at once, so
+a viewer that follows such a run reads it in one pass: an answer of more than
+256 bundles (about 128 KB) reaches it up to there, followed by a live gap,
+while `/result` holds it whole. Where the server cannot read
+the live channel, each stream gets one frame
+`{"type": "inqtrix.stream.degraded", "run_id", "reason": "live_channel_unavailable"}`
+and goes on with its stored events, without live text. Each frame passes the
+same authorization check as a stored one. With the in-process queue the
+frames stay in the API process. With `INQTRIX_QUEUE_BACKEND=valkey` the worker
+appends each bundle to the stream `inqtrix:answer:<tenant>:<run>` and wakes
+the API with it; the first bundle of an attempt removes what the stream held
+before. Each write gives the stream 900 seconds to live. The run's end lets
+the stream run out 60 seconds later, in either queue, so a stream that
+followed the run still gets the frames written just before the end; a stream
+that connects after the end gets the stored events and no frame. An incognito run's segment writes there only where that Valkey
+keeps nothing on disk, as it answered where the segment started; otherwise
+the run shows its answer once it is published. Whether the model of a stack
+writes a turn's text as it goes is published per stack in
+`/v1/capabilities` (`agent.live_text`); where it does not, the frames of a
+turn come together at its end.
 
 The parent `inqtrix.agent.child.progress` projection carries `task_id` (the
-origin key of the call that started the child), `child_run_id`,
-`run_status`, `event_type`, the latest real `current_node`, a compact
+origin key of the call that started the child), `child_run_id`, the child's
+place in the parent's tree (`path`: the run ids from the parent's child down
+to the run the event comes from, today the child alone; `depth`: 1 for a
+child; `parent_invocation_id`: the parent's call that started the branch, the
+part of `task_id` before its first `:`; rows stored before these keys existed
+also carry `origin_sequence: null`), `run_status`, `event_type`, the latest
+real `current_node`, a compact
 snapshot, a sanitized message/error, metrics, attempt, and update time. It
-carries the child's lifecycle, snapshot, node and progress events, the
+includes the optional `research_question` on the first `inqtrix.run.started`
+of an individual web research child. This is the assignment after approval
+and any edits, subject to event redaction. Subsequent updates omit it.
+Clients without that start row can display the tool preview. The projection
+carries the child's lifecycle, snapshot and progress events (rows stored
+before v0.2.0.15 also its research nodes' retired `node.*` events), the
 knowledge child's retrieval and answer events (as bounded counters, never
-quote or source text), and `inqtrix.agent.phase.changed`. A kernel ROLE
+quote or source text), and `inqtrix.agent.phase.changed` with the phase's
+`phase_id`, `state`, `count`, `total` and `counts` only: the snapshot a
+research phase carries stays in the child's own stream. A kernel ROLE
 child (a review, a run with a `work_profile`) also crosses its settled tool
 calls (`agent.tool.finished`) as `tool` (the wire name) and `tool_calls`
 (the server's call counter from the event's snapshot) — only at its first
@@ -994,50 +1283,72 @@ call and every fifth by the call's position (`call_ordinal`), so a batch of
 parallel calls that settles with one shared counter crosses too; a step
 without its position does not cross; never its typed result call, and never
 the call's arguments or result preview. Every other event of a child (its
-activity rows, its narration, its outcome record, `output_text.delta`)
-stays in the child's own stream. A role child adds one row per five tool
+narration, its outcome record, its answer) stays in the child's
+own stream. A role child adds one row per five tool
 calls (a review at its ceiling of 120 calls: about 25). An identity-only
 child-start event has no current node and means "preparing"; clients must
 never infer the terminal `answer` phase from a missing snapshot. The parent
 stream powers the overview, while a selected child may replay its own run
 stream for detailed diagnostics.
 
-The `kind` values a kernel run's activity rows carry include `searching`,
-`working`, `reading`, `memory_unavailable` (staging the run's memory
-candidates failed), `deep_review_findings`, `deep_review_waived` (this run's
-Stufe verifies nothing — `verify` carries the published level; a contract,
-not a degradation), `deep_review_unavailable` (a review was owed and did not
-run — `reason` and `transport` name why) and `critic_revision_discarded`
-(the revision left at least one counted finding unapplied; the label says
-whether it was discarded wholly or partly, the detail lists the named
-findings with their reason). Whether a review passed or left points open is
+The `kind` values the activity rows of a kernel run stored before
+v0.2.0.15 carry include `searching`, `working`, `reading`,
+`memory_unavailable` (staging the run's memory candidates failed; now the
+line `agent_memory_candidates_failed`), `deep_review_waived` (this run's
+Stufe verifies nothing; now the `review` phase `skipped`) and
+`deep_review_unavailable` (a review was owed and did not run; now the
+`review` phase `failed`). A run stored before the review's
+findings had their own event carries them as activity rows of kind
+`deep_review_findings` (`label`, `detail`, `findings[]`) and
+`critic_revision_discarded` (the label says whether the revision was
+discarded wholly or partly, the detail lists the named findings with their
+reason). Whether a review passed or left points open is
 stated by the outcome record: no activity reports either, and a client reads
 `review`, `summary` and `lines` of `inqtrix.agent.outcome` instead of
 inferring how a review ended from a phase or an activity.
 
-`inqtrix.agent.narration` is the user-facing narration channel: short prose
-lines derived deterministically from what the run already produced (a
-finished child's report head, the review's progress and outcome, a limit, a
-status) — never a raw chain of thought, and no extra LLM call. Payload:
-`narration_id`, `kind` (`task` / `synthesis` / `limit` / `intent` /
-`status`), `text`, `phase`, `final`. `narration_id` is STABLE per emission
-site (e.g. `kernel_deep_review`, `n-child-<run_id>`): a re-executed step
-re-emits the same id with a fresh sequence, and clients upsert by
-`narration_id` instead of appending a duplicate line. The payload passes
-a strict sanitizer allowlist (exactly the fields above). A kernel run
-emits one `task` line per finished delegated child (`n-child-<run_id>`:
-the assignment plus the report's head), so a run with research children
-tells the reader what came back. Heads never start with a heading
-marker; lines may carry inline Markdown (bold, code, links), which the
-Agent Desk renders.
+`inqtrix.agent.narration` is the user-facing narration channel: short lines
+derived deterministically from what the run already produced (a finished
+child, the review's progress and outcome, a limit, a compaction, a
+recovery), never a raw chain of thought, and no extra LLM call. In the
+type's second version (`schema_version` 2) a line is data, not server
+prose. Payload: `narration_id`; `kind`, which is `finding`, `change` or
+`decision` for a line of the runtime and `intent` or `waiting` for the
+model's own prose; `text`, the prose of an `intent` or `waiting` line (at
+most 400 characters); `template_key` and `params` for every other line, the
+template and its parameters (numbers, codes and strings of at most 120
+characters); `language` (`de` or `en`, the run's answer language, in which
+a client words the template); `phase_id`; `related`, what the line is about
+as a list of `{kind, key}` (`invocation` with a call's `invocation_id`,
+`phase` with a phase id, `entity` with an entity's key); and `final`. The
+server validates each line before it sends it; the templates with their
+parameters and the codes are listed in `tests/fixtures/narration_templates.json`,
+and the Agent Desk words each in German and English. A reference the run
+does not know is dropped with a WARNING and counted in
+`inqtrix_narration_references_dropped_total`; the line goes out without it.
+`narration_id` is STABLE per emission site (e.g. `kernel_deep_review`,
+`n-child-<run_id>`): a re-executed step re-emits the same id with a fresh
+sequence, and clients upsert by `narration_id` instead of appending a
+duplicate line. The payload passes a strict sanitizer allowlist (exactly
+the fields above), which bounds the prose and every string parameter. A
+kernel run emits one `finding` line per finished delegated child
+(`n-child-<run_id>`, template `kernel_child_finished`: the assignment's
+title, and the code `complete` or `partial` for whether the child read all
+the evidence it found), related to the delegation call that started it;
+the child's report stays with the child. Rows stored before the second
+version carry `text` (with `kind` `task`, `synthesis`, `limit` or `status`,
+and `phase`), and a client renders that text as before; it may carry inline
+Markdown (bold, code, links), which the Agent Desk renders.
 
 The rows of the internal review role (`review_role`) ride the
-`tool.started`/`tool.finished` protocol. A successful row's `result_preview`
-is a count in the run's language ("2 Befunde gemeldet" for the findings the
-review reported, confirmed or not). A failed row's preview is an internal
-diagnostic, not a reader text: an exception class name or a raw validation
-message, visibly shortened at 240 characters. The Agent Desk does not
-render `result_preview`; it is an event-API field.
+`tool.started`/`tool.finished` protocol, under the invocation id
+`role-review`. Its finished row ends `ok` when the role delivered its
+verdict, `cancelled` when its reader stopped the role, `invalid_result` when
+the role ended without a verdict its profile allows, and
+`resource_unavailable` (or the code of the refusal) when the role could not
+be started or read. It counts no facts: the review's findings arrive as
+`inqtrix.agent.review.findings`. Rows stored before the second version carry
+a `result_preview` instead, which no reader renders.
 
 The final answer body never uses the narration channel. The server first
 persists an empty `writing` answer artifact, then emits `answer.started` and
@@ -1048,24 +1359,53 @@ publication id through the shared Markdown renderer and refetch the
 authoritative artifact on `ready` or `interrupted`; they never infer a complete
 answer from an artifact signal alone.
 
-A reviewed kernel run shows its draft first. `inqtrix.answer.draft` carries
-the whole draft in one event, stored like every other event, so a reload or a
-`?format=json` read finds it again. The review reads the answer as the model
-wrote it, and the published answer is the reviewed text after its own citation
-check. Without a finding it is the draft's text, unless the check had to repair
-a citation through a model call, which may word that repair differently the
-second time. The draft is never stored as an
-artifact revision: it is no editable or exportable answer, and the published
-answer replaces it once `answer.ready` arrives. A client keeps the draft
-visible until then, also across `answer.started`, and keeps it as an unchecked
-draft when the run ends cancelled or failed without a published answer. A
-segment that resumes after the review role parked the run does not repeat the
-event. A redelivered segment that died before ordering its review may emit it
-again under the same `draft_id`; the later event replaces the earlier one. A
-draft whose citation check fails is not shown, and the log says so. The
-in-memory development store keeps only the last `RUN_EVENT_BUFFER_SIZE` events
-per run (default 200), so a long run there can lose the draft; the Postgres
-store keeps every event of the run.
+A reviewed kernel run shows its draft first. The draft is stored whole as a
+revision of the run's answer artifact with the status `draft`, and
+`inqtrix.answer.draft` names that revision (`revision`); a client reads the
+text with `?revision=` on the artifact, also after a reload or a
+`?format=json` read of the events. While the review runs the artifact's own
+`status` is `writing`, so it takes no edit. The review reads the answer as the
+model wrote it, and the published answer is the reviewed text after its own
+citation check. Without a finding it is the draft's text, unless the check had
+to repair a citation through a model call, which may word that repair
+differently the second time. The publication then commits its empty `writing`
+revision and finalizes the published answer as a `ready` revision of the same
+artifact; the draft keeps its own text beside them, so a client can show what
+the review changed, and the artifact's version list offers it under its own
+name. A client keeps the draft visible until `answer.ready`, also across
+`answer.started`, and keeps it as an unchecked draft when the run ends
+cancelled or failed without a published answer. The end of such a run turns
+the draft's revision into `interrupted` and releases the artifact's own
+`status` to `ready`, so it takes edits again; the draft never counts as the
+run's answer, and no later run reads it as a source. A segment that resumes after
+the review role parked the run does not repeat the event. A redelivered
+segment that reaches the review again with the same draft stores no second
+revision and sends no second event; one with another draft stores it as a new
+revision under the same `draft_id`, and its event replaces the earlier one. A
+draft whose citation check fails, or whose revision cannot be stored, is not
+shown, and the log says so. A stored run of an older version carries the
+draft's text in the event itself (`markdown`, version 1); a client reads both
+versions. The in-memory development store keeps only the last
+`RUN_EVENT_BUFFER_SIZE` events per run (default 200), so a long run there can
+lose the draft's event, and a reader that resumes from an older cursor
+continues after the events the buffer dropped; the Postgres store keeps every
+event of the run.
+
+A stop in the middle of the answer keeps what the model had written. When a
+conversational kernel run is stopped while its answer is being written, the
+end of the run stores the text written so far, as the run's reader guard let
+it out, as an `interrupted` revision of the run's answer artifact (created
+where the run had not written it yet), and signals it with
+`inqtrix.agent.artifact.created` or `inqtrix.agent.artifact.updated`; no
+`inqtrix.answer.interrupted` is sent for it. The write happens after the
+stop was requested and before the run's terminal event. A complete answer
+wins: where the artifact already holds a `draft` or `ready` revision, the
+stop stores nothing. A stop before the first word stores nothing either, and
+neither does a stop after a turn whose text ended in a tool call: that text
+was a note on the way, not the answer. The write releases the artifact's own
+`status` to `ready`, since the run writes the answer no more: a client that
+reads the artifact when the run's terminal event arrives gets the text the
+stop cut off, with its current revision `interrupted`.
 
 Decision/answer signals are emitted while the run is still parked, so they
 PRECEDE the resumed `inqtrix.run.queued` event. They are optimistic: in the
@@ -1102,7 +1442,11 @@ it. The
 stream includes `inqtrix.index.{queued,started,progress,document_started,
 document_progress,document_completed,raw_rebuild_requested,cancel_requested,
 paused_dependency,paused_validation,resumed,completed,ready_raw_by_user_choice,
-superseded,failed,cancelled}`. Progress snapshots contain real phases and
+superseded,failed,cancelled}`. The replay starts after the `Last-Event-ID`
+header. A live viewer that falls 1024 frames or 256 KiB behind gets one frame
+`{"type": "inqtrix.stream.gap", "job_id", "scope": "durable", "after": N}`
+without a sequence, and its stream ends; it resumes with `Last-Event-ID: N`. A
+viewer that takes no frame for 10 seconds is disconnected. Progress snapshots contain real phases and
 known counters rather than invented percentages. A dependency timeout or validation failure pauses
 the operation visibly and leaves the active generation unchanged. Paused and
 other non-terminal jobs are never failed by the terminal-history TTL or an
@@ -1140,8 +1484,8 @@ in-flight provider HTTP attempt (bounded by its transport timeout).
 prefer these messages for visible timelines because they match the terminal
 progress wording (`Analysiere Frage...`, `Plane Suchanfragen...`, source and
 statement quality summaries, report-section synthesis, warnings). Technical events such
-as `inqtrix.run.snapshot`, `inqtrix.node.started`, `inqtrix.node.finished`, and
-`inqtrix.output_text.delta` are still useful for state patches and diagnostics,
+as `inqtrix.agent.phase.changed` and `inqtrix.answer.delta` are still
+useful for state patches and diagnostics,
 but should not be shown as primary user-facing steps. The progress event
 `severity` is currently `info`, `warning`, `success`, or `error`; warnings cover
 fallbacks, context-window notices, evidence limits of the report, and other
@@ -1209,14 +1553,15 @@ Values of current types that only a mission wrote:
   `overlap_edit`) and the reason `research_route`. The mission built its
   record from its `critic_report` artifact (also `result_state.critic_report`),
   which stays readable through the artifacts API.
-- `inqtrix.agent.activity` with `scope` `discovery` or `task` for the
+- `inqtrix.agent.activity`, a type retired since v0.2.0.15 for every run
+  (the Agent Desk shows each row as a step with its `label` and `detail`),
+  with `scope` `discovery` or `task` for the
   mission's searches and tasks (`knowledge.collections.list`,
   `knowledge.search`, `web.search.instant`, a mission `file_analysis` row
   with `activity_id="<task_id>:document-analysis:<document_id>"` and
   `scope="task"`), the notes `task.evidence_needs_review` and
   `task.evidence_partial` (`evidence_limit=true`; events stored before that
-  flag carry `fallback=true` instead, which the Agent Desk reads as the
-  evidence limit), and the kinds `memory`, `memory_candidate`,
+  flag carry `fallback=true` instead), and the kinds `memory`, `memory_candidate`,
   `critic_revise`, `critic_research`, `critic_research_exhausted`,
   `research_prospect`, `replan_analysis_rejected`,
   `replan_analysis_unchecked`, `document_version_unchecked`,

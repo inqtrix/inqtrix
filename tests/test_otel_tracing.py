@@ -260,6 +260,30 @@ def test_traceparent_roundtrip_through_payload():
         provider.shutdown()
 
 
+def test_independent_operation_propagates_an_unsampled_root_and_restores_the_caller(monkeypatch):
+    from inqtrix.observability.otel import operation_span
+
+    provider = build_tracer_provider(_settings("local"), service_role="api")
+    try:
+        with provider.get_tracer("test").start_as_current_span("caller") as caller:
+            with operation_span("submit", root=True, tracer_provider=provider) as submit:
+                current = submit.get_span_context()
+                assert current.is_valid and not current.trace_flags.sampled
+                assert current.trace_id != caller.get_span_context().trace_id
+                payload = {}
+                inject_traceparent(payload)
+            assert otel_trace.get_current_span() is caller
+            saved = otel_trace.get_current_span(extract_context(payload)).get_span_context()
+            assert saved.trace_id == current.trace_id and saved.span_id == current.span_id
+            assert not saved.trace_flags.sampled
+    finally:
+        provider.shutdown()
+
+    monkeypatch.setattr(otel_module, "_otel_trace", None)
+    with operation_span("submit", root=True) as absent:
+        assert absent is None
+
+
 def test_extract_context_tolerates_legacy_payloads():
     assert extract_context(None) is None
     assert extract_context({}) is None
@@ -555,9 +579,8 @@ def _drive_server_span(monkeypatch, status_code: int):
     proves the span is still open when the response starts — a span closed
     around ``self.app`` alone could never carry the status at all.
 
-    The tracer is swapped through ``get_tracer`` rather than by installing a
-    global provider: a global one is not restorable, and an earlier draft of
-    this test poisoned 195 unrelated tests in the same process.
+    Replace ``get_tracer`` locally because a process-wide provider cannot
+    be restored after the test.
     """
     import asyncio
 

@@ -53,12 +53,8 @@ from inqtrix.providers.anthropic import AnthropicLLM
 from inqtrix.providers.azure import AzureOpenAILLM
 from inqtrix.providers.azure_web_search import AzureFoundryWebSearch
 from inqtrix.providers.bedrock import BedrockLLM
-from inqtrix.exceptions import (
-    AzureOpenAIAPIError,
-    AzureFoundryWebSearchAPIError,
-    BedrockAPIError,
-    AgentStructuredOutputError,
-)
+from inqtrix.exceptions import AzureOpenAIAPIError, AzureFoundryWebSearchAPIError, BedrockAPIError
+from inqtrix.harness.contracts.errors import AgentStructuredOutputError
 from inqtrix.logging_config import InqtrixLogFilter, configure_logging
 
 # -- Public API (strategies) --

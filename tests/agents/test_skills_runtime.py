@@ -176,7 +176,7 @@ def test_every_pinnable_deliverable_has_a_defined_effect():
     def first_message(value: str) -> str:
         skill = _record(clarification_points=[], deliverable=value)
         return build_kernel_user_message(
-            "Auftrag.", tool_names=declared_tool_names(), tier="tief", depth="deep", skill_form=skill_output_form([skill]), answer_language=resolve_answer_language("Auftrag.")
+            "Auftrag.", tool_names=declared_tool_names(), tier="tief", skill_form=skill_output_form([skill]), answer_language=resolve_answer_language("Auftrag.")
         )
 
     agent_decides = first_message("")

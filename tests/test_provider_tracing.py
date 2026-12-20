@@ -36,6 +36,9 @@ from inqtrix.providers.embeddings import EmbeddingProvider
 from inqtrix.runtime_logging import describe_llm_provider, unwrap_provider
 from inqtrix.search_result import CitationSpan, GroundedSearchResult, GroundedSource, ProviderNotice
 
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
+
 SUMMARY = ContentCapturePolicy(configured_capture=False, max_attr_bytes=32_768)
 FORENSIC = ContentCapturePolicy(configured_capture=True, max_attr_bytes=32_768)
 
@@ -45,18 +48,7 @@ class FakeLLM(LLMProvider):
         self.fail = fail
 
     def complete(self, prompt, **kwargs) -> str:
-        # Real providers report a bare completion's usage only by adding it
-        # to the state accumulator (`track_tokens`); there is no return
-        # value carrying it. Mirror that here, otherwise the meter this
-        # path reads stays empty and the test proves nothing.
-        state = kwargs.get("state")
-        if state is not None:
-            state["total_prompt_tokens"] = (
-                int(state.get("total_prompt_tokens", 0) or 0) + 11
-            )
-            state["total_completion_tokens"] = (
-                int(state.get("total_completion_tokens", 0) or 0) + 7
-            )
+        assert "state" not in kwargs
         return "text-answer"
 
     def complete_with_metadata(self, prompt, **kwargs) -> LLMResponse:
@@ -128,6 +120,18 @@ class TextOnlyLLM(FakeLLM):
     complete_with_metadata = LLMProvider.complete_with_metadata
 
 
+class MeasuredTextLLM(FakeLLM):
+    """The provider reports a distinct text call on its own transport attempt."""
+
+    manages_provider_attempts = True
+
+    def complete(self, prompt, **kwargs):
+        from tests.contract._app import record_model_attempt
+
+        record_model_attempt()
+        return super().complete(prompt, **kwargs)
+
+
 class MetadataLLM(FakeLLM):
     """A native provider whose text method projects the metadata response."""
 
@@ -178,7 +182,7 @@ def _wrap_llm(policy, provider, fail: bool = False) -> TracingLLMProvider:
 
 
 def test_rejected_tool_json_retains_content_and_billed_usage(exporter_and_provider, monkeypatch):
-    from inqtrix.exceptions import AgentToolArgumentsError
+    from inqtrix.harness.contracts.errors import AgentToolArgumentsError
     from inqtrix.observability import semconv
     from tests.agents.test_kernel_model_recovery import provider, requested, wire
 
@@ -345,7 +349,7 @@ def test_a_call_the_runs_stop_cancels_is_booked_and_named_cancelled(exporter_and
     probe of a sync wait: the ledger books it, and its generation says why it has no answer, without an error."""
     import asyncio
 
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
     from inqtrix.observability import semconv
 
     exporter, provider = exporter_and_provider
@@ -455,7 +459,7 @@ def test_a_failed_provider_call_is_recorded_without_the_error_text(
 
 @pytest.mark.parametrize("incognito", [True, False])
 def test_an_incognito_chat_keeps_its_content_out_of_every_span_of_the_turn(
-    exporter_and_provider, incognito
+    exporter_and_provider, incognito, standalone_provider_calls
 ):
     """With content capture on, an incognito chat records no prompt and no
     answer, also for a call handed to another thread inside the turn; the
@@ -472,13 +476,19 @@ def test_an_incognito_chat_keeps_its_content_out_of_every_span_of_the_turn(
     exporter, provider = exporter_and_provider
     llm = _wrap_llm(FORENSIC, provider)
 
+    def with_account(fn):
+        from inqtrix.harness.contracts.budget import bind_budget_guard
+
+        with bind_budget_guard(standalone_provider_calls, subject=None):
+            return fn()
+
     def turn() -> SimpleNamespace:
         llm.complete_with_metadata("Frage SENTINEL-INCOGNITO-PROMPT")
         hop = bound_thread_call(
             lambda: llm.complete_with_metadata("Nachfrage SENTINEL-INCOGNITO-PROMPT")
         )
         with ThreadPoolExecutor(max_workers=1) as inner:
-            inner.submit(hop).result()
+            inner.submit(with_account, hop).result()
         return SimpleNamespace(raw={})
 
     runner = chat_thread_call(
@@ -489,7 +499,7 @@ def test_an_incognito_chat_keeps_its_content_out_of_every_span_of_the_turn(
         tracer_provider=provider,
     )
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(runner).result()
+        pool.submit(with_account, runner).result()
 
     spans = exporter.get_finished_spans()
     (chat,) = [span for span in spans if span.name == "inqtrix.chat"]
@@ -674,6 +684,43 @@ def test_chat_span_carries_the_obligation_to_call_a_tool(exporter_and_provider):
     first, second = exporter.get_finished_spans()
     assert dict(first.attributes)["inqtrix.request.tool_choice"] == "required"
     assert "inqtrix.request.tool_choice" not in dict(second.attributes)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_search_keeps_reported_usage_in_the_span_and_receipt(
+    exporter_and_provider, standalone_provider_calls, monkeypatch,
+):
+    import asyncio
+    import time
+
+    from inqtrix.harness.contracts.budget import BudgetMeter
+    from inqtrix.observability import semconv
+    from inqtrix.providers.attempts import AttemptInfo, AttemptUsage, provider_attempt
+
+    class MeasuredSearch(FakeSearch):
+        manages_provider_attempts = True
+
+        async def asearch(self, query, **kwargs):
+            info = AttemptInfo("web_search", "local", "m", "web_search", 1, 7, 9, search_tool="bing_grounding")
+            async with provider_attempt(info, label="search", deadline=time.monotonic() + 10) as attempt:
+                attempt.usage = AttemptUsage(3, 2, search_tool_calls=1)
+                raise asyncio.CancelledError
+
+    exporter, provider = exporter_and_provider
+    bookings = []
+    monkeypatch.setattr("inqtrix.providers.tracing._usage_sink", lambda **row: bookings.append(row))
+    search = instrument_search(MeasuredSearch(), policy=SUMMARY, tracer_provider=provider)
+    with pytest.raises(asyncio.CancelledError):
+        await search.asearch("query")
+
+    [span] = exporter.get_finished_spans()
+    [receipt] = standalone_provider_calls.receipts
+    [booking] = bookings
+    assert span.attributes[semconv.INQTRIX_OUTCOME] == booking["outcome"] == "cancelled"
+    assert span.attributes[semconv.GEN_AI_USAGE_INPUT_TOKENS] == receipt.actual[BudgetMeter.INPUT_TOKENS] == 3
+    assert span.attributes[semconv.GEN_AI_USAGE_OUTPUT_TOKENS] == receipt.actual[BudgetMeter.OUTPUT_TOKENS] == 2
+    assert span.attributes[semconv.INQTRIX_SEARCH_TOOL_CALL_COUNT] == receipt.search_tool_calls == 1
+    assert (booking["input_tokens"], booking["output_tokens"], booking["usage_status"]) == (3, 2, "known")
 
 
 def test_search_span_metadata_and_content_policy(exporter_and_provider):
@@ -870,10 +917,8 @@ def test_wrapper_is_transparent_for_labels_and_capabilities():
     assert instrument_llm(llm, provider_name="fake", policy=SUMMARY) is llm
 
 
-@pytest.mark.parametrize("configured", [False, True])
 def test_bare_complete_exports_the_same_usage_the_ledger_books(
     exporter_and_provider,
-    configured,
 ):
     """A bare `complete()` span carries usage, like every other call path.
 
@@ -884,42 +929,47 @@ def test_bare_complete_exports_the_same_usage_the_ledger_books(
     the ledger books for the same call.
     """
     exporter, provider = exporter_and_provider
-    backend = TextOnlyLLM()
-    if configured:
-        from inqtrix.providers.base import ConfiguredLLMProvider
-        from inqtrix.settings import ModelSettings
-        backend = ConfiguredLLMProvider(backend, ModelSettings())
-    llm = TracingLLMProvider(backend, provider_name="fake", policy=SUMMARY, tracer_provider=provider)
-    state: dict = {}
-
-    assert llm.complete("why?", state=state) == "text-answer"
-
+    llm = TracingLLMProvider(MeasuredTextLLM(), provider_name="fake", policy=SUMMARY, tracer_provider=provider)
+    assert llm.complete("why?") == "text-answer"
     (span,) = exporter.get_finished_spans()
     attrs = dict(span.attributes)
-    # The exported numbers are the accumulator delta — the same source the
-    # ledger and Prometheus read, so the three can never diverge.
     assert attrs["gen_ai.usage.input_tokens"] == 11
     assert attrs["gen_ai.usage.output_tokens"] == 7
     assert "inqtrix.usage_unavailable" not in attrs
 
 
-@pytest.mark.parametrize("configured", [False, True])
-def test_bare_complete_without_state_marks_usage_unavailable(
-    exporter_and_provider,
-    configured,
-):
-    """No accumulator means no usage — say so instead of exporting zero.
+@pytest.mark.parametrize("measured", [True, False])
+def test_text_wrapped_as_metadata_keeps_the_attempt_measurement(exporter_and_provider, measured):
+    exporter, tracer = exporter_and_provider
 
-    Two call sites pass `state=None`. Exporting `0` there would look like a
-    free call; staying silent would let Langfuse invent a number again.
-    A visible marker keeps the gap honest, matching `inqtrix.raw_unavailable`.
-    """
+    class Model(TextOnlyLLM):
+        manages_provider_attempts = measured
+
+        def complete(self, prompt, **kwargs):
+            if measured:
+                from tests.contract._app import record_model_attempt
+
+                record_model_attempt(13, 5)
+            return "visible"
+
+    llm = instrument_llm(Model(), provider_name="simple", policy=SUMMARY, tracer_provider=tracer)
+    reply = llm.complete_with_metadata("question")
+    assert reply.content == "visible"
+    span, = exporter.get_finished_spans()
+    attrs = span.attributes
+    if measured:
+        assert (reply.prompt_tokens, reply.completion_tokens) == (13, 5)
+        assert (attrs["gen_ai.usage.input_tokens"], attrs["gen_ai.usage.output_tokens"]) == (13, 5)
+        assert "inqtrix.usage_unavailable" not in attrs
+    else:
+        assert attrs["inqtrix.usage_unavailable"] is True
+        assert "gen_ai.usage.input_tokens" not in attrs and "gen_ai.usage.output_tokens" not in attrs
+
+
+def test_unmeasured_text_marks_usage_unavailable(exporter_and_provider):
+    """Missing usage stays visible without reporting a zero-token generation."""
     exporter, provider = exporter_and_provider
     backend = TextOnlyLLM()
-    if configured:
-        from inqtrix.providers.base import ConfiguredLLMProvider
-        from inqtrix.settings import ModelSettings
-        backend = ConfiguredLLMProvider(backend, ModelSettings())
     llm = TracingLLMProvider(backend, provider_name="fake", policy=SUMMARY, tracer_provider=provider)
 
     assert llm.complete("why?") == "text-answer"
@@ -939,8 +989,7 @@ def test_wrappers_work_without_any_tracer_provider():
 
 
 @pytest.mark.parametrize("operation", ["complete", "complete_structured", "chat"])
-@pytest.mark.parametrize("configured", [False, True])
-def test_native_calls_keep_one_full_redacted_receipt(exporter_and_provider, monkeypatch, operation, configured):
+def test_native_calls_keep_one_full_redacted_receipt(exporter_and_provider, monkeypatch, operation):
     exporter, provider = exporter_and_provider
     calls = []
     raw = {"provider_extension": {"rows": list(range(200)), "api_key": "NEVER_TRACE_THIS"}}
@@ -956,10 +1005,6 @@ def test_native_calls_keep_one_full_redacted_receipt(exporter_and_provider, monk
         return LLMResponse(content="visible", **common)
 
     monkeypatch.setattr(fake, "complete_with_metadata" if operation == "complete" else operation, metadata)
-    if configured:
-        from inqtrix.providers.base import ConfiguredLLMProvider
-        from inqtrix.settings import ModelSettings
-        fake = ConfiguredLLMProvider(fake, ModelSettings())
     wrapped = TracingLLMProvider(fake, provider_name="fake", policy=FORENSIC, tracer_provider=provider)
     kwargs = {"schema": {}, "schema_name": "test"} if operation == "complete_structured" else {}
     result = getattr(wrapped, operation)([] if operation == "chat" else "question", **kwargs)
@@ -984,23 +1029,22 @@ def test_missing_chat_and_structured_raw_response_is_explicit(exporter_and_provi
 
 def test_metadata_backed_text_call_preserves_controls_and_counts_once(exporter_and_provider, monkeypatch):
     exporter, provider = exporter_and_provider
+    import time
+
+    deadline = time.monotonic() + 30
     fake = MetadataLLM()
-    state = {"total_prompt_tokens": 100, "total_completion_tokens": 50}
     calls = []
 
     def metadata(prompt, **kwargs):
         calls.append((prompt, kwargs))
-        kwargs["state"]["total_prompt_tokens"] += 9
-        kwargs["state"]["total_completion_tokens"] += 4
         return LLMResponse(content="visible", prompt_tokens=9, completion_tokens=4)
 
     monkeypatch.setattr(fake, "complete_with_metadata", metadata)
     wrapped = TracingLLMProvider(fake, provider_name="fake", policy=SUMMARY, tracer_provider=provider)
     assert wrapped.complete("question", system="rules", model="chosen", max_output_tokens=32,
-                            timeout=12, state=state, deadline=12345, reasoning_effort="low") == "visible"
+                            timeout=12, deadline=deadline, reasoning_effort="low") == "visible"
     assert calls == [("question", {"system": "rules", "model": "chosen", "max_output_tokens": 32,
-                                  "timeout": 12, "state": state, "deadline": 12345, "reasoning_effort": "low"})]
-    assert state == {"total_prompt_tokens": 109, "total_completion_tokens": 54}
+                                  "timeout": 12, "deadline": deadline, "reasoning_effort": "low"})]
     (span,) = exporter.get_finished_spans()
     assert (span.attributes["gen_ai.usage.input_tokens"], span.attributes["gen_ai.usage.output_tokens"]) == (9, 4)
 
@@ -1132,20 +1176,21 @@ def test_purpose_survives_copy_context_fan_out(exporter_and_provider):
 
 
 def test_structured_call_binds_its_node_as_the_purpose(exporter_and_provider):
-    """Sixteen agent call sites cross structured_call: binding there
-    attributes all of them without a single call-site edit."""
+    """The generation records the purpose of the structured request."""
     from pydantic import BaseModel
 
-    from inqtrix.providers.gateway import structured_call
+    from inqtrix.providers.gateway import ModelGateway
+    from tests._process_loop import run_on_configured_loop
 
     class _Verdict(BaseModel):
         ok: bool
 
     exporter, provider = exporter_and_provider
     llm = _wrap_llm(SUMMARY, provider)
-    outcome = structured_call(
-        llm, prompt="judge", model_cls=_Verdict, node="agent_deep_review"
-    )
+    gateway = ModelGateway(llm, models=None, platform=None, timeout_seconds=30)
+    outcome = run_on_configured_loop(gateway.complete_structured(
+        gateway.route("agent_deep_review"), "judge", schema=_Verdict,
+    ))
     assert outcome.value is not None and outcome.value.ok is True
     (span,) = exporter.get_finished_spans()
     assert dict(span.attributes)["inqtrix.purpose"] == "agent_deep_review"
@@ -1388,3 +1433,203 @@ def test_the_watch_says_it_with_tracing_off(fresh_thinking_watch, caplog):
         assert _levels(0, 0, 0, sampler=ALWAYS_OFF) == []
 
     assert [record for record in caplog.records if "reasoning tokens" in record.getMessage()]
+
+
+def test_provider_entry_points_count_a_single_attempt_without_a_tracing_sink():
+    from inqtrix.providers.attempts import bind_attempt_observer
+    from tests.providers._stream_contract import AttemptRecorder
+
+    recorder = AttemptRecorder()
+    simple = instrument_llm(TextOnlyLLM(), provider_name="simple", policy=SUMMARY)
+    wrapped = instrument_llm(MetadataLLM(), provider_name="custom", policy=SUMMARY)
+    search = instrument_search(FakeSearch(), policy=SUMMARY)
+    with bind_attempt_observer(recorder):
+        assert simple.is_available() and not recorder.outcomes
+        assert simple.complete_with_metadata("question").content == "text-answer"
+        assert instrument_llm(wrapped, provider_name="same", policy=SUMMARY).complete("question").startswith("answer")
+        assert search.search("question").answer == "the answer"
+        assert wrapped.complete_structured("question", schema={}, schema_name="s").parsed == {"ok": True}
+    assert [entry.usage.input_tokens for entry in recorder.outcomes] == [None, 11, 9, 3]
+
+
+@pytest.mark.asyncio
+async def test_custom_stream_keeps_the_last_measurement_on_close():
+    from contextlib import aclosing
+    from inqtrix.harness.contracts.model import ModelDelta, UsageBlock
+    from inqtrix.providers.attempts import bind_attempt_observer
+    from tests.providers._stream_contract import AttemptRecorder
+
+    class Streaming(FakeLLM):
+        async def astream_chat(self, messages, **options):
+            for count in (3, 5):
+                yield ModelDelta(kind="usage", usage=UsageBlock(input_tokens=2, output_tokens=count))
+            yield ModelDelta(kind="text", text="text")
+
+    recorder = AttemptRecorder()
+    wrapped = instrument_llm(Streaming(), provider_name="custom", policy=SUMMARY)
+    with bind_attempt_observer(recorder):
+        async with aclosing(wrapped.astream_chat([])) as parts:
+            assert (await anext(parts)).usage.output_tokens == 3
+            assert (await anext(parts)).usage.output_tokens == 5
+    outcome, = recorder.outcomes
+    assert outcome.status == "unknown" and outcome.usage.output_tokens == 5
+    assert not outcome.usage.output_final
+
+
+def test_a_successful_sync_attempt_does_not_inherit_the_callers_exception():
+    from inqtrix.providers.attempts import bind_attempt_observer
+    from tests.providers._stream_contract import AttemptRecorder
+
+    seen = AttemptRecorder()
+    wrapped = instrument_llm(FakeLLM(), provider_name="simple", policy=SUMMARY)
+    with bind_attempt_observer(seen):
+        try:
+            raise ValueError("outside the provider")
+        except ValueError:
+            assert wrapped.complete("question") == "text-answer"
+    assert seen.statuses == ["ok"]
+
+
+def test_measured_custom_text_and_metadata_each_emit_one_usage_receipt():
+    from inqtrix.providers.attempts import bind_attempt_observer
+    from tests.providers._stream_contract import AttemptRecorder
+
+    seen = AttemptRecorder()
+    wrapped = instrument_llm(MeasuredTextLLM(), provider_name="simple", policy=SUMMARY)
+    with bind_attempt_observer(seen):
+        wrapped.complete("question")
+        delegated = instrument_llm(FakeLLM(), provider_name="simple", policy=SUMMARY)
+        delegated.complete_with_metadata("question")
+    assert [(entry.usage.input_tokens, entry.usage.output_tokens) for entry in seen.outcomes] == [(11, 7), (11, 7)]
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_stream_does_not_invent_zero_usage_but_an_explicit_zero_is_preserved():
+    from inqtrix.harness.contracts.model import ModelDelta, UsageBlock
+    from inqtrix.providers.attempts import bind_attempt_observer
+    from tests.providers._stream_contract import AttemptRecorder
+
+    class Bare(FakeLLM):
+        def chat(self, messages, **kwargs):
+            return ChatTurn(text="ok")
+
+    class Explicit(Bare):
+        async def astream_chat(self, messages, **kwargs):
+            yield ModelDelta(kind="usage", usage=UsageBlock(input_tokens=0, output_tokens=0))
+            yield ModelDelta(kind="finish", finish_reason="stop")
+
+    seen = AttemptRecorder()
+    with bind_attempt_observer(seen):
+        bare = instrument_llm(Bare(), provider_name="simple", policy=SUMMARY)
+        await bare.achat([])
+        for wrapped in (bare, instrument_llm(Explicit(), provider_name="explicit", policy=SUMMARY)):
+            assert [delta async for delta in wrapped.astream_chat([])]
+    assert [entry.usage.input_tokens for entry in seen.outcomes] == [None, None, 0]
+
+
+def test_the_embedding_span_and_ledger_use_the_sdk_measurement(exporter_and_provider, monkeypatch):
+    import httpx
+
+    from inqtrix.providers.embeddings import OpenAICompatibleEmbeddings
+    from tests.providers._sdk_transport import sdk_async_client
+
+    exporter, provider = exporter_and_provider
+    rows = []
+    monkeypatch.setattr("inqtrix.providers.tracing._usage_sink", lambda **row: rows.append(row))
+    embeddings = OpenAICompatibleEmbeddings(api_key="test-key", base_url="https://embed.invalid")
+    embeddings._client = embeddings._client.with_options(http_client=sdk_async_client(lambda _: httpx.Response(
+        200, json={"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+                   "model": "m", "usage": {"prompt_tokens": 23, "total_tokens": 23}},
+    )))
+    wrapped = instrument_embeddings(embeddings, policy=SUMMARY, tracer_provider=provider)
+    assert wrapped.embed_query("abc") == [0.1]
+    span, = exporter.get_finished_spans()
+    assert span.attributes["inqtrix.provider.attempts"] == 1
+    assert span.attributes["gen_ai.usage.input_tokens"] == 23
+    assert [row["input_tokens"] for row in rows] == [23]
+
+
+def test_the_generation_and_attempt_rows_agree_on_retry_usage(exporter_and_provider, monkeypatch):
+    import httpx
+
+    from inqtrix.providers import base
+    from tests.providers.test_async_transport import Gateway, _completion, _openai
+
+    exporter, provider = exporter_and_provider
+    monkeypatch.setattr(base, "_retry_delay_seconds", lambda *_args, **_kwargs: 0.04)
+    rows = []
+    monkeypatch.setattr("inqtrix.providers.tracing._usage_sink", lambda **row: rows.append(row))
+    billed = httpx.Response(429, json={
+        "error": {"message": "busy"},
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3,
+                  "prompt_tokens_details": {"cached_tokens": 4},
+                  "completion_tokens_details": {"reasoning_tokens": 2}},
+    })
+    llm = instrument_llm(_openai(Gateway(billed, _completion())), provider_name="azure",
+                         tracer_provider=provider, policy=SUMMARY)
+    assert llm.complete("question") == "ok"
+    span, = exporter.get_finished_spans()
+    assert span.attributes["inqtrix.provider.attempts"] == len(rows) == 2
+    assert span.attributes["inqtrix.capacity.class"] == "exploration"
+    assert span.attributes["inqtrix.capacity.wait_count"] == 1
+    assert span.attributes["inqtrix.capacity.wait_seconds"] > 0
+    assert span.attributes["langfuse.observation.metadata.capacity_wait_count"] == 1
+    assert span.attributes["gen_ai.usage.input_tokens"] == sum(row["input_tokens"] for row in rows) == 10
+    assert span.attributes["gen_ai.usage.output_tokens"] == sum(row["output_tokens"] for row in rows) == 5
+    details = json.loads(span.attributes["langfuse.observation.usage_details"])
+    assert details == {"input": 6, "input_cached_tokens": 4, "output": 3, "output_reasoning_tokens": 2, "total": 15}
+
+
+@pytest.mark.asyncio
+async def test_two_independent_requests_in_one_custom_call_each_reach_the_ledger(monkeypatch):
+    import time
+    from inqtrix.providers.attempts import AttemptUsage, call_with_retries
+
+    class Multiple(FakeLLM):
+        manages_provider_attempts = True
+
+        async def acomplete(self, prompt, **kwargs):
+            async def send(attempt):
+                attempt.usage = AttemptUsage(input_tokens=2, output_tokens=1)
+                return "ok"
+
+            replies = []
+            for model in ("first", "second"):
+                replies.append(await call_with_retries(
+                    send, provider_label="test", model=model, operation="complete",
+                    deadline=time.monotonic() + 10, outer_deadline=None, timeout_label="test",
+                ))
+            return " ".join(replies)
+
+    rows = []
+    monkeypatch.setattr("inqtrix.providers.tracing._usage_sink", lambda **row: rows.append(row))
+    llm = instrument_llm(Multiple(), provider_name="custom", policy=SUMMARY)
+    assert await llm.acomplete("q") == "ok ok"
+    assert [(r["model"], r["input_tokens"]) for r in rows] == [("first", 2), ("second", 2)]
+
+
+def test_a_refused_embedding_before_dispatch_books_nothing(monkeypatch):
+    from inqtrix.harness.contracts.errors import AgentCancelled
+
+    class Stopped(FakeEmbeddings):
+        def embed_query(self, text, **kwargs):
+            raise AgentCancelled("Stopped before dispatch.")
+
+    rows = []
+    monkeypatch.setattr("inqtrix.providers.tracing._usage_sink", lambda **row: rows.append(row))
+    with pytest.raises(AgentCancelled):
+        instrument_embeddings(Stopped(), policy=SUMMARY).embed_query("abc")
+    assert rows == []
+
+
+def test_a_broken_usage_sink_never_replaces_the_response_or_the_failure(monkeypatch, caplog):
+    def fail(**row):
+        raise RuntimeError("sink broke")
+
+    monkeypatch.setattr("inqtrix.providers.tracing._usage_sink", fail)
+    wrapped = instrument_llm(FakeLLM(), provider_name="custom", policy=SUMMARY)
+    assert wrapped.complete("hello") == "text-answer"
+    broken = instrument_llm(FakeLLM(fail=True), provider_name="custom", policy=SUMMARY)
+    with pytest.raises(RuntimeError, match="backend down"):
+        broken.complete_with_metadata("question")
+    assert any("usage" in record.message.lower() for record in caplog.records)

@@ -1,9 +1,6 @@
 """The runtime of the harness (K2): where operations meet the agent framework.
 
-Only the composition root imports this package; the kernel and the plugins never do.
+Only the composition root imports it; the kernel and the plugins never do. The package
+itself imports nothing: the composition root asks :func:`~inqtrix.harness.runtime.graph_build.runtime_available`
+before it loads a module that needs the ``agent`` extra.
 """
-
-from inqtrix.harness.runtime.middleware.turn_hooks import build_turn_middleware
-from inqtrix.harness.runtime.tool_binding import ToolHost, build_model_tools, project_result
-
-__all__ = ["ToolHost", "build_model_tools", "build_turn_middleware", "project_result"]

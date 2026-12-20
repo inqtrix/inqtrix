@@ -1,9 +1,9 @@
-"""Unit tests for the shared run-event expansion and store selection.
+"""Unit tests for the shared run-event reading and store selection.
 
-``expand_run_event`` is the single implementation of the snapshot-
-companion rule both store backends emit through; the selection bridge
-``build_run_store`` is the startup guard that rejects contradictory
-backend combinations loudly.
+``expand_run_event`` is the single implementation of the rule both store
+backends write through: an event that carries a snapshot sets the run's and
+is its one row; the selection bridge ``build_run_store`` is the startup
+guard that rejects contradictory backend combinations loudly.
 """
 
 from __future__ import annotations
@@ -32,7 +32,6 @@ def test_plain_event_passes_through_unexpanded():
     new_snapshot, events = expand_run_event(
         "inqtrix.run.queued",
         {"status": "queued", "queue_position": 1},
-        status="queued",
     )
     assert new_snapshot is None
     assert events == [
@@ -40,28 +39,24 @@ def test_plain_event_passes_through_unexpanded():
     ]
 
 
-def test_snapshot_payload_emits_companion_before_carrier():
+def test_a_snapshot_sets_the_runs_snapshot_and_rides_its_carrier_alone():
+    """No companion row: the carrier keeps the snapshot in its payload, and the run's snapshot takes it."""
     snapshot = {"current_node": "answer", "done": True}
     new_snapshot, events = expand_run_event(
         "inqtrix.run.completed",
         {"status": "completed", "snapshot": snapshot},
-        status="completed",
     )
     assert new_snapshot == snapshot
-    assert [event_type for event_type, _ in events] == [
-        "inqtrix.run.snapshot",
-        "inqtrix.run.completed",
-    ]
-    assert events[0][1] == {"status": "completed", "snapshot": snapshot}
+    assert events == [("inqtrix.run.completed", {"status": "completed", "snapshot": snapshot})]
 
 
-def test_snapshot_event_itself_gets_no_companion():
-    _, events = expand_run_event(
-        "inqtrix.run.snapshot",
-        {"status": "running", "snapshot": {"done": False}},
-        status="running",
+def test_a_child_row_never_sets_its_parents_snapshot():
+    new_snapshot, events = expand_run_event(
+        "inqtrix.agent.child.progress",
+        {"child_run_id": "run_child", "snapshot": {"current_node": "search"}},
     )
-    assert [event_type for event_type, _ in events] == ["inqtrix.run.snapshot"]
+    assert new_snapshot is None
+    assert [event_type for event_type, _ in events] == ["inqtrix.agent.child.progress"]
 
 
 # ------------------------------------------------------------------ #
@@ -303,10 +298,8 @@ def test_a_missing_payload_never_claims_a_clip() -> None:
 def test_the_row_view_lifts_the_question_from_where_it_actually_lives() -> None:
     """The submitted question is a TOP-LEVEL payload key.
 
-    Written after a live check found the button missing: the lift had
-    copied ``origin_key``'s path, and that one lives under ``body``. The
-    decision tests above all passed, because they set ``question_full``
-    by hand and never exercised the lookup.
+    The row view reads ``question`` from the payload root and
+    ``origin_key`` from its nested ``body``.
     """
     from inqtrix.runs.postgres_store import _row_view
 
@@ -387,14 +380,18 @@ def test_an_agent_summary_states_where_the_event_stream_stood() -> None:
     assert summary["last_event_sequence"] == 15
 
 
-def test_a_standard_summary_keeps_its_exact_historical_key_set() -> None:
+def test_a_standard_summary_states_where_the_event_stream_stood() -> None:
+    """Every run carries the position, not only the runs that park: a client
+    lays the summary over the stream of any run, and after a broken frame
+    chain it resets the run from its summary."""
     summary = build_run_summary(
-        _Record(event_seq=15),
+        _Record(mode="research", event_seq=15),
         queue_position=1,
         access={"mode": "owner"},
     )
 
-    assert "last_event_sequence" not in summary
+    assert "kind" not in summary
+    assert summary["last_event_sequence"] == 15
 
 
 def test_a_record_view_without_the_field_still_summarizes() -> None:

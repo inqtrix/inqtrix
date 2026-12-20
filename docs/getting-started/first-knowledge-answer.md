@@ -119,7 +119,8 @@ curl -N http://localhost:5100/v1/runs/run_.../events
 
 | Event | Meaning |
 |-------|---------|
-| `inqtrix.run.queued` / `inqtrix.run.snapshot` | Lifecycle and state-patch events. |
+| `inqtrix.run.queued` / `inqtrix.run.started` | Lifecycle events; an event that carries a `snapshot` sets the run's snapshot with it. |
+| `inqtrix.agent.phase.changed` | One of the run's phases changed its state: `contextualize` and `decompose` (each only where the run takes that step), `retrieve`, `gate` (only with the gate on; a further round enters `retrieve` again) and `answer`. |
 | `inqtrix.knowledge.profile.resolved` | Which profile actually runs, with `degraded_stages`. |
 | `inqtrix.knowledge.retrieval.completed` | Retrieval pass finished, candidate counts. |
 | `inqtrix.knowledge.gate.evaluated` | Sufficiency-gate verdict per round. |

@@ -13,6 +13,7 @@ import { ExplorerSortMenu } from '@/features/project/ExplorerSortMenu'
 import { orderPinnedExplorerItems, sortExplorerFolders, sortExplorerItems } from '@/features/project/explorerSort'
 import type { ExplorerSortMode } from '@/features/project/explorerSort'
 import { Button } from '@/components/ui/button'
+import { Dialog } from '@/components/ui/dialog'
 import {
   EXPLORER_LIST_ACTION_CLASS_NAME,
   ExplorerFolderRow,
@@ -109,6 +110,11 @@ export function AgentSessionRail({
   const [collapsedGroupIds, setCollapsedGroupIds] = useState<ReadonlySet<string>>(() => new Set())
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null)
   const [groupTitleDraft, setGroupTitleDraft] = useState('')
+  // Deleting cannot be undone: a session is gone for good, and a folder sets
+  // its sessions loose, so both ask once first.
+  const [pendingDelete, setPendingDelete] = useState<
+    { id: string; kind: 'folder' | 'session'; title: string } | null
+  >(null)
   const reduceMotion = useReducedMotion()
   const [titleDraft, setTitleDraft] = useState('')
   const listRef = useRef<HTMLDivElement | null>(null)
@@ -437,7 +443,7 @@ export function AgentSessionRail({
               destructive: true,
               icon: <Trash2 className="icon-sm" />,
               label: t.agent.sessions.delete,
-              onSelect: () => onDeleteSession(session.id),
+              onSelect: () => setPendingDelete({ id: session.id, kind: 'session', title: session.title }),
             }] : []),
           ]}
           active={selectedSessionId === session.id}
@@ -527,9 +533,9 @@ export function AgentSessionRail({
         </p>
       )}
       <ScrollArea className="min-h-0 flex-1">
-        <div className="inqtrix-explorer-list space-y-0.5 px-2 pb-2" ref={listRef}>
+        <div className="inqtrix-explorer-list space-y-1.5 px-2 pb-2" ref={listRef}>
           {pinned.length > 0 && (
-            <div className="space-y-0.5 pb-1">
+            <div className="space-y-1.5 pb-1">
               <ExplorerSectionLabel>{t.agent.canvas.pinned}</ExplorerSectionLabel>
               {pinned.map((session) =>
                 renderSession(session, false, undefined, 0, 0))}
@@ -567,7 +573,7 @@ export function AgentSessionRail({
             return (
               <div
                 className={cn(
-                  'relative space-y-0.5 rounded-md transition-colors',
+                  'relative space-y-1.5 rounded-md transition-colors',
                   showDropFrame && 'bg-brand-subtle/45',
                   draggedGroupId === group.id
                     && 'scale-[0.995] opacity-80 shadow-float ring-1 ring-ring/40',
@@ -609,7 +615,7 @@ export function AgentSessionRail({
                         </DropdownMenuItem>
                         <DropdownMenuItem
                           className="text-destructive focus:text-destructive"
-                          onSelect={() => onDeleteSessionGroup(group.id)}
+                          onSelect={() => setPendingDelete({ id: group.id, kind: 'folder', title: group.title })}
                         >
                           <Trash2 className="icon-sm" />
                           {t.agent.sessions.deleteFolder}
@@ -651,7 +657,7 @@ export function AgentSessionRail({
                       initial={reduceMotion ? false : { height: 0, opacity: 0 }}
                       transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
                     >
-                      <div className="space-y-0.5">
+                      <div className="space-y-1.5">
                         {(isCollapsed || members.length === 0) && showDropFrame ? (
                           <div className="rounded-md border border-dashed border-brand/30 px-2 py-1.5 text-center t-meta-sm font-semibold text-brand">
                             {t.agent.sessions.dropIntoFolder}
@@ -673,7 +679,7 @@ export function AgentSessionRail({
           })}
           <div
             className={cn(
-              'space-y-0.5 rounded-md transition-colors',
+              'space-y-1.5 rounded-md transition-colors',
               sessionDropTarget?.groupId === null && 'bg-brand-subtle/45',
             )}
             data-agent-session-section
@@ -684,7 +690,7 @@ export function AgentSessionRail({
                 fully-foldered rail could never un-group a session again
                 (review find). */}
             {orderedGroups.length > 0 && (
-              <div className="flex min-h-control-sm items-center gap-2 rounded-md px-1.5 t-caption text-foreground/65">
+              <div className="flex min-h-control-sm items-center gap-2 rounded-md px-1.5 t-caption text-muted-foreground">
                 <Folder className="icon-sm shrink-0" />
                 <span className="truncate">{t.agent.sessions.ungrouped}</span>
               </div>
@@ -699,6 +705,37 @@ export function AgentSessionRail({
           </div>
         </div>
       </ScrollArea>
+      <Dialog
+        closeLabel={t.common.close}
+        footer={(
+          <>
+            <Button onClick={() => setPendingDelete(null)} type="button" variant="outline">{t.common.cancel}</Button>
+            <Button
+              data-agent-session-confirm-delete
+              onClick={() => {
+                if (pendingDelete?.kind === 'session') onDeleteSession(pendingDelete.id)
+                if (pendingDelete?.kind === 'folder') onDeleteSessionGroup(pendingDelete.id)
+                setPendingDelete(null)
+              }}
+              type="button"
+              variant="destructive"
+            >
+              {t.agent.sessions.deleteConfirm}
+            </Button>
+          </>
+        )}
+        onClose={() => setPendingDelete(null)}
+        open={pendingDelete !== null}
+        title={pendingDelete?.kind === 'folder' ? t.agent.sessions.deleteFolderQuestion : t.agent.sessions.deleteQuestion}
+      >
+        <p className="t-body text-foreground">
+          {pendingDelete
+            ? (pendingDelete.kind === 'folder'
+              ? t.agent.sessions.deleteFolderConsequence(pendingDelete.title)
+              : t.agent.sessions.deleteConsequence(pendingDelete.title))
+            : null}
+        </p>
+      </Dialog>
     </aside>
   )
 }

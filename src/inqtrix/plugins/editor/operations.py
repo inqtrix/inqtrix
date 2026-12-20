@@ -19,7 +19,6 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from inqtrix.harness.contracts.context import ExecutionContext
 from inqtrix.harness.contracts.errors import OperationError
 from inqtrix.harness.contracts.operations import HandlerContext, InvocationStatus, OperationHandler, OperationResult
-from inqtrix.harness.contracts.ports import SegmentHost
 from inqtrix.harness.contracts.sources import MaterialReadInput, MaterialReadOutput, read_material_window
 from inqtrix.pagination import decode_cursor
 from inqtrix.project.editor_patch_ports import PatchRevisionConflict
@@ -108,7 +107,6 @@ def _editor_version_prefix(document) -> str:
 async def _readable_for_the_other_subjects(
     document_id: str,
     ctx: ExecutionContext,
-    host: SegmentHost,
     read: Callable[..., Awaitable[Any]],
 ) -> None:
     """Where another editor continues the run, a document without a pinned target must be readable for the owner too.
@@ -120,7 +118,7 @@ async def _readable_for_the_other_subjects(
     """
     if ctx.pins.target_document_id:
         return
-    subjects = host.subjects(ctx)
+    subjects = ctx.host.subjects(ctx)
     if subjects is None:
         raise OperationError.domain("editor.document_not_found", "Document not found.", http_status=404)
     for visible_to in subjects[1:]:
@@ -132,9 +130,8 @@ async def _readable_for_the_other_subjects(
 
 def build_document_handlers(
     service: "EditorPersistenceService",
-    host: SegmentHost,
 ) -> dict[str, Callable[[Any, ExecutionContext], Awaitable[BaseModel]]]:
-    """The handlers of the two document readers over *service*, by operation; *host* names the reader."""
+    """The handlers of the two document readers over *service*, by operation; the segment's host names the reader."""
 
     async def _read_context(
         payload: DocumentContextInput, ctx: ExecutionContext
@@ -148,13 +145,13 @@ def build_document_handlers(
         except ValueError as exc:
             raise OperationError.domain("context.invalid_read", "Invalid comment cursor.") from exc
         await _readable_for_the_other_subjects(
-            payload.document_id, ctx, host,
+            payload.document_id, ctx,
             lambda document_id, *, visible_to: service.get_document(document_id, visible_to=visible_to),
         )
         try:
             document, comments, cursor = await service.get_document_context(
                 payload.document_id,
-                visible_to=host.visible_to(ctx),
+                visible_to=ctx.host.visible_to(ctx),
                 comment_limit=payload.comment_limit,
                 comment_after=after,
                 include_comments=payload.include_comments,
@@ -209,11 +206,11 @@ def build_document_handlers(
         if len(payload.query.strip()) < 2:
             raise OperationError.domain("editor.search_query_invalid", "The search text needs at least two characters.")
         await _readable_for_the_other_subjects(
-            payload.document_id, ctx, host,
+            payload.document_id, ctx,
             lambda document_id, *, visible_to: service.get_document(document_id, visible_to=visible_to),
         )
         try:
-            document = await service.get_document_for_ai(payload.document_id, visible_to=host.visible_to(ctx))
+            document = await service.get_document_for_ai(payload.document_id, visible_to=ctx.host.visible_to(ctx))
         except DocumentNotFound as exc:
             raise OperationError.domain("editor.document_not_found", "Document not found.", http_status=404) from exc
         except CollaborationProjectionUnavailable as exc:
@@ -288,9 +285,8 @@ def _caller_user_id(principal: Any) -> uuid.UUID | None:
 
 def build_patch_handlers(
     service: "EditorPatchService",
-    host: SegmentHost,
 ) -> dict[str, Callable[[Any, ExecutionContext], Awaitable[BaseModel]]]:
-    """The handler of the patch proposal over *service*, by operation; *host* names the proposer.
+    """The handler of the patch proposal over *service*, by operation; the segment's host names the proposer.
 
     A thin wrapper only: the visibility rule and the revision snapshot live
     in the service.
@@ -302,7 +298,7 @@ def build_patch_handlers(
         if ctx.pins.target_document_id and ctx.pins.target_document_id != payload.document_id:
             raise OperationError.domain("editor.wrong_target", "The assignment targets a different editor document.")
         await _readable_for_the_other_subjects(
-            payload.document_id, ctx, host,
+            payload.document_id, ctx,
             lambda document_id, *, visible_to: service.assert_document_visible(document_id, visible_to=visible_to),
         )
         try:
@@ -313,9 +309,9 @@ def build_patch_handlers(
                 edits=[edit.model_dump() for edit in payload.edits],
                 summary=payload.summary,
                 warnings=[],
-                created_by_user_id=_caller_user_id(host.principal(ctx)),
-                visible_to=host.visible_to(ctx),
-                principal=host.principal(ctx),
+                created_by_user_id=_caller_user_id(ctx.host.principal(ctx)),
+                visible_to=ctx.host.visible_to(ctx),
+                principal=ctx.host.principal(ctx),
                 expected_revision=payload.expected_revision,
             )
         except DocumentNotFound as exc:

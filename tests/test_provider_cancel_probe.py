@@ -15,10 +15,13 @@ import time
 
 import pytest
 
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.providers import base as provider_base
 from inqtrix.providers.attempts import _sleep_before_retry, call_with_retries, observe_retries
 from inqtrix.providers.base import provider_cancel_scope
+
+
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
 
 
 class _RetryableError(Exception):
@@ -30,7 +33,7 @@ class _RetryableError(Exception):
 def _call_with_retries(create, notices):
     """One logical call through the one retry loop; its retries land in *notices*."""
 
-    async def send():
+    async def send(_settlement):
         return create()
 
     with observe_retries("model") as retries:

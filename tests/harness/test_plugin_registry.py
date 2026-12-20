@@ -13,6 +13,7 @@ import pytest
 from pydantic import BaseModel
 
 from inqtrix.harness import PluginRegistry, RegistryFrozen, UnknownOperation, builtins_manifest
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.operations import (
     ApprovalRule,
     Effect,
@@ -26,6 +27,7 @@ from inqtrix.harness.contracts.operations import (
 )
 from inqtrix.harness.contracts.evidence import SourceKind
 from inqtrix.harness.contracts.plugins import BUILTIN_PLUGIN_ID, PLUGIN_CONTRACT_VERSION, PluginManifest
+from inqtrix.harness.contracts.progress import ProgressSpec, ProgressStage, ProgressUnit
 from tests._catalog import declared_catalog
 
 FREE = ApprovalRule(strict=GateMode.FREE, balanced=GateMode.FREE, autonomous=GateMode.FREE)
@@ -52,6 +54,7 @@ def _operation(operation_id: str, *, tool: str | None = None, **changes) -> Oper
         "effect": Effect.READ,
         "idempotent": True,
         "execution_kind": ExecutionKind.INLINE,
+        "budget_purpose": BudgetPurpose.EXTRACTION,
         "approval": FREE,
         "handler": _handler,
         "presentation": Presentation(label_key=f"agent.tools.{operation_id}"),
@@ -157,7 +160,7 @@ def test_the_published_manifest_names_the_risk_of_each_operation_in_order():
 
     shown_plainly = {
         "icon_key": "generic", "group_key": "", "gate_title_key": "", "gate_hint_key": "", "approval_row": "",
-        "renderer_id": "tool.generic", "timeline": "row", "gate_context": [],
+        "renderer_id": "tool.generic", "timeline": "row", "gate_context": [], "progress": None,
     }
     assert registry.manifest() == [
         {"id": "alpha.read", "version": 1, "summary": "A probe.", "effect": "read", "read_only": True,
@@ -167,9 +170,41 @@ def test_the_published_manifest_names_the_risk_of_each_operation_in_order():
          "destructive": False, "idempotent": False, "tool": None, "label_key": "agent.tools.alpha.write",
          "icon_key": "canvas", "group_key": "drafts", "gate_title_key": "agent.timeline.alphaTitle",
          "gate_hint_key": "agent.timeline.alphaHint", "approval_row": "alpha_writes", "renderer_id": "gate.fanout",
-         "timeline": "row", "gate_context": ["answer_form", "recency"], "skill_restrictable": False,
+         "timeline": "row", "gate_context": ["answer_form", "recency"], "progress": None, "skill_restrictable": False,
          "always_gated": False},
     ]
+
+
+def test_the_published_manifest_names_the_stages_of_an_operations_progress():
+    """The interface names a frame's stage by the label its operation declares, never by the stage's id."""
+    reading = ProgressSpec(
+        stages=(
+            ProgressStage(stage_id="read", label_key="agent.progress.alpha.read"),
+            ProgressStage(stage_id="verify", label_key="agent.progress.alpha.verify"),
+        ),
+        unit=ProgressUnit.WINDOW,
+    )
+    registry = PluginRegistry()
+    registry.register_plugin(
+        _manifest(
+            "alpha",
+            _operation("alpha.read", presentation=Presentation(label_key="agent.tools.alpha.read", progress=reading)),
+            _operation("alpha.list"),
+        )
+    )
+    registry.freeze()
+
+    published = {entry["id"]: entry["progress"] for entry in registry.manifest()}
+    assert published == {
+        "alpha.read": {
+            "stages": [
+                {"stage_id": "read", "label_key": "agent.progress.alpha.read"},
+                {"stage_id": "verify", "label_key": "agent.progress.alpha.verify"},
+            ],
+            "unit": "window",
+        },
+        "alpha.list": None,
+    }
 
 
 @pytest.mark.parametrize(
@@ -282,7 +317,7 @@ def test_no_plugin_takes_the_kernels_own_id():
     from inqtrix.plugins import PluginPorts, bootstrap
 
     started = PluginRegistry()
-    bootstrap(started, PluginPorts(segment_host=object()))
+    bootstrap(started, PluginPorts())
     assert started.plugins()[0].plugin_id == BUILTIN_PLUGIN_ID
     assert declared_catalog().plugins()[0].plugin_id == BUILTIN_PLUGIN_ID
 
@@ -340,3 +375,11 @@ def test_a_tool_checked_under_a_name_the_rules_do_not_allow_stops_the_start(regi
     with pytest.raises(ValueError, match=rule):
         registry.freeze()
     assert not registry.frozen
+
+
+@pytest.mark.parametrize("purpose", [None, "other", BudgetPurpose.UNATTRIBUTED])
+def test_an_operation_must_declare_a_concrete_budget_purpose(purpose):
+    registry = PluginRegistry()
+    registry.register_plugin(_manifest("probe", _operation("probe.read", budget_purpose=purpose)))
+    with pytest.raises(ValueError, match="probe.read"):
+        registry.freeze()

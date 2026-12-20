@@ -1,13 +1,11 @@
 """Request rules of the OpenAI models, read by the OpenAI-compatible adapters.
 
-The card says which API carries a model (:class:`~inqtrix.model_cards.OpenAIRules`)
-and which reasoning efforts the model knows. The API decides which of them can be
-sent: Chat Completions takes no ``max`` (Azure answers "Supported values are:
-'none', 'low', 'medium', 'high', and 'xhigh'"), the Responses API takes every
-effort of the card. :func:`effort_to_send` turns a requested effort into the value
-a request carries, the same way for every OpenAI-compatible adapter. A model
-without OpenAI rules (no card, or another vendor behind an OpenAI-compatible
-gateway) keeps the adapter's or gateway's own handling.
+A card with OpenAI rules (:class:`~inqtrix.model_cards.OpenAIRules`) runs on the
+Responses API, which takes every reasoning effort the card lists.
+:func:`effort_to_send` turns a requested effort into the value a request carries,
+the same way for every OpenAI-compatible adapter. A model without OpenAI rules (no
+card, or another vendor behind an OpenAI-compatible gateway) keeps the adapter's
+or gateway's own handling.
 """
 
 from __future__ import annotations
@@ -20,11 +18,6 @@ from inqtrix.providers.base import validate_reasoning_effort
 
 log = logging.getLogger(__name__)
 
-CHAT_COMPLETIONS_EFFORTS: frozenset[str] = frozenset(
-    {"none", "minimal", "low", "medium", "high", "xhigh"}
-)
-"""The efforts the Chat Completions API accepts at all; ``max`` needs the Responses API."""
-
 _warned: set[tuple[str, str, str]] = set()
 _warned_lock = threading.Lock()
 
@@ -36,7 +29,7 @@ def openai_rules(model: str) -> OpenAIRules | None:
 
 
 def reasoning_levels(model: str) -> list[str] | None:
-    """The efforts the API of *model* can send, in the card's order.
+    """The efforts a request of *model* can carry: every level of its card, in the card's order.
 
     ``None`` when *model* has no OpenAI rules: the adapter then adds no limit of
     its own to what the card or the gateway says.
@@ -44,9 +37,7 @@ def reasoning_levels(model: str) -> list[str] | None:
     card = resolve_model_card(model) if model else None
     if card is None or card.openai is None:
         return None
-    if card.openai.api == "responses":
-        return list(card.reasoning_levels)
-    return [level for level in card.reasoning_levels if level in CHAT_COMPLETIONS_EFFORTS]
+    return list(card.reasoning_levels)
 
 
 def effort_to_send(model: str, effort: str, *, label: str) -> str | None:

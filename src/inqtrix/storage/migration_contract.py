@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Final
 
-SCHEMA_HEAD_REVISION: Final = "0105_account_model_provider"
+SCHEMA_HEAD_REVISION: Final = "0115_agent_overrides_tier"
 """Single Alembic head shipped by this source tree."""
 
 TENANT_RLS_POLICY: Final = "tenant_isolation"
@@ -74,6 +74,7 @@ _TENANT_POLICY_EXPRESSION: Final[re.Pattern[str]] = re.compile(
 TENANT_RLS_TABLES: Final[tuple[str, ...]] = (
     "account_preferences",
     "agent_feedback",
+    "agent_inputs",
     "agent_memory_candidates",
     "agent_session_groups",
     "agent_sessions",
@@ -127,6 +128,7 @@ TENANT_RLS_TABLES: Final[tuple[str, ...]] = (
     "run_approvals",
     "run_artifact_revisions",
     "run_artifacts",
+    "run_budget_accounts",
     "run_clarifications",
     "run_events",
     "run_plan_tasks",

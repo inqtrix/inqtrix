@@ -1,0 +1,40 @@
+{
+  "note": "The templates a transcript line can name (inqtrix.agent.narration, template_key) with the parameters each takes, and the codes a parameter can carry: harness.contracts.narration.NARRATION_TEMPLATES and NARRATION_CODES. tests/harness/test_narration_payload.py holds this file equal to the server's; narrationTemplates.parity.test.ts holds a desk text in de and en for each template and each code.",
+  "templates": {
+    "agent_limit_tokens_narration": [],
+    "agent_limit_wall_seconds_extendable": [],
+    "agent_limit_tokens_extendable": [],
+    "agent_limit_cost_micros_extendable": [],
+    "agent_limit_tokens_fixed": [],
+    "agent_limit_cost_micros_fixed": [],
+    "agent_limit_model_calls_extendable": ["ceiling", "current", "proposed"],
+    "agent_limit_model_calls_fixed": ["current"],
+    "agent_limit_tool_calls_extendable": ["ceiling", "current", "proposed", "used"],
+    "agent_limit_tool_calls_fixed": ["current", "used"],
+    "agent_memory_detail_unavailable": [],
+    "agent_memory_candidates_failed": [],
+    "kernel_review_running": [],
+    "kernel_review_waived": ["tier"],
+    "kernel_review_unavailable": [],
+    "kernel_review_failed": [],
+    "kernel_review_result_missing": [],
+    "kernel_review_schema_invalid": [],
+    "kernel_review_budget_exhausted": [],
+    "kernel_review_context": [],
+    "kernel_review_findings_revising": ["count"],
+    "kernel_review_finished": [],
+    "kernel_review_stopped": [],
+    "kernel_child_finished": ["coverage", "title"],
+    "kernel_context_compacted": ["count"],
+    "kernel_batchguard_ask_first": [],
+    "kernel_batchguard_bundled": [],
+    "kernel_recovery_context_window": [],
+    "kernel_recovery_tool_arguments": [],
+    "kernel_recovery_required_tool": [],
+    "kernel_recovery_context_budget": [],
+    "kernel_recovery_stream_interrupted": []
+  },
+  "codes": {
+    "coverage": ["complete", "partial"]
+  }
+}

@@ -344,6 +344,29 @@ def test_the_engine_goes_after_the_stores_and_the_last_ledger_rows(
     assert order == ["store", "usage", "engine"]
 
 
+def test_the_live_channel_closes_after_the_stores_and_only_once_drained(recorder: _Recorder) -> None:
+    order: list[str] = []
+
+    class _Store:
+        async def aclose(self) -> None:
+            order.append("store")
+
+    class _Channel:
+        async def aclose(self) -> None:
+            order.append("channel")
+
+    drained = _worker(_Loop())
+    drained.container.live_channel = _Channel()
+    drained.stores.append(_Store())
+    asyncio.run(_stop_by_signal(drained))
+    busy = _worker(_Loop(drained=False))
+    busy.container.live_channel = _Channel()
+    with pytest.raises(_Exited):
+        asyncio.run(_stop_by_signal(busy))
+
+    assert order == ["store", "channel"], "a body still running publishes its wakes until the process leaves"
+
+
 def test_a_body_still_running_keeps_the_engine(recorder: _Recorder) -> None:
     worker = _worker(_Loop(drained=False))
 

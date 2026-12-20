@@ -119,30 +119,77 @@ describe('gateActionRow (full text, never truncated)', () => {
       {
         tool: 'analyze_document',
         args: { document_ids: ['kd_a', 'kd_b'], objective: 'Regeln', fields: [field] },
-        targets: ['Betriebsanweisung Pilot', 'kd_b', field],
+        targets: [
+          { kind: 'document', label: 'Betriebsanweisung Pilot' },
+          { kind: 'document', label: 'kd_b' },
+          { kind: 'field', label: field },
+        ],
       },
       de,
     )
-    expect(row.targets).toEqual(['Betriebsanweisung Pilot', 'kd_b', field])
+    // Each line names its kind: documents and fields stand apart.
+    expect(row.targets).toEqual(['Dokument: Betriebsanweisung Pilot', 'Dokument: kd_b', `Feld: ${field}`])
     expect(row.targets[2].length).toBeGreaterThan(600)
   })
 
   it('names a skill load by the skill the server titled, never by its raw id', () => {
-    const row = gateActionRow({ tool: 'load_skill', args: { skill_id: 'sk_brief' }, targets: ['Kurzbrief'] }, de)
+    const row = gateActionRow(
+      { tool: 'load_skill', args: { skill_id: 'sk_brief' }, targets: [{ kind: 'skill', label: 'Kurzbrief' }] },
+      de,
+    )
 
     expect(row.text).toBe('')
-    expect(row.targets).toEqual(['Kurzbrief'])
+    expect(row.targets).toEqual(['Skill: Kurzbrief'])
   })
 
-  it('takes a target only where the server wrote one as text', () => {
+  it('names a canvas document and a conversation source under the words of their kinds', () => {
+    expect(
+      gateActionRow(
+        { tool: 'read_canvas', args: { artifact_id: 'art_memo' }, targets: [{ kind: 'canvas_document', label: 'Marktmemo' }] },
+        de,
+      ).targets,
+    ).toEqual(['Canvas-Dokument: Marktmemo'])
+    expect(
+      gateActionRow(
+        { tool: 'read_context', args: { source_id: 'src_1' }, targets: [{ kind: 'context_source', label: 'Earlier answer' }] },
+        en,
+      ).targets,
+    ).toEqual(['Conversation source: Earlier answer'])
+  })
+
+  it('takes a target only where the server wrote one with a label, under the word of its kind', () => {
     expect(gateActionRow({ tool: 'read_project_document', args: { document_id: 'kd_a' } }, de).targets)
       .toEqual([])
     expect(
       gateActionRow(
-        { tool: 'read_project_document', args: {}, targets: ['Vertrag', '', '  ', 7, null] },
+        {
+          tool: 'read_project_document',
+          args: {},
+          targets: [
+            { kind: 'document', label: 'Vertrag' },
+            { kind: 'document', label: '' },
+            { kind: 'document', label: '  ' },
+            // Bare text, as targets were written before they carried a kind.
+            'Altes Ziel',
+            7,
+            null,
+            { kind: 'canvas', label: 'Eine Art ohne Wort' },
+            { kind: '__proto__', label: 'Kein Wort aus dem Prototyp' },
+          ],
+        },
         de,
       ).targets,
-    ).toEqual(['Vertrag'])
+    ).toEqual(['Dokument: Vertrag', 'Eine Art ohne Wort', 'Kein Wort aus dem Prototyp'])
+    expect(
+      gateActionRow(
+        {
+          tool: 'propose_editor_patch',
+          args: { document_id: 'ed_q' },
+          targets: [{ kind: 'editor_document', label: 'Quarterly report' }],
+        },
+        en,
+      ).targets,
+    ).toEqual(['Editor document: Quarterly report'])
     expect(gateActionRow({ tool: 'read_project_document', args: {}, targets: 'Vertrag' }, de).targets)
       .toEqual([])
   })
@@ -155,15 +202,28 @@ describe('gateActionRow (full text, never truncated)', () => {
           assignments: [
             { mode: 'research', objective: 'Erster vollständiger Auftrag' },
             { objective: 'Zweiter Auftrag ohne Modus' },
+            { mode: 'knowledge', objective: 'Interne Richtlinien' },
+            { mode: 'archive', objective: 'Ein Modus ohne Wort' },
           ],
         },
       },
       de,
     )
+    // The card says the mode in the words of the surface, never as the
+    // value on the wire; a mode the surface has no word for is left out.
     expect(row.items).toEqual([
-      'Erster vollständiger Auftrag (research)',
+      'Erster vollständiger Auftrag (Web-Recherche)',
       'Zweiter Auftrag ohne Modus',
+      'Interne Richtlinien (Projektwissen)',
+      'Ein Modus ohne Wort',
     ])
+    expect(gateActionRow(
+      {
+        tool: 'delegate_batch',
+        args: { assignments: [{ mode: 'knowledge', objective: 'Internal policies' }] },
+      },
+      en,
+    ).items).toEqual(['Internal policies (project knowledge)'])
   })
 
   it('names the period a web research prefers beside its question', () => {
@@ -255,9 +315,9 @@ describe('gateActionRow (full text, never truncated)', () => {
       de,
     )
     expect(row.items).toEqual([
-      'Aktuelle Urteile (research) \u00b7 Bevorzugter Zeitraum der Quellen: letzte 30 Tage',
-      'Grundlagen (research)',
-      'Geschichte (research)',
+      'Aktuelle Urteile (Web-Recherche) \u00b7 Bevorzugter Zeitraum der Quellen: letzte 30 Tage',
+      'Grundlagen (Web-Recherche)',
+      'Geschichte (Web-Recherche)',
     ])
     expect(row.note).toBe('')
   })
@@ -279,9 +339,9 @@ describe('gateActionRow (full text, never truncated)', () => {
       de,
     )
     expect(row.items).toEqual([
-      'Memo (deep_mission) \u00b7 Zeitraum „week“ wird nicht angewendet: Das Werkzeug weist diesen Aufruf ab.',
-      'Urteile (research) \u00b7 Zeitraum „hour“ wird nicht angewendet: Das Werkzeug weist diesen Aufruf ab.',
-      'Bericht (deep_mission)',
+      'Memo \u00b7 Zeitraum „week“ wird nicht angewendet: Das Werkzeug weist diesen Aufruf ab.',
+      'Urteile (Web-Recherche) \u00b7 Zeitraum „hour“ wird nicht angewendet: Das Werkzeug weist diesen Aufruf ab.',
+      'Bericht',
     ])
   })
 
@@ -339,6 +399,14 @@ describe('gateActionRow (full text, never truncated)', () => {
       toolGateExplanation([{ tool: 'run_web_research', args: {} }], de),
     ).toContain('Recherche-Lauf')
   })
+
+  // A document write waits for approval on the strict level only, and a final
+  // review can still revise the approved text without asking again: the card
+  // says so where the user approves.
+  it('tells the approval of a document write that a final review can still revise it', () => {
+    expect(toolGateExplanation([{ tool: 'write_canvas', args: {} }], de)).toContain('Prüfung')
+    expect(toolGateExplanation([{ tool: 'write_canvas', args: {} }], en)).toContain('review')
+  })
 })
 
 describe('fullDelegationText (recovering the clipped question column)', () => {
@@ -389,12 +457,17 @@ describe('canGrantForRun', () => {
     expect(canGrantForRun('autonomous', actions)).toBe(false)
   })
 
-  it('never offers a grant covering the always-gated patch tool', () => {
-    expect(
-      canGrantForRun('balanced', [
-        { tool: 'propose_editor_patch', args: {} },
-      ]),
-    ).toBe(false)
+  it('never offers a grant covering a tool that asks about every call', () => {
+    // The catalog has none since a proposal to an editor document asks only
+    // in the strict mode; a tool the server publishes as always gated stays
+    // per call.
+    const proposal = DEMO_OPERATION_DESCRIPTORS.find((entry) => entry.tool === 'propose_editor_patch')
+    expect(proposal?.always_gated).toBe(false)
+    registerOperationDescriptors([
+      ...DEMO_OPERATION_DESCRIPTORS,
+      { ...proposal!, always_gated: true, id: 'stand.in.erase', tool: 'erase_everything' },
+    ])
+    expect(canGrantForRun('balanced', [{ tool: 'erase_everything', args: {} }])).toBe(false)
     expect(canGrantForRun('balanced', [])).toBe(false)
   })
 })

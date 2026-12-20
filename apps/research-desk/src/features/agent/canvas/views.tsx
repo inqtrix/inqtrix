@@ -1,7 +1,9 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useSyncExternalStore,
   useRef,
   useState,
   type CSSProperties,
@@ -40,7 +42,7 @@ import {
   type StatusTone,
 } from '@/components/ui/status-badge'
 import type { CanvasViewDescriptor } from '@/features/canvas/types'
-import { selectableRevisions } from './revisions'
+import { revisionLabelKey, selectableRevisions } from './revisions'
 import { DocumentDiffView } from '@/features/editor/DocumentDiffView'
 import { editorCopy } from '@/features/editor/editorCopy'
 import { MarkdownEditorSurface } from '@/features/editor/core/MarkdownEditorSurface'
@@ -50,35 +52,26 @@ import {
   useFilePreviewTabs,
 } from '@/features/files/FilePreviewBody'
 import type { FileAssetRecord } from '@/features/project/types'
-import {
-  citationViews,
-  firstOpenableCitation,
-  groupCitationsByDocument,
-} from '@/features/knowledge/citations'
-import {
-  CitationGroupList,
-  CitationRow,
-} from '@/features/knowledge/CitationRow'
+import { AgentSources } from '../AgentSources'
 import { DocumentReader } from '@/features/knowledge/KnowledgeSourcePanel'
 import { useLocale } from '@/i18n/LocaleProvider'
-import { withAiDisclosure } from '@/lib/aiDisclosure'
+import { readingSources } from '../sourceList'
 import { cn } from '@/lib/utils'
 import { AgentActivityLine, AgentPulseTrack } from '../AgentPulseTrack'
+import { PhaseChecklist } from '../presentation/phaseChecklist'
 import {
   canEditAgentRun,
   isActiveAgentRun,
-  isGateAgentRun,
+  personWaitStatus,
   type AgentRunRecord,
   resolveAgentArtifact,
 } from '../model'
 import {
   agentArtifactReferences,
   agentCitationLabelFromHref,
-  agentReferenceAsKnowledge,
   agentReferenceViewerTarget,
   isAgentCitationLabel,
   linkifyAgentArtifactCitations,
-  type AgentArtifactReference,
 } from '../artifactCitations'
 import {
   EvidenceProvenancePanel,
@@ -87,16 +80,12 @@ import {
   evidenceLineageFromArtifactPayload,
   safeEvidenceHttpUrl,
 } from '../evidenceProvenance'
-import { WebEvidenceSourceRow } from '../WebEvidenceSourceRow'
 import { activityText, RunOutcomeLine } from '../timeline/AgentTimeline'
 import { runFailureText } from '@/lib/runFailure'
-import { artifactClaimMarks, documentOutcome } from '../runPresentation'
+import { answerReviewLocation, artifactClaimMarks, documentOutcome } from '../runPresentation'
 import { ClaimNote, useClaimNote } from '../claimNote'
 import { useAgentCanvas } from './context'
-import {
-  taskResultReferenceGroups,
-} from '../taskResultReferences'
-import { copyTextToClipboard } from '@/lib/clipboard'
+import { useReadingCopy } from '../useReadingCopy'
 import { createProjectEntityId } from '@/features/project/entityId'
 import {
   AGENT_CANVAS_COMMENT_LIMIT,
@@ -107,7 +96,7 @@ import {
   applyCanvasCommentHighlights,
   findQuoteRanges,
 } from './commentHighlights'
-import { CANVAS_SAVE_DEBOUNCE_MS, createCanvasSaveGate } from './saveGate'
+import { CANVAS_SAVE_DEBOUNCE_MS } from './saveGate'
 
 // --- document ----------------------------------------------------------------
 
@@ -115,7 +104,7 @@ import { CANVAS_SAVE_DEBOUNCE_MS, createCanvasSaveGate } from './saveGate'
  * The memo canvas (the `document` view): while the agent writes, a
  * streaming-friendly report renderer with the "agent writing" chip; once
  * ready, the ONE Tiptap surface with debounced optimistic-concurrency saves
- * (409s reload instead of overwriting).
+ * (a competing revision requires a deliberate choice).
  */
 export function DocumentCanvasView({
   descriptor,
@@ -155,10 +144,11 @@ export function DocumentCanvasView({
     editingId: string | null
     initialText: string
   } | null>(null)
-  const saveTimerRef = useRef<number | null>(null)
-  const pendingRef = useRef<string | null>(null)
-  const baseRevisionRef = useRef(0)
-  const [saveGate] = useState(createCanvasSaveGate)
+  const { saveRegistry, saveArtifact } = context
+  const { artifactId } = descriptor
+  const entry = useMemo(() => saveRegistry.document(artifactId), [saveRegistry, artifactId])
+  const draft = useSyncExternalStore(entry.subscribe, entry.snapshot)
+  const [compared, setCompared] = useState<number | null>(null)
   // Root for the pending-comment highlight search (rendered text).
   const markdownRootRef = useRef<HTMLDivElement | null>(null)
 
@@ -356,112 +346,47 @@ export function DocumentCanvasView({
     [artifact?.refs],
   )
 
-  useEffect(() => setEditing(false), [descriptor.artifactId])
+  const clipboard = useReadingCopy()
+  const reading = useMemo(() => !writing && artifact?.contentMarkdown !== undefined
+    ? readingSources(artifact.contentMarkdown, references, locale) : null,
+  [artifact?.contentMarkdown, references, locale, writing])
 
-  useEffect(() => {
-    if (canEdit) return
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current)
-      saveTimerRef.current = null
-    }
-    pendingRef.current = null
-    setEditing(false)
-  }, [canEdit])
+  useLayoutEffect(() => {
+    setEditing(Boolean(entry.snapshot()))
+    setCompared(null)
+  }, [entry])
 
-  useEffect(() => {
-    if (artifact && artifact.contentMarkdown !== undefined) {
-      saveGate.observeServerBody(artifact.contentMarkdown, pendingRef.current !== null)
-    }
-    if (artifact && artifact.contentMarkdown !== undefined && pendingRef.current === null) {
-      baseRevisionRef.current = artifact.revision
-    }
-  }, [artifact, saveGate])
-
+  const write = useCallback((text: string, revision: number) => (
+    saveArtifact(effectiveRunId, artifactId, text, revision)
+  ), [saveArtifact, effectiveRunId, artifactId])
   const flushSave = useCallback(async () => {
-    const markdown = pendingRef.current
-    if (markdown === null || !artifact) return
-    pendingRef.current = null
-    saveGate.submit(markdown)
-    let result: Awaited<ReturnType<typeof context.saveArtifact>>
-    try {
-      result = await context.saveArtifact(
-        effectiveRunId,
-        descriptor.artifactId,
-        markdown,
-        baseRevisionRef.current,
-      )
-    } catch {
-      saveGate.settle(markdown, false)
-      // A thrown save (network, read-only) must neither lose the text
-      // nor stay silent: the entry only clears on a DEFINITIVE outcome.
-      if (pendingRef.current === null) {
-        pendingRef.current = markdown
-      }
-      setNotice(t.agent.canvas.saveFailed)
-      return
-    }
-    saveGate.settle(markdown, result.kind === 'saved')
-    if (result.kind === 'saved') {
-      baseRevisionRef.current = result.revision
-      setNotice(null)
-    } else if (result.kind === 'locked') {
-      setNotice(t.agent.canvas.lockedByAgent)
-    } else {
-      // Stale edit: the fresh body was reloaded by saveArtifact; say so.
-      if (result.currentRevision !== null) {
-        baseRevisionRef.current = result.currentRevision
-      }
-      setNotice(t.agent.canvas.editConflict)
-    }
-  }, [artifact, context, descriptor.artifactId, effectiveRunId, saveGate, t])
+    if (!canEdit) return
+    return entry.flush(write)
+  }, [canEdit, entry, write])
 
-  const handleChange = useCallback(
-    (markdown: string) => {
-      // Back to the body the server holds (an undo, or an edit reverted
-      // while its save is in flight): nothing to save, and a queued save
-      // of the intermediate text must not go out either.
-      if (saveGate.holds(markdown)) {
-        if (saveTimerRef.current !== null) {
-          window.clearTimeout(saveTimerRef.current)
-          saveTimerRef.current = null
-        }
-        pendingRef.current = null
-        return
-      }
-      pendingRef.current = markdown
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current)
-      }
-      saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null
-        void flushSave()
-      }, CANVAS_SAVE_DEBOUNCE_MS)
-    },
-    [flushSave, saveGate],
-  )
+  useLayoutEffect(() => {
+    if (artifact?.contentMarkdown !== undefined) entry.observe(artifact.contentMarkdown, artifact.revision)
+  }, [artifact, entry])
 
-  // Follow-up submits await the pending edit.
-  // Registry, not a single slot: during a tab transition the OLD view
-  // unmounts AFTER the new one mounted — its cleanup must only remove
-  // its OWN registration (the registry compares before deleting).
-  useEffect(() => context.saveRegistry.register(
-    descriptor.artifactId,
-    flushSave,
-  ), [context.saveRegistry, descriptor.artifactId, flushSave])
+  useLayoutEffect(() => saveRegistry.register(artifactId, flushSave),
+    [saveRegistry, artifactId, flushSave])
 
-  useEffect(
-    () => () => {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current)
-      }
-      // Pending text can also survive a FAILED flush (restored above) —
-      // both cases flush on the way out; flushSave no-ops when clean.
-      if (pendingRef.current !== null) {
-        void flushSave()
-      }
-    },
-    [flushSave],
-  )
+  useEffect(() => {
+    if (!draft || draft.issue || !canEdit) return
+    const timer = window.setTimeout(() => { void entry.flush(write, false) }, CANVAS_SAVE_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+  }, [draft, canEdit, entry, write])
+
+  // An unrelated context refresh is not a request to save. Only leaving
+  // the document drains edits, through the latest authorized writer.
+  const exitSave = useRef(flushSave)
+  useLayoutEffect(() => { exitSave.current = flushSave }, [flushSave])
+  useLayoutEffect(() => () => { void exitSave.current() }, [entry])
+
+  const handleChange = useCallback((markdown: string) => {
+    entry.edit(markdown)
+    setCompared(null)
+  }, [entry])
 
   // Edit mode shows the same citations as reading, as chips that open the
   // same evidence view.
@@ -479,7 +404,7 @@ export function DocumentCanvasView({
   const editorDocument = useMemo(() => {
     if (!artifact || artifact.contentMarkdown === undefined) return null
     return {
-      contentMarkdown: artifact.contentMarkdown,
+      contentMarkdown: draft?.markdown ?? artifact.contentMarkdown,
       createdAt: new Date(artifact.createdAt * 1000).toISOString(),
       folderId: null,
       // Revision is deliberately NOT part of the identity: the surface
@@ -491,10 +416,12 @@ export function DocumentCanvasView({
       title: artifact.title,
       updatedAt: new Date(artifact.updatedAt * 1000).toISOString(),
     }
-  }, [artifact, effectiveRunId])
+  }, [artifact, effectiveRunId, draft])
 
   // The anchor run is the one that delivered this text; its record says
   // how that text's review ended, and marks its statements.
+  // The review describes the whole turn. Marks stay on the text they describe.
+  const reviewInChat = run && context.adjacentTurns?.includes(run) && answerReviewLocation(run)
   const outcome = artifact ? documentOutcome(run?.outcome, artifact) : undefined
   const claimMarks = useMemo(
     () => (artifact && !writing ? artifactClaimMarks(outcome, artifact) : []),
@@ -507,6 +434,10 @@ export function DocumentCanvasView({
   }
 
   const versions = selectableRevisions(artifact.revisions, artifact.revision)
+  const viewOnly = run?.access?.mode === 'shared' && run.access.permission === 'view'
+  const conflict = draft?.issue === 'conflict' || viewOnly
+  const comparing = draft !== null && conflict && !writing && compared === artifact.revision
+  const words = t.agent.canvas
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5">
@@ -576,7 +507,7 @@ export function DocumentCanvasView({
           >
             {versions.map((entry) => (
               <option key={entry.revision} value={entry.revision}>
-                {t.agent.canvas.revision.replace(
+                {t.agent.canvas[revisionLabelKey(entry.status)].replace(
                   '{revision}',
                   String(entry.revision),
                 )}
@@ -607,7 +538,9 @@ export function DocumentCanvasView({
                     setEditing(true)
                     return
                   }
-                  void flushSave().finally(() => setEditing(false))
+                  void flushSave().then(() => {
+                    if (!entry.snapshot()) setEditing(false)
+                  })
                 }}
                 size="icon"
                 type="button"
@@ -628,19 +561,17 @@ export function DocumentCanvasView({
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
-              aria-label={t.agent.canvas.copyMarkdown}
+              aria-label={words.copyMarkdown}
+              disabled={Boolean(draft) || !reading || clipboard.state === 'copying'}
               onClick={() => {
-                if (artifact.contentMarkdown !== undefined) {
-                  void copyTextToClipboard(
-                    withAiDisclosure(artifact.contentMarkdown, t.aiTransparency.exportNotice),
-                  )
-                }
+                if (reading) void clipboard.copy(reading.markdown, context.clientOptions
+                  ? { runId: effectiveRunId, artifact, options: context.clientOptions } : undefined)
               }}
               size="icon"
               type="button"
               variant="ghost"
             >
-              <Copy className="size-4" />
+              {clipboard.state === 'copied' ? <Check className="icon-sm text-success" /> : <Copy className="size-4" />}
             </Button>
           </TooltipTrigger>
           <TooltipContent side="bottom">{t.agent.canvas.copyMarkdown}</TooltipContent>
@@ -650,7 +581,7 @@ export function DocumentCanvasView({
             <Button
               aria-label={exporting ? t.agent.canvas.exporting : t.agent.canvas.exportToEditor}
               aria-busy={exporting}
-              disabled={exporting}
+              disabled={exporting || Boolean(draft) || writing || artifact.contentMarkdown === undefined}
               onClick={() => {
                 if (exportPendingRef.current) return
                 exportPendingRef.current = true
@@ -662,6 +593,8 @@ export function DocumentCanvasView({
                     effectiveRunId,
                     descriptor.artifactId,
                     artifact.title,
+                    artifact.revision,
+                    locale,
                   )
                   .then(() => setExportedFor(exportSubject))
                   .catch((error: unknown) => {
@@ -687,6 +620,28 @@ export function DocumentCanvasView({
           <TooltipContent side="bottom">{t.agent.canvas.exportToEditor}</TooltipContent>
         </Tooltip>
       </div>
+      <span className={clipboard.state === 'failed' ? 'mx-3 t-meta text-warning' : 'sr-only'} role="status">
+        {clipboard.message}
+      </span>
+      {draft && !writing && (viewOnly || (canEdit && draft.issue)) && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 t-meta">
+          <span className="min-w-0 flex-1 text-warning" role="alert">
+            {viewOnly ? words.readOnlyDraft : conflict ? words.editConflict : draft.issue === 'locked' ? words.lockedByAgent : words.saveFailed}
+          </span>
+          {conflict ? (
+            <Button size="sm" type="button" variant="ghost"
+              disabled={draft.conflictRevision != null && artifact.revision < draft.conflictRevision}
+              aria-expanded={comparing}
+              onClick={() => setCompared(comparing ? null : artifact.revision)}>
+              {comparing ? words.closeComparison : words.compare}
+            </Button>
+          ) : (
+            <Button size="sm" type="button" variant="ghost" onClick={() => void entry.resolve(write)}>
+              {words.retrySave}
+            </Button>
+          )}
+        </div>
+      )}
       {commentComposer && (
         <CanvasCommentPopover
           cancelLabel={t.agent.canvas.commentDiscard}
@@ -709,7 +664,23 @@ export function DocumentCanvasView({
       )}
       <ScrollArea className="min-h-0 flex-1">
         <div className={canvasSurfaceClass}>
-          {editing && canEdit && editorDocument ? (
+          {comparing && artifact.contentMarkdown !== undefined ? (
+            <>
+              {canEdit && <p className="mb-2 t-meta text-muted-foreground">{words.compareExplanation}</p>}
+              <DocumentDiffView anchorMarkdown={artifact.contentMarkdown} currentMarkdown={draft.markdown}
+                copy={editorCopy[locale]} />
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button type="button" size="sm" variant="outline" onClick={() => {
+                  entry.discard(artifact.contentMarkdown!, artifact.revision)
+                  setCompared(null)
+                }}>{words.useSaved}</Button>
+                {canEdit && <Button type="button" size="sm" onClick={() => {
+                  setCompared(null)
+                  void entry.resolve(write, compared)
+                }}>{words.saveMine}</Button>}
+              </div>
+            </>
+          ) : editing && canEdit && editorDocument ? (
             <MarkdownEditorSurface
               citations={editCitations}
               comments={[]}
@@ -782,13 +753,15 @@ export function DocumentCanvasView({
             <div
               className="min-w-0"
               onClick={handleHighlightClick}
+              data-numbered-sources={reading ? true : undefined}
               ref={markdownRootRef}
             >
             <MarkdownSelectionCopyMenu
               action={{
                 label: t.agent.canvas.commentAction,
                 onSelect: (selection, menuContext) => {
-                  const quote = selection.markdownText ?? selection.plainText
+                  const selected = selection.markdownText ?? selection.plainText
+                  const quote = reading?.originalQuote(selected) ?? selected
                   setCommentComposer({
                     anchor: anchorFromMarkdownQuote(
                       artifact.contentMarkdown ?? '',
@@ -803,7 +776,7 @@ export function DocumentCanvasView({
               }}
               aiGenerated
               className="w-full min-w-0 max-w-full text-sm leading-snug [overflow-wrap:anywhere]"
-              markdown={artifact.contentMarkdown}
+              markdown={reading?.selectable ?? artifact.contentMarkdown}
               onBlurCapture={claimNote.onBlurCapture}
               onClickCapture={(event: MouseEvent<HTMLDivElement>) => {
                 claimNote.onClickCapture(event)
@@ -828,7 +801,7 @@ export function DocumentCanvasView({
               <MarkdownRenderer
                 claimMarks={claimMarks}
                 isStreaming={writing}
-                markdown={linkifyAgentArtifactCitations(
+                markdown={reading?.linked ?? linkifyAgentArtifactCitations(
                   artifact.contentMarkdown,
                   references,
                 )}
@@ -847,112 +820,24 @@ export function DocumentCanvasView({
           ) : (
             <p className="t-hint text-muted-foreground">…</p>
           )}
-          {outcome && (
+          {outcome && !reviewInChat && (
             <RunOutcomeLine className="mt-4" outcome={outcome} t={t} />
           )}
-          {references.length > 0 && (
-            <AgentArtifactSources
-              onOpen={(label) => context.openCanvasView({
+          {reading && !editing && (
+            <AgentSources
+              reading={reading}
+              onOpenEvidence={(label) => context.openCanvasView({
                 artifactId: descriptor.artifactId,
                 label,
                 runId: effectiveRunId,
                 view: 'evidence',
               })}
-              references={references}
             />
           )}
+          {reading?.tail && !editing && <MarkdownRenderer markdown={reading.tail} variant="chat" />}
         </div>
       </ScrollArea>
     </div>
-  )
-}
-
-/** Artifact evidence rendered with the established Knowledge source-row
- * hierarchy. Inline chips are intentionally absent; sources live where a
- * reader expects them: after the report body. */
-function AgentArtifactSources({
-  onOpen,
-  references,
-}: {
-  onOpen: (label: string) => void
-  references: AgentArtifactReference[]
-}) {
-  const { t } = useLocale()
-  const views = citationViews(
-    references.map(agentReferenceAsKnowledge),
-    [],
-    t.knowledge.viewerSection,
-  ).map((view) => ({ ...view, canOpen: true }))
-  const internalGroups = new Map(
-    groupCitationsByDocument(
-      views.filter((view) => view.documentId !== null),
-    ).map((group) => [group.documentId, group]),
-  )
-  const groups = taskResultReferenceGroups(
-    references.map((reference) => ({
-      chunk_index: reference.chunkIndex,
-      document_id: reference.documentId,
-      excerpt: reference.excerpt,
-      grounded_support: reference.groundedSupport,
-      label: reference.label,
-      page_number: reference.pageNumber,
-      citation_id: reference.citationId,
-      provider_snippet: reference.providerSnippet,
-      query_id: reference.queryId,
-      source_id: reference.sourceId,
-      title: reference.title,
-      url: reference.url,
-    })),
-  )
-  return (
-    <section className="mt-8 border-t border-border/70 pt-4">
-      <h2 className="t-section text-foreground">{t.knowledge.sources}</h2>
-      <ul className="mt-2 space-y-2">
-        {groups.flatMap((sourceGroup) => {
-          if (sourceGroup.kind === 'web') {
-            return [
-              <li key={sourceGroup.reference.key}>
-                <WebEvidenceSourceRow
-                  onInspect={() => {
-                    if (sourceGroup.reference.label) {
-                      onOpen(sourceGroup.reference.label)
-                    }
-                  }}
-                  reference={sourceGroup.reference}
-                />
-              </li>,
-            ]
-          }
-          const documentId = sourceGroup.references[0]?.documentId
-          const group = documentId ? internalGroups.get(documentId) : undefined
-          if (!group) return []
-          if (group.citations.length === 1) {
-            const view = group.citations[0]
-            return view ? [
-              <li key={`${documentId}:${view.label}`}>
-                <CitationRow
-                  onOpen={(selected) => onOpen(selected.label)}
-                  view={view}
-                />
-              </li>,
-            ] : []
-          }
-          return [
-            <li key={documentId}>
-              <CitationGroupList
-                activeKey={null}
-                groups={[group]}
-                onOpen={(selected) => onOpen(selected.label)}
-                onOpenDocument={(selectedGroup) => {
-                  const selected = firstOpenableCitation(selectedGroup)
-                  if (selected) onOpen(selected.label)
-                }}
-              />
-            </li>,
-          ]
-        })}
-      </ul>
-    </section>
   )
 }
 
@@ -1153,11 +1038,6 @@ export function EvidenceCanvasView({
             {t.agent.canvas.legacyEvidenceUnavailable}
           </p>
         )}
-        {reference.documentId && (
-          <p className="t-mono text-muted-foreground">
-            doc:{reference.documentId}#{reference.chunkIndex ?? 0}
-          </p>
-        )}
         {error && <p className="t-meta text-destructive">{error}</p>}
         {reference.documentId && chunk && (
           <>
@@ -1183,7 +1063,7 @@ export function EvidenceCanvasView({
                 </p>
                 {chunk.neighbors?.map((neighbor) => (
                   <div key={neighbor.chunk_index}>
-                    <p className="t-hint text-muted-foreground/80">
+                    <p className="t-hint text-muted-foreground">
                       {(neighbor.chunk_index < chunk.chunk_index
                         ? t.agent.canvas.contextBefore
                         : t.agent.canvas.contextAfter
@@ -1367,7 +1247,8 @@ export function DiffCanvasView({
 // --- run (Verlauf) -------------------------------------------------------------
 
 /** The live run view is the Agent Desk control room: the question, the
- * pulse track, what the run does right now, and how it ended. */
+ * pulse track and the phase list, what the run does right now, and how it
+ * ended. */
 export function RunCanvasView({
   descriptor,
 }: {
@@ -1388,7 +1269,7 @@ function RunOverview({ run }: { run: AgentRunRecord }) {
   const context = useAgentCanvas()
   const { locale, t } = useLocale()
   const isLive = isActiveAgentRun(run.status)
-  const gate = isGateAgentRun(run.status)
+  const gate = personWaitStatus(run) !== undefined
   const transportDegraded = context.pollingRunIds.includes(run.runId)
   const failureText = runFailureText(run.error ?? '', t, run.errorCode)
   return (
@@ -1396,7 +1277,7 @@ function RunOverview({ run }: { run: AgentRunRecord }) {
       <div className={cn(canvasSurfaceClass, 'space-y-4')}>
         <p className="break-words t-body text-foreground/90">{run.question}</p>
         <div className="flex items-center gap-3">
-          <AgentPulseTrack className="min-w-0 flex-1" run={run} withLabels />
+          <AgentPulseTrack className="min-w-0 flex-1" run={run} />
           <StatusBadge
             className="self-start"
             density="table"
@@ -1404,8 +1285,9 @@ function RunOverview({ run }: { run: AgentRunRecord }) {
             tone={runStatusTone(run.status)}
           />
         </div>
+        <PhaseChecklist run={run} />
         {isLive && (
-          <AgentActivityLine gate={gate} text={activityText(run, t, locale)} />
+          <AgentActivityLine announce={false} gate={gate} text={activityText(run, t, locale)} />
         )}
         {isLive && transportDegraded && (
           <p className="flex items-center gap-1.5 t-hint text-muted-foreground" role="status">

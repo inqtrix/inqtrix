@@ -162,6 +162,7 @@ test('a new document takes the cursor, from the sidebar and from the corner, and
   await expect.poll(cursorInEditor).toBe(true)
   await page.keyboard.type('Aus der Ecke')
   await expect(editable).toContainText('Aus der Ecke')
+  await expect(page.locator('[data-editor-topbar-title]').filter({ visible: true })).toContainText('Unbenannt.md')
 })
 
 test('without a document the editor says so in one sentence with one action, and the inspector waits for the next document', async ({ page }) => {
@@ -187,8 +188,57 @@ test('without a document the editor says so in one sentence with one action, and
   // the person left open comes back with it.
   await empty.getByRole('button', { exact: true, name: 'Neue Datei' }).click()
   await expect(empty).toHaveCount(0)
+  await expect(page.locator('[data-editor-topbar-title]').filter({ visible: true })).toContainText('Unbenannt.md')
   await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest('[aria-label="Dokumentinhalt"]')))).toBe(true)
   await expect(inspectorTabs.first()).toBeVisible()
+})
+
+test('the document header menu asks before it deletes the open document', async ({ page }) => {
+  await openView(page, 'Editor')
+  const document = fileArea(page).getByRole('button', { exact: true, name: DEMO_DOCUMENT }).first()
+  await document.click()
+  const question = page.getByRole('dialog', { name: 'Dokument löschen?' })
+  const headerMenu = page.getByRole('button', { exact: true, name: 'Weitere Dokumentaktionen' }).filter({ visible: true })
+
+  await headerMenu.click()
+  await page.getByRole('menuitem', { name: 'Dokument löschen' }).click()
+  await expect(question).toContainText(`„${DEMO_DOCUMENT}“ wird gelöscht. Das lässt sich nicht rückgängig machen.`)
+  await question.getByRole('button', { exact: true, name: 'Abbrechen' }).click()
+  await expect(question).toHaveCount(0)
+  await expect(document).toBeVisible()
+
+  await headerMenu.click()
+  await page.getByRole('menuitem', { name: 'Dokument löschen' }).click()
+  await question.getByRole('button', { exact: true, name: 'Löschen' }).click()
+  await expect(question).toHaveCount(0)
+  await expect(fileArea(page).getByRole('button', { exact: true, name: DEMO_DOCUMENT })).toHaveCount(0)
+})
+
+test('a document made from a folder\'s menu is named in the language of the surface', async ({ page }) => {
+  await openView(page, 'Editor')
+  await folder(page).click({ button: 'right' })
+  await menu(page).getByRole('menuitem', { name: 'Neues Dokument' }).click()
+  await expect(folderSection(page).locator('[data-editor-document-id]').filter({ hasText: 'Unbenannt.md' })).toHaveCount(1)
+})
+
+test('undo and redo in the toolbar wake up as soon as there is something to take back or to redo', async ({ page }) => {
+  await openView(page, 'Editor')
+  await tool(page, 'Neues Dokument').click()
+  const editable = page.getByRole('textbox', { name: 'Dokumentinhalt' }).filter({ visible: true })
+  const undo = page.getByRole('button', { exact: true, name: 'Rückgängig' }).filter({ visible: true })
+  const redo = page.getByRole('button', { exact: true, name: 'Wiederholen' }).filter({ visible: true })
+  await expect(undo).toBeDisabled()
+
+  await editable.click()
+  await page.keyboard.type('Ein Satz')
+  await expect(undo).toBeEnabled()
+  await expect(redo).toBeDisabled()
+
+  await undo.click()
+  await expect(editable).not.toContainText('Ein Satz')
+  await expect(redo).toBeEnabled()
+  await redo.click()
+  await expect(editable).toContainText('Ein Satz')
 })
 
 test('the tools fold every folder, the browser keeps it, and "show open document" opens the way to it', async ({ page }) => {
@@ -352,14 +402,14 @@ test('deleting asks first, from the menu and from the row\'s own button, and the
 
   await row.click({ button: 'right' })
   await menu(page).getByRole('menuitem', { name: 'Dokument löschen' }).click()
-  await expect(question).toContainText('„Untitled.md“ wird gelöscht. Das lässt sich nicht rückgängig machen.')
+  await expect(question).toContainText('„Unbenannt.md“ wird gelöscht. Das lässt sich nicht rückgängig machen.')
   await question.getByRole('button', { exact: true, name: 'Abbrechen' }).click()
   await expect(question).toHaveCount(0)
   await expect(inFolder).toHaveCount(1)
 
   // The row's own button asks as well.
   await row.hover()
-  await inFolder.getByRole('button', { exact: true, name: 'Dokument löschen: Untitled.md' }).click()
+  await inFolder.getByRole('button', { exact: true, name: 'Dokument löschen: Unbenannt.md' }).click()
   await expect(question).toBeVisible()
   await expect(inFolder).toHaveCount(1)
   await question.getByRole('button', { exact: true, name: 'Löschen' }).click()
@@ -423,7 +473,7 @@ test('the keyboard walks the tree, opens and closes a folder, renames, asks to d
   await page.keyboard.press('F2')
   const field = fileArea(page).getByRole('textbox', { name: 'Dokument umbenennen' })
   await expect(field).toBeFocused()
-  await expect(field).toHaveValue('Untitled.md')
+  await expect(field).toHaveValue('Unbenannt.md')
   await page.keyboard.press('Escape')
   await expect(field).toHaveCount(0)
 

@@ -1,7 +1,7 @@
 """The kernel segment as the host of the tools generated from their operations.
 
 It answers what a bound tool asks the segment that runs it (``ToolHost`` of the
-harness runtime), always for the segment bound to the calling context. Five of its
+harness runtime), always for the segment whose context the call carries. Five of its
 answers are the kernel's own until the plugins give them: whether a call may start
 (the run's authority and the tier's search budget; the rules of role, tier, sources and
 skills are guards of the call path), the input of a call whose checks the kernel still
@@ -20,8 +20,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from inqtrix import harness
-from inqtrix.agents.harness import AGENT_EXTRA_HINT
-from inqtrix.agents.kernel.deps import kernel_deps, kernel_policy
+from inqtrix.agents.kernel.deps import KernelDeps, kernel_policy
 from inqtrix.agents.kernel.evidence_read import KernelEvidencePort
 from inqtrix.agents.kernel.projections.canvas import (
     KernelArchivePort,
@@ -37,7 +36,6 @@ from inqtrix.agents.kernel.projections.children import (
     web_research_text,
 )
 from inqtrix.agents.kernel.projections.common import (
-    _AGENT_EXTRA_ERROR,
     _offload_bulky_result,
     _require_call_allowed,
 )
@@ -85,30 +83,21 @@ KERNEL_OPERATIONS: tuple[str, ...] = (
 
 Projected = tuple[str, Mapping[str, object]]
 
-Projection = Callable[[Any, Mapping[str, object]], Projected | Awaitable[Projected]]
-"""The text and material the kernel builds from an operation's output and the arguments of its call.
+Projection = Callable[[KernelDeps, Any, Mapping[str, object]], Projected | Awaitable[Projected]]
+"""The text and material the kernel builds from an operation's output and the arguments of its call, in a segment.
 
 A projection that writes to the run's stores (its evidence ledger, its archive) is a coroutine function.
 """
 
 
-def _text_only(project: Callable[[Any], Awaitable[str]]) -> Projection:
-    """A projection that writes text from the output and keeps no material."""
-
-    async def text(output: Any, args: Mapping[str, object]) -> Projected:
-        return await project(output), {}
-
-    return text
-
-
-def _output_only(project: Callable[[Any], Projected | Awaitable[Projected]]) -> Projection:
+def _output_only(project: Callable[[KernelDeps, Any], Projected | Awaitable[Projected]]) -> Projection:
     """A projection that builds text and material from the output alone."""
-    return lambda output, args: project(output)
+    return lambda deps, output, args: project(deps, output)
 
 
 KERNEL_PROJECTIONS: Mapping[str, Projection] = {
     "knowledge.search": _output_only(knowledge_search_text),
-    "web.search.instant": _text_only(web_instant_text),
+    "web.search.instant": _output_only(web_instant_text),
     "agent.delegate": _output_only(delegate_text),
     "evidence.read": _output_only(evidence_read_text),
     "interaction.ask_user": _output_only(ask_user_text),
@@ -118,7 +107,7 @@ KERNEL_PROJECTIONS: Mapping[str, Projection] = {
     "research.report.read": _output_only(report_read_text),
     "editor.document.read": _output_only(editor_read_text),
     "editor.document.search": _output_only(editor_search_text),
-    "editor.patch.propose": _output_only(editor_propose_text),
+    "editor.patch.propose": editor_propose_text,
     "knowledge.document.read": _output_only(knowledge_read_text),
     "knowledge.document.cite": cite_passages_text,
     "documents.analyze": _output_only(analyze_document_text),
@@ -128,7 +117,7 @@ KERNEL_PROJECTIONS: Mapping[str, Projection] = {
 
 Prepared = Mapping[str, object] | str
 
-KERNEL_PREPARATIONS: Mapping[str, Callable[[str, Mapping[str, Any]], Prepared | Awaitable[Prepared]]] = {
+KERNEL_PREPARATIONS: Mapping[str, Callable[[KernelDeps, str, Mapping[str, Any]], Prepared | Awaitable[Prepared]]] = {
     "canvas.write": canvas_write_input,
     "agent.delegate": delegate_input,
     "evidence.read": evidence_input,
@@ -168,14 +157,21 @@ KERNEL_FAILURE_ARTIFACTS: Mapping[str, Callable[[Mapping[str, object]], Mapping[
 
 
 class KernelToolHost:
-    """The host of the generated tools in the kernel segment bound to the calling context."""
+    """The host of the generated tools in one kernel segment, built per call from the segment's context.
+
+    The composition root hands the class itself to the binding and to the turn hooks as the factory
+    of a call's host (``ToolHostFactory``): the graph's context names the segment.
+    """
+
+    def __init__(self, segment: Any) -> None:
+        self._deps = segment.product
 
     async def refusal(self, spec: Any) -> str | None:
-        return await _require_call_allowed(spec.model_tool.name)
+        return await _require_call_allowed(self._deps, spec.model_tool.name)
 
     async def prepare(self, spec: Any, tool_call_id: str, args: Mapping[str, object]) -> Prepared | None:
         preparation = KERNEL_PREPARATIONS.get(spec.operation_id)
-        return None if preparation is None else await _settled(preparation(tool_call_id, args))
+        return None if preparation is None else await _settled(preparation(self._deps, tool_call_id, args))
 
     def failure_artifact(self, spec: Any, args: Mapping[str, object]) -> Mapping[str, object] | None:
         carried = KERNEL_FAILURE_ARTIFACTS.get(spec.operation_id)
@@ -188,7 +184,7 @@ class KernelToolHost:
         return KNOWLEDGE_OUTAGE_TEXTS.get(error.detail_code, error.message)
 
     def invocation_for(self, spec: Any, tool_call_id: str, args: Mapping[str, object]) -> Any:
-        deps = kernel_deps()
+        deps = self._deps
         invocation = harness.invocation_for(
             deps.plugin_registry, spec.operation_id, args, run_id=deps.execution.run_id, tool_call_id=tool_call_id
         )
@@ -199,7 +195,7 @@ class KernelToolHost:
 
     def context(self) -> Any:
         # The child-run port is built at the call from what a child inherits of the segment then.
-        deps = kernel_deps()
+        deps = self._deps
         return dataclasses.replace(
             deps.execution,
             children=kernel_child_port(deps),
@@ -216,7 +212,7 @@ class KernelToolHost:
 
     async def project(self, spec: Any, result: Any, args: Mapping[str, object]) -> Projected | None:
         projection = KERNEL_PROJECTIONS.get(spec.operation_id)
-        return None if projection is None else await _settled(projection(result.output, args))
+        return None if projection is None else await _settled(projection(self._deps, result.output, args))
 
     async def archive_text(self, title: str, text: str) -> str:
         raise NotImplementedError("No generated tool of the kernel cuts its text yet.")
@@ -225,7 +221,7 @@ class KernelToolHost:
         raise NotImplementedError("No generated tool of the kernel cuts its text yet.")
 
     async def offload_if_bulky(self, tool_name: str, text: str) -> str:
-        return await _offload_bulky_result(text, tool=tool_name, reference_lines="")
+        return await _offload_bulky_result(self._deps, text, tool=tool_name, reference_lines="")
 
 
 async def _settled(answer: Any) -> Any:
@@ -247,9 +243,6 @@ def build_kernel_tools(model_tools: Mapping[str, Any] | None = None) -> list[Any
         RuntimeError: LangChain is not installed (missing ``agent``
             extra).
     """
-    if _AGENT_EXTRA_ERROR is not None:  # pragma: no cover - env-dependent
-        raise RuntimeError(AGENT_EXTRA_HINT) from _AGENT_EXTRA_ERROR
-
     generated = dict(model_tools or {})
 
     def _generated(name: str) -> list[Any]:

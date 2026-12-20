@@ -10,12 +10,23 @@ the single-session GET both carry the small ``items_json`` settings body.
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, UUID4, model_validator
 from fastapi.responses import JSONResponse, Response
 
 from inqtrix.auth.principal import Principal, UserContext
+from inqtrix.harness.contracts.ports import AgentInput, InputSource
+from inqtrix.harness.contracts.results import SourcePolicy
+from inqtrix.pagination import clamp_limit
+from inqtrix.project.agent_inputs import (
+    MAX_INPUT_BYTES, MAX_INPUT_SOURCES, InputConflict, InputSourceDenied, InputSpace, Submission,
+)
+from inqtrix.server.body_models import BAD_REQUEST, JsonBody
+from inqtrix.server.routers import pin_run_collections, stack_error_response
+from inqtrix.services.agent_context import StackResolutionError, check_run_choices
+from inqtrix.services.overrides import AgentOverridesRequest
 from inqtrix.project.agent_sessions_ports import (
     AgentSession,
     AgentSessionGroup,
@@ -34,6 +45,106 @@ from inqtrix.services.request_parsing import (
 
 if TYPE_CHECKING:
     from inqtrix.server.container import AppContainer
+
+
+class InputSourceIn(BaseModel):
+    """A canvas reference, or a request to change scope which a hint must refuse."""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["canvas", "collection", "project"]
+    id: str = Field(min_length=1, max_length=128)
+    revision: int | None = Field(default=None, ge=1, le=2**31 - 1, strict=True)
+
+
+class FollowupScope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    collection_ids: list[str] | None = None
+    scope: Literal["all"] | None = None
+
+
+class FollowupOptions(BaseModel):
+    """Author choices only. Run identity, grants and provider credentials are server-owned."""
+
+    model_config = ConfigDict(extra="forbid")
+    stack: str | None = None
+    agent_overrides: AgentOverridesRequest | None = None
+    autonomy: Literal["strict", "balanced", "autonomous"] | None = None
+    source_policy: SourcePolicy | None = None
+    knowledge_filters: FollowupScope | None = None
+    ui_language: Literal["de", "en"] | None = None
+    time_zone: str | None = None
+    response_form: Literal["auto", "chat", "canvas"] | None = None
+
+
+def _contains_null(value: Any) -> bool:
+    """Postgres text and jsonb cannot represent an embedded NUL."""
+    if isinstance(value, dict):
+        return any(_contains_null(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_null(item) for item in value)
+    return isinstance(value, str) and "\x00" in value
+
+
+class AgentInputIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    client_key: UUID4
+    target_run_id: str = Field(min_length=1)
+    delivery: Literal["next_step", "next_turn"]
+    text: str = Field(min_length=1)
+    source_refs: list[InputSourceIn] = Field(default_factory=list, max_length=MAX_INPUT_SOURCES)
+    options: FollowupOptions | None = None
+    replaces_input_id: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def check_content(self) -> "AgentInputIn":
+        if self.delivery == "next_step" and (self.options is not None or self.replaces_input_id is not None):
+            raise ValueError("Only a follow-up assignment accepts options or replaces a held input.")
+        if not self.text.strip() or not self.target_run_id.strip():
+            raise ValueError("Message and target must not be blank.")
+        if len(self.text.encode()) > MAX_INPUT_BYTES:
+            raise ValueError(f"Message text exceeds {MAX_INPUT_BYTES} UTF-8 bytes.")
+        if any(ref.kind == "canvas" and ref.revision is None for ref in self.source_refs):
+            raise ValueError("A canvas reference requires the selected revision.")
+        if _contains_null(self.model_dump()):
+            raise ValueError("Input fields must not contain a null character.")
+        return self
+
+
+class AgentInputList(BaseModel):
+    data: list[AgentInput]
+    remaining: InputSpace | None
+    has_more: bool
+
+
+INPUT_BODY = JsonBody(AgentInputIn)
+
+
+async def _followup_options(container: "AppContainer", submission: Submission, visible_to: UserContext | None):
+    """Freeze choices at submission, before the next run's independent admission."""
+    settings = container.settings.agent_platform
+    body = {"mode": "agent_kernel", **submission.options}
+    resolved = container.resolver.resolve(body)
+    agent = resolved.agent_settings
+    autonomy = body.get("autonomy", settings.default_autonomy.strip())
+    check_run_choices(submission.text, agent.max_question_length, autonomy, settings.allow_autonomous)
+    policy = SourcePolicy.model_validate(body.get("source_policy", {}))
+    filters = resolved.knowledge_filters
+    if policy.knowledge == "disabled" and (filters.get("scope") or filters.get("collection_ids")):
+        raise InputSourceDenied("Knowledge is disabled for this follow-up.")
+    if policy.knowledge == "available":
+        await pin_run_collections(container, resolved, visible_to)
+        if visible_to is not None and filters.get("collection_ids") is None:
+            filters["collection_ids"] = []
+    overrides = dict(resolved.agent_overrides)
+    for name in ("model", "model_tier", "effort", "tier"):
+        if value := getattr(agent, name):
+            overrides[name] = value
+    return {
+        **body, "stack": resolved.stack_name, "autonomy": autonomy, "agent_overrides": overrides,
+        "execution_scopes": sorted(visible_to.principal.scopes) if visible_to else [],
+        "choices": resolved.followup_choices(),
+        "knowledge_filters": filters, "source_policy": policy.model_dump(mode="json"),
+    }
 
 
 def _caller_user_id(principal: Principal) -> uuid.UUID | None:
@@ -83,6 +194,81 @@ def build_router(container: "AppContainer") -> APIRouter:
     principal_dep = container.principal_dependency
     users = getattr(container.auth_provider, "users", None)
     user_context_dep = container.user_context_dependency
+
+    async def input_owner(req, session_id, principal, visible_to):
+        return await service.input_session(
+            session_id, visible_to=visible_to, workspace_id=await workspace_id_for_write(req, principal, users),
+        )
+
+    @router.post(
+        "/v1/agent-sessions/{session_id}/inputs", response_model=AgentInput,
+        openapi_extra=INPUT_BODY.openapi_extra, responses=BAD_REQUEST,
+    )
+    async def submit_input(
+        session_id: str, req: Request,
+        principal: Principal = Depends(principal_dep),
+        visible_to: UserContext | None = Depends(user_context_dep),
+    ):
+        try:
+            owner = await input_owner(req, session_id, principal, visible_to)
+            body, refusal = await INPUT_BODY.read(req)
+            if refusal is not None:
+                return refusal
+            assert body is not None
+            if any(ref.kind != "canvas" for ref in body.source_refs):
+                raise InputSourceDenied("Collections and projects require a new run.")
+            submission = Submission(
+                client_key=body.client_key, target_run_id=body.target_run_id, delivery=body.delivery, text=body.text,
+                source_refs=tuple(InputSource(ref.id, ref.revision) for ref in body.source_refs),
+                options=body.options.model_dump(mode="json", exclude_none=True) if body.options else {},
+                replaces_input_id=body.replaces_input_id,
+            )
+            return await service.submit_input(
+                owner, submission, resolve_options=lambda: _followup_options(container, submission, visible_to),
+            )
+        except AgentSessionNotFound:
+            return error_response(404, "Session or input not found", "not_found")
+        except InputConflict as exc:
+            return error_response(409, str(exc), "input_conflict")
+        except InputSourceDenied as exc:
+            return error_response(403, str(exc), "invalid_source")
+        except StackResolutionError as exc:
+            return stack_error_response(exc)
+        except HTTPException as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.detail)
+
+    @router.get("/v1/agent-sessions/{session_id}/inputs", response_model=AgentInputList)
+    async def list_inputs(
+        session_id: str, req: Request,
+        principal: Principal = Depends(principal_dep),
+        visible_to: UserContext | None = Depends(user_context_dep),
+    ):
+        try:
+            owner = await input_owner(req, session_id, principal, visible_to)
+            after = req.query_params.get("after", "0")
+            if not after.isascii() or not after.isdecimal() or len(after) > 19 or int(after) > 2**63 - 1:
+                return error_response(400, "Invalid input sequence.", "invalid_request_error")
+            limit = clamp_limit(req.query_params.get("limit"))
+            rows, remaining = await service.store.list_inputs(
+                owner, int(after), limit + 1, req.query_params.get("target_run_id"),
+            )
+            return AgentInputList(data=rows[:limit], remaining=remaining, has_more=len(rows) > limit)
+        except AgentSessionNotFound:
+            return error_response(404, "Session or input not found", "not_found")
+
+    @router.post("/v1/agent-sessions/{session_id}/inputs/{input_id}/cancel", response_model=AgentInput)
+    async def cancel_input(
+        session_id: str, input_id: str, req: Request,
+        principal: Principal = Depends(principal_dep),
+        visible_to: UserContext | None = Depends(user_context_dep),
+    ):
+        try:
+            owner = await input_owner(req, session_id, principal, visible_to)
+            return await service.store.cancel_input(owner, input_id)
+        except AgentSessionNotFound:
+            return error_response(404, "Session or input not found", "not_found")
+        except InputConflict as exc:
+            return error_response(409, str(exc), "input_conflict")
 
     @router.get("/v1/agent-sessions")
     async def list_sessions(req: Request, principal: Principal = Depends(principal_dep)):

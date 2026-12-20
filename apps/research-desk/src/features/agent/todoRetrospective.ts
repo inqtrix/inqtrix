@@ -27,6 +27,26 @@ export function todoStepStats(
   return { steps: rows.length, seconds: Math.max(0, last - first), running }
 }
 
+/**
+ * The work plan as it reads once the run writes its answer: a step the model
+ * left in progress reads as done when the tool rows that served it all
+ * completed — the model moved on to its answer, so that work is finished. A
+ * step no row served, or whose row did not complete, stays as reported, and
+ * so does every other step. A new list; the reported one stays as it is.
+ */
+export function todosAsAnswered<T extends { status: string }>(
+  todos: readonly T[],
+  stepLog: readonly Pick<AgentStepEntry, 'todoIndex' | 'status'>[],
+): T[] {
+  return todos.map((todo, index) => {
+    if (todo.status !== 'in_progress') return todo
+    const rows = stepLog.filter((item) => item.todoIndex === index && item.status !== undefined)
+    return rows.length > 0 && rows.every((item) => item.status === 'completed')
+      ? { ...todo, status: 'completed' }
+      : todo
+  })
+}
+
 /** "3 Schritte · 18:03", "1 Schritt · läuft" while a row is still open —
  * empty when no row served the todo. */
 export function todoStepText(

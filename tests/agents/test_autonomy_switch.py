@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from inqtrix.core.constants import AGENT_MODE_IDS
+from inqtrix.constants import AGENT_MODE_IDS
 from inqtrix.settings import AgentPlatformSettings
 from tests.agents.test_kernel_walking_skeleton import (
     ScriptedToolLLM,
@@ -39,7 +39,7 @@ def test_the_mode_stays_offered_unless_an_operator_turns_it_off(monkeypatch) -> 
 
     assert agent["autonomy_modes"] == ["strict", "balanced", "autonomous"]
     assert agent["mode_presets"] == [
-        {"id": "standard", "autonomy": "balanced"},
+        {"id": "ask", "autonomy": "balanced"},
         {"id": "auto", "autonomy": "autonomous"},
     ]
     assert set(agent["permission_modes"]) == {"strict", "balanced", "autonomous"}
@@ -49,7 +49,7 @@ def test_a_server_without_the_mode_publishes_only_what_it_runs(monkeypatch) -> N
     agent = _capabilities(monkeypatch, INQTRIX_AGENT_ALLOW_AUTONOMOUS=False)
 
     assert agent["autonomy_modes"] == ["strict", "balanced"]
-    assert agent["mode_presets"] == [{"id": "standard", "autonomy": "balanced"}]
+    assert agent["mode_presets"] == [{"id": "ask", "autonomy": "balanced"}]
     assert set(agent["permission_modes"]) == {"strict", "balanced"}
     assert agent["default_autonomy"] == "balanced"
 

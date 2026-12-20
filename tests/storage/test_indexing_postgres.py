@@ -624,7 +624,7 @@ def test_one_active_job_per_collection_conflicts(store):
 
 def test_per_collection_history_cap_evicts_oldest(store):
     """history_limit=2: only the two newest terminal jobs per collection
-    survive the lazy cleanup."""
+    survive the sweep."""
     ids = []
     for _ in range(2):
         summary = submit_reembed(
@@ -645,6 +645,7 @@ def test_per_collection_history_cap_evicts_oldest(store):
     )
     wait_for_status(store, summary["job_id"], {"completed"})
     ids.append(summary["job_id"])
+    store._call(store.asweep())
     surviving = {
         row["job_id"]
         for row in store.list(collection_id=OWNED_COLLECTION_ID)
@@ -661,9 +662,20 @@ def test_per_collection_history_cap_evicts_oldest(store):
     assert targets == {USER_A, USER_B}
 
 
+def maintenance_log_levels(caplog, action: str) -> list[int]:
+    """The levels at which the lifecycle maintenance logged ``action``."""
+    prefix = f"Reindex lifecycle maintenance applied {action} to job "
+    return [
+        record.levelno
+        for record in caplog.records
+        if record.getMessage().startswith(prefix)
+    ]
+
+
 def test_terminal_ttl_deletion_is_audited_and_invalidates_shared_views(
-    store,
+    store, caplog
 ) -> None:
+    caplog.set_level(logging.INFO, logger="inqtrix.runs.indexing_postgres")
     summary = submit_reembed(
         store,
         collection_id=OWNED_COLLECTION_ID,
@@ -677,6 +689,7 @@ def test_terminal_ttl_deletion_is_audited_and_invalidates_shared_views(
         finished_at=time.time() - 301,
     )
     cursor = effect_cursor(store)
+    store._call(store.asweep())
 
     assert store.list(collection_id=OWNED_COLLECTION_ID) == []
     with pytest.raises(IndexingJobNotFound):
@@ -689,6 +702,8 @@ def test_terminal_ttl_deletion_is_audited_and_invalidates_shared_views(
     )
     assert audit_count == 1
     assert targets == {USER_A, USER_B}
+    # Routine retention is no warning in the operator's log.
+    assert maintenance_log_levels(caplog, "indexing.retention_deleted") == [logging.INFO]
 
 
 def test_running_job_age_is_not_an_implicit_lifecycle_deadline(store) -> None:
@@ -714,12 +729,16 @@ def test_running_job_age_is_not_an_implicit_lifecycle_deadline(store) -> None:
     )
     try:
         wait_for_status(store, summary["job_id"], {"running"})
+        # A real process runs the pending restart sweep at start, before any
+        # job it created could look old; the recovery step does that pass now.
+        store._call(store.arecover())
         age_job(
             store,
             summary["job_id"],
             created_at=time.time() - (8 * 86_400),
         )
         cursor = effect_cursor(store)
+        store._call(store.asweep())
 
         rows = store.list(collection_id=OWNED_COLLECTION_ID)
         current = next(row for row in rows if row["job_id"] == summary["job_id"])
@@ -790,6 +809,7 @@ def test_paused_job_survives_age_cleanup_and_resumes_from_checkpoint(
         summary["job_id"],
         created_at=time.time() - (365 * 86_400),
     )
+    store._call(store.asweep())
 
     after_cleanup = store.get(summary["job_id"])
     assert after_cleanup["status"] == "paused_dependency"
@@ -1518,7 +1538,8 @@ def test_provider_circuit_reclaims_expired_probe_and_fences_stale_token(
     assert reopened.probe_token is None
 
 
-def test_restart_recovery_fails_lost_execution_but_preserves_paused_work(store):
+def test_restart_recovery_fails_lost_execution_but_preserves_paused_work(store, caplog):
+    caplog.set_level(logging.INFO, logger="inqtrix.runs.indexing_postgres")
     release = threading.Event()
 
     def pause_for_dependency(handle):
@@ -1574,9 +1595,13 @@ def test_restart_recovery_fails_lost_execution_but_preserves_paused_work(store):
             worker_id="pytest-index-orphan",
         )
         try:
+            restarted.start()
             swept = restarted.get(third["job_id"])
             assert swept["status"] == "failed"
             assert swept["error"]["type"] == "server_restarted"
+            # A job a restart ended stays a warning in the operator's log.
+            restart_levels = maintenance_log_levels(caplog, "indexing.server_restarted")
+            assert restart_levels and set(restart_levels) == {logging.WARNING}
             assert restarted.get(running["job_id"])["status"] == "failed"
             assert restarted.get(second["job_id"])["status"] == "failed"
             paused_after = restarted.get(paused["job_id"])
@@ -1641,8 +1666,8 @@ def _blocking_work(release: threading.Event):
     return work
 
 
-def test_a_request_that_fails_after_the_restart_sweep_leaves_it_to_a_later_pass(store):
-    """The caller's own error rolls the sweep back with its transaction; nothing is lost."""
+def test_a_read_leaves_a_pending_restart_sweep_to_the_periodic_sweep(store):
+    """A read never runs the restart sweep, whether it succeeds or fails; the periodic sweep does."""
     release = threading.Event()
     try:
         orphan = submit_reembed(store, collection_id="col-b", work=_blocking_work(release))
@@ -1650,10 +1675,10 @@ def test_a_request_that_fails_after_the_restart_sweep_leaves_it_to_a_later_pass(
         try:
             with pytest.raises(IndexingJobNotFound):
                 restarted.get(f"idx_unknown_{uuid.uuid4().hex}")
+            assert restarted.get(orphan["job_id"])["status"] in {"queued", "running"}
             assert restarted._sweep_orphans is True
-            assert store.get(orphan["job_id"])["status"] in {"queued", "running"}
 
-            restarted._restart_sweep_tried_at = None
+            restarted._call(restarted.arecover())
             swept = restarted.get(orphan["job_id"])
             assert (swept["status"], swept["error"]["type"]) == ("failed", "server_restarted")
             assert restarted._sweep_orphans is False
@@ -1691,9 +1716,11 @@ def test_a_restart_sweep_that_rolled_back_is_retried_after_its_interval(store, m
             assert restarted._sweep_orphans is True
 
             # Within the interval a later pass leaves the sweep alone.
+            restarted._call(restarted.arecover())
             assert restarted.get(orphan["job_id"])["status"] in {"queued", "running"}
 
             restarted._restart_sweep_tried_at = None
+            restarted._call(restarted.arecover())
             assert restarted.get(orphan["job_id"])["status"] == "failed"
             assert restarted._sweep_orphans is False
         finally:

@@ -506,6 +506,39 @@ def test_signing_keys_with_tls_build_without_that_warning(caplog) -> None:
     assert "does not use https" not in caplog.text
 
 
+def test_the_builder_sets_the_token_bounds_of_gateway_mode() -> None:
+    # Nothing reports that a person left the identity provider, so the two
+    # bounds of gateway mode end the tokens of such an account here as well.
+    from inqtrix.auth.api_key import build_oidc_provider
+
+    provider = build_oidc_provider(_oidc_settings(gateway_pat_inactive_days=30))
+
+    assert provider.pats.max_ttl_seconds == 90 * 86_400.0
+    assert provider.pats.owner_inactive_seconds == 30 * 86_400.0
+    assert provider.pat_service.max_ttl_days == 90
+
+
+def test_a_build_without_token_bounds_warns(caplog) -> None:
+    from inqtrix.auth.api_key import build_oidc_provider
+
+    with caplog.at_level(logging.WARNING, logger="inqtrix.auth.api_key"):
+        build_oidc_provider(_oidc_settings(gateway_pat_max_ttl_days=0))
+
+    assert (
+        "INQTRIX_GATEWAY_PAT_MAX_TTL_DAYS and INQTRIX_GATEWAY_PAT_INACTIVE_DAYS are both 0"
+        in caplog.text
+    )
+
+
+def test_a_build_with_a_token_bound_does_not_warn_about_bounds(caplog) -> None:
+    from inqtrix.auth.api_key import build_oidc_provider
+
+    with caplog.at_level(logging.WARNING, logger="inqtrix.auth.api_key"):
+        build_oidc_provider(_oidc_settings())
+
+    assert "are both 0" not in caplog.text
+
+
 def test_the_provider_brings_the_engine_of_its_stores() -> None:
     from inqtrix.auth.api_key import build_oidc_provider
     from inqtrix.settings import StorageSettings

@@ -48,7 +48,7 @@ from inqtrix.settings import (
 )
 from inqtrix.storage.source_authority import SourceScope
 
-from tests.contract._app import parse_sse_frames, wait_for_run_status
+from tests.contract._app import metered_llm, parse_sse_frames, wait_for_run_status
 from tests.test_knowledge_engine import StubEmbeddings
 
 
@@ -145,7 +145,7 @@ def make_knowledge_client(
         else None
     )
     container = build_container(
-        providers=ProviderContext(llm=active_llm, search=_StubSearch()),
+        providers=ProviderContext(llm=metered_llm(active_llm), search=_StubSearch()),
         strategies=None,
         # Pinned defaults keep the suite hermetic against developer
         # .env files (citation scheme + storage backend).
@@ -257,7 +257,17 @@ def test_legacy_member_resolves_by_stable_source_without_exposing_text():
     assert missing.json()["error"]["type"] == "knowledge_source_unresolved"
 
 
-def test_search_returns_scored_candidates():
+def test_search_returns_scored_candidates(monkeypatch):
+    from inqtrix.harness.contracts.budget import current_budget_guard
+
+    guards = []
+    original = StubEmbeddings._vector
+
+    def observe(self, text):
+        guards.append(current_budget_guard())
+        return original(self, text)
+
+    monkeypatch.setattr(StubEmbeddings, "_vector", observe)
     client, _ = make_knowledge_client()
     with client:
         _create_collection_with_document(client)
@@ -268,6 +278,8 @@ def test_search_returns_scored_candidates():
         )
 
     assert response.status_code == 200
+    # The uncatalogued model's dimension probe, document and query each run in their own request.
+    assert len(set(guards)) == 3
     body = response.json()
     hit = body["data"][0]
     assert hit["document_title"] == "Rahmenvertrag Kunde X"
@@ -919,7 +931,7 @@ def test_capabilities_lists_retrieval_profiles_with_degradation():
     assert knowledge["default_profile"] == "standard"
     profiles = {entry["id"]: entry for entry in knowledge["profiles"]}
     assert set(profiles) == {
-        "schnell", "standard", "gruendlich", "tief", "auto",
+        "schnell", "standard", "gruendlich", "tief",
     }
     assert profiles["standard"]["stages"]["gate_rounds"] == 1
     assert profiles["tief"]["stages"]["decompose"] is True
@@ -928,9 +940,6 @@ def test_capabilities_lists_retrieval_profiles_with_degradation():
     assert profiles["standard"]["stages"]["rerank"] is False
     assert "rerank" in profiles["standard"]["degraded"]
     assert profiles["schnell"]["degraded"] == []
-    assert profiles["auto"]["delegates_to"] == [
-        "schnell", "standard", "gruendlich",
-    ]
 
 
 def test_capabilities_without_knowledge_has_no_profiles():
@@ -962,11 +971,11 @@ def test_capabilities_publishes_agent_tool_manifest():
         "strict", "balanced", "autonomous",
     ]
     assert payload["agent"]["default_autonomy"]
-    # The composer maps the two-mode Standard/Auto presets onto the
+    # The composer maps the two-mode Ask/Auto presets onto the
     # unchanged wire vocabulary above; advanced_autonomy
     # republishes the legacy three-way control (default off).
     assert payload["agent"]["mode_presets"] == [
-        {"id": "standard", "autonomy": "balanced"},
+        {"id": "ask", "autonomy": "balanced"},
         {"id": "auto", "autonomy": "autonomous"},
     ]
     assert payload["agent"]["advanced_autonomy"] is False
@@ -986,7 +995,7 @@ def test_capabilities_publishes_agent_tool_manifest():
     assert balanced["kernel_conditional_tools"] == [
         "search_project_knowledge",
     ]
-    assert balanced["kernel_always_gated"] == ["propose_editor_patch"]
+    assert balanced["kernel_always_gated"] == []
     auto = modes["autonomous"]
     assert auto["kernel_gated_tools"] == []
     strict = modes["strict"]
@@ -998,26 +1007,13 @@ def test_capabilities_publishes_agent_tool_manifest():
         "disclosure_budget_chars": 4000,
     }
     limits = payload["agent"]["limits"]
-    # 9 + 8 x (3 tool turns + 3 read-only turns on retained evidence); the
-    # tier stays non-extendable (steps == steps_ceiling).
-    assert limits["kernel"]["schnell"] == {
-        "tool_calls": 30,
-        "tool_calls_ceiling": 30,
-        "steps": 96,
-        "steps_ceiling": 96,
-    }
-    assert limits["kernel"]["normal"] == {
-        "tool_calls": 30,
-        "tool_calls_ceiling": 60,
-        "steps": 120,
-        "steps_ceiling": 240,
-    }
-    assert limits["kernel"]["deep"] == {
-        "tool_calls": 60,
-        "tool_calls_ceiling": 120,
-        "steps": 120,
-        "steps_ceiling": 240,
-    }
+    assert "kernel" not in limits
+    by_tier = {tier["id"]: tier["limits"] for tier in payload["agent"]["tiers"]}
+    for tier, expected in {
+        "schnell": (30, 30), "standard": (30, 60), "gruendlich": (30, 60), "tief": (60, 120),
+    }.items():
+        bounds = by_tier[tier]
+        assert (bounds["limits"]["tool_calls"], bounds["ceilings"]["tool_calls"]) == expected
     # Published == enforced: the bounds of every document analysis, the
     # settings the executor applies.
     assert limits["document_analysis"] == {
@@ -1289,3 +1285,39 @@ def test_an_interface_language_outside_the_modes_that_read_it_is_refused(route, 
 
     assert response.status_code == 400
     assert response.json()["error"]["message"] == message
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_deep_knowledge_on_chat_can_decompose_check_and_answer(stream):
+    from inqtrix import aio
+    from inqtrix.harness.contracts.budget import BudgetMeter, current_budget_guard
+    from inqtrix.observability.context import current_purpose
+
+    seen = []
+
+    class Deep(KnowledgeStubLLM):
+        def complete_with_metadata(self, prompt, **kwargs):
+            purpose = current_purpose().purpose
+            guard = current_budget_guard()
+
+            async def remaining():
+                return guard.headroom(BudgetMeter.MODEL_CALLS)
+
+            seen.append((purpose, aio.call_from_thread(remaining())))
+            if purpose == "knowledge_decompose":
+                return LLMResponse(content='["Haftung", "Auftragswert"]', prompt_tokens=2, completion_tokens=3)
+            if purpose == "knowledge_gate":
+                return LLMResponse(content='{"sufficient":true,"coverage":"full"}', prompt_tokens=3, completion_tokens=2)
+            return super().complete_with_metadata(prompt, **kwargs)
+
+    client, _ = make_knowledge_client(llm=Deep())
+    with client:
+        collection = _create_collection_with_document(client)
+        response = client.post("/v1/chat/completions", json={
+            "mode": "knowledge", "stream": stream,
+            "messages": [{"role": "user", "content": "Wie ist die Haftung geregelt und auf welchen Wert ist sie begrenzt?"}],
+            "knowledge_filters": {"collection_ids": [collection], "profile": "tief"},
+        })
+    assert response.status_code == 200
+    assert seen == [("knowledge_decompose", None), ("knowledge_gate", None), ("knowledge_answer", None)]
+    assert "Auftragswert" in response.text and "[K1]" in response.text

@@ -63,7 +63,7 @@ def test_every_compiled_variant_notes_exactly_the_tools_it_offers(monkeypatch, a
     knowledge base notes none of their tools, so the model is not told what a tool it lacks is for."""
     from types import SimpleNamespace
 
-    from inqtrix.agents import harness
+    from inqtrix.harness.runtime import graph_build as harness
     from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
     from inqtrix.harness import tool_guidance
     from inqtrix.settings import AgentPlatformSettings
@@ -75,7 +75,7 @@ def test_every_compiled_variant_notes_exactly_the_tools_it_offers(monkeypatch, a
         control_store=None, checkpointer=SimpleNamespace(saver=lambda: None), platform=AgentPlatformSettings(), **kernel_tooling()
     )
 
-    kernel._compiled_graph(autonomy, source_policy=SimpleNamespace(web=web, knowledge=knowledge), max_tool_calls=30)
+    kernel._compiled_graph(autonomy, source_policy=SimpleNamespace(web=web, knowledge=knowledge))
 
     [call] = built
     offered = [tool.name for tool in call["tools"]]

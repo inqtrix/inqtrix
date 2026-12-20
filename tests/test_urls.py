@@ -56,6 +56,33 @@ class TestExtractUrls:
     def test_single_url(self):
         assert extract_urls("See https://example.com for details") == ["https://example.com"]
 
+    @pytest.mark.parametrize(
+        ("text", "path"),
+        [
+            ("„**https://example.org/doc**.“", "doc"),
+            ("„**https://example.org/doc**“.", "doc"),
+            ("«*https://example.org/doc*»", "doc"),
+            (r"*https://example.org/doc\*", "doc%5C*"),
+            ("**https://example.org/doc**", "doc"),
+            ("See *https://example.org/doc*.", "doc"),
+            ("(**https://example.org/a_(b)**), next", "a_(b)"),
+            ("**https://example.org/a*b?q=*x**!", "a*b?q=*x"),
+            ("https://example.org/doc**", "doc**"),
+            ("**https://example.org/doc*", "doc*"),
+            ("***https://example.org/doc***", "doc***"),
+            ("**https://example.org/doc***", "doc***"),
+            (r"\**https://example.org/doc**", "doc**"),
+            ("prefix*https://example.org/doc*", "doc*"),
+            ("*https://example.org/a*.html", "a*.html"),
+            ("**https://example.org/a**?v=1", "a**?v=1"),
+            ("**https://example.org/a%2A**", "a%2A"),
+            ("[Read](https://example.org/doc**)", "doc**"),
+            ("<https://example.org/doc*>", "doc*"),
+        ],
+    )
+    def test_only_matching_emphasis_wraps_a_bare_url(self, text, path):
+        assert extract_urls(text) == ["https://example.org/" + path]
+
     def test_multiple_urls(self):
         text = "Check https://a.com and https://b.com"
         result = extract_urls(text)

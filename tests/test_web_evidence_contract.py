@@ -63,7 +63,7 @@ def no_page_access(monkeypatch):
 
 def test_instant_search_returns_api_material_without_page_access(no_page_access):
     provider = SearchAPI()
-    registry = catalog(host=HOST, search=provider)
+    registry = catalog(search=provider)
     result = asyncio.run(call(registry,
         "web.search.instant", {"query": "Conditions"},
         HOST.open(principal=Principal(user_id=None, kind="anonymous")),

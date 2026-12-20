@@ -3662,6 +3662,7 @@ def _capabilities_client(
     public_base_url: str = "http://localhost:8080",
 ) -> TestClient:
     """Build the real manifest route with a minimal no-infrastructure container."""
+    from inqtrix.services.agent_context import AgentContextResolver
     from tests._catalog import declared_catalog
 
     settings = SimpleNamespace(
@@ -3684,8 +3685,7 @@ def _capabilities_client(
             allow_insecure_http=guest_links_allow_insecure_http,
         ),
         agent=AgentSettings(
-            agent_tier="",
-            depth="normal",
+            tier="standard",
             max_total_seconds=300,
             reasoning_timeout=120,
             editor_assistant_timeout=120,
@@ -3701,10 +3701,12 @@ def _capabilities_client(
         quota=QuotaSettings(max_tokens_per_run=0),
     )
     registry = _Registry()
+    providers = SimpleNamespace(llm=None)
     container = SimpleNamespace(
         settings=settings,
         registry=registry,
-        providers=SimpleNamespace(llm=None),
+        providers=providers,
+        resolver=AgentContextResolver(providers=providers, strategies=None, settings=settings, registry=registry),
         knowledge_service=None,
         knowledge_ceiling=None,
         file_service=None,

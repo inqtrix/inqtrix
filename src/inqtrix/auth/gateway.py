@@ -400,8 +400,6 @@ class GatewayRejected(Exception):
 #: A rejected gateway sign-in is reported at most this often per outcome.
 REJECTION_WARNING_INTERVAL_SECONDS = 60.0
 
-_DAY_SECONDS = 86_400.0
-
 
 class GatewayRejections:
     """Counts rejected gateway sign-ins; one WARNING per outcome and interval.
@@ -1555,7 +1553,7 @@ def build_gateway_provider(
     )
     from inqtrix.auth.invitations import RegistrationGate
     from inqtrix.auth.lifecycle import UserLifecycleService
-    from inqtrix.auth.pat import PatService, PatVerifier
+    from inqtrix.auth.pat import DAY_SECONDS, PatService, PatVerifier
     from inqtrix.auth.principal import check_gateway_deployment
 
     auth = settings.auth
@@ -1624,8 +1622,8 @@ def build_gateway_provider(
         store=pat_store,
         pepper=auth.pat_pepper,
         user_lookup=users,
-        max_ttl_seconds=auth.gateway_pat_max_ttl_days * _DAY_SECONDS,
-        owner_inactive_seconds=auth.gateway_pat_inactive_days * _DAY_SECONDS,
+        max_ttl_seconds=auth.gateway_pat_max_ttl_days * DAY_SECONDS,
+        owner_inactive_seconds=auth.gateway_pat_inactive_days * DAY_SECONDS,
         sign_in_issuer=source.sign_in_issuer,
     )
     mapping = claim_mapping_from_settings(auth)

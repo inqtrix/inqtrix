@@ -17,7 +17,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from inqtrix.knowledge import embedding_batches
 from inqtrix.knowledge.embedding_batches import (
     embed_in_slices,
     plan_embedding_slices,
@@ -183,228 +182,78 @@ async def test_non_rate_limit_errors_propagate_without_any_wait() -> None:
 
 
 # ---------------------------------------------------------------- #
-# Rate-limit pacing: visible, bounded, resubmits the same slice
+# The transport owns retries. Slicing keeps its progress and cancellation.
 # ---------------------------------------------------------------- #
 
 
 @pytest.mark.asyncio
-async def test_the_wait_actually_elapses_before_resubmission() -> None:
-    """A nullified wait must fail: pacing is the module's entire point."""
-    rejected = False
+async def test_slicing_never_restarts_a_provider_that_exhausted_its_wait():
+    failure = _rate_limit_error("0.001")
+    inputs = []
 
-    def fake_embed(batch: list[str]) -> list[list[float]]:
-        nonlocal rejected
-        if not rejected:
-            rejected = True
-            raise _rate_limit_error(retry_after="0.2")
-        return [_vector_for(text) for text in batch]
+    def exhausted(batch):
+        inputs.append(batch)
+        raise failure
 
-    started = time.monotonic()
-    vectors = await embed_in_slices(
-        _texts(2), embed_fn=fake_embed, max_chars=1_000
-    )
-    elapsed = time.monotonic() - started
-
-    assert vectors == [_vector_for(text) for text in _texts(2)]
-    # Retry-After is a floor on the real clock, not just a computed number.
-    assert elapsed >= 0.2
-    assert elapsed < 5.0
+    with pytest.raises(EmbeddingProviderError) as caught:
+        await embed_in_slices(["one"], embed_fn=exhausted)
+    assert caught.value is failure
+    assert inputs == [["one"]]
 
 
 @pytest.mark.asyncio
-async def test_wait_budget_is_per_document_across_slices(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Waits accumulate over the whole document; a per-slice reset must fail.
+@pytest.mark.usefixtures("standalone_provider_calls")
+async def test_batch_callback_reports_one_based_progress_and_resumes(monkeypatch):
+    from tests.test_providers_embeddings import _provider
 
-    Slice 1 is rejected twice and slice 3 twice: the fourth total wait
-    exceeds ``max_waits=3``, so the error propagates even though no single
-    slice was rejected more than twice.
-    """
-    monkeypatch.setattr(embedding_batches, "_WAIT_DEFAULT_SECONDS", 0.0)
+    monkeypatch.setattr("inqtrix.providers.base._retry_delay_seconds", lambda *_: 0.01)
     texts = _texts(6)
-    rejections: dict[str, int] = {}
-    waits: list[tuple[int, int]] = []
+    batches = []
+    waits = []
+    requests = []
 
-    def fake_embed(batch: list[str]) -> list[list[float]]:
-        marker = batch[0]
-        target = {texts[0], texts[4]}  # first text of slice 1 and slice 3
-        if marker in target and rejections.get(marker, 0) < 2:
-            rejections[marker] = rejections.get(marker, 0) + 1
-            raise _rate_limit_error()
-        return [_vector_for(text) for text in batch]
+    def respond(_model, batch):
+        requests.append(batch)
+        if len(requests) == 2:
+            raise _RateLimited("busy")
+        return SimpleNamespace(data=[SimpleNamespace(index=i, embedding=_vector_for(t)) for i, t in enumerate(batch)])
 
-    with pytest.raises(EmbeddingProviderError):
-        await embed_in_slices(
-            texts,
-            embed_fn=fake_embed,
-            max_chars=120,
-            max_waits=3,
-            on_wait=lambda current, total: waits.append((current, total)),
-        )
-
-    # two bridged waits on slice 1, one on slice 3, then refusal
-    assert waits == [(1, 3), (1, 3), (3, 3)]
-
-
-@pytest.mark.asyncio
-async def test_batch_callback_reports_one_based_progress_and_resumes() -> None:
-    """The badge channel: exact (current, total) values, re-emitted after
-    a wait so the display flips back from waiting to embedding."""
-    texts = _texts(6)  # -> 3 slices at max_chars=120
-    batches: list[tuple[int, int]] = []
-    waits: list[tuple[int, int]] = []
-    rejected = False
-
-    def fake_embed(batch: list[str]) -> list[list[float]]:
-        nonlocal rejected
-        if not rejected and batch[0] == texts[2]:  # first attempt of slice 2
-            rejected = True
-            raise _rate_limit_error(retry_after="0.01")
-        return [_vector_for(text) for text in batch]
-
-    await embed_in_slices(
-        texts,
-        embed_fn=fake_embed,
-        max_chars=120,
+    provider, _ = _provider(respond)
+    result = await embed_in_slices(
+        texts, embed_fn=provider.embed_documents, max_chars=120,
         on_batch=lambda current, total: batches.append((current, total)),
         on_wait=lambda current, total: waits.append((current, total)),
     )
-
+    assert result == [_vector_for(text) for text in texts]
+    assert len(requests) == 4 and requests[1] == requests[2] == texts[2:4]
     assert batches == [(1, 3), (2, 3), (2, 3), (3, 3)]
     assert waits == [(2, 3)]
 
 
 @pytest.mark.asyncio
-async def test_rate_limited_slice_waits_visibly_then_resubmits() -> None:
-    texts = _texts(6)
-    requests: list[list[str]] = []
-    waits: list[tuple[int, int]] = []
-    rejected = False
+@pytest.mark.usefixtures("standalone_provider_calls")
+async def test_cancel_during_a_wait_raises_the_callers_exception(monkeypatch):
+    from tests.test_providers_embeddings import _provider
 
-    def fake_embed(batch: list[str]) -> list[list[float]]:
-        nonlocal rejected
-        requests.append(list(batch))
-        if not rejected and len(requests) == 2:
-            rejected = True
-            raise _rate_limit_error(retry_after="0.01")
-        return [_vector_for(text) for text in batch]
+    monkeypatch.setattr("inqtrix.providers.base._retry_delay_seconds", lambda *_: 2)
+    waits = []
 
-    vectors = await embed_in_slices(
-        texts,
-        embed_fn=fake_embed,
-        max_chars=120,
-        on_wait=lambda current, total: waits.append((current, total)),
-    )
-
-    assert vectors == [_vector_for(text) for text in texts]
-    assert len(waits) == 1
-    # the rejected slice was resubmitted byte-identically, then the plan
-    # continued — nothing was skipped and nothing was embedded twice
-    assert requests[1] == requests[2]
-    flattened: list[str] = []
-    for number, batch in enumerate(requests):
-        if number == 1:
-            continue  # the rejected attempt produced no vectors
-        flattened.extend(batch)
-    assert flattened == texts
-
-
-@pytest.mark.asyncio
-async def test_wait_budget_exhaustion_propagates_the_original_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(embedding_batches, "_WAIT_DEFAULT_SECONDS", 0.0)
-    requests: list[list[str]] = []
-    waits: list[tuple[int, int]] = []
-
-    def fake_embed(batch: list[str]) -> list[list[float]]:
-        requests.append(list(batch))
-        raise _rate_limit_error()
-
-    with pytest.raises(EmbeddingProviderError):
-        await embed_in_slices(
-            _texts(4),
-            embed_fn=fake_embed,
-            max_chars=100,
-            max_waits=3,
-            on_wait=lambda current, total: waits.append((current, total)),
-        )
-
-    # one initial submission plus exactly max_waits resubmissions
-    assert len(requests) == 4
-    assert len(waits) == 3
-
-
-@pytest.mark.asyncio
-async def test_cancel_during_a_wait_raises_the_callers_exception() -> None:
-    """The wait is interruptible with the caller's own cancellation type."""
-
-    class _Cancelled(Exception):
+    class Cancelled(Exception):
         pass
 
-    checks = 0
+    def cancel_check():
+        if waits:
+            raise Cancelled()
 
-    def cancel_check() -> None:
-        nonlocal checks
-        checks += 1
-        if checks > 2:
-            raise _Cancelled()
+    def refuse(_model, batch):
+        raise _RateLimited("busy")
 
-    def fake_embed(batch: list[str]) -> list[list[float]]:
-        raise _rate_limit_error(retry_after="30")
-
+    provider, client = _provider(refuse)
     started = time.monotonic()
-    with pytest.raises(_Cancelled):
+    with pytest.raises(Cancelled):
         await embed_in_slices(
-            _texts(3),
-            embed_fn=fake_embed,
-            max_chars=100,
-            cancel_check=cancel_check,
+            ["one"], embed_fn=provider.embed_documents, cancel_check=cancel_check,
+            on_wait=lambda *args: waits.append(args),
         )
-
-    # interrupted within the first poll slices, far below the 30s window
-    assert time.monotonic() - started < 5.0
-
-
-# ---------------------------------------------------------------- #
-# Retry-After resolution
-# ---------------------------------------------------------------- #
-
-
-def test_wait_seconds_honour_header_cap_and_default() -> None:
-    assert (
-        embedding_batches._rate_limit_wait_seconds(
-            _rate_limit_error(retry_after="7")
-        )
-        == 7.0
-    )
-    assert (
-        embedding_batches._rate_limit_wait_seconds(
-            _rate_limit_error(retry_after="999999")
-        )
-        == embedding_batches._WAIT_CAP_SECONDS
-    )
-    assert (
-        embedding_batches._rate_limit_wait_seconds(_rate_limit_error())
-        == embedding_batches._WAIT_DEFAULT_SECONDS
-    )
-    assert (
-        embedding_batches._rate_limit_wait_seconds(
-            _rate_limit_error(retry_after="soon")
-        )
-        == embedding_batches._WAIT_DEFAULT_SECONDS
-    )
-    # zero and negative headers carry no usable pacing hint
-    assert (
-        embedding_batches._rate_limit_wait_seconds(
-            _rate_limit_error(retry_after="0")
-        )
-        == embedding_batches._WAIT_DEFAULT_SECONDS
-    )
-    assert (
-        embedding_batches._rate_limit_wait_seconds(
-            _rate_limit_error(retry_after="-5")
-        )
-        == embedding_batches._WAIT_DEFAULT_SECONDS
-    )
+    assert time.monotonic() - started < 1
+    assert len(client.embeddings.calls) == 1

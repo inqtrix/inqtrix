@@ -17,7 +17,6 @@ from inqtrix.providers.tracing import (
 from inqtrix.providers import base as provider_base
 from inqtrix.providers.base import (
     ChatTurn,
-    ConfiguredLLMProvider,
     LLMProvider,
     LLMResponse,
     SearchProvider,
@@ -25,8 +24,10 @@ from inqtrix.providers.base import (
     UntrustedContentRuleProvider,
 )
 from inqtrix.search_result import GroundedSearchResult
-from inqtrix.settings import ModelSettings
 from tests._tracing_helpers import in_memory_provider
+
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
 
 _LLM_TWINS = ("acomplete", "acomplete_with_metadata", "acomplete_structured", "achat")
 _SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
@@ -165,10 +166,6 @@ class Recording(LLMProvider):
         return True
 
 
-def _configured(inner: LLMProvider) -> LLMProvider:
-    return ConfiguredLLMProvider(inner, ModelSettings(reasoning_model="standard-modell"))
-
-
 def _with_rule(inner: LLMProvider) -> LLMProvider:
     return UntrustedContentRuleProvider(inner)
 
@@ -220,6 +217,18 @@ def test_a_sync_only_class_is_named_once(caplog: pytest.LogCaptureFixture) -> No
     assert named[1].startswith("CONFIG: SyncSearch has no async search")
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
+def test_library_direct_calls_do_not_require_new_optional_parameters():
+    from inqtrix.agent import AgentConfig, ResearchAgent
+
+    original = OldSignature()
+    agent = ResearchAgent(AgentConfig(llm=original, search=SyncSearch()))
+    served = agent.providers.llm
+    assert served.complete("Frage") == "alt"
+    assert served.models.reasoning_model == ""
+    assert not hasattr(original, "models")
+
+
 def test_a_sync_method_that_predates_a_parameter_still_serves_the_async_twin() -> None:
     assert asyncio.run(OldSignature().acomplete("Frage")) == "alt"
 
@@ -227,7 +236,6 @@ def test_a_sync_method_that_predates_a_parameter_still_serves_the_async_twin() -
 @pytest.mark.parametrize(
     ("wrapper", "twins"),
     [
-        (ConfiguredLLMProvider, _LLM_TWINS),
         (UntrustedContentRuleProvider, _LLM_TWINS),
         (TracingLLMProvider, _LLM_TWINS),
         (TracingSearchProvider, ("asearch",)),
@@ -238,7 +246,7 @@ def test_a_wrapper_implements_every_async_twin_itself(wrapper: type, twins: tupl
     assert [name for name in twins if name not in vars(wrapper)] == []
 
 
-@pytest.mark.parametrize("wrap", [_configured, _with_rule, _traced], ids=["configured", "rule", "traced"])
+@pytest.mark.parametrize("wrap", [_with_rule, _traced], ids=["rule", "traced"])
 @pytest.mark.parametrize(("method", "args", "kwargs"), _LLM_CALLS, ids=[call[0] for call in _LLM_CALLS])
 def test_a_wrapper_forwards_the_async_twin_as_it_forwards_the_sync_call(
     wrap: Any, method: str, args: tuple[Any, ...], kwargs: dict[str, Any]

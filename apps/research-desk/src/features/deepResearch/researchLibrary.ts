@@ -1,5 +1,6 @@
 import type {
   AgentArtifactRecord,
+  AgentChildCounts,
   AgentChildProgressRecord,
   AgentRunOutcome,
   AgentRunRecord,
@@ -330,19 +331,86 @@ const RESEARCH_KEYS: ReadonlyArray<keyof ResearchRunSnapshot> = [
   'active_round', 'completed_rounds', 'confidence', 'max_rounds', 'progress_estimate', 'total_sources',
 ]
 
+function isResearchChild(child: AgentChildProgressRecord): boolean {
+  return !child.taskId.startsWith('role-')
+    && (child.counts !== undefined || RESEARCH_KEYS.some((key) => child.snapshot?.[key] !== undefined))
+}
+
+/** What the phases of a session's researches counted together: each count
+ * added up over every research that reported it; none where none did. */
+export function researchCounts(children: readonly AgentChildProgressRecord[]): AgentChildCounts | undefined {
+  const reported = children.flatMap((child) => (child.counts ? [child.counts] : []))
+  if (reported.length === 0) return undefined
+  const total = (key: keyof AgentChildCounts) => {
+    const values = reported.map((counts) => counts[key]).filter((value): value is number => typeof value === 'number')
+    return values.length > 0 ? values.reduce((sum, value) => sum + value, 0) : undefined
+  }
+  return { claims: total('claims'), queries: total('queries'), rounds: total('rounds'), sources: total('sources') }
+}
+
+/** The figures the counts of a session's researches name; each only where one of them counted it. */
+function countedFigures(counts: AgentChildCounts | undefined): Partial<ResearchFigures> {
+  if (!counts) return {}
+  return {
+    ...(counts.claims !== undefined ? { claims: counts.claims } : {}),
+    ...(counts.queries !== undefined ? { searches: counts.queries } : {}),
+    ...(counts.rounds !== undefined ? { rounds: counts.rounds } : {}),
+    ...(counts.sources !== undefined ? { sources: counts.sources } : {}),
+  }
+}
+
 /** The research a session delegated: of its runs' children, the one that
  * reports a research's state (rounds, sources, confidence) and was heard
  * from last; a review role is no research. */
-export function researchChildOf(runs: readonly AgentRunRecord[]): { child: AgentChildProgressRecord; run: AgentRunRecord } | null {
-  let found: { child: AgentChildProgressRecord; run: AgentRunRecord } | null = null
+export function researchChildOf(runs: readonly AgentRunRecord[]): AgentChildProgressRecord | null {
+  let found: AgentChildProgressRecord | null = null
   for (const run of runs) {
     for (const child of Object.values(run.children ?? {})) {
-      if (child.taskId.startsWith('role-') || !child.snapshot) continue
-      if (!RESEARCH_KEYS.some((key) => child.snapshot?.[key] !== undefined)) continue
-      if (!found || (child.updatedAt ?? 0) >= (found.child.updatedAt ?? 0)) found = { child, run }
+      if (!isResearchChild(child)) continue
+      if (!found || (child.updatedAt ?? 0) >= (found.updatedAt ?? 0)) found = child
     }
   }
   return found
+}
+
+/** Every research a session delegated, in the order they began. */
+export function researchChildrenOf(runs: readonly AgentRunRecord[]): AgentChildProgressRecord[] {
+  return runs
+    .flatMap((run) => Object.values(run.children ?? {}).filter(isResearchChild))
+    .sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))
+}
+
+/** What the researches of a session reported together: their counts added
+ * up, each only where one of them reported it, and the lowest confidence
+ * one judged after a round, since a report is no surer than its least sure
+ * part. One research is its own report. */
+export function researchesSnapshot(children: readonly AgentChildProgressRecord[]): ResearchRunSnapshot | undefined {
+  const snapshots = children.flatMap((child) => (child.snapshot ? [child.snapshot] : []))
+  if (snapshots.length <= 1) return snapshots[0]
+  const total = (pick: (snapshot: ResearchRunSnapshot) => number | undefined) => {
+    const values = snapshots.map(pick).filter((value): value is number => typeof value === 'number')
+    return values.length > 0 ? values.reduce((sum, value) => sum + value, 0) : undefined
+  }
+  const totals = (pick: (snapshot: ResearchRunSnapshot) => Record<string, number> | undefined) => {
+    const reported = snapshots.map(pick).filter((counts): counts is Record<string, number> => counts !== undefined)
+    if (reported.length === 0) return undefined
+    const sums: Record<string, number> = {}
+    for (const counts of reported) {
+      for (const [key, value] of Object.entries(counts)) sums[key] = (sums[key] ?? 0) + value
+    }
+    return sums
+  }
+  const judged = snapshots.flatMap((snapshot) => (
+    snapshot.completed_rounds && typeof snapshot.confidence === 'number' ? [snapshot.confidence] : []
+  ))
+  return {
+    claim_status_counts: totals((snapshot) => snapshot.claim_status_counts),
+    completed_rounds: total((snapshot) => snapshot.completed_rounds),
+    confidence: judged.length > 0 ? Math.min(...judged) : undefined,
+    executed_queries: total((snapshot) => snapshot.executed_queries ?? snapshot.total_queries),
+    source_tier_counts: totals((snapshot) => snapshot.source_tier_counts),
+    total_sources: total((snapshot) => snapshot.total_sources),
+  }
 }
 
 /** The figures of a research of the Agent Desk: what its research reported
@@ -426,15 +494,17 @@ export function agentResearchEntries(
     const sessionRuns = sessionRunsOf(session, runs)
     const first = sessionRuns[0]
     const last = sessionRuns.at(-1)
-    const research = researchChildOf(sessionRuns)
     const tier = first?.agentTier
     const report = agentReportOf(sessionRuns)
+    const researches = researchChildrenOf(sessionRuns)
     return [{
       createdAt: first?.createdAt ?? session.createdAt,
       depth: tier === 'tief' ? 'tief' as const : tier === 'gruendlich' ? 'gruendlich' as const : null,
       end: last ? agentEnd(last.status) : 'running' as const,
       figures: {
-        ...snapshotFigures(research?.child.snapshot, runSeconds(last, now)),
+        ...snapshotFigures(researchesSnapshot(researches), runSeconds(last, now)),
+        // What the researches' phases counted, added up over all of them, where they counted it.
+        ...countedFigures(researchCounts(researches)),
         // The sources the report carries: its references.
         cited: report && report.artifact.refsCount > 0 ? report.artifact.refsCount : null,
       },

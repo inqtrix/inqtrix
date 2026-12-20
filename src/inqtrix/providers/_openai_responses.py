@@ -1,11 +1,11 @@
-"""The OpenAI Responses API for the models whose card names it, at the transport seam.
+"""The OpenAI Responses API for the models whose card carries OpenAI rules, at the transport seam.
 
 The Azure adapter builds Chat Completions requests and reads Chat
-Completions answers everywhere above their transport. For a model whose card says
-``OpenAIRules(api="responses")`` (models that refuse function tools while they
-reason over Chat Completions, or offer no Chat Completions at all), one attempt
-turns that request into a Responses request and the Responses answer back into a
-Chat Completions answer, so every caller and parser stays as it is.
+Completions answers everywhere above their transport. For a model whose card
+carries ``OpenAIRules``, as every OpenAI card does, one attempt turns that
+request into a Responses request and the Responses answer back into a Chat
+Completions answer, so every caller and parser stays as it is. A model without
+such rules (no card, or a card of another vendor) stays on Chat Completions.
 
 Requests go out with ``store=False``: the provider keeps nothing. The answer's
 output items (encrypted reasoning, messages with their ``phase``, function calls)
@@ -13,6 +13,9 @@ travel in order as the assistant message's provider state. The next turn of the
 same model gets them back unchanged while the turn's text and calls are still
 the ones the model wrote; otherwise the reasoning goes first and the text and
 calls follow as they stand now, like the Anthropic adapter's thinking blocks.
+
+A streamed attempt (:func:`stream`) hands the same answer on in parts while the
+model writes; they add up to the turn the whole answer gives.
 """
 
 from __future__ import annotations
@@ -20,21 +23,26 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import re
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 import openai
 from openai.types.chat import ChatCompletion
 
-from inqtrix.exceptions import AgentToolArgumentsError
-from inqtrix.providers._openai_rules import openai_rules, warn_once
+from inqtrix.harness.contracts.errors import AgentToolArgumentsError
+from inqtrix.providers._openai_rules import openai_rules, reasoning_levels, warn_once
+from inqtrix.providers.attempts import AttemptSettlement, AttemptUsage, IncompleteStreamError
 from inqtrix.providers.base import (
-    PROVIDER_STATE_FIELD,
     ChatTurn,
     chat_turn_from_openai_response,
     is_foreign_state,
-    optional_usage_count,
+    openai_usage_details,
+    responses_usage_details,
+    turn_deltas,
 )
+from inqtrix.harness.contracts.model import PROVIDER_STATE_FIELD, ModelDelta
 
 log = logging.getLogger(__name__)
 
@@ -57,13 +65,17 @@ _STATUS_ERRORS: dict[str, tuple[type[openai.APIStatusError], int]] = {
     "server_error": (openai.InternalServerError, 500),
     "vector_store_timeout": (openai.InternalServerError, 500),
 }
+_WAIT_IN_MESSAGE = re.compile(r"(?:try again in|retry after)\s+(\d+(?:\.\d+)?)\s*(ms|s|seconds?)\b", re.IGNORECASE)
+"""The wait an error message names, as OpenAI ("Please try again in 1.5s") and Azure ("Please retry
+after 6 seconds") write it."""
+_CLOSING_EVENTS = frozenset({"response.completed", "response.incomplete", "response.failed"})
+"""The events that end a streamed answer with the response; an ``error`` event ends it with a failure."""
 _PART_SEPARATOR = "\n\n"
 
 
 def uses_responses(model: str) -> bool:
-    """Whether the calls of *model* go through the Responses API."""
-    rules = openai_rules(model)
-    return rules is not None and rules.api == "responses"
+    """Whether the calls of *model* go through the Responses API: whether its card carries OpenAI rules."""
+    return openai_rules(model) is not None
 
 
 def api_name(model: str) -> str:
@@ -71,20 +83,20 @@ def api_name(model: str) -> str:
     return "responses" if uses_responses(model) else "chat_completions"
 
 
-def send(client: Any, create_kwargs: dict[str, Any], *, provider: str) -> Any:
-    """The awaitable of one attempt: Chat Completions, or Responses where the card says so.
-
-    Args:
-        client: The adapter's ``AsyncOpenAI`` client.
-        create_kwargs: The Chat Completions request of the attempt.
-        provider: The adapter's name in provider state (``azure``).
-
-    Returns:
-        An awaitable resolving to a Chat Completions answer.
-    """
-    if not uses_responses(str(create_kwargs.get("model") or "")):
-        return client.chat.completions.create(**create_kwargs)
-    return _responses_attempt(client, create_kwargs, provider=provider)
+async def send(client: Any, settlement: AttemptSettlement, create_kwargs: dict[str, Any], *, provider: str) -> Any:
+    """Capture usage before a Responses error is translated into a Chat Completions error."""
+    via_responses = uses_responses(str(create_kwargs.get("model") or ""))
+    if via_responses:
+        response = await client.responses.create(**responses_request(create_kwargs, provider=provider))
+    else:
+        response = await client.chat.completions.create(**create_kwargs)
+    settlement.accepted = True
+    settlement.usage = AttemptUsage.from_openai(getattr(response, "usage", None))
+    completion = chat_completion_from_response(response, url=_responses_url(client)) if via_responses else response
+    settlement.response_model = getattr(completion, "model", "") or ""
+    if choices := getattr(completion, "choices", None):
+        settlement.finish_reason = getattr(choices[0], "finish_reason", "") or ""
+    return completion
 
 
 def sent_form(create_kwargs: dict[str, Any], *, provider: str) -> dict[str, Any]:
@@ -94,9 +106,75 @@ def sent_form(create_kwargs: dict[str, Any], *, provider: str) -> dict[str, Any]
     return responses_request(create_kwargs, provider=provider)
 
 
-async def _responses_attempt(client: Any, create_kwargs: dict[str, Any], *, provider: str) -> ChatCompletion:
-    response = await client.responses.create(**responses_request(create_kwargs, provider=provider))
-    return chat_completion_from_response(response, url=f"{str(getattr(client, 'base_url', '') or '').rstrip('/')}/responses")
+async def stream(
+    client: Any, settlement: AttemptSettlement, create_kwargs: dict[str, Any], *, provider: str,
+) -> AsyncIterator[ModelDelta]:
+    """The parts of one Responses attempt while the model writes; they add up to the turn of :func:`send`.
+
+    Answer text and the arguments of each call go on as the model writes them, a call's first part
+    with its name; the texts of two messages join as in a whole answer. Reasoning never becomes text,
+    its summaries neither. The closing event hands on the output items as the provider's state
+    (:func:`chat_turn`), the usage and the finish. ``response.failed`` and an ``error`` event raise
+    the status error of their code, as a failed whole answer does; a stream that ends without a
+    closing event raises :class:`~inqtrix.providers.attempts.IncompleteStreamError`. Closing the
+    parts closes the request.
+
+    Args:
+        client: The adapter's ``AsyncOpenAI`` client.
+        create_kwargs: The Chat Completions request of the attempt; its own ``stream`` is not used.
+        provider: The adapter's name in provider state (``azure``).
+    """
+    model = str(create_kwargs.get("model") or "")
+    url = _responses_url(client)
+    events = await client.responses.create(**responses_request(create_kwargs, provider=provider), stream=True)
+    settlement.accepted = True
+    calls: dict[str, str] = {}
+    text_item = ""
+    finished = False
+    async with events:
+        async for event in events:
+            kind = getattr(event, "type", "")
+            if kind == "response.output_text.delta" and event.delta:
+                separator = _PART_SEPARATOR if text_item not in ("", event.item_id) else ""
+                text_item = event.item_id
+                yield ModelDelta(kind="text", text=separator + event.delta)
+            elif kind == "response.output_item.added" and getattr(event.item, "type", "") == "function_call":
+                calls[event.item.id] = event.item.call_id
+                yield ModelDelta(kind="tool_call", call_id=event.item.call_id, name=event.item.name)
+            elif kind == "response.function_call_arguments.delta":
+                yield ModelDelta(kind="tool_call", call_id=calls[event.item_id], arguments_fragment=event.delta)
+            elif kind == "error":
+                raise _status_error(str(event.code or ""), event.message, what="The Responses stream failed", url=url)
+            elif kind in _CLOSING_EVENTS:
+                settlement.usage = AttemptUsage.from_openai(getattr(event.response, "usage", None))
+                settlement.response_model = getattr(event.response, "model", "") or ""
+                for delta in _closing_deltas(event.response, url=url, provider=provider, model=model):
+                    if delta.kind == "finish":
+                        settlement.finish_reason = delta.finish_reason
+                    yield delta
+                finished = True
+    if not finished:
+        raise IncompleteStreamError(f"The Responses stream of {model!r} ended without its closing event.")
+
+
+def _closing_deltas(response: Any, *, url: str, provider: str, model: str) -> list[ModelDelta]:
+    """The last parts of a streamed answer: its output items as the provider's state, its usage, its finish."""
+    completion = chat_completion_from_response(response, url=url)
+    usage = completion.usage
+    return turn_deltas(ChatTurn(
+        text="",
+        finish_reason=completion.choices[0].finish_reason,
+        model=model,
+        prompt_tokens=usage.prompt_tokens if usage is not None else 0,
+        completion_tokens=usage.completion_tokens if usage is not None else 0,
+        **openai_usage_details(usage),
+        provider_state=_state(completion, provider=provider, model=model),
+    ))
+
+
+def _responses_url(client: Any) -> str:
+    """The client's Responses endpoint, for the error a failed answer raises."""
+    return f"{str(getattr(client, 'base_url', '') or '').rstrip('/')}/responses"
 
 
 def responses_request(create_kwargs: dict[str, Any], *, provider: str) -> dict[str, Any]:
@@ -106,8 +184,9 @@ def responses_request(create_kwargs: dict[str, Any], *, provider: str) -> dict[s
     ``timeout``, ``parallel_tool_calls``, ``top_p``, ``user``, ``metadata`` …)
     pass through unchanged; ``verbosity`` becomes ``text.verbosity``. A given
     ``include`` and ``reasoning`` are merged with what this path needs (the
-    encrypted reasoning, the call's effort); ``store`` is always false here, and a
-    request asking for ``store=True`` gets one ``CONFIG`` warning per model.
+    encrypted reasoning, except for a card without reasoning levels, and the
+    call's effort); ``store`` is always false here, and a request asking for
+    ``store=True`` gets one ``CONFIG`` warning per model.
 
     Raises:
         ValueError: A Chat Completions-only parameter (``seed``, ``stop``, ``n`` …),
@@ -130,7 +209,11 @@ def responses_request(create_kwargs: dict[str, Any], *, provider: str) -> dict[s
         )
     request["store"] = False
     include = [str(item) for item in create_kwargs.get("include") or []]
-    request["include"] = [*include, *(["reasoning.encrypted_content"] if "reasoning.encrypted_content" not in include else [])]
+    # A card without reasoning levels names a model that never reasons: it has nothing to encrypt.
+    if reasoning_levels(model) != [] and "reasoning.encrypted_content" not in include:
+        include.append("reasoning.encrypted_content")
+    if include:
+        request["include"] = include
     if create_kwargs.get("tools"):
         request["tools"] = [_function_tool(tool) for tool in create_kwargs["tools"]]
     if create_kwargs.get("tool_choice") is not None:
@@ -357,25 +440,42 @@ def _usage(usage: Any) -> dict[str, Any] | None:
         "completion_tokens": int(getattr(usage, "output_tokens", 0) or 0),
         "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
     }
-    cached = optional_usage_count(usage, "input_tokens_details", "cached_tokens")
-    if cached is not None:
-        out["prompt_tokens_details"] = {"cached_tokens": cached}
-    reasoning = optional_usage_count(usage, "output_tokens_details", "reasoning_tokens")
-    if reasoning is not None:
+    details = responses_usage_details(usage)
+    prompt = {
+        key: value for key, value in (
+            ("cached_tokens", details["cache_read_tokens"]),
+            ("cache_write_tokens", details["cache_creation_tokens"]),
+        ) if value is not None
+    }
+    if prompt:
+        out["prompt_tokens_details"] = prompt
+    if (reasoning := details["reasoning_tokens"]) is not None:
         out["completion_tokens_details"] = {"reasoning_tokens": reasoning}
     return out
 
 
 def _failed(response: Any, *, url: str) -> openai.APIStatusError:
     error = getattr(response, "error", None)
-    code = str(getattr(error, "code", "") or "")
-    message = (
-        f"The Responses call {getattr(response, 'id', '') or '(no id)'} failed ({code or 'no code'}): "
-        f"{getattr(error, 'message', '') or 'no message'}"
+    return _status_error(
+        str(getattr(error, "code", "") or ""),
+        str(getattr(error, "message", "") or ""),
+        what=f"The Responses call {getattr(response, 'id', '') or '(no id)'} failed",
+        url=url,
     )
+
+
+def _status_error(code: str, detail: str, *, what: str, url: str) -> openai.APIStatusError:
+    """The SDK's status error for a failure the Responses API reported with *code* after its 200.
+
+    A wait that *detail* names stands as ``Retry-After`` on the error's response, so the retry
+    loop waits as long as it would for the same failure over HTTP.
+    """
+    message = f"{what} ({code or 'no code'}): {detail or 'no message'}"
     kind, status = _STATUS_ERRORS.get(code, (openai.BadRequestError, 400))
-    request = httpx.Request("POST", url)
-    return kind(message, response=httpx.Response(status, request=request), body={"code": code, "message": message})
+    wait = _WAIT_IN_MESSAGE.search(detail)
+    headers = {"retry-after": f"{float(wait[1]) / (1000 if wait[2].lower() == 'ms' else 1):g}"} if wait else {}
+    response = httpx.Response(status, headers=headers, request=httpx.Request("POST", url))
+    return kind(message, response=response, body={"code": code, "message": message})
 
 
 def _function_tool(tool: dict[str, Any]) -> dict[str, Any]:

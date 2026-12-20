@@ -31,6 +31,7 @@ import { type AuthMode, isCookieSessionMode } from '@/features/auth/authMode'
 import type { AuthSessionState } from '@/features/auth/useAuthSession'
 import type { ProjectConnection } from '@/features/project/types'
 import { DEMO_OWNER } from '@/features/sharing/demoShares'
+import { QuotaMeter } from '@/features/quota'
 import { useLocale } from '@/i18n/LocaleProvider'
 import { countLabel } from '@/i18n/plural'
 import { LOCALE_NAMES, LOCALES, type Locale } from '@/i18n/locales'
@@ -52,6 +53,7 @@ export type AccountMenuProps = {
   onLogout: () => void
   /** Opens the administration; left out for whoever does not administer. */
   onOpenAdmin?: () => void
+  onOpenQuota: () => void
   onOpenSettings: () => void
   onSaveProject: () => void
   /** Waiting share invitations, counted on the account and on Settings. */
@@ -189,6 +191,7 @@ export function AccountMenu(props: AccountMenuProps) {
             <span className={rowTextClassName}>{t.settings.admin}</span>
           </DropdownMenuItem>
         ) : null}
+        <QuotaMeter onSelect={props.onOpenQuota} placement="account" />
         <MenuSwitch
           icon={SunMoon}
           label={t.common.theme}

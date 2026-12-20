@@ -1,6 +1,7 @@
 import type { TranslationDictionary } from '@/i18n/translations'
+import { fill } from '@/i18n/fill'
 import { countLabel } from '@/i18n/plural'
-import { isActiveAgentRun, isGateAgentRun, type AgentActivityRecord, type AgentRunRecord, type AgentStepEntry } from './model'
+import { isActiveAgentRun, isGateAgentRun, type AgentActivityRecord, type AgentRunRecord, type AgentStepEntry, type AgentUnappliedFinding } from './model'
 import {
   EVIDENCE_GROUP,
   describeOperation,
@@ -8,14 +9,20 @@ import {
   translationAt,
   type OperationDescriptor,
 } from './presentation/operationDescriptors'
+import { progressAmount, progressFacts } from './presentation/progressRow'
 
 type ActivityFields = Pick<
   AgentActivityRecord,
   'current' | 'detail' | 'kind' | 'label' | 'operationCode' | 'purpose' | 'status'
 >
 
-/** The statuses of a line whose work is over: done, failed, or stopped with its run. */
-const SETTLED_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'cancelled'])
+/** What a finished call's stored end of schema version 2 adds to its line:
+ * the unit its numbers count, its facts, and how it ended. */
+type CallEndFields = Pick<AgentStepEntry, 'facts' | 'outcome' | 'unit'>
+
+/** The statuses of a line whose work is over: done, failed, stopped with its
+ * run, declined, or of unknown effect. */
+const SETTLED_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'cancelled', 'declined', 'unknown'])
 
 /** The descriptor of an activity line: by the code its event carried, or by a
  * detail or label that is a described name (a probe of a stored run, the
@@ -72,8 +79,8 @@ export function activityTitle(
 export function activityDisplayText(
   activity: Pick<
     AgentActivityRecord,
-    'count' | 'current' | 'detail' | 'kind' | 'label' | 'metrics' | 'operationCode' | 'purpose' | 'status' | 'total'
-  >,
+    'count' | 'current' | 'detail' | 'kind' | 'label' | 'operationCode' | 'purpose' | 'status' | 'total'
+  > & CallEndFields,
   t: TranslationDictionary,
 ): string {
   const descriptor = activityDescriptor(activity)
@@ -87,10 +94,10 @@ export function activityDisplayText(
   const evidence = descriptor?.groupKey === EVIDENCE_GROUP
   // The state word stands right behind the title: the row shows one
   // line, and a long detail would cut it away.
-  const ending = evidence ? '' : activityEnding(activity.status, t)
+  const ending = evidence ? '' : activityEnding(activity, t)
   const progress = evidence ? '' : activityProgress(activity, t)
-  const metrics = activityMetrics(activity.metrics, t)
-  return [title, ending, detail, progress, metrics].filter(Boolean).join(' · ')
+  const facts = progressFacts(activity.facts, t)
+  return [title, ending, detail, progress, ...facts].filter(Boolean).join(' · ')
 }
 
 /** Both the live line and the disclosure describe the same invocation states. */
@@ -135,13 +142,48 @@ export function activityStepDisplayText(
       kind: entry.activityKind ?? 'working',
       label: entry.label,
       operationCode: entry.activityOperationCode,
-      metrics: entry.metrics,
       purpose: entry.purpose,
       status: entry.status,
       total: entry.total,
+      facts: entry.facts,
+      outcome: entry.outcome,
+      unit: entry.unit,
     },
     t,
   )
+}
+
+/** A review's findings as their row and the live line name them: their
+ * count, in the desk's words. */
+export function reviewFindingsTitle(count: number, t: TranslationDictionary): string {
+  return countLabel(count, t.agent.timeline.reviewFindingsOne, t.agent.timeline.reviewFindings)
+}
+
+/** How a review's revision that left findings standing ended, as its row
+ * and the live line name it: discarded wholly or partly. */
+export function revisionDiscardedTitle(state: string | undefined, t: TranslationDictionary): string {
+  return state === 'partially_discarded'
+    ? t.agent.timeline.reviewRevisionPartlyDiscarded
+    : t.agent.timeline.reviewRevisionDiscarded
+}
+
+/* The summary stays with the step even when the reader folds the details. */
+export function reviewRowText(
+  entry: Pick<AgentStepEntry, 'findingCount' | 'findings' | 'label' | 'revisionState' | 'unapplied'>,
+  t: TranslationDictionary,
+): string | undefined {
+  if (entry.findings?.length) {
+    return entry.label || reviewFindingsTitle(entry.findingCount ?? entry.findings.length, t)
+  }
+  return entry.unapplied?.length ? revisionDiscardedTitle(entry.revisionState, t) : undefined
+}
+
+export function unappliedFindingText({ finding, reason }: AgentUnappliedFinding, t: TranslationDictionary): string {
+  const labels = t.agent.timeline
+  const reasons: Record<string, string> = labels.reviewFindingReasons
+  return Object.hasOwn(reasons, reason)
+    ? fill(labels.reviewFindingNotApplied, { finding, reason: reasons[reason] })
+    : fill(labels.reviewFindingNotAppliedPlain, { finding })
 }
 
 /** A detail that is itself a published name (a stored run's probe) says nothing beyond the title. */
@@ -150,9 +192,11 @@ function cleanDetail(detail: string): string {
 }
 
 function activityProgress(
-  activity: Pick<AgentActivityRecord, 'count' | 'current' | 'total'>,
+  activity: Pick<AgentActivityRecord, 'count' | 'current' | 'total'> & Pick<CallEndFields, 'unit'>,
   t: TranslationDictionary,
 ): string {
+  // A finished call's end numbers count in the unit its last frame named.
+  if (activity.unit) return progressAmount(activity.current, activity.total, activity.unit, t)
   if (
     typeof activity.current === 'number'
     && typeof activity.total === 'number'
@@ -171,42 +215,21 @@ function activityProgress(
   return ''
 }
 
-/** The word of a line that failed or stopped; every other state is the glyph's. */
+/** The word of a line that failed, stopped or was declined, and of a call
+ * whose result was empty; every other state is the glyph's. A declined call
+ * is no failure. */
 function activityEnding(
-  status: AgentActivityRecord['status'],
+  activity: Pick<AgentActivityRecord, 'status'> & Pick<CallEndFields, 'outcome'>,
   t: TranslationDictionary,
 ): string {
-  if (status === 'failed') return t.status.failed
-  return status === 'cancelled' ? t.status.cancelled : ''
+  if (activity.status === 'failed') return t.status.failed
+  if (activity.status === 'cancelled') return t.status.cancelled
+  if (activity.status === 'declined') return t.agent.progress.outcome.declined
+  if (activity.status === 'unknown') return t.agent.progress.outcome.unknown
+  return activity.outcome === 'empty' ? t.agent.progress.outcome.empty : ''
 }
 
 function fallbackKindLabel(kind: string, t: TranslationDictionary): string {
   if (kind === 'searching') return t.agent.activity.searching
   return t.agent.activity.execution
-}
-
-function activityMetrics(
-  metrics: Record<string, unknown> | undefined,
-  t: TranslationDictionary,
-): string {
-  if (!metrics) return ''
-  const labels = t.agent.activityOperations
-  const counts: string[] = []
-  const results = finiteMetric(metrics.result_count)
-  const references = finiteMetric(metrics.reference_count)
-  const claims = finiteMetric(metrics.claim_count)
-  if (results !== undefined) {
-    counts.push(countLabel(results, labels.resultsOne, labels.results))
-  }
-  if (references !== undefined) {
-    counts.push(countLabel(references, labels.referencesOne, labels.references))
-  }
-  if (claims !== undefined) {
-    counts.push(countLabel(claims, labels.claimsOne, labels.claims))
-  }
-  return counts.join(' · ')
-}
-
-function finiteMetric(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }

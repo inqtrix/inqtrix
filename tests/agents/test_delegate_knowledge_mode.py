@@ -27,17 +27,17 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 import inqtrix.agents.kernel.algorithm as kernel_algorithm
 import inqtrix.research.web_research as web_research_module
-from inqtrix.agents.context_sources import MATERIAL_DEPENDENCIES
+from inqtrix.harness.contracts.sources import MATERIAL_DEPENDENCIES
 from inqtrix.agents.kernel.algorithm import _checkpointed_tool_use_counts, _knowledge_scope_names
 from inqtrix.plugins.knowledge.operations import CollectionSummary, CollectionsListOutput
-from inqtrix.agents.kernel.deps import set_kernel_deps
+from tests.agents.gate_raster import gate_runtime
 from inqtrix.agents.kernel.projections.children import SOURCE_USES, knowledge_child_refusal
 from inqtrix.harness.contracts.errors import SOURCE_TOOL_FAILURE_PREFIXES
 from inqtrix.agents.source_policy import kernel_tool_allowed, require_kernel_tool_allowed
 from inqtrix.harness.contracts.results import RunResult, SourcePolicy
 from inqtrix.harness import tool_presentations
 from tests._catalog import answering, declared_catalog, gate_table
-from tests.test_capabilities import ANON, HOST
+from tests.test_capabilities import ANON
 from tests.agents.test_kernel_child_runs import (
     ScriptedToolLLM,
     _text_turn,
@@ -147,7 +147,7 @@ def _run(
             "mode": "agent_kernel",
             "autonomy": "autonomous",
             "tool_directives": ["web_research"],
-            "agent_overrides": {"agent_tier": tier, **(selection or {})},
+            "agent_overrides": {"tier": tier, **(selection or {})},
             **({"source_policy": source_policy} if source_policy else {}),
         })
         assert response.status_code == 202, response.text
@@ -170,7 +170,7 @@ def _run(
     return {
         "reply": replies[0] if replies else "",
         "settled": [
-            event["data"]["status"] for event in events
+            event["data"]["outcome"] for event in events
             if event["type"] == "inqtrix.agent.tool.finished" and event["data"]["tool"] == "delegate_batch"
         ],
         "children": children,
@@ -230,7 +230,7 @@ def test_a_knowledge_assignment_runs_as_a_knowledge_child_with_the_profile_of_th
     assert [(child["mode"], child["status"]) for child in run["children"]] == [("knowledge", "completed")]
     (request,) = knowledge.requests
     assert (request.question, request.knowledge_filters.get("profile")) == (_DUTIES, profile)
-    assert run["settled"] == ["success"]
+    assert run["settled"] == ["ok"]
 
 
 def test_a_knowledge_child_works_with_the_model_the_user_chose(monkeypatch) -> None:
@@ -302,7 +302,7 @@ def test_a_server_without_the_knowledge_mode_starts_no_child_of_the_batch(monkey
         {"objective": "Aktuelle Urteile zur Richtlinie.", "mode": "research"},
         {"objective": _DUTIES, "mode": "knowledge"},
     ], knowledge=None)
-    assert (run["children"], run["researched"], run["settled"]) == ([], [], ["error"])
+    assert (run["children"], run["researched"], run["settled"]) == ([], [], ["resource_unavailable"])
     assert run["reply"] == (
         "Tool unavailable: assignment 2: project knowledge is not set up on this server. "
         "No subtask was started."
@@ -314,7 +314,7 @@ def test_a_run_with_knowledge_switched_off_starts_no_knowledge_child(monkeypatch
     knowledge = _Knowledge()
     run = _run(monkeypatch, [{"objective": _DUTIES, "mode": "knowledge"}], knowledge=knowledge,
                source_policy={"web": "available", "knowledge": "disabled"})
-    assert (run["children"], knowledge.requests, run["settled"]) == ([], [], ["error"])
+    assert (run["children"], knowledge.requests, run["settled"]) == ([], [], ["policy_denied"])
     assert run["reply"].startswith("Tool blocked: assignment 1: ")
     assert run["reply"].endswith(" No subtask was started.")
     assert _marks(run["reply"]) == 1
@@ -356,7 +356,7 @@ def test_a_knowledge_child_needs_a_collection_in_reach_and_the_knowledge_mode(
 def test_a_time_window_on_a_knowledge_assignment_starts_no_child(monkeypatch) -> None:
     knowledge = _Knowledge()
     run = _run(monkeypatch, [{"objective": _DUTIES, "mode": "knowledge", "recency": "week"}], knowledge=knowledge)
-    assert (run["children"], run["settled"]) == ([], ["error"])
+    assert (run["children"], run["settled"]) == ([], ["invalid_input"])
     assert run["reply"] == (
         "Tool error (subtask.assignment_invalid): assignment 1: recency applies to a research assignment only; "
         "a knowledge assignment takes none. Leave it out. No subtask was started."
@@ -403,7 +403,7 @@ def test_a_knowledge_batch_runs_with_the_web_switched_off_and_a_research_assignm
         {"objective": _DUTIES, "mode": "knowledge"},
         {"objective": "Aktuelle Urteile zur Richtlinie.", "mode": "research"},
     ], knowledge=_Knowledge(), source_policy=offline)
-    assert (refused["children"], refused["researched"], refused["settled"]) == ([], [], ["error"])
+    assert (refused["children"], refused["researched"], refused["settled"]) == ([], [], ["policy_denied"])
     assert refused["reply"].startswith("Tool blocked: assignment 2: ") and _marks(refused["reply"]) == 1
 
 
@@ -497,7 +497,7 @@ def test_the_notes_of_the_child_search_reach_the_model_of_the_parent(
     says so, with what was asked for and what came back; only a limit may
     say that the list proves no completeness."""
     run = _run(monkeypatch, [{"objective": _DUTIES, "mode": "knowledge"}], knowledge=_Knowledge(retrieval=retrieval))
-    assert run["settled"] == ["success"]
+    assert run["settled"] == ["ok"]
     assert ("Search note" in run["reply"]) is bool(header)
     assert ("no proof of completeness:" in run["reply"]) is (_CUT_SHORT in lines)
     noted = run["reply"].partition(f"{header}\n")[2].split("\n\n")[0].splitlines() if header else []
@@ -534,21 +534,12 @@ def test_an_answer_that_cites_nothing_readable_still_binds_its_documents(monkeyp
 
 
 def _gates(
-    assignments: Any, *, grants: set[str], explicit: bool, knowledge_batch: bool = False, **arguments: Any,
+    assignments: Any, *, grants: set[str], explicit: bool, **arguments: Any,
 ) -> bool:
-    """Whether Standard asks before a batch of *assignments*, sent with further *arguments*.
-
-    *knowledge_batch*: the user granted, for the run, a batch whose card
-    named the collections.
-    """
+    """Whether Standard asks before a batch of *assignments*, sent with further *arguments*."""
     when = gate_table("balanced")["delegate_batch"]["when"]
-    try:
-        set_kernel_deps(SimpleNamespace(
-            tool_grants=frozenset(grants), knowledge_scope_explicit=explicit, knowledge_batch_granted=knowledge_batch,
-        ))
-        return when(SimpleNamespace(tool_call={"args": {"assignments": assignments, **arguments}}))
-    finally:
-        set_kernel_deps(None)
+    runtime = gate_runtime(grants=grants, picked=explicit)
+    return when(SimpleNamespace(tool_call={"args": {"assignments": assignments, **arguments}}, runtime=runtime))
 
 
 _KNOWLEDGE_BATCH = [{"objective": _DUTIES, "mode": "knowledge"}]
@@ -583,18 +574,6 @@ def test_a_grant_for_the_run_covers_no_knowledge_assignment_in_a_scope_the_user_
     assert _gates(assignments, grants=grants, explicit=explicit) is asks
 
 
-@pytest.mark.parametrize(
-    "assignments", [_KNOWLEDGE_BATCH, _RESEARCH_BATCH + _KNOWLEDGE_BATCH], ids=["knowledge", "mixed"],
-)
-def test_a_run_grant_at_a_card_that_named_the_collections_covers_later_knowledge_batches(
-    assignments: list[dict[str, Any]],
-) -> None:
-    """The user approved, for the run, a batch whose card named the
-    collections its assignments search: a later batch searching that
-    boundary asks nothing more, as the button said."""
-    assert _gates(assignments, grants={"delegate_batch"}, explicit=False, knowledge_batch=True) is False
-
-
 def _two_batches(monkeypatch: pytest.MonkeyPatch, first: list[dict[str, Any]], second: list[dict[str, Any]]) -> dict[str, Any]:
     """A Standard run over a scope nobody chose whose model sends two batches, through the API.
 
@@ -621,7 +600,7 @@ def _two_batches(monkeypatch: pytest.MonkeyPatch, first: list[dict[str, Any]], s
             "mode": "agent_kernel",
             "autonomy": "balanced",
             "tool_directives": ["web_research"],
-            "agent_overrides": {"agent_tier": "tief"},
+            "agent_overrides": {"tier": "tief"},
         })
         assert response.status_code == 202, response.text
         run_id = response.json()["run_id"]
@@ -644,25 +623,23 @@ def test_a_run_grant_at_a_knowledge_batch_covers_the_next_knowledge_batch(monkey
     assert (run["status"], run["approvals"]) == ("completed", 1)
 
 
-def test_a_run_grant_at_a_research_batch_still_asks_at_a_knowledge_batch(monkeypatch) -> None:
-    """A card of research alone named no collections: its grant for the run
-    covers no knowledge assignment, which asks."""
+def test_a_run_grant_at_a_research_batch_also_frees_a_knowledge_batch(monkeypatch) -> None:
+    """Reading changes nothing: a grant for the run at any reading tool frees
+    every reading tool of the run, the knowledge search included, so a later
+    knowledge assignment asks no second card although the first card named
+    no collections."""
     run = _two_batches(monkeypatch, _RESEARCH_BATCH, _KNOWLEDGE_BATCH)
     assert "knowledge_scope" not in run["card"]["payload"]
-    assert (run["status"], run["approvals"]) == ("waiting_for_approval", 2)
+    assert (run["status"], run["approvals"]) == ("completed", 1)
 
 
 def test_a_knowledge_batch_grant_leaves_the_agents_own_search_asking() -> None:
-    """The grant covers batches. The agent's own search over a scope
-    nobody chose still asks for itself."""
+    """At the gate, the agent's own search over a scope nobody chose reads
+    only its own grant: the batch's grant and flag leave it asking. (A run's
+    fold widens a grant of any reading tool to the search as well.)"""
     when = gate_table("balanced")["search_project_knowledge"]["when"]
-    try:
-        set_kernel_deps(SimpleNamespace(
-            tool_grants=frozenset({"delegate_batch"}), knowledge_scope_explicit=False, knowledge_batch_granted=True,
-        ))
-        assert when(SimpleNamespace(tool_call={"args": {"query": "Pflichten"}})) is True
-    finally:
-        set_kernel_deps(None)
+    runtime = gate_runtime(grants={"delegate_batch"}, picked=False)
+    assert when(SimpleNamespace(tool_call={"args": {"query": "Pflichten"}}, runtime=runtime)) is True
 
 
 def test_no_argument_of_the_call_silences_the_question(monkeypatch) -> None:
@@ -699,7 +676,7 @@ class _Catalog:
     def __init__(self, names: list[str]) -> None:
         self.names = names
         self.asked = 0
-        self.registry = answering({"knowledge.collections.list": self._list}, host=HOST)
+        self.registry = answering({"knowledge.collections.list": self._list})
 
     async def _list(self, payload: Any, context: Any) -> CollectionsListOutput:
         self.asked += 1

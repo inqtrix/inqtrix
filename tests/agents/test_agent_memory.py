@@ -655,14 +655,22 @@ def test_kernel_recall_respects_opt_out_and_narrates_unavailable() -> None:
         for event_type, payload in events
         if event_type == "inqtrix.agent.narration"
     ]
-    assert narrations and narrations[-1]["narration_id"] == (
-        "kernel_memory_recall"
-    )
+    # A fact the run found, by the template the desk words.
+    assert narrations and {
+        key: narrations[-1][key] for key in ("narration_id", "kind", "template_key", "params", "text")
+    } == {
+        "narration_id": "kernel_memory_recall",
+        "kind": "finding",
+        "template_key": "agent_memory_detail_unavailable",
+        "params": {},
+        "text": None,
+    }
 
 
 def test_kernel_stages_candidates_after_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from unittest.mock import AsyncMock
     from inqtrix.agents import memory_reflection
     from inqtrix.agents.phase_models import (
         MemoryCandidateModel,
@@ -688,11 +696,11 @@ def test_kernel_stages_candidates_after_success(
     monkeypatch.setattr(
         memory_reflection,
         "run_memory_reflection",
-        lambda *args, **kwargs: SimpleNamespace(value=reflection, usage={}),
+        AsyncMock(return_value=SimpleNamespace(value=reflection, usage={})),
     )
     _algo, deps, _events = _kernel_algo_and_deps(service, opt_in=True)
 
-    _stage_kernel_memory(deps, "Finale Antwort mit Substanz.")
+    run_on_configured_loop(_stage_kernel_memory(deps, "Finale Antwort mit Substanz."))
 
     pending = asyncio.run(
         service.list_candidates(principal=OWNER, status="pending")
@@ -705,11 +713,39 @@ def test_kernel_stages_candidates_after_success(
 
     # Opt-out stages nothing (same privacy gate as recall).
     _algo, deps_off, _ = _kernel_algo_and_deps(service, opt_in=False)
-    _stage_kernel_memory(deps_off, "Weitere Antwort.")
+    run_on_configured_loop(_stage_kernel_memory(deps_off, "Weitere Antwort."))
     still_pending = asyncio.run(
         service.list_candidates(principal=OWNER, status="pending")
     )
     assert len(still_pending) == 1
+
+
+def test_a_reflection_that_fails_says_in_one_line_that_no_candidates_were_made(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The failure is a line of the run, not just a log line: the reader sees that nothing was staged."""
+    from inqtrix.agents import memory_reflection
+
+    pytest.importorskip("langchain")
+    from inqtrix.agents.kernel.algorithm import _stage_memory
+
+    async def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("reflection unavailable")
+
+    monkeypatch.setattr(memory_reflection, "run_memory_reflection", broken)
+    _algo, deps, events = _kernel_algo_and_deps(_service(FakeMemoryProvider()), opt_in=True)
+
+    run_on_configured_loop(_stage_memory(deps, "Finale Antwort mit Substanz."))
+
+    assert [event_type for event_type, _ in events] == ["inqtrix.agent.narration"]
+    (line,) = [payload for _, payload in events]
+    assert {key: line[key] for key in ("narration_id", "kind", "template_key", "params", "text")} == {
+        "narration_id": "kernel_memory_staging",
+        "kind": "decision",
+        "template_key": "agent_memory_candidates_failed",
+        "params": {},
+        "text": None,
+    }
 
 
 def test_kernel_recall_latches_once_per_segment() -> None:
@@ -750,12 +786,12 @@ def test_the_kernel_reflects_on_memory_under_the_runs_decided_language(
 
     decided: list[object] = []
 
-    def recording(*args, **kwargs):
+    async def recording(*args, **kwargs):
         decided.append(kwargs.get("answer_language"))
         return SimpleNamespace(value=MemoryReflection(candidates=[]), usage={})
 
     monkeypatch.setattr(memory_reflection, "run_memory_reflection", recording)
     _algo, deps, _events = _kernel_algo_and_deps(_service(FakeMemoryProvider()), opt_in=True)
     deps.answer_language = AnswerLanguage("de", "ui")
-    _stage_kernel_memory(deps, "Finale Antwort mit Substanz.")
+    run_on_configured_loop(_stage_kernel_memory(deps, "Finale Antwort mit Substanz."))
     assert decided == [AnswerLanguage("de", "ui")]

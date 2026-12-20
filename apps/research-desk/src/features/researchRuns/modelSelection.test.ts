@@ -3,16 +3,13 @@ import { agentOverridesFromSelection } from './modelSelection'
 import { catalogSelectionKind } from './modelLabels'
 
 describe('agentOverridesFromSelection', () => {
-  it('serializes an explicit normal override even when no model is selected', () => {
-    expect(agentOverridesFromSelection('normal', null, null, null)).toEqual({
-      depth: 'normal',
-    })
+  it('submits the visible execution tier even without a model', () => {
+    expect(agentOverridesFromSelection('standard', null, null)).toEqual({ tier: 'standard' })
   })
 
-  it('combines deep with the existing explicit-model precedence', () => {
-    expect(
-      agentOverridesFromSelection('deep', 'high', 'model-x', 'high'),
-    ).toEqual({ depth: 'deep', model: 'model-x', effort: 'high' })
+  it('selects the explicit model without overriding the agent effort', () => {
+    expect(agentOverridesFromSelection('tief', 'high', 'model-x')).toEqual({ tier: 'tief', model: 'model-x' })
+    expect(agentOverridesFromSelection('schnell', 'fast', null)).toEqual({ tier: 'schnell', modelTier: 'fast' })
   })
 })
 

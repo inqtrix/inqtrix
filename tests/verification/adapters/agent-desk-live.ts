@@ -6,6 +6,7 @@ import {
   failed,
   passed,
   repositoryFileCheck,
+  stackComposeCallCheck,
 } from '../preflight.ts'
 import { playwrightPreflight } from './shared.ts'
 import { containerEnginePreflight } from '../container-engine.ts'
@@ -102,8 +103,12 @@ export const agentDeskLiveAdapter: VerificationAdapter = {
             : 'Owned product fixtures will be removed after verification.'),
       ...(context.profile === 'agent-recovery' ? [
         ...containerEnginePreflight(context, ENGINE),
-        environmentCheck(context, ENGINE, 'stack-secrets-path', 'INQTRIX_E2E_STACK_SECRETS_FILE'),
-        environmentCheck(context, ENGINE, 'stack-config-path', 'INQTRIX_E2E_STACK_CONFIG_FILE'),
+        ...(context.environment.INQTRIX_E2E_STACK_COMPOSE?.trim()
+          ? [stackComposeCallCheck(context, ENGINE)]
+          : [
+              environmentCheck(context, ENGINE, 'stack-secrets-path', 'INQTRIX_E2E_STACK_SECRETS_FILE'),
+              environmentCheck(context, ENGINE, 'stack-config-path', 'INQTRIX_E2E_STACK_CONFIG_FILE'),
+            ]),
         context.containerEngine === 'podman' && origin !== null
           && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(origin).hostname)
           ? passed(ENGINE, 'local-recovery-fixture', 'The recovery fixture targets the local canonical stack.')

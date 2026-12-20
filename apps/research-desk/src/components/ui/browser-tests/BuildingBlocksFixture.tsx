@@ -1,6 +1,5 @@
 import { useState, type CSSProperties, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import '@fontsource-variable/inter/index.css'
 
 import { Bot, Download, FileText, FolderInput, ListOrdered, MoreHorizontal, Plus, Search, Trash2, Zap } from '@/components/icons'
 import { Button } from '@/components/ui/button'

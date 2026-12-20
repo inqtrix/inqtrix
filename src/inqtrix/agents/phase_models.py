@@ -2,7 +2,7 @@
 
 Clarification, the sufficiency judge, memory reflection, citation repair,
 the review and its re-check each parse into one of these via
-:func:`inqtrix.providers.gateway.structured_call`. The
+:meth:`inqtrix.providers.gateway.ModelGateway.complete_structured`. The
 ``complete_structured`` gotcha applies: EVERY field must be required for
 the provider's native structured mode, so all fields carry explicit
 values in the prompt contract and "nothing" is the empty string/list —

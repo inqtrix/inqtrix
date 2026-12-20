@@ -336,11 +336,11 @@ async def test_a_concurrent_claim_in_another_namespace_reads_like_an_unknown_ses
     class _RacingStore(MemoryAgentSessionStore):
         missed = False
 
-        async def get_session(self, session_id):
+        async def get_session(self, session_id, *, metadata_only=False):
             if not self.missed:
                 self.missed = True
                 raise AgentSessionNotFound(session_id)
-            return await super().get_session(session_id)
+            return await super().get_session(session_id, metadata_only=metadata_only)
 
     store = _RacingStore()
     await MemoryAgentSessionStore.claim_session(

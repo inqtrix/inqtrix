@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from inqtrix.harness import intent_preview
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.operations import (
     ApprovalRule,
     Effect,
@@ -15,6 +16,7 @@ from inqtrix.harness.contracts.operations import (
     OperationSpec,
     Presentation,
     PreviewContext,
+    TargetKind,
     TrustedArtifact,
 )
 from inqtrix.harness.contracts.plugins import (
@@ -115,6 +117,7 @@ def build_manifest(context_sources: ContextSourcesPort) -> PluginManifest:
         operations=(
             OperationSpec(
                 operation_id="context.read",
+                budget_purpose=BudgetPurpose.EXTRACTION,
                 version=1,
                 summary="Read a versioned original range from this conversation.",
                 input_model=ContextReadInput,
@@ -124,12 +127,16 @@ def build_manifest(context_sources: ContextSourcesPort) -> PluginManifest:
                 execution_kind=ExecutionKind.INLINE,
                 approval=_GATED_IN_STRICT,
                 handler=as_operation(handlers["context.read"]),
-                presentation=Presentation(label_key="agent.tools.readContext", preview=_context_preview),
+                presentation=Presentation(
+                    label_key="agent.tools.readContext", preview=_context_preview,
+                    target_args=(("source_id", TargetKind.CONTEXT_SOURCE),), phase_hint="read_evidence",
+                ),
                 source_kind=None,
                 model_tool=_model_tool("read_context", READ_CONTEXT_DESCRIPTION, ContextReadInput),
             ),
             OperationSpec(
                 operation_id="context.search",
+                budget_purpose=BudgetPurpose.SEARCH,
                 version=1,
                 summary="Discover or search authorized conversation originals with explicit scan coverage.",
                 input_model=ContextSearchInput,
@@ -139,7 +146,9 @@ def build_manifest(context_sources: ContextSourcesPort) -> PluginManifest:
                 execution_kind=ExecutionKind.INLINE,
                 approval=_GATED_IN_STRICT,
                 handler=as_operation(handlers["context.search"]),
-                presentation=Presentation(label_key="agent.tools.searchContext", preview=_context_preview),
+                presentation=Presentation(
+                    label_key="agent.tools.searchContext", preview=_context_preview, phase_hint="research"
+                ),
                 source_kind=None,
                 model_tool=_model_tool(
                     "search_context", SEARCH_CONTEXT_DESCRIPTION, ContextSearchInput, SEARCH_CONTEXT_GUIDANCE

@@ -1,37 +1,49 @@
-import type { AgentTierCapability, AgentTierId } from '@/features/researchRuns/types'
+import { tierIds, type AgentTierCapability, type TierId } from '@/features/researchRuns/types'
 import type { TranslationDictionary } from '@/i18n/translations'
 
 /** The run-setup vocabulary — engine, permission, Stufe — shared by the
  * composer capsule (before a run) and the transcript recap (after it), so
  * both surfaces name the same choice with the same word. */
-const AGENT_TIER_IDS: ReadonlySet<string> = new Set(['schnell', 'gruendlich', 'tief'])
+const AGENT_TIER_IDS: ReadonlySet<string> = new Set(tierIds)
 
-export function agentTierIdOf(value: unknown): AgentTierId | null {
+export function agentTierIdOf(value: unknown): TierId | null {
   return typeof value === 'string' && AGENT_TIER_IDS.has(value)
-    ? (value as AgentTierId)
+    ? (value as TierId)
     : null
 }
 
-/** The Stufe the composer shows and submits: a pick on this page, otherwise
- * the user's last pick while the ladder still offers it, otherwise the
- * published default, otherwise Gründlich. Derived on every render, so a last
- * pick that arrives after the first paint (the account row, another tab) is
- * shown as long as nothing was picked on this page. Null where the server
- * publishes no ladder. */
+export function researchTiers(tiers?: readonly AgentTierCapability[] | null) {
+  return tiers?.filter(item => item.available && (item.id === 'gruendlich' || item.id === 'tief')) ?? null
+}
+
+export function offeredAgentModel(
+  selected: string | null,
+  catalog: readonly { model_id: string }[],
+  options: readonly { model?: string }[],
+  defaultModel?: string,
+): string | null {
+  if (!selected || (!catalog.length && !options.length)) return selected
+  return selected === defaultModel || catalog.some(entry => entry.model_id === selected)
+    || options.some(entry => entry.model === selected) ? selected : null
+}
+
+/** An unavailable or retired choice cannot override the deployment default. */
 export function effectiveAgentTier({
   defaultTier,
   last,
   selected,
   tiers,
 }: {
-  defaultTier: AgentTierId | undefined
+  defaultTier: TierId | undefined
   last: string
-  selected: AgentTierId | null
+  selected: TierId | null
   tiers: readonly AgentTierCapability[] | null
-}): AgentTierId | null {
+}): TierId | null {
   if (!tiers) return null
-  if (selected) return selected
-  return tiers.find((tier) => tier.id === last)?.id ?? defaultTier ?? 'gruendlich'
+  const pick = selected ?? last
+  return tiers.find(tier => tier.available && tier.id === pick)?.id
+    ?? tiers.find(tier => tier.available && tier.id === defaultTier)?.id
+    ?? null
 }
 
 /** The engine's name in the run setup: the kernel picks its own way. */
@@ -50,9 +62,12 @@ export function autonomyModeLabel(
 
 /** Stufe display — one label per tier id. */
 export function tierLabel(
-  tier: AgentTierId,
+  tier: TierId,
   t: TranslationDictionary,
 ): string {
+  if (tier === 'direkt') return t.agent.composer.tierDirect
+  if (tier === 'standard') return t.agent.composer.tierStandard
+  if (tier === 'ultra') return t.agent.composer.tierUltra
   if (tier === 'schnell') return t.agent.composer.tierSchnell
   if (tier === 'tief') return t.agent.composer.tierTief
   return t.agent.composer.tierGruendlich
@@ -73,7 +88,7 @@ export function runSetupSummary(
   selection: {
     autonomy: string
     responseForm?: 'auto' | 'chat' | 'canvas'
-    tierMode: AgentTierId | null
+    tierMode: TierId | null
   },
   t: TranslationDictionary,
 ): string {

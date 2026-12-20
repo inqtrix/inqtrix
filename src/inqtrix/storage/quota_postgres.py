@@ -25,6 +25,7 @@ from inqtrix.quota.models import (
     QuotaAdjustmentConflict,
     QuotaDimension,
     QuotaSubject,
+    RunQuota,
     StockLifecycleState,
     current_period_start,
 )
@@ -128,6 +129,125 @@ async def _get_limits_in(
     return result
 
 
+async def _increment_in(
+    session: "AsyncSession", tenant_id: str, subject_user_id: uuid.UUID,
+    dimension: QuotaDimension, period_start: float, amount: int,
+) -> int:
+    now = time.time()
+    seed = max(0, amount)
+    stmt = pg_insert(quota_usage_counters).values(
+        tenant_id=tenant_id,
+        subject_user_id=subject_user_id,
+        dimension=dimension.value,
+        period_start=period_start,
+        used=seed,
+        updated_at=now,
+    )
+    # Clamp at 0 so a stock release never drives the level
+    # negative; a new window simply lands as a fresh row.
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[
+            quota_usage_counters.c.tenant_id,
+            quota_usage_counters.c.subject_user_id,
+            quota_usage_counters.c.dimension,
+            quota_usage_counters.c.period_start,
+        ],
+        set_={
+            "used": func.greatest(0, quota_usage_counters.c.used + amount),
+            "updated_at": now,
+        },
+    ).returning(quota_usage_counters.c.used)
+    return int((await session.execute(stmt)).scalar_one())
+
+
+async def _receipt_in(
+    session: "AsyncSession", adjustment_id: str, tenant_id: str, subject_user_id: uuid.UUID,
+    dimension: QuotaDimension, period_start: float, amount: int, now: float,
+) -> str | None:
+    return (
+        await session.execute(
+            pg_insert(quota_usage_adjustments)
+            .values(
+                adjustment_id=adjustment_id,
+                tenant_id=tenant_id,
+                subject_user_id=subject_user_id,
+                dimension=dimension.value,
+                period_start=period_start,
+                amount=amount,
+                created_at=now,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[quota_usage_adjustments.c.adjustment_id]
+            )
+            .returning(quota_usage_adjustments.c.adjustment_id)
+        )
+    ).scalar_one_or_none()
+
+
+async def add_usage_once_in(
+    session: "AsyncSession", *, adjustment_id: str, tenant_id: str, subject_user_id: uuid.UUID,
+    dimension: QuotaDimension, period_start: float, amount: int, now: float,
+) -> int:
+    """Apply a receipt in the caller's tenant transaction, including conflicts and calendar rollover."""
+    inserted = await _receipt_in(
+        session, adjustment_id, tenant_id, subject_user_id, dimension, period_start, amount, now,
+    )
+    if inserted is None:
+        receipt = (
+            await session.execute(
+                select(
+                    quota_usage_adjustments.c.tenant_id,
+                    quota_usage_adjustments.c.subject_user_id,
+                    quota_usage_adjustments.c.dimension,
+                    quota_usage_adjustments.c.period_start,
+                    quota_usage_adjustments.c.amount,
+                ).where(
+                    quota_usage_adjustments.c.adjustment_id == adjustment_id
+                )
+            )
+        ).one_or_none()
+        if receipt is None or (
+            receipt.tenant_id != tenant_id
+            or receipt.subject_user_id != subject_user_id
+            or receipt.dimension != dimension.value
+            or int(receipt.amount) != amount
+        ):
+            raise QuotaAdjustmentConflict(adjustment_id)
+        # The original receipt remains authoritative after calendar
+        # rollover; a later period is not a contradictory replay and
+        # must not receive a second charge.
+        current = (
+            await session.execute(
+                select(quota_usage_counters.c.used).where(
+                    quota_usage_counters.c.tenant_id == tenant_id,
+                    quota_usage_counters.c.subject_user_id == subject_user_id,
+                    quota_usage_counters.c.dimension == dimension.value,
+                    quota_usage_counters.c.period_start == period_start,
+                )
+            )
+        ).scalar_one_or_none()
+        return int(current or 0)
+    return await _increment_in(session, tenant_id, subject_user_id, dimension, period_start, amount)
+
+
+async def admit_run_in(session: "AsyncSession", quota: RunQuota, adjustment_id: str | None) -> None:
+    """Serialize competing starts on the counter write, including the first run of the month."""
+    tenant, user = quota.subject.tenant_id, quota.subject.user_id
+    limits = await _get_limits_in(
+        session, tenant_id=tenant, subject_user_ids=[user, DEFAULT_USER_ID],
+        dimensions=[QuotaDimension.RUNS],
+    )
+    window = current_period_start(quota.now)
+    if adjustment_id is not None and await _receipt_in(
+        session, adjustment_id, tenant, user, QuotaDimension.RUNS, window, 1, quota.now,
+    ) is None:
+        # A normal replay was absorbed at the session. A receipt without that binding is inconsistent.
+        raise QuotaAdjustmentConflict(adjustment_id)
+    total = await _increment_in(session, tenant, user, QuotaDimension.RUNS, window, 1)
+    # A refusal rolls the whole submission back. The client sees the count before this attempt.
+    quota.check(total - 1, limits)
+
+
 class PostgresQuotaStore:
     """Quota usage + limits over the ``quota_*`` tables.
 
@@ -161,33 +281,8 @@ class PostgresQuotaStore:
         period_start: float,
         amount: int,
     ) -> int:
-        now = time.time()
-        seed = max(0, amount)
         async with self._session(tenant_id) as session:
-            stmt = pg_insert(quota_usage_counters).values(
-                tenant_id=tenant_id,
-                subject_user_id=subject_user_id,
-                dimension=dimension.value,
-                period_start=period_start,
-                used=seed,
-                updated_at=now,
-            )
-            # Clamp at 0 so a stock release never drives the level
-            # negative; a new window simply lands as a fresh row.
-            stmt = stmt.on_conflict_do_update(
-                index_elements=[
-                    quota_usage_counters.c.tenant_id,
-                    quota_usage_counters.c.subject_user_id,
-                    quota_usage_counters.c.dimension,
-                    quota_usage_counters.c.period_start,
-                ],
-                set_={
-                    "used": func.greatest(0, quota_usage_counters.c.used + amount),
-                    "updated_at": now,
-                },
-            ).returning(quota_usage_counters.c.used)
-            new_used = (await session.execute(stmt)).scalar_one()
-        return int(new_used)
+            return await _increment_in(session, tenant_id, subject_user_id, dimension, period_start, amount)
 
     async def add_usage_once(
         self,
@@ -201,81 +296,10 @@ class PostgresQuotaStore:
     ) -> int:
         now = time.time()
         async with self._session(tenant_id) as session:
-            inserted = (
-                await session.execute(
-                    pg_insert(quota_usage_adjustments)
-                    .values(
-                        adjustment_id=adjustment_id,
-                        tenant_id=tenant_id,
-                        subject_user_id=subject_user_id,
-                        dimension=dimension.value,
-                        period_start=period_start,
-                        amount=amount,
-                        created_at=now,
-                    )
-                    .on_conflict_do_nothing(
-                        index_elements=[quota_usage_adjustments.c.adjustment_id]
-                    )
-                    .returning(quota_usage_adjustments.c.adjustment_id)
-                )
-            ).scalar_one_or_none()
-            if inserted is None:
-                receipt = (
-                    await session.execute(
-                        select(
-                            quota_usage_adjustments.c.tenant_id,
-                            quota_usage_adjustments.c.subject_user_id,
-                            quota_usage_adjustments.c.dimension,
-                            quota_usage_adjustments.c.period_start,
-                            quota_usage_adjustments.c.amount,
-                        ).where(
-                            quota_usage_adjustments.c.adjustment_id == adjustment_id
-                        )
-                    )
-                ).one_or_none()
-                if receipt is None or (
-                    receipt.tenant_id != tenant_id
-                    or receipt.subject_user_id != subject_user_id
-                    or receipt.dimension != dimension.value
-                    or int(receipt.amount) != amount
-                ):
-                    raise QuotaAdjustmentConflict(adjustment_id)
-                # The original receipt remains authoritative after calendar
-                # rollover; a later period is not a contradictory replay and
-                # must not receive a second charge.
-                current = (
-                    await session.execute(
-                        select(quota_usage_counters.c.used).where(
-                            quota_usage_counters.c.tenant_id == tenant_id,
-                            quota_usage_counters.c.subject_user_id == subject_user_id,
-                            quota_usage_counters.c.dimension == dimension.value,
-                            quota_usage_counters.c.period_start == period_start,
-                        )
-                    )
-                ).scalar_one_or_none()
-                return int(current or 0)
-            seed = max(0, amount)
-            stmt = pg_insert(quota_usage_counters).values(
-                tenant_id=tenant_id,
-                subject_user_id=subject_user_id,
-                dimension=dimension.value,
-                period_start=period_start,
-                used=seed,
-                updated_at=now,
+            return await add_usage_once_in(
+                session, adjustment_id=adjustment_id, tenant_id=tenant_id, subject_user_id=subject_user_id,
+                dimension=dimension, period_start=period_start, amount=amount, now=now,
             )
-            stmt = stmt.on_conflict_do_update(
-                index_elements=[
-                    quota_usage_counters.c.tenant_id,
-                    quota_usage_counters.c.subject_user_id,
-                    quota_usage_counters.c.dimension,
-                    quota_usage_counters.c.period_start,
-                ],
-                set_={
-                    "used": func.greatest(0, quota_usage_counters.c.used + amount),
-                    "updated_at": now,
-                },
-            ).returning(quota_usage_counters.c.used)
-            return int((await session.execute(stmt)).scalar_one())
 
     async def reconcile_stock(
         self,

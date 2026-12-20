@@ -28,6 +28,11 @@ describe('a refresh that FAILS keeps the table and says so', () => {
   // collapsed to nothing, the scroll fell to the top again, and the panel
   // showed no error at all: both `loadFailed` strings existed in DE and EN
   // and were rendered nowhere.
+  it('only declares an empty user directory after a successful load', () => {
+    const source = readFileSync('src/features/admin/UsersPanel.tsx', 'utf8')
+    expect(source).toMatch(/state\.status === 'ready' && \(\s*<p [^>]+data-admin-users-empty>/)
+  })
+
   const hooks = [
     ['useAdminUsers', 'src/features/admin/useAdminUsers.ts', 'users: [],'],
     ['usePatTokens', 'src/features/admin/usePatTokens.ts', 'tokens: [],'],

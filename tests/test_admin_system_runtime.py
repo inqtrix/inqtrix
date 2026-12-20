@@ -331,6 +331,7 @@ def test_admin_runtime_endpoint_requires_session_admin():
     ok = client.get("/v1/admin/system/runtime")
     assert ok.status_code == 200
     assert ok.json()["storage"]["backend"] == "memory"
+    assert ok.json()["capacity_events"] == []
     assert ok.json()["files"]["object_store"] == "local"
 
     created = client.post(

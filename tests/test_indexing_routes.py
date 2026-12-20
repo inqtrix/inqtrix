@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import threading
 import time
 
@@ -20,6 +21,7 @@ from fastapi.testclient import TestClient
 from inqtrix.auth.directory import MemoryUserDirectory
 from inqtrix.auth.identity_memory import MemoryIdentityStore
 from inqtrix.auth.permissions import AuthorizationService
+from inqtrix.auth.principal_generation import EXPECTED_USER_ID_HEADER
 from inqtrix.knowledge.contextualize import ContextualizationDependencyError
 from inqtrix.knowledge.stores.memory import MemoryKnowledgeStore
 from inqtrix.knowledge.stores.ports import KnowledgeProviderContext
@@ -808,6 +810,49 @@ def test_reindex_stream_stops_before_replay_when_credential_is_revoked() -> None
 
     assert events.status_code == 200
     assert events.text == ""
+
+
+def test_reindex_stream_ends_silently_when_the_signed_in_user_changes(caplog) -> None:
+    """A sign-in as another user in another tab ends the stream at its next frame, without an exception."""
+    client = make_indexing_client()
+    with client:
+        collection_id = _collection_with_two_documents(client)
+        started = client.post(
+            f"/v1/knowledge/collections/{collection_id}/reindex", json={}
+        )
+        job_id = started.json()["job_id"]
+        _poll_until_terminal(client, job_id)
+        client.auth_provider.live_user = RECIPIENT  # type: ignore[attr-defined]
+
+        with caplog.at_level(logging.ERROR):
+            events = client.get(
+                f"/v1/knowledge/indexing-jobs/{job_id}/events",
+                headers={EXPECTED_USER_ID_HEADER: str(OWNER)},
+            )
+
+    assert events.status_code == 200
+    assert events.text == ""
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR] == []
+
+
+@pytest.mark.parametrize("cursor", ["+5", str(2**63), "-1", "five"])
+def test_reindex_stream_refuses_a_cursor_that_is_no_sequence_number(cursor: str) -> None:
+    """A job's stream reads its cursor as the run stream does: ASCII digits up to the largest sequence, or a 400."""
+    client = make_indexing_client()
+    with client:
+        collection_id = _collection_with_two_documents(client)
+        started = client.post(
+            f"/v1/knowledge/collections/{collection_id}/reindex", json={}
+        )
+        job_id = started.json()["job_id"]
+        _poll_until_terminal(client, job_id)
+
+        events = client.get(
+            f"/v1/knowledge/indexing-jobs/{job_id}/events",
+            headers={"Last-Event-ID": cursor},
+        )
+
+    assert events.status_code == 400
 
 
 def test_get_unknown_job_returns_404() -> None:

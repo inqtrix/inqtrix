@@ -125,13 +125,22 @@ export function isEvidenceReadEntry(entry: AgentStepEntry): boolean {
   return entry.kind === 'activity' && isEvidenceRead(entry.activityOperationCode)
 }
 
-export function groupStepEntries(stepLog: readonly AgentStepEntry[]): StepFeedItem[] {
+/** The live log follows requests. In a finished run the result belongs
+ * where it arrived, after any decision that allowed or declined the call.
+ * The retained log and its paging cursor always stay in their original order. */
+export function groupStepEntries(stepLog: readonly AgentStepEntry[], finished = false): StepFeedItem[] {
+  const entries = finished
+    ? stepLog.toSorted((a, b) => (a.finishedSeq ?? a.seq) - (b.finishedSeq ?? b.seq))
+    : stepLog
   const items: StepFeedItem[] = []
-  for (const entry of stepLog) {
+  for (const entry of entries) {
     if (isEvidenceReadEntry(entry)) {
       const last = items[items.length - 1]
-      if (last?.kind === 'evidence') last.entries.push(entry)
-      else items.push({ kind: 'evidence', entries: [entry], seq: entry.seq })
+      if (last?.kind === 'evidence') {
+        last.entries.push(entry)
+        // Keep the group's original anchor when parallel reads finish out of order.
+        last.seq = Math.min(last.seq, entry.seq)
+      } else items.push({ kind: 'evidence', entries: [entry], seq: entry.seq })
       continue
     }
     if (isSectionLine(entry)) {

@@ -8,7 +8,6 @@ import { parseChatThread } from '@/features/project/markdown'
 import { useTheme, type ContrastMode, type ThemeMode, type ThemePreset } from '@/theme/ThemeProvider'
 import { isThemePreset } from '@/theme/themes'
 import '@/styles/globals.css'
-import 'katex/dist/katex.min.css'
 
 import repositoryReadme from '../../../../../../README.md?raw'
 import { readmeArchitectureMarkdown } from './readmeDocument'
@@ -46,7 +45,13 @@ const thread = parseChatThread(renderingStandard)
 const assistant = thread.messages.find((message) => message.role === 'assistant')
 if (!assistant) throw new Error('The rendering standard thread carries no assistant message.')
 const sampleMarkdown = isReadme ? readmeArchitectureMarkdown(repositoryReadme) : assistant.contentMarkdown
-const markdown = parameters.get('extra') === 'directive'
+const EQUATIONS = [
+  'Der Term $x_1$ steht im Satz.',
+  '$$\n\\frac{x}{y}\n$$',
+  '$$\n\\hat{y} = ' + Array.from({ length: 10 }, (_, index) => `\\beta_{${index}} x_{${index}}`).join(' + ') + '\n$$',
+].join('\n\n')
+const extra = parameters.get('extra')
+const markdown = extra === 'equation' ? EQUATIONS : extra === 'directive'
   ? `${sampleMarkdown}${DIRECTIVE_DIAGRAM}`
   : sampleMarkdown
 

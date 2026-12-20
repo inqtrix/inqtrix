@@ -5,6 +5,7 @@ import {
   closeSettings,
   enableDemoMode,
   installBackendFreeDiscoveryRoutes,
+  installEmptyDeletionFeed,
   openAdmin,
   openSettings,
   openView,
@@ -586,6 +587,7 @@ for (const size of SIZES) {
     const resources = page.locator('[data-resources]')
     await expect(resources.locator('[data-files-count]')).toHaveText('59 Dateien')
     await page.mouse.move(2, 2)
+    await expect(page.getByRole('tooltip')).toHaveCount(0)
     expect.soft(await faults(page, '[data-resources]'), 'all files').toEqual([])
 
     // The list shows the columns its place has room for, and every fact
@@ -709,6 +711,7 @@ for (const size of SIZES) {
       },
     )
     await page.setViewportSize(size)
+    await installEmptyDeletionFeed(page)
     await page.goto('/browser-tests/fixtures/index-pause.html?embedded=file-a&own=1&placed=1')
     await page.getByRole('button', { name: 'Verträge 3' }).click()
     const sheet = page.locator('[data-sheet="index"]')

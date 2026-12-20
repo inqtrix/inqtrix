@@ -12,21 +12,18 @@ import json
 import pytest
 from pydantic import BaseModel
 
-from inqtrix.agents.kernel.deps import SOURCE_RECEIPT_TOOLS
-from inqtrix.agents.kernel.transcript import MATERIAL_TOOLS
 from inqtrix.agents.source_policy import (
     KNOWLEDGE_TOOL_NAMES,
     UNCOUNTED_SOURCE_TOOLS,
     WEB_TOOL_NAMES,
 )
 from inqtrix.content.skills import SKILL_ALLOWED_TOOLS
-from inqtrix.harness import PluginRegistry
+from inqtrix.harness import PluginRegistry, tools_by_trusted_artifact
 from inqtrix.harness.contracts.evidence import SourceKind
 from inqtrix.harness.contracts.operations import HandlerContext, InvocationStatus, TrustedArtifact
 from inqtrix.plugins import PluginPorts, bootstrap
 
 SERVICES = {
-    "segment_host": object(),
     "context_sources": object(),
     "knowledge": object(),
     "search": object(),
@@ -83,9 +80,7 @@ def test_the_declared_sources_match_the_kernel_source_lists(operations):
 def test_manifest_matches_legacy_name_lists(operations):
     """The generated tools declare what the kernel's name lists say of them, while those lists decide.
 
-    A skill may restrict exactly the tools of its vocabulary, a message carries material
-    exactly where the transcript takes it, and a source receipt exactly where a resumed
-    segment reads one.
+    A skill may restrict exactly the tools of its vocabulary.
     """
     tools = {spec.model_tool.name: spec.model_tool for spec in operations.values() if spec.model_tool is not None}
 
@@ -99,8 +94,31 @@ def test_manifest_matches_legacy_name_lists(operations):
     ]
     for name, tool in tools.items():
         assert tool.skill_restrictable == (name in SKILL_ALLOWED_TOOLS), name
-        assert (TrustedArtifact.MATERIAL_DEPENDENCIES in tool.trusted_artifacts) == (name in MATERIAL_TOOLS), name
-        assert (TrustedArtifact.SOURCE_RECEIPT in tool.trusted_artifacts) == (name in SOURCE_RECEIPT_TOOLS), name
+
+
+def test_only_the_producing_tools_are_trusted_for_receipts_and_materials():
+    """Which tools' messages may carry a source receipt, material dependencies or a loaded skill, as every plugin declares it.
+
+    The transcript names a dependency and a resumed segment takes a receipt only from these
+    messages. A tool that leaves a set takes what it transferred out of the checks a later
+    reader of the transcript passes; one that joins makes ids its message only relays binding.
+    Only the skill loader's result re-arms a skill on resume and survives a compaction as one.
+    """
+    from tests._catalog import declared_catalog
+
+    trusted = tools_by_trusted_artifact(declared_catalog())
+
+    assert trusted[TrustedArtifact.SOURCE_RECEIPT] == {"read_canvas", "read_context", "search_context"}
+    assert trusted[TrustedArtifact.MATERIAL_DEPENDENCIES] == {
+        "analyze_document", "cite_document_passages", "delegate_batch", "propose_editor_patch",
+        "read_editor_document", "read_project_document", "search_editor_document", "search_project_knowledge",
+    }
+    assert trusted[TrustedArtifact.EVIDENCE_IDS] == {
+        "search_project_knowledge", "cite_document_passages", "web_instant", "read_canvas",
+        "read_research_report", "analyze_document", "run_web_research", "delegate_batch",
+    }
+    assert trusted[TrustedArtifact.SKILL_ACTIVATION] == {"load_skill"}
+    assert tools_by_trusted_artifact(None) == {artifact: frozenset() for artifact in TrustedArtifact}
 
 
 def test_no_model_tool_takes_a_set_as_an_argument(operations):
@@ -131,9 +149,11 @@ async def test_a_plugins_operation_runs_its_handler_with_the_call_context(plugin
 
     context, payload = object(), _Probe(text="question")
 
-    result = await as_operation(handler)(payload, HandlerContext(ctx=context, invocation=object(), progress=object()))
+    call = HandlerContext(ctx=context, invocation=object(), progress=object())
+    result = await as_operation(handler)(payload, call)
 
-    assert seen == [(payload, context)]
+    # The search reports progress through the reporter bound to its own call.
+    assert seen == [(payload, call if plugin == "web_research" else context)]
     assert result.status is InvocationStatus.COMPLETED
     assert result.output == _Probe(text="answer")
     # The tool that calls the operation still renders the output for the model.

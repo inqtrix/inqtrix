@@ -1233,7 +1233,7 @@ def _v02_index_terminal_statuses_sql() -> str:
 def _v02_run_failure_events(
     snapshot: Mapping[str, Any] | None,
 ) -> list[tuple[str, dict[str, Any]]]:
-    """Build the standard snapshot-plus-failure event sequence for one run."""
+    """Build the standard failure event of one run; it carries the run's snapshot."""
     from inqtrix.runs.shared import expand_run_event
 
     return expand_run_event(
@@ -1243,7 +1243,6 @@ def _v02_run_failure_events(
             "error": dict(_V02_RUN_UPGRADE_ERROR),
             "snapshot": dict(snapshot or {}),
         },
-        status="failed",
     )[1]
 
 

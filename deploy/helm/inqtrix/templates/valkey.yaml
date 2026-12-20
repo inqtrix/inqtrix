@@ -15,15 +15,22 @@ spec:
       targetPort: valkey
       protocol: TCP
 ---
+# The broker keeps nothing on disk: no append-only file, no snapshots, and its
+# working directory /data lives in memory, so even a SAVE by hand reaches no
+# disk. Postgres is the one durable store; a restart starts the broker empty,
+# and the workers create its consumer groups again and send every waiting job
+# anew. A Deployment that recreates its pod: no claim to keep, and never two
+# brokers behind the Service during a rollout.
 apiVersion: apps/v1
-kind: StatefulSet
+kind: Deployment
 metadata:
   name: {{ include "inqtrix.fullname" . }}-valkey
   labels:
     {{- include "inqtrix.labels" (dict "root" . "component" "valkey") | nindent 4 }}
 spec:
-  serviceName: {{ include "inqtrix.fullname" . }}-valkey
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "inqtrix.selectorLabels" (dict "root" . "component" "valkey") | nindent 6 }}
@@ -62,9 +69,9 @@ spec:
             - --requirepass
             - $(VALKEY_PASSWORD)
             - --appendonly
-            - "yes"
-            - --appendfsync
-            - everysec
+            - "no"
+            - --save
+            - ""
             - --dir
             - /data
           ports:
@@ -89,23 +96,11 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-      {{- if not .Values.valkey.persistence.enabled }}
       volumes:
+        # Memory counts against the container's memory limit; nothing lands
+        # here in normal operation, the limit only bounds a SAVE by hand.
         - name: data
-          emptyDir: {}
-      {{- end }}
-  {{- if .Values.valkey.persistence.enabled }}
-  volumeClaimTemplates:
-    - metadata:
-        name: data
-      spec:
-        accessModes:
-          - ReadWriteOnce
-        resources:
-          requests:
-            storage: {{ .Values.valkey.persistence.size }}
-        {{- with .Values.valkey.persistence.storageClass }}
-        storageClassName: {{ . }}
-        {{- end }}
-  {{- end }}
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
 {{- end }}

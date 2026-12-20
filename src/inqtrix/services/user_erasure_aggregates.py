@@ -368,9 +368,11 @@ class DeletionMachineAggregates:
             )
         # A takeover is safe here: the only other attempt that can hold this
         # operation is one an interrupted erasure attempt left behind, and
-        # the fence stops it at its next step.
+        # the fence stops it at its next step. The claim is forced: it takes
+        # the operation whatever lease it holds and writes none, since
+        # nothing renews a lease under this inline run.
         claimed = self._store.claim_for_execution(
-            operation_id, tenant_id, allow_takeover=True
+            operation_id, tenant_id, allow_takeover=True, force_takeover=True
         )
         if claimed is not None:
             execute_claimed_deletion(self._store, service, claimed)

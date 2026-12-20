@@ -15,7 +15,7 @@ import re
 from typing import Any
 
 from inqtrix.prompt_language import LANGUAGE_NAMES_EN, date_line, directive_for, tie_break_directive_for
-from inqtrix.untrusted_content import UNTRUSTED_CONTENT_RULE
+from inqtrix.harness.contracts.untrusted_content import UNTRUSTED_CONTENT_RULE
 
 ROUTING_VERSION = 3
 # Fixed, neutral and tie-break directives alike: a knowledge child under an agent

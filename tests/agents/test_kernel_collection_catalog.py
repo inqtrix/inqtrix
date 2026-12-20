@@ -11,6 +11,7 @@ an unreadable catalog (block omitted, never a false emptiness).
 
 from __future__ import annotations
 
+import dataclasses
 from types import SimpleNamespace
 from typing import Any
 
@@ -77,34 +78,29 @@ def test_the_kernel_lists_its_collections_before_the_model_loop_binds_the_segmen
     """The first message is built before the segment binds its deps for the model loop.
 
     The catalog comes from ``knowledge.collections.list``; the knowledge plugin asks the
-    kernel's segment host for the actor's visibility, and the host reads the segment the
-    call is bound to. A catalog read outside that binding failed, the kernel omitted the
-    block, and the model searched without knowing its collections.
+    kernel's segment host for the actor's visibility, and the segment's context carries the
+    host. A catalog read that found no host failed, the kernel omitted the block, and the
+    model searched without knowing its collections.
     """
     from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
-    from inqtrix.agents.kernel.deps import bound_kernel_deps, set_kernel_deps
     from inqtrix.agents.kernel.segment_host import KernelSegmentHost
     from tests._catalog import catalog
     from tests.harness.dispatch_probe import segment
 
     service = _Collections()
     deps = SimpleNamespace(
-        plugin_registry=catalog(host=KernelSegmentHost(), knowledge=service),
+        plugin_registry=catalog(knowledge=service),
         execution=segment(),
         visible_to="visibility of the actor",
         source_policy=SimpleNamespace(knowledge="available"),
         collection_catalog_loaded=False,
         collection_catalog=None,
     )
+    deps.execution = dataclasses.replace(deps.execution, host=KernelSegmentHost(deps))
     algorithm = KernelAgentAlgorithm(
         control_store=None, checkpointer=None, platform=None, **kernel_tooling()
     )
-    outer = bound_kernel_deps()
-    set_kernel_deps(None)  # No model loop runs: nothing binds this segment.
-    try:
-        run_on_configured_loop(algorithm._hydrate_collection_catalog(deps))
-    finally:
-        set_kernel_deps(outer)
+    run_on_configured_loop(algorithm._hydrate_collection_catalog(deps))
 
     assert deps.collection_catalog == (
         {"collection_id": "kc_a7be", "name": "EU-AI-Act-vec", "document_count": 11},
@@ -122,12 +118,11 @@ def test_a_server_without_the_knowledge_plugin_has_no_collections_and_nothing_fa
     import logging
 
     from inqtrix.agents.kernel.algorithm import KernelAgentAlgorithm
-    from inqtrix.agents.kernel.segment_host import KernelSegmentHost
     from tests._catalog import catalog
     from tests.harness.dispatch_probe import segment
 
     deps = SimpleNamespace(
-        plugin_registry=catalog(host=KernelSegmentHost()),
+        plugin_registry=catalog(),
         execution=segment(),
         visible_to=None,
         source_policy=SimpleNamespace(knowledge="available"),

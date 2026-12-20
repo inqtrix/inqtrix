@@ -19,10 +19,10 @@ pytest.importorskip("langchain")
 
 from langchain_core.messages import ToolMessage
 
-from inqtrix.agents.context_sources import (
+from inqtrix.agents.context_sources import SourceCoverageLedger
+from inqtrix.harness.contracts.sources import (
     MATERIAL_DEPENDENCIES,
     SOURCE_COVERAGE,
-    SourceCoverageLedger,
     SourceCoverageRecord,
     coverage_records_from_artifact,
 )
@@ -45,7 +45,7 @@ QUOTE = "Paragraph 3 sentence 7 describes the review step 37."
 def _setup():
     service, registry, document, _window = _cite_fixture()
     deps = _reader_deps(plugin_registry=registry, execution=ANON)
-    tools = {tool.name: tool for tool in bound_kernel_tools()}
+    tools = {tool.name: tool for tool in bound_kernel_tools(deps)}
     return service, document, deps, tools
 
 

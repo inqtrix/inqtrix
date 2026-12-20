@@ -17,12 +17,13 @@ import inspect
 from inqtrix.providers.anthropic import AnthropicLLM
 from inqtrix.providers.azure import AzureOpenAILLM
 from inqtrix.providers.base import (
-    ConfiguredLLMProvider,
     LLMProvider,
     LLMResponse,
     StructuredLLMResponse,
 )
 from inqtrix.providers.bedrock import BedrockLLM
+from inqtrix.providers.gateway import ModelGateway
+from tests._process_loop import run_on_configured_loop
 from inqtrix.settings import ModelSettings
 from tests._sdk_doubles import async_double
 
@@ -239,7 +240,7 @@ def test_azure_unknown_level_omits_reasoning_effort() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# ConfiguredLLMProvider forwards effort to a wrapped custom provider
+# Model selection on a custom provider
 # --------------------------------------------------------------------------- #
 
 
@@ -265,17 +266,24 @@ class _RecordingProvider(LLMProvider):
         return True
 
 
-def _wrapped() -> tuple[_RecordingProvider, ConfiguredLLMProvider]:
+def _recorded_calls(effort: str):
     inner = _RecordingProvider()
-    return inner, ConfiguredLLMProvider(inner, ModelSettings(reasoning_model="R"))
-
-
-def test_configured_wrapper_forwards_effort_when_set() -> None:
-    inner, wrapper = _wrapped()
+    gateway = ModelGateway(
+        inner, models=ModelSettings(reasoning_model="R"), timeout_seconds=30, requested_effort=effort,
+    )
     schema = {"type": "object", "properties": {}, "additionalProperties": False}
-    wrapper.complete("q", reasoning_effort="high")
-    wrapper.complete_with_metadata("q", reasoning_effort="high")
-    wrapper.complete_structured("q", schema=schema, schema_name="s", reasoning_effort="high")
+
+    async def run():
+        await gateway.complete_text("plan", "q", text_only=True)
+        await gateway.complete_text("answer", "q")
+        await gateway.complete_text("claim_extract", "q", schema=schema, schema_name="s")
+
+    run_on_configured_loop(run())
+    return inner
+
+
+def test_the_gateway_forwards_effort_when_set() -> None:
+    inner = _recorded_calls("high")
     assert [name for name, _ in inner.calls] == [
         "complete", "complete_with_metadata", "complete_structured",
     ]
@@ -283,11 +291,8 @@ def test_configured_wrapper_forwards_effort_when_set() -> None:
         assert kwargs.get("reasoning_effort") == "high"
 
 
-def test_configured_wrapper_omits_effort_when_empty() -> None:
-    inner, wrapper = _wrapped()
-    schema = {"type": "object", "properties": {}, "additionalProperties": False}
-    wrapper.complete("q", reasoning_effort="")
-    wrapper.complete_with_metadata("q")
-    wrapper.complete_structured("q", schema=schema, schema_name="s", reasoning_effort="")
+def test_the_gateway_omits_effort_when_empty() -> None:
+    inner = _recorded_calls("")
     for _, kwargs in inner.calls:
+        assert kwargs["model"] == "R"
         assert "reasoning_effort" not in kwargs

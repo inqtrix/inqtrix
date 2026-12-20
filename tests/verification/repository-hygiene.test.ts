@@ -140,7 +140,7 @@ const WORK_STAGE_IDENTIFIERS = [
   },
   {
     label: 'internal work-stage identifier: register id',
-    pattern: new RegExp('\\b' + 'R-' + '\\d{2,3}\\b'),
+    pattern: new RegExp('\\b' + 'R-' + '\\d{2,}\\b'),
   },
   {
     label: 'internal work-stage identifier: invariant tag',
@@ -219,6 +219,9 @@ const WORK_NOTE_FORMS = [
     label: 'internal work note: operator instruction',
     pattern: new RegExp(
       '\\b' + 'standing' + '\\s+operator\\s+rule\\b'
+      + '|\\boperator\\s+decision\\s*:'
+      + '|\\bthe\\s+(?:user|operator)\\s+asked\\s+us\\s+to\\b'
+      + '|\\bder\\s+(?:Nutzer|Benutzer|Betreiber)\\s+(?:wollte|bat\\s+uns)\\b'
       + '|\\b' + "operator'?s" + '\\s+explicit\\s+choice\\b',
       'i',
     ),
@@ -256,7 +259,7 @@ const WORK_NOTE_FORMS = [
     label: 'internal work note: change reference',
     pattern: new RegExp(
       '\\b' + 'this change' + '\\s+(?:fixed|introduced|added|removed)\\b'
-      + '|\\b' + 'before this' + '\\s+fix\\b'
+      + '|\\bbefore\\s+(?:this|the)\\s+fix\\b'
       + '|\\b' + 'the review of' + '\\s+this\\s+change\\b',
       'i',
     ),
@@ -431,6 +434,7 @@ describe('internal work-stage identifier patterns', () => {
     ],
     'register id': [
       planted('listed as ', 'R-', '417', ' in the backlog'),
+      planted('see ', 'R-', '1325', ' in the backlog'),
     ],
     'invariant tag': [
       planted('keeps ', 'invariant', ' I', '9', ' across restarts'),
@@ -595,6 +599,9 @@ describe('internal work note patterns', () => {
       planted('    ', 'Observed', ' live', ': the counter jumped back once.'),
     ],
     'operator instruction': [
+      planted('    # ', 'Operator', ' decision', ': wait for feedback.'),
+      planted('    // ', 'The user', ' asked us to', ' change this.'),
+      planted('    # ', 'Der Nutzer', ' wollte', ' diese Änderung.'),
       planted('', 'Standing', ' operator rule', ': every retry is logged.'),
       planted(' * 250ms is the ', "operator's", ' explicit choice', ' — quieter than the default'),
     ],
@@ -617,6 +624,7 @@ describe('internal work note patterns', () => {
       planted('# ', 'counted against', ' the trace store on ', '3.11.', '2026'),
     ],
     'change reference': [
+      planted('    # ', 'Before the', ' fix', ' the item was lost.'),
       planted('the very defect ', 'this change', ' fixed', '.'),
       planted('', 'Before this', ' fix', ' the list double-counted.'),
       planted('# -- what ', 'the review of', ' this change', ' found ----'),
@@ -629,7 +637,7 @@ describe('internal work note patterns', () => {
     'Edits are seen live by every participant in the document.',
     'A live run streams answer tokens and appends step lines.',
     "operator's explicit defaults *and* the caller's explicit overrides",
-    'the operator asked for observability, and the process exports it',
+    'The operator configures worker metrics separately.',
     'Mutation: dropping the guard turns this test red.',
     'The pin stays green when unrelated code changes.',
     'Items seen in the review panel stay selected.',

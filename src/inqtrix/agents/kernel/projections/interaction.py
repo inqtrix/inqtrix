@@ -6,6 +6,7 @@ the model reads them.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Mapping
 from typing import Any
@@ -16,15 +17,29 @@ from inqtrix.agents.clarification import (
     round_qa_lines,
     sanitize_questions,
 )
-from inqtrix.agents.kernel.deps import kernel_deps
-from inqtrix.agents.kernel.interrupts import ask_user_clarification_id
+from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.phase_models import ClarificationOptionModel, ClarificationQuestionModel
 from inqtrix.harness.contracts.ports import InteractionPort
+
+
+def ask_user_clarification_id(run_id: str, tool_call_id: str) -> str:
+    """The DETERMINISTIC clarification id of one ``ask_user`` call.
+
+    Derived from the tool_call_id, which is frozen inside the
+    checkpointed AIMessage — the tool function re-executes on resume and
+    must find the row it created before parking. The id HASHES the full
+    tool_call_id: provider ids share long constant prefixes
+    (``call_...``, ``toolu_01...``), so a plain prefix slice would
+    collide across rounds — round 2 would silently reuse round 1's
+    answered row and strand the run parked with nothing pending.
+    """
+    digest = hashlib.sha1(tool_call_id.encode("utf-8")).hexdigest()[:8]
+    return f"clr_{run_id[-12:]}_ask_{digest}"
 
 log = logging.getLogger(__name__)
 
 
-def ask_user_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
+def ask_user_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object] | str:
     """The one round a question asks, built, cleaned and checked as reader text; or why it is discarded.
 
     A round is a reader surface: its prompt and its option labels are what the
@@ -32,7 +47,6 @@ def ask_user_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, o
     cleanup, before the round becomes durable. Its id derives from the call,
     so the call that runs again after the run woke finds the round it asked.
     """
-    deps = kernel_deps()
     run_id = deps.run_id
     default_assumption = str(args.get("default_assumption") or "")
     questions = sanitize_questions(
@@ -74,7 +88,7 @@ def ask_user_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, o
     }
 
 
-def ask_user_text(output: Any) -> tuple[str, Mapping[str, object]]:
+def ask_user_text(deps: KernelDeps, output: Any) -> tuple[str, Mapping[str, object]]:
     """The answered round as question/answer text, recorded as clarified on the run."""
     lines = round_qa_lines(
         questions=list(output.questions),
@@ -99,19 +113,21 @@ def ask_user_text(output: Any) -> tuple[str, Mapping[str, object]]:
     # judge only ever saw the ORIGINAL question — so a gap the user
     # had just closed would stay reported as open. Record
     # it on the run. Deduped because the call runs again on resume.
-    deps = kernel_deps()
     if transcript not in deps.clarified_answers:
         deps.clarified_answers.append(transcript)
     return transcript, {}
 
 
-def kernel_interaction_port(deps: Any = None) -> InteractionPort | None:
-    """The interaction port of the running kernel segment (or of *deps*, outside a tool body).
+def kernel_interaction_port(deps: KernelDeps) -> InteractionPort | None:
+    """The interaction port of the kernel segment *deps*.
 
     The host builds it over the run's control store; ``None`` where the server
     wires no questions to the user.
     """
-    deps = deps or kernel_deps()
     if deps.interaction_ports is None or deps.control is None:
         return None
-    return deps.interaction_ports(control=deps.control, run_id=deps.run_id)
+    return deps.interaction_ports(
+        control=deps.control,
+        run_id=deps.run_id,
+        fence_attempt=deps.fence_attempt,
+    )

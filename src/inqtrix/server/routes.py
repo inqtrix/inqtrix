@@ -26,6 +26,7 @@ from inqtrix.server.routers import (
     capabilities,
     chat,
     editor,
+    events,
     files,
     health,
     knowledge,
@@ -121,6 +122,7 @@ def register_routes(
     _router.include_router(session_titles.build_router(container))
     _router.include_router(editor.build_router(container))
     _router.include_router(runs.build_router(container))
+    _router.include_router(events.build_router(container))
     if container.prompt_template_service is not None:
         from inqtrix.server.routers.prompt_templates import (
             build_router as build_prompt_templates_router,

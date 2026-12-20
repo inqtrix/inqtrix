@@ -66,22 +66,17 @@ export function withSessionCollectionIds(
   return next
 }
 
-/** When the first question creates a session, its chips move with it. A
- * session that already has chips keeps its own. */
-export function carryCollectionsToNewSession(
-  bySession: Readonly<Record<string, readonly string[]>>,
+/** Move the first question's choices only to the session it creates. */
+export function carryToNewSession<T>(
+  bySession: Record<string, T>,
   previousSessionId: string | null,
   nextSessionId: string | null,
-): Record<string, string[]> {
+): Record<string, T> {
   const unsaved = bySession[UNSAVED_SESSION]
-  if (
-    previousSessionId !== null
-    || nextSessionId === null
-    || !unsaved?.length
-    || bySession[nextSessionId] !== undefined
-  ) {
-    return withSessionCollectionIds(bySession, null, bySession[UNSAVED_SESSION] ?? [])
+  if (previousSessionId !== null || !nextSessionId || unsaved === undefined || bySession[nextSessionId] !== undefined) {
+    return bySession
   }
-  const moved = withSessionCollectionIds(bySession, nextSessionId, unsaved)
-  return withSessionCollectionIds(moved, null, [])
+  const moved = { ...bySession, [nextSessionId]: unsaved }
+  delete moved[UNSAVED_SESSION]
+  return moved
 }

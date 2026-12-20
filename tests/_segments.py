@@ -14,7 +14,7 @@ from typing import Any
 
 from inqtrix.harness import KeyedLocks
 from inqtrix.harness.contracts.context import ExecutionContext, ScopePins
-from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT
+from inqtrix.harness.contracts.events import TOOL_ATTEMPT_EVENT, EmittedEvent, EventOutcome
 
 _SEGMENTS = itertools.count(1)
 
@@ -32,7 +32,7 @@ class _NoDocuments:
     async def upsert(self, **kwargs: Any) -> Any:
         raise AssertionError("this test segment writes no documents")
 
-    async def get(self, artifact_id: str) -> Any:
+    async def get(self, artifact_id: str, *, require_revision: int | None = None) -> Any:
         raise AssertionError("this test segment reads no documents")
 
     async def list_for_session(self) -> tuple[Any, ...]:
@@ -45,11 +45,16 @@ class _NoEvents:
     def __init__(self) -> None:
         self.attempts: list[dict[str, Any]] = []
 
-    async def emit(self, event_type: str, data: Any) -> bool:
+    def emit(self, event_type: str, data: Any) -> EmittedEvent:
         if event_type != TOOL_ATTEMPT_EVENT:
             raise AssertionError("this test segment emits no event through its port")
         self.attempts.append(dict(data))
-        return True
+        ticket = EmittedEvent()
+        ticket.outcome = EventOutcome.LANDED
+        return ticket
+
+    async def flush(self) -> list[EventOutcome]:
+        return []
 
 
 def as_probe(check: Callable[[], None] | None) -> Callable[[], Awaitable[None]]:
@@ -77,7 +82,6 @@ class SegmentsHost:
         visible_to: Any = None,
         owner_visible_to: Any = None,
         search_provider: Any = None,
-        provider_retry_observer: Callable[[dict[str, object]], None] | None = None,
         run_id: str = "",
         session_id: str | None = None,
         knowledge_collection_ids: frozenset[str] | None = None,
@@ -97,7 +101,6 @@ class SegmentsHost:
                 "visible_to": visible_to,
                 "owner_visible_to": owner_visible_to,
                 "search_provider": search_provider,
-                "provider_retry_observer": provider_retry_observer,
             }
         user_id = getattr(principal, "user_id", None)
         return ExecutionContext(
@@ -121,6 +124,7 @@ class SegmentsHost:
             artifacts=artifacts or _NoDocuments(),
             events=events or _NoEvents(),
             locks=KeyedLocks(),
+            host=self,
         )
 
     def _value(self, ctx: ExecutionContext, name: str) -> Any:
@@ -146,9 +150,6 @@ class SegmentsHost:
     def search_provider(self, ctx: ExecutionContext) -> Any:
         return self._value(ctx, "search_provider")
 
-    def provider_retry_observer(self, ctx: ExecutionContext) -> Any:
-        return self._value(ctx, "provider_retry_observer")
-
     def reopen(self, ctx: ExecutionContext, **changes: Any) -> ExecutionContext:
         """A fresh context like *ctx*, with *changes* to its subjects, its run or its pins."""
         with self._lock:
@@ -170,17 +171,72 @@ class SegmentsHost:
         return self.open(**fields)
 
 
-async def read_in_kernel_segment(ctx: ExecutionContext, call: Callable[[], Awaitable[Any]], *, principal: Any = None,
-                                 visible_to: Any = None) -> Any:
-    """Await *call* as if the kernel segment of *ctx* ran it, for a host that answers from that segment."""
-    from inqtrix.agents.kernel.deps import KernelDeps, bound_kernel_deps, set_kernel_deps
+def lend_subjects(deps: Any) -> None:
+    """Hand the subjects a test host holds for *deps*' context to deps that name none.
 
-    previous = bound_kernel_deps()
-    set_kernel_deps(KernelDeps(
-        run_id=ctx.run_id, control=None, platform=None, llm=None, model=None, reasoning_effort=None,
-        timeout=1, execution=ctx, principal=principal, visible_to=visible_to,
-    ))
-    try:
-        return await call()
-    finally:
-        set_kernel_deps(previous)
+    The kernel's segment opener hands a segment's subjects to its deps, and the kernel's host
+    answers from them; a test that opens its segment with a test host gets the same.
+    """
+    from inqtrix.agents.run_access import OWNER_UNRESOLVED, SAME_AS_ACTOR
+
+    ctx = deps.execution
+    host = getattr(ctx, "host", None)
+    if not isinstance(host, SegmentsHost):
+        return
+    with host._lock:
+        values = dict(host._values[ctx.segment_id])
+    for name in ("principal", "visible_to", "search_provider"):
+        if getattr(deps, name, None) is None:
+            setattr(deps, name, values[name])
+    owner = values["owner_visible_to"]
+    if getattr(deps, "owner_visible_to", SAME_AS_ACTOR) is SAME_AS_ACTOR and owner is not None:
+        deps.owner_visible_to = OWNER_UNRESOLVED if owner is UNRESOLVED_OWNER else owner
+
+
+def kernel_phases(rows: list[Any] | None = None) -> Any:
+    """The phases of a kernel run outside a segment: their rows go to *rows*, by default nowhere."""
+    from contextlib import nullcontext
+
+    from inqtrix.agents.kernel.algorithm import KERNEL_PHASES
+    from inqtrix.harness import EventPhaseReporter, phase_progress
+
+    return EventPhaseReporter(
+        KERNEL_PHASES,
+        emit=rows.append if rows is not None else (lambda row: None),
+        progress=phase_progress(None),
+        span=lambda phase_id, purpose: nullcontext(),
+    )
+
+
+def stream_context(
+    aemit: Callable[[str, dict[str, Any]], Awaitable[None]],
+    *,
+    counters: Any = None,
+    coverage: Any = None,
+    preview: Any = None,
+    phases: Any = None,
+    progress: Any = None,
+) -> Any:
+    """The context the stream of a segment's graph reads, over stand-ins of the product.
+
+    Its counters (fresh by default), the product's event channel *aemit*, the run a tool row's
+    preview reads (*preview*, by default a run that knows no titles), the ledger a new
+    result's coverage goes to (*coverage*, fresh by default), the run's phases (*phases*, by
+    default the kernel's, whose rows go nowhere) and the segment's progress publisher
+    (*progress*, by default none).
+    """
+    from types import SimpleNamespace
+
+    from inqtrix.agents.context_sources import SourceCoverageLedger
+    from inqtrix.harness.contracts.operations import PreviewContext
+    from inqtrix.harness.contracts.segments import SegmentCounters
+
+    ledger = coverage if coverage is not None else SourceCoverageLedger()
+    run = preview if preview is not None else PreviewContext(run_id="run", language="de", title_of=lambda item_id: "")
+    product = SimpleNamespace(aemit=aemit, preview_context=lambda: run, absorb_coverage=ledger.absorb_many)
+    return SimpleNamespace(
+        execution=SimpleNamespace(progress=progress),
+        counters=counters if counters is not None else SegmentCounters(),
+        product=product,
+        phases=phases if phases is not None else kernel_phases(),
+    )

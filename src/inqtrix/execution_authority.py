@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import aclosing
 from typing import Any, TypeVar
 
+from inqtrix import aio
+from inqtrix.harness.contracts.model import ModelDelta
 from inqtrix.providers.base import (
     ChatTurn,
     LLMProvider,
@@ -15,6 +18,7 @@ from inqtrix.providers.base import (
     async_call,
     reported_capability,
     reported_reasoning_levels,
+    stream_call,
     sync_twin,
 )
 from inqtrix.search_result import GroundedSearchResult
@@ -151,6 +155,13 @@ class _GuardedProvider:
         await self._acheck()
         return result
 
+    async def _acheck_now(self) -> None:
+        """The awaited check, or the sync one on the blocking lane where there is no awaited one."""
+        if self._acheck is not None:
+            await self._acheck()
+        else:
+            await aio.run_blocking(self._check)
+
     def __getattr__(self, name: str) -> Any:
         """Expose provider metadata/retry observers without duplicating it."""
         return getattr(self._provider, name)
@@ -209,6 +220,18 @@ class AuthorizationGuardedLLM(_GuardedProvider, LLMProvider):
         """Await a tool-capable chat turn between live checks."""
         return await self._acall("chat", *args, **kwargs)
 
+    async def astream_chat(self, *args: Any, **kwargs: Any) -> AsyncIterator[ModelDelta]:
+        """Stream a tool-capable chat turn between live checks: one before it, one after its last part.
+
+        Parts reach the caller before the second check; it keeps a revoked actor's turn from the
+        next agent step, while the stream's frames pass the stream's own gate.
+        """
+        await self._acheck_now()
+        async with aclosing(stream_call(self._provider)(*args, **kwargs)) as deltas:
+            async for delta in deltas:
+                yield delta
+        await self._acheck_now()
+
     def supports_structured_output(self, *, model: str | None = None) -> bool:
         """Forward non-I/O structured-output capability discovery."""
         return reported_capability(
@@ -229,6 +252,12 @@ class AuthorizationGuardedLLM(_GuardedProvider, LLMProvider):
         """Forward whether the wrapped provider sends a ``verbosity`` for *model*."""
         return reported_capability(
             self._provider, "supports_verbosity", model=model
+        )
+
+    def supports_streaming(self, *, model: str | None = None) -> bool:
+        """Forward whether the wrapped provider streams the turns of *model*."""
+        return reported_capability(
+            self._provider, "supports_streaming", model=model
         )
 
     def is_available(self) -> bool:
@@ -279,7 +308,7 @@ def knowledge_store_required(*, mode: str, explicit_scope: bool) -> bool:
     """Whether a submission depends on a reachable knowledge store.
 
     A knowledge-desk ask and any run that pins collections explicitly (a
-    chip, ``/wissen``) cannot do what the user asked without the store;
+    chip, ``/knowledge``) cannot do what the user asked without the store;
     admitting them during an outage would burn the run's cost before the
     first tool call fails. Runs that merely could use knowledge are
     admitted and their tool fails loudly instead.

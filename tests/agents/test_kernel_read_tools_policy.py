@@ -44,8 +44,9 @@ from inqtrix.settings import (
     Settings,
     StorageSettings,
 )
-from tests._catalog import answering_plugin, gate_table, install
-from tests._segments import SegmentsHost, read_in_kernel_segment
+from tests._catalog import answering_plugin, gate_table, replace_plugin
+from tests.agents.gate_raster import gate_runtime
+from tests._segments import SegmentsHost
 from tests.agents._agent_helpers import awaited
 
 HOST = SegmentsHost()
@@ -55,9 +56,11 @@ HOST = SegmentsHost()
 
 
 def test_policy_matrix_per_autonomy():
-    # Write-effect tools gate in EVERY mode — including Auto.
-    autonomous = gate_table("autonomous")
-    assert set(autonomous) == {"propose_editor_patch"}
+    # Auto asks nothing. A proposal to an editor document changes nothing until
+    # the person accepts it in the editor, change by change: only the strict
+    # mode asks before it as well.
+    # Its table is empty; the approval node stays, so the graph keeps its shape.
+    assert gate_table("autonomous") == {}
 
     balanced = gate_table("balanced")
     assert set(balanced) == {
@@ -66,85 +69,52 @@ def test_policy_matrix_per_autonomy():
         "run_web_research",
         "delegate_batch",
         "load_skill",
-        "propose_editor_patch",
     }
-    # Every balanced gate carries a predicate. The always-gated patch
-    # tool's is no grant: it skips only a proposal the tool refuses
-    # without effect (a document the run read in collaboration mode).
+    strict = gate_table("strict")
+    assert "propose_editor_patch" in strict
+    # Every balanced gate carries a predicate, and so does the strict patch
+    # gate; its predicate is no grant: it skips only a proposal the tool
+    # refuses without effect (a document the run read in collaboration mode).
     # Fail-closed: outside a deps context (no run) nothing counts as
     # granted or read, so the gate fires.
     assert "when" in balanced["web_instant"]
-    assert "when" in balanced["propose_editor_patch"]
-    assert "when" in autonomous["propose_editor_patch"]
+    assert "when" in strict["propose_editor_patch"]
     assert balanced["web_instant"]["allowed_decisions"] == [
         "approve",
         "edit",
         "reject",
     ]
-    probe = SimpleNamespace(tool_call={"args": {"query": "x"}})
+    probe = SimpleNamespace(tool_call={"args": {"query": "x"}}, runtime=gate_runtime())
     assert balanced["web_instant"]["when"](probe) is True
-    assert balanced["propose_editor_patch"]["when"](probe) is True
-    from inqtrix.agents.kernel.deps import set_kernel_deps
-
-    try:
-        set_kernel_deps(
-            SimpleNamespace(tool_grants=frozenset({"web_instant"}))
-        )
-        # A grant suppresses exactly its own tool's gate ...
-        assert balanced["web_instant"]["when"](probe) is False
-        # ... and never a different tool's gate.
-        assert balanced["load_skill"]["when"](probe) is True
-        assert balanced["propose_editor_patch"]["when"](probe) is True
-    finally:
-        set_kernel_deps(None)
+    assert strict["propose_editor_patch"]["when"](probe) is True
+    granted = SimpleNamespace(tool_call=probe.tool_call, runtime=gate_runtime(grants={"web_instant"}))
+    # A grant in the folded set suppresses exactly its own tool's gate
+    # (the fold widens a grant of a reading tool to every reading tool) ...
+    assert balanced["web_instant"]["when"](granted) is False
+    # ... and never a different tool's gate.
+    assert balanced["load_skill"]["when"](granted) is True
+    assert strict["propose_editor_patch"]["when"](granted) is True
     assert balanced["web_instant"]["when"](probe) is True
     when = balanced["search_project_knowledge"]["when"]
-    scoped = SimpleNamespace(
-        tool_call={"args": {"query": "x", "collection_ids": ["col_1"]}}
-    )
-    unscoped = SimpleNamespace(tool_call={"args": {"query": "x"}})
+
+    def _search(args: dict, **state: Any) -> SimpleNamespace:
+        return SimpleNamespace(tool_call={"args": args}, runtime=gate_runtime(**state))
+
+    scoped = {"query": "x", "collection_ids": ["col_1"]}
+    unscoped = {"query": "x"}
     # Collection ids the model sets itself are no consent of the user: they can
     # name every collection of the boundary, as the unscoped sweep does.
-    assert when(scoped) is True
-    assert when(unscoped) is True
+    assert when(_search(scoped)) is True
+    assert when(_search(unscoped)) is True
     # A granted knowledge search stops gating, narrowed or not.
-    try:
-        set_kernel_deps(
-            SimpleNamespace(
-                tool_grants=frozenset({"search_project_knowledge"})
-            )
-        )
-        assert when(unscoped) is False
-        assert when(scoped) is False
-    finally:
-        set_kernel_deps(None)
-
+    assert when(_search(unscoped, grants={"search_project_knowledge"})) is False
+    assert when(_search(scoped, grants={"search_project_knowledge"})) is False
     # A run the USER scoped at submission is consent, whether the model
     # omits collection_ids (it never learns of the pin) or narrows within it.
-    try:
-        set_kernel_deps(
-            SimpleNamespace(
-                tool_grants=frozenset(),
-                knowledge_scope_explicit=True,
-            )
-        )
-        assert when(unscoped) is False
-        assert when(scoped) is False
-    finally:
-        set_kernel_deps(None)
-    # The project-wide default still gates.
-    try:
-        set_kernel_deps(
-            SimpleNamespace(
-                tool_grants=frozenset(),
-                knowledge_scope_explicit=False,
-            )
-        )
-        assert when(unscoped) is True
-    finally:
-        set_kernel_deps(None)
-    # No segment context at all -> fail closed.
-    assert when(unscoped) is True
+    assert when(_search(unscoped, picked=True)) is False
+    assert when(_search(scoped, picked=True)) is False
+    # The project-wide default still gates, and so does a segment that knows nothing yet.
+    assert when(_search(unscoped, picked=False)) is True
 
     # A child call that does not stand alone in its turn is held by the
     # batch guard and asks nothing; a single dispatch gates normally. The
@@ -164,6 +134,7 @@ def test_policy_matrix_per_autonomy():
         return SimpleNamespace(
             tool_call=calls[0],
             state={"messages": [AIMessage(content="", tool_calls=calls)]},
+            runtime=gate_runtime(),
         )
 
     for tool_name in ("run_web_research", "delegate_batch"):
@@ -196,19 +167,21 @@ def test_policy_matrix_per_autonomy():
     assert all("when" in config for config in strict.values())
     for name, config in strict.items():
         call = {"id": "call_alone", "name": name, "args": {"document_id": "ed_x"}, "type": "tool_call"}
-        lone = SimpleNamespace(tool_call=call, state={"messages": [AIMessage(content="", tool_calls=[call])]})
+        lone = SimpleNamespace(
+            tool_call=call, state={"messages": [AIMessage(content="", tool_calls=[call])]}, runtime=gate_runtime()
+        )
         assert config["when"](lone) is True, name
     assert predicated <= set(strict)
     with pytest.raises(ValueError):
         gate_table("yolo")
 
 
-@pytest.mark.parametrize("autonomy", ["balanced", "autonomous", "strict"])
+@pytest.mark.parametrize("autonomy", ["balanced", "strict"])
 def test_registered_evidence_reads_do_not_request_fresh_consent(autonomy):
     assert "read_evidence" not in gate_table(autonomy)
-    assert "propose_editor_patch" in gate_table(autonomy)
-    if autonomy != "autonomous":
-        assert "web_instant" in gate_table(autonomy)
+    assert "web_instant" in gate_table(autonomy)
+    # A proposal to an editor document asks only in the strict mode.
+    assert ("propose_editor_patch" in gate_table(autonomy)) is (autonomy == "strict")
 
 # -- trajectory fixtures ---------------------------------------------------- #
 
@@ -241,6 +214,8 @@ class ScriptedToolLLM(LLMProvider):
 
 
 class RecordingSearch:
+    search_model = "test-search"
+
     def __init__(self) -> None:
         self.queries: list[str] = []
 
@@ -396,7 +371,7 @@ def _install_degraded_knowledge_search(
             ] if instead is None else list(instead),
         )
 
-    install(monkeypatch, answering_plugin("knowledge", {"knowledge.search": _handler}))
+    replace_plugin(monkeypatch, answering_plugin("knowledge", {"knowledge.search": _handler}))
 
 
 def _pending_tool_approval(client: TestClient, run_id: str) -> dict[str, Any]:
@@ -457,6 +432,15 @@ def test_balanced_web_instant_gates_and_approve_executes():
             if m.get("role") == "tool"
         ]
         assert "Web-Antwort zu EU AI Act 2026" in tool_replies[0]["content"]
+        from tests.agents.test_kernel_walking_skeleton import run_events
+
+        reported = [
+            (event["type"], event["data"]["tool"])
+            for event in run_events(client, run_id)
+            if event["type"] in {"inqtrix.agent.tool.started", "inqtrix.agent.tool.finished"}
+        ]
+    # Across the park the call starts once and ends once: the resumed segment knows what the first reported.
+    assert reported == [("inqtrix.agent.tool.started", "web_instant"), ("inqtrix.agent.tool.finished", "web_instant")]
 
 
 def test_edit_decision_replaces_the_query():
@@ -519,8 +503,14 @@ def test_autonomous_web_instant_runs_ungated():
             _text_turn("Direkt erledigt."),
         ]
     )
+    from inqtrix.observability.content import ContentCapturePolicy
+    from inqtrix.providers.tracing import instrument_llm, instrument_search
+
     search = RecordingSearch()
-    client = make_client(llm, search)
+    policy = ContentCapturePolicy(configured_capture=False, max_attr_bytes=32768)
+    client = make_client(
+        instrument_llm(llm, provider_name="test", policy=policy), instrument_search(search, policy=policy),
+    )
     with client:
         run_id = _submit(client, autonomy="autonomous")
         wait_status(client, run_id, {"completed"})
@@ -718,11 +708,7 @@ class TenSourceSearch:
 
 
 def test_web_tool_output_discloses_citable_labels():
-    """The tool output shows the SAME [W#] labels write_canvas validates.
-
-    Before the fix the model only ever saw opaque reference_ids, so it could
-    not cite labels the canvas contract later checks — it had to guess.
-    """
+    """The tool output exposes the [W#] citation labels that write_canvas validates."""
     llm = ScriptedToolLLM(
         [
             _tool_turn("call_web_ev1", "web_instant", {"query": "Belege"}),
@@ -773,17 +759,16 @@ def test_every_provider_source_is_visible_and_addressable_in_ledger():
         assert artifact["refs"][-1]["reference_id"].startswith("ref_")
 
 
-def test_result_references_follow_answer_citations():
-    """A citing answer surfaces EXACTLY the cited subset (result + artifact).
-
-    Two sources are read; the answer cites only [W2] — the reference list and
-    the answer artifact's refs must both collapse to W2, not dump everything
-    that was read.
-    """
+@pytest.mark.parametrize(("answer", "expected"), [
+    ("Nur die zweite Quelle traegt: [W2].", ["W2"]),
+    ("Beide Quellen [W1] [W2](https://example.com/b).", ["W1", "W2"]),
+])
+def test_result_references_follow_answer_citations(answer, expected):
+    """Both the result and the stored answer carry exactly the cited subset."""
     llm = ScriptedToolLLM(
         [
             _tool_turn("call_web_ev2", "web_instant", {"query": "Belege"}),
-            _text_turn("Nur die zweite Quelle traegt: [W2]."),
+            _text_turn(answer),
         ]
     )
     client = make_client(llm, TwoSourceSearch())
@@ -793,13 +778,13 @@ def test_result_references_follow_answer_citations():
 
         result = client.get(f"/v1/runs/{run_id}/result").json()
         labels = [ref.get("label") for ref in result["references"]]
-        assert labels == ["W2"]
 
         short = run_id.removeprefix("run_")[-12:]
         artifact = client.get(
             f"/v1/runs/{run_id}/artifacts/art_{short}_answer"
         ).json()
-        assert [ref.get("label") for ref in artifact["refs"]] == ["W2"]
+        assert artifact["content_markdown"] == answer
+        assert labels == [ref.get("label") for ref in artifact["refs"]] == expected
 
 
 def test_uncited_answer_keeps_full_basis_references():
@@ -835,7 +820,8 @@ class _LongAnswerSearch(RecordingSearch):
         return replace(result, answer=result.answer + ". " + "Ausführlicher Befund. " * 200)
 
 
-def test_compaction_fires_visibly_and_archives_history():
+@pytest.mark.parametrize("with_links", [True, False])
+def test_compaction_fires_visibly_and_archives_history(with_links):
     """A tiny trigger compacts mid-run: event + narration + run archive.
 
     The scripted turns are: (1) a web_instant call; (2) a second web_instant
@@ -845,17 +831,24 @@ def test_compaction_fires_visibly_and_archives_history():
     the first call and its long result; (4) the final answer. Summaries go
     through the same bridge model.
     """
+    from tests.harness.runtime.test_compaction import _summary_turn
+
     llm = ScriptedToolLLM(
         [
             _tool_turn("call_ctx1", "web_instant", {"query": "Kontext"}),
             _tool_turn("call_ctx2", "web_instant", {"query": "Mehr Kontext"}),
-            _text_turn("Zusammenfassung: fruehe Schritte."),
+            _summary_turn("Frühe Schritte."),
             _text_turn("Finale Antwort nach Kompaktierung."),
         ]
     )
+    class Search(_LongAnswerSearch):
+        def search(self, query, **kwargs):
+            result = super().search(query, **kwargs)
+            return result if with_links else replace(result, sources=[])
+
     client = make_client(
         llm,
-        _LongAnswerSearch(),
+        Search(),
         platform_overrides={
             "INQTRIX_AGENT_KERNEL_CONTEXT_TRIGGER_TOKENS": 10,
             "INQTRIX_AGENT_KERNEL_CONTEXT_KEEP_MESSAGES": 2,
@@ -866,6 +859,11 @@ def test_compaction_fires_visibly_and_archives_history():
         wait_status(client, run_id, {"completed"})
 
         result = client.get(f"/v1/runs/{run_id}/result").json()
+        summary = next(
+            item["content"] for item in llm.chat_calls[-1]["messages"]
+            if "Summary of the conversation" in str(item.get("content"))
+        )
+        assert "Run evidence: [W1] = ref_" in summary
         assert result["answer"] == "Finale Antwort nach Kompaktierung."
 
         events = client.get(
@@ -889,13 +887,14 @@ def test_compaction_fires_visibly_and_archives_history():
             if e["type"] == "inqtrix.agent.narration"
             and str(e["data"].get("narration_id", "")).startswith("ctx_")
         ]
-        assert narrations, "compaction narration missing"
+        # The line says how many messages went to which archive part.
+        assert [
+            (line["kind"], line["template_key"], line["params"], line["related"]) for line in narrations
+        ] == [("change", "kernel_context_compacted", {"count": 3}, [{"kind": "entity", "key": section_id}])]
 
         assert client.get(f"/v1/runs/{run_id}/artifacts/{section_id}").status_code == 404
         segment = HOST.open(principal=None, run_id=run_id)
-        window, receipt = asyncio.run(read_in_kernel_segment(
-            segment, lambda: client.container.agent_source_service.read_archive(section_id, segment),
-        ))
+        window, receipt = asyncio.run(client.container.agent_source_service.read_archive(section_id, segment))
         assert window.title == "Compacted history"
         assert json.loads(window.text)[0]["type"] == "human"
         assert receipt["owner_origin_run_ids"] == [run_id]
@@ -1244,7 +1243,7 @@ def test_untrusted_content_is_fenced_and_the_call_carries_the_rule():
     """
     from inqtrix.providers import instrument_providers
     from inqtrix.providers.base import ProviderContext
-    from inqtrix.untrusted_content import UNTRUSTED_CONTENT_RULE
+    from inqtrix.harness.contracts.untrusted_content import UNTRUSTED_CONTENT_RULE
 
     llm = ScriptedToolLLM(
         [
@@ -1344,7 +1343,8 @@ def test_fence_delimiter_injection_is_neutralized():
 def test_run_scope_approve_grants_the_tool_for_the_rest_of_the_run():
     """approve + approval_scope=run: the SECOND call of the granted tool
     executes without parking, one approval row total, and the execution
-    block advertises the grant."""
+    block advertises the grant, which a reading tool extends to every
+    reading tool of the run."""
     llm = ScriptedToolLLM(
         [
             _tool_turn("call_g1", "web_instant", {"query": "Frage eins"}),
@@ -1371,7 +1371,10 @@ def test_run_scope_approve_grants_the_tool_for_the_rest_of_the_run():
         execution = client.get(f"/v1/runs/{run_id}/result").json()[
             "execution"
         ]
-        assert execution["tool_grants"] == ["web_instant"]
+        from inqtrix.harness import read_only_tools
+
+        assert "web_instant" in execution["tool_grants"]
+        assert execution["tool_grants"] == sorted(read_only_tools(client.container.tool_catalog))
 
 
 def test_once_scope_approve_keeps_gating_the_second_call():
@@ -1511,7 +1514,7 @@ def test_a_call_the_card_did_not_show_asks_again_instead_of_running_on_a_grant_t
     that this person was never asked about. The call is answered without running, the model
     calls the tool again, and that call shows its own card."""
     from inqtrix.agents.kernel import algorithm as kernel_algorithm
-    from inqtrix.agents.kernel.deps import NOT_ASKED_TEXT
+    from inqtrix.harness.runtime.middleware.approval import NOT_ASKED_TEXT
 
     llm = ScriptedToolLLM(
         [
@@ -1561,6 +1564,14 @@ def test_a_call_the_card_did_not_show_asks_again_instead_of_running_on_a_grant_t
         }
         assert NOT_ASKED_TEXT in replies["call_w1"]
         assert NOT_ASKED_TEXT not in replies["call_k1"]
+        # Its row ends as a call that needs an approval of its own.
+        events = client.get(f"/v1/runs/{run_id}/events?format=json").json()["data"]
+        ended = {
+            event["data"]["invocation_id"]: event["data"]["outcome"]
+            for event in events
+            if event["type"] == "inqtrix.agent.tool.finished"
+        }
+        assert ended["call_w1"] == "approval_required"
         decided = client.post(f"/v1/runs/{run_id}/approvals/{again['approval_id']}", json={"decision": "approve"})
         assert decided.status_code == 200, decided.text
         summary = wait_status(client, run_id, {"completed", "failed"})
@@ -1576,7 +1587,7 @@ def test_a_held_back_call_stays_answered_when_the_run_parks_again_before_its_too
     the search would run there without anyone having been asked.
     """
     from inqtrix.agents.kernel import algorithm as kernel_algorithm
-    from inqtrix.agents.kernel.deps import NOT_ASKED_TEXT
+    from inqtrix.harness.runtime.middleware.approval import NOT_ASKED_TEXT
 
     llm = ScriptedToolLLM(
         [
@@ -1596,7 +1607,9 @@ def test_a_held_back_call_stays_answered_when_the_run_parks_again_before_its_too
         ]
     )
     search = RecordingSearch()
-    client = make_client(llm, search, platform_overrides={"INQTRIX_AGENT_KERNEL_MAX_TOOL_CALLS": 1})
+    from tests._catalog import set_tool_allowance
+    set_tool_allowance(monkeypatch, 1)
+    client = make_client(llm, search)
     # The parking segment folds a grant for the web search; its card shows the knowledge search alone.
     monkeypatch.setattr(kernel_algorithm, "effective_tool_grants", lambda *_args, **_kwargs: awaited(frozenset({"web_instant"})))
     with client:
@@ -1635,7 +1648,7 @@ def _ai(*calls: tuple[str, str, dict[str, Any]]) -> SimpleNamespace:
 
 
 def test_the_card_names_its_calls_among_the_calls_of_the_parked_turn():
-    from inqtrix.agents.kernel.middleware import shown_gate
+    from inqtrix.harness.runtime.interrupts import shown_gate
 
     turn = _ai(
         ("call_a", "web_instant", {"query": "eins"}),
@@ -1656,33 +1669,30 @@ def test_a_resumed_turn_is_gated_as_its_card_showed_and_any_other_call_by_the_ru
     """Both directions of a rule that answers differently at the resume: a shown call stays
     gated though the rule would free it, and a call the card did not show is held back where
     the rule gates it by now, because nobody was asked about it."""
-    from inqtrix.agents.kernel.deps import set_kernel_deps
-    from inqtrix.agents.kernel.middleware import APPROVAL_NOT_ASKED, _as_shown
+    from inqtrix.harness.runtime.middleware.approval import APPROVAL_NOT_ASKED, _as_shown
 
-    def _request(call_id: str) -> SimpleNamespace:
-        return SimpleNamespace(tool_call={"id": call_id, "name": "web_instant", "args": {}})
+    card = (frozenset({"call_a", "call_b"}), frozenset({"call_a"}))
+
+    def _request(call_id: str, **segment: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            tool_call={"id": call_id, "name": "web_instant", "args": {}}, runtime=gate_runtime(**segment)
+        )
 
     frees, gates, plain = _as_shown(lambda _request: False), _as_shown(lambda _request: True), _as_shown(None)
     held_back: set[str] = set()
-    set_kernel_deps(SimpleNamespace(shown_gate=(frozenset({"call_a", "call_b"}), frozenset({"call_a"})), not_asked=held_back))
-    try:
-        assert (frees(_request("call_a")), gates(_request("call_a")), plain(_request("call_a"))) == (True, True, True)
-        assert (frees(_request("call_b")), held_back) == (False, set())
-        for gated_by_now in (gates, plain):
-            assert gated_by_now(_request("call_b")) is False
-        assert held_back == {"call_b"}
-        # A segment that cannot hold a call back ends the resume instead of letting it run.
-        set_kernel_deps(SimpleNamespace(shown_gate=(frozenset({"call_a", "call_b"}), frozenset({"call_a"}))))
-        with pytest.raises(RuntimeError, match=APPROVAL_NOT_ASKED.split(";")[0]):
-            gates(_request("call_b"))
-        set_kernel_deps(SimpleNamespace(shown_gate=(frozenset({"call_a", "call_b"}), frozenset({"call_a"})), not_asked=held_back))
-        # A call of a later turn is the rule's again.
-        assert (frees(_request("call_z")), gates(_request("call_z")), plain(_request("call_z"))) == (False, True, True)
-        set_kernel_deps(SimpleNamespace(shown_gate=None))
-        assert (frees(_request("call_a")), gates(_request("call_b"))) == (False, True)
-    finally:
-        set_kernel_deps(None)
-    # Without a segment the rule answers alone.
+    resumed = {"shown_gate": card, "not_asked": held_back}
+    assert (frees(_request("call_a", **resumed)), gates(_request("call_a", **resumed)), plain(_request("call_a", **resumed))) == (True, True, True)
+    assert (frees(_request("call_b", **resumed)), held_back) == (False, set())
+    for gated_by_now in (gates, plain):
+        assert gated_by_now(_request("call_b", **resumed)) is False
+    assert held_back == {"call_b"}
+    # A segment that cannot hold a call back ends the resume instead of letting it run.
+    with pytest.raises(RuntimeError, match=APPROVAL_NOT_ASKED.split(";")[0]):
+        gates(_request("call_b", shown_gate=card, not_asked=None))
+    # A call of a later turn is the rule's again.
+    assert (frees(_request("call_z", **resumed)), gates(_request("call_z", **resumed)), plain(_request("call_z", **resumed))) == (False, True, True)
+    # A fresh turn has no card: the rule answers alone.
+    assert (frees(_request("call_a")), gates(_request("call_b"))) == (False, True)
     assert (frees(_request("call_a")), plain(_request("call_a"))) == (False, True)
 
 
@@ -1697,7 +1707,7 @@ def test_the_published_gates_name_the_tools_of_a_plugin_this_server_did_not_buil
     assert statuses["knowledge"] is False
     assert modes["balanced"]["kernel_conditional_tools"] == ["search_project_knowledge"]
     assert "read_project_document" in modes["strict"]["kernel_gated_tools"]
-    assert modes["autonomous"]["kernel_always_gated"] == ["propose_editor_patch"]
+    assert modes["autonomous"]["kernel_always_gated"] == []
 
 
 def _park_a_web_search(client: TestClient) -> tuple[str, dict[str, Any]]:
@@ -1733,7 +1743,7 @@ def test_a_card_asked_under_other_rules_ends_the_run_instead_of_being_decided(st
     decision is not applied, nothing of the turn runs, and the run ends with a reason of its own."""
     import dataclasses as _dataclasses
 
-    from inqtrix.agents.kernel.middleware import APPROVAL_RULES_CHANGED
+    from inqtrix.agents.kernel.algorithm import APPROVAL_RULES_CHANGED
 
     llm = ScriptedToolLLM([_tool_turn("call_u1", "web_instant", {"query": "Frage"}), _text_turn("Unerreichbar.")])
     search = RecordingSearch()

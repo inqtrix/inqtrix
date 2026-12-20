@@ -1,0 +1,223 @@
+[
+  {
+    "name": "Two passages of a document, an independent web link and a repeated citation",
+    "body": "One [K2]. Two [W1]. Three [K3]. Again [K2].",
+    "refs": [
+      {
+        "label": "W1",
+        "url": "https://example.org/doc",
+        "title": "Public"
+      },
+      {
+        "label": "K3",
+        "document_id": "a",
+        "revision_id": "v",
+        "title": "Handbook",
+        "page_number": 12
+      },
+      {
+        "label": "K2",
+        "document_id": "a",
+        "revision_id": "v",
+        "title": "Handbook",
+        "page_number": 7
+      }
+    ],
+    "labels": [
+      [
+        "K2",
+        "K3"
+      ],
+      [
+        "W1"
+      ]
+    ],
+    "expected": "One [1, p. 7]. Two [2]. Three [1, p. 12]. Again [1, p. 7].\n\n## Sources\n\n- [1] *Handbook*. p. 7, 12. Project document.\n- [2] [Public](https://example.org/doc)."
+  },
+  {
+    "name": "Sources behind the report stay distinct from the footer",
+    "body": "A [E3](https://example.org/a) and B [E5](https://example.org/b).\n\n## References\n\n- [E3](https://example.org/a) — example.org\n- [E5](https://example.org/b) — example.org\n\nBasis of the report.",
+    "refs": [
+      {
+        "label": "E5",
+        "title": "Other",
+        "url": "https://example.org/b"
+      },
+      {
+        "label": "E3",
+        "title": "First",
+        "url": "https://example.org/a"
+      }
+    ],
+    "labels": [
+      [
+        "E3"
+      ],
+      [
+        "E5"
+      ]
+    ],
+    "expected": "A [1] and B [2].\n\n## Sources\n\n- [1] [First](https://example.org/a).\n- [2] [Other](https://example.org/b).\n\nBasis of the report."
+  },
+  {
+    "name": "Grouped markers in a table and literal examples",
+    "body": "`[W5]` and $[W5]$.\n\n| Cell |\n| --- |\n| [W1, W2] |\n\n```mermaid\nA[W5]\n```",
+    "refs": [
+      {
+        "label": "W1",
+        "url": "https://example.org/a",
+        "title": "A"
+      },
+      {
+        "label": "W2",
+        "url": "https://example.org/b",
+        "title": "B"
+      },
+      {
+        "label": "W5",
+        "url": "https://example.org/c",
+        "title": "C"
+      }
+    ],
+    "labels": [
+      [
+        "W1"
+      ],
+      [
+        "W2"
+      ]
+    ],
+    "expected": "`[W5]` and $[W5]$.\n\n| Cell |\n| --- |\n| [1] [2] |\n\n```mermaid\nA[W5]\n```\n\n## Sources\n\n- [1] [A](https://example.org/a).\n- [2] [B](https://example.org/b)."
+  },
+  {
+    "name": "An uncited basis is not an attribution",
+    "body": "No direct attribution.",
+    "refs": [
+      {
+        "label": "W1",
+        "url": "https://example.org/a",
+        "title": "A"
+      },
+      {
+        "label": "W2",
+        "url": "https://example.org/b",
+        "title": "B",
+        "cited": false
+      }
+    ],
+    "labels": [
+      [
+        "W1"
+      ]
+    ],
+    "expected": "No direct attribution.\n\n## Sources consulted\n\n- [1] [A](https://example.org/a)."
+  },
+  {
+    "name": "Preserve ordinary links, separate internal addresses and document editions",
+    "body": "[User link](https://example.org/page) [K1] [K2]",
+    "refs": [
+      {
+        "label": "K1",
+        "title": "Notes",
+        "document_id": "local",
+        "url": "https://host.example/v1/sources/local",
+        "revision_id": "old",
+        "chunk_index": 0
+      },
+      {
+        "label": "K2",
+        "title": "Notes",
+        "document_id": "local",
+        "revision_id": "new",
+        "chunk_index": 1
+      }
+    ],
+    "labels": [
+      [
+        "K1"
+      ],
+      [
+        "K2"
+      ]
+    ],
+    "expected": "[User link](https://example.org/page) [1, section 1] [2, section 2]\n\n## Sources\n\n- [1] *Notes*. section 1. Project document.\n- [2] *Notes*. section 2. Project document."
+  },
+  {
+    "name": "Two old names on the same linked destination preserve the original order",
+    "body": "[E9](https://a.example/x) then [E2](https://b.example/y), [E1](https://a.example/x).",
+    "refs": [
+      {
+        "label": "E2",
+        "url": "https://b.example/y",
+        "title": "B"
+      },
+      {
+        "label": "E1",
+        "url": "https://a.example/x",
+        "title": "A"
+      }
+    ],
+    "labels": [
+      [
+        "E1"
+      ],
+      [
+        "E2"
+      ]
+    ],
+    "expected": "[1] then [2], [1].\n\n## Sources\n\n- [1] [A](https://a.example/x).\n- [2] [B](https://b.example/y)."
+  },
+  {
+    "name": "Keep an annotation in the author's own list",
+    "body": "A [W1].\n\n## References\n\n- [W1](https://example.org/a) — my personal notes",
+    "refs": [
+      {
+        "label": "W1",
+        "url": "https://example.org/a",
+        "title": "Page"
+      }
+    ],
+    "labels": [
+      [
+        "W1"
+      ]
+    ],
+    "expected": "A [1].\n\n## References\n\n- [1] — my personal notes\n\n## Sources\n\n- [1] [Page](https://example.org/a)."
+  },
+  {
+    "name": "A link outside the known catalogue is still a link",
+    "body": "See [E7](https://example.org/x).",
+    "refs": [],
+    "labels": [],
+    "expected": "See [E7](https://example.org/x)."
+  },
+  {
+    "name": "Different document versions must not share a number",
+    "body": "From [K1] to [K2].",
+    "refs": [
+      {
+        "label": "K1",
+        "title": "Book",
+        "document_id": "x",
+        "version": "a",
+        "page_number": 7
+      },
+      {
+        "label": "K2",
+        "title": "Book",
+        "document_id": "x",
+        "version": "b",
+        "page_number": 8
+      }
+    ],
+    "labels": [
+      [
+        "K1"
+      ],
+      [
+        "K2"
+      ]
+    ],
+    "expected": "From [1, p. 7] to [2, p. 8].\n\n## Sources\n\n- [1] *Book*. p. 7. Project document.\n- [2] *Book*. p. 8. Project document."
+  }
+]

@@ -1,0 +1,270 @@
+{
+ "gate": {
+  "role_step:None:10:result": false,
+  "role_step:None:10:tool": false,
+  "role_step:None:1:result": false,
+  "role_step:None:1:tool": false,
+  "role_step:None:4:result": false,
+  "role_step:None:4:tool": false,
+  "role_step:None:5:result": false,
+  "role_step:None:5:tool": false,
+  "role_step:review:10:result": false,
+  "role_step:review:10:tool": true,
+  "role_step:review:1:result": false,
+  "role_step:review:1:tool": true,
+  "role_step:review:4:result": false,
+  "role_step:review:4:tool": false,
+  "role_step:review:5:result": false,
+  "role_step:review:5:tool": true,
+  "type:inqtrix.agent.activity": false,
+  "type:inqtrix.agent.phase.changed": true,
+  "type:inqtrix.agent.tool.attempt": false,
+  "type:inqtrix.agent.tool.finished": false,
+  "type:inqtrix.knowledge.answer.retry": true,
+  "type:inqtrix.knowledge.grounding.checked": true,
+  "type:inqtrix.knowledge.retrieval.degraded": true,
+  "type:inqtrix.knowledge.retrieval.warning": true,
+  "type:inqtrix.node.failed": true,
+  "type:inqtrix.node.finished": true,
+  "type:inqtrix.node.started": true,
+  "type:inqtrix.progress.message": true,
+  "type:inqtrix.run.cancel_requested": true,
+  "type:inqtrix.run.cancelled": true,
+  "type:inqtrix.run.completed": true,
+  "type:inqtrix.run.failed": true,
+  "type:inqtrix.run.queued": true,
+  "type:inqtrix.run.resumed": true,
+  "type:inqtrix.run.snapshot": true,
+  "type:inqtrix.run.started": true,
+  "type:inqtrix.run.waiting": true
+ },
+ "projection": {
+  "answer_retry_counts_its_own_attempt": {
+   "attempt": 1,
+   "child_run_id": "run_child",
+   "depth": 1,
+   "event_type": "inqtrix.knowledge.answer.retry",
+   "metrics": {
+    "answer_attempt": 2,
+    "quotes_total": 3,
+    "quotes_unverified": 1
+   },
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "task_id": "call_7"
+  },
+  "completed_with_stored_snapshot": {
+   "child_run_id": "run_child",
+   "current_node": "answer",
+   "depth": 1,
+   "event_type": "inqtrix.run.completed",
+   "message": "Fertig.",
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "snapshot": {
+    "completed_rounds": 2,
+    "current_node": "answer"
+   },
+   "task_id": "call_7"
+  },
+  "error_mapping_is_trimmed": {
+   "attempt": 1,
+   "child_run_id": "run_child",
+   "depth": 1,
+   "error": {
+    "message": "zu langsam",
+    "type": "TimeoutError"
+   },
+   "event_type": "inqtrix.run.failed",
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "task_id": "call_7"
+  },
+  "error_text_becomes_a_message": {
+   "attempt": 3,
+   "child_run_id": "run_child",
+   "depth": 1,
+   "error": {
+    "message": "kaputt"
+   },
+   "event_type": "inqtrix.run.failed",
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "task_id": "call_7"
+  },
+  "grounding_verdict_without_quotes": {
+   "child_run_id": "run_child",
+   "depth": 1,
+   "event_type": "inqtrix.knowledge.grounding.checked",
+   "failure_code": "unverified",
+   "format_repaired": true,
+   "marker": "[1]",
+   "metrics": {
+    "quotes_total": 4,
+    "quotes_verified": 1
+   },
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "status": "failed",
+   "task_id": "call_7"
+  },
+  "message_falls_back_to_label": {
+   "child_run_id": "run_child",
+   "depth": 1,
+   "event_type": "inqtrix.progress.message",
+   "message": "Lese Quellen",
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "task_id": "call_7"
+  },
+  "message_falls_back_to_snapshot": {
+   "child_run_id": "run_child",
+   "depth": 1,
+   "event_type": "inqtrix.progress.message",
+   "message": "Aus dem Schnappschuss",
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "snapshot": {
+    "last_message": "Aus dem Schnappschuss"
+   },
+   "task_id": "call_7"
+  },
+  "metrics_keep_only_their_keys": {
+   "child_run_id": "run_child",
+   "depth": 1,
+   "event_type": "inqtrix.node.finished",
+   "metrics": {
+    "sources": 3
+   },
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "task_id": "call_7"
+  },
+  "node_started_carries_its_snapshot": {
+   "child_run_id": "run_child",
+   "current_node": "search",
+   "depth": 1,
+   "event_type": "inqtrix.node.started",
+   "message": "Suche läuft",
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "snapshot": {
+    "current_node": "search",
+    "last_message": "Suche läuft",
+    "total_queries": 4
+   },
+   "task_id": "call_7"
+  },
+  "phase_change_of_a_research_child": {
+   "child_run_id": "run_child",
+   "count": 4,
+   "counts": {
+    "claims": 3,
+    "queries": 4,
+    "rounds": 1,
+    "sources": 9
+   },
+   "depth": 1,
+   "event_type": "inqtrix.agent.phase.changed",
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "phase_id": "search",
+   "run_status": "running",
+   "state": "done",
+   "task_id": "call_7",
+   "total": 4
+  },
+  "retrieval_degraded_bounded": {
+   "candidate_cap": 50,
+   "child_run_id": "run_child",
+   "depth": 1,
+   "event_type": "inqtrix.knowledge.retrieval.degraded",
+   "final_evidence_complete": false,
+   "final_top_k": 8,
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "reason": "reranker_unavailable",
+   "requested_candidate_pool": 50,
+   "requested_top_k": 10,
+   "retrieval_mode": "hybrid",
+   "returned_candidate_pool": 20,
+   "returned_hits": 8,
+   "run_status": "running",
+   "stage": "rerank",
+   "task_id": "call_7"
+  },
+  "retrieval_warning_bounded": {
+   "child_run_id": "run_child",
+   "code": "source_excluded",
+   "count": 2,
+   "depth": 1,
+   "event_type": "inqtrix.knowledge.retrieval.warning",
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "reason": "integrity",
+   "recommended_action": "reindex",
+   "run_status": "running",
+   "stage": "filter",
+   "task_id": "call_7"
+  },
+  "role_step_with_counter": {
+   "child_run_id": "run_child",
+   "depth": 1,
+   "event_type": "inqtrix.agent.tool.finished",
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "task_id": "call_7",
+   "tool": "evidence.read",
+   "tool_calls": 5
+  },
+  "role_step_without_counter": {
+   "child_run_id": "run_child",
+   "depth": 1,
+   "event_type": "inqtrix.agent.tool.finished",
+   "parent_invocation_id": "call_7",
+   "path": [
+    "run_child"
+   ],
+   "run_status": "running",
+   "task_id": "call_7",
+   "tool": "web.search.instant",
+   "tool_calls": null
+  }
+ }
+}

@@ -5,7 +5,7 @@ import type {
 } from '@/features/project/types'
 import { createProjectEntityId } from '@/features/project/entityId'
 import { foldToAscii } from '@/lib/asciiFold'
-import { createDefaultFileParser, type FileParser, type ParsedFile } from './parsing'
+import type { ParsedFile } from './parsing'
 
 export type IngestOrigin = {
   groupId?: string | null
@@ -52,19 +52,6 @@ export type UploadBinding = {
   updatedAt: string
 }
 
-/**
- * The single ingest pipeline used by every upload entry point (chat paperclip,
- * chat drag-and-drop, editor drag-and-drop, library upload). Each file is parsed
- * CLIENT-SIDE for instant feedback and shaped into a `FileAssetRecord`; the
- * caller dispatches the records and decides what to do with the returned ids.
- * Labels are de-duplicated against `existingLabels` so mention tokens stay
- * unique across the library.
- *
- * The client parse is display-only. When an original is uploaded, canonical
- * server preparation continues in the durable upload operation; knowledge
- * indexing later references that operation-fenced asset source and never
- * promotes this browser result to source authority.
- */
 /** Authoritative projection returned by the bound upload endpoint. A resolved
  * promise can mean either fully ready or durably queued; callers must preserve
  * the latter as an in-progress server operation rather than presenting it as
@@ -82,8 +69,9 @@ export type ServerFileUpload = (
 ) => Promise<FileUploadResult>
 
 /** The visible failure trace when the original bytes could not reach the
- * server. One wording for every ingest path (batch and pipeline), so the
- * persisted warning and the transient badge always read the same. */
+ * server. One wording for every upload path (the ingest pipeline and the
+ * retries), so the persisted warning and the transient badge always read the
+ * same. */
 export function serverUploadFailureMessage(error: unknown): string {
   return `Server-Upload fehlgeschlagen (${
     error instanceof Error ? error.message : 'unbekannt'
@@ -109,94 +97,6 @@ export function stripServerUploadFailureWarning(warning: string | null): string 
     .replace(/\s{2,}/g, ' ')
     .trim()
   return cleaned || null
-}
-
-export async function ingestFiles(
-  files: readonly File[],
-  origin: IngestOrigin,
-  parser: FileParser = createDefaultFileParser(),
-  existingLabels: readonly string[] = [],
-  serverUpload?: ServerFileUpload,
-): Promise<FileAssetRecord[]> {
-  const used = new Set(existingLabels)
-  const sectionId = origin.sectionId
-  const groupId = origin.groupId ?? null
-  const records: FileAssetRecord[] = []
-
-  for (const file of files) {
-    const now = new Date().toISOString()
-    const id = createProjectEntityId('file')
-    const label = uniqueLabel(slugifyFileName(file.name), used)
-    const parsed = await parser.parse(file)
-    // Progressive enhancement: when the backend advertises the files
-    // feature, the ORIGINAL bytes go to the server too (enables the
-    // higher-fidelity server parse + ingestion at vector-index time).
-    // A failed upload leaves the reserved server aggregate visible and
-    // retryable. Normal Chat/Editor consumers gate on this durable lifecycle;
-    // only the explicit incognito flow may use a local parse without binding.
-    let serverFileId: string | null = null
-    let uploadOperationId: string | null = null
-    let uploadStatus: FileAssetUploadStatus | undefined
-    let serverWarning: string | null = null
-    if (serverUpload) {
-      try {
-        const upload = await serverUpload(file, {
-          assetId: id,
-          createdAt: now,
-          groupId,
-          label,
-          origin: origin.kind,
-          sectionId,
-          title: file.name,
-          updatedAt: now,
-        })
-        serverFileId = upload.serverFileId
-        uploadOperationId = upload.operationId
-        uploadStatus = upload.status
-        serverWarning = upload.error
-      } catch (error) {
-        serverWarning = serverUploadFailureMessage(error)
-        uploadStatus = 'failed'
-      }
-    }
-    records.push({
-      createdAt: now,
-      extractedText: parsed.extractedText,
-      serverFileId,
-      // Uploaded here = browser-parsed. The provenance upgrades to
-      // 'markitdown' (with the text) when the file is indexed server-side.
-      parserId: 'client',
-      fileName: file.name,
-      groupId,
-      id,
-      label,
-      mimeType: file.type || 'application/octet-stream',
-      origin: origin.kind,
-      pageCount: parsed.pageCount,
-      parseStatus: parsed.parseStatus,
-      parseWarning: serverWarning
-        ? parsed.parseWarning
-          ? `${parsed.parseWarning} ${serverWarning}`
-          : serverWarning
-        : parsed.parseWarning,
-      sectionId,
-      sizeBytes: file.size,
-      textTruncated: parsed.textTruncated,
-      title: file.name,
-      updatedAt: now,
-      uploadError: uploadStatus === 'failed' || uploadStatus === 'cancelled'
-        ? serverWarning
-        : null,
-      uploadOperationId,
-      uploadPending: uploadStatus !== undefined
-        && uploadStatus !== 'ready'
-        && uploadStatus !== 'failed'
-        && uploadStatus !== 'cancelled',
-      uploadStatus,
-    })
-  }
-
-  return records
 }
 
 export type FileIngestQueueItem = { assetId: string; file: File }
@@ -242,8 +142,9 @@ export function uploadBindingForRecord(record: FileAssetRecord): UploadBinding {
  * Build placeholder records for a fresh library upload batch, SYNCHRONOUSLY —
  * the caller dispatches them before any parse or upload starts, so every
  * selected file appears in the list immediately (the pipeline then settles
- * each row via the per-file reducer actions). Labels are deduped exactly like
- * {@link ingestFiles}; ids are final (they seed the upload binding).
+ * each row via the per-file reducer actions). Labels are de-duplicated against
+ * `existingLabels` and within the batch, so mention tokens stay unique across
+ * the library; ids are final (they seed the upload binding).
  */
 export function createFileAssetPlaceholders(
   files: readonly File[],
@@ -326,6 +227,11 @@ let clientParseChain: Promise<void> = Promise.resolve()
  * Each file's parse is queued only after its upload settles, so feedback and
  * the other uploads never wait behind a heavy parse. Never rejects: every
  * failure lands in a handler.
+ *
+ * The client parse is display-only. When an original is uploaded, canonical
+ * server preparation continues in the durable upload operation; knowledge
+ * indexing later references that operation-fenced asset source and never
+ * promotes this browser result to source authority.
  */
 export async function runFileIngestPipeline(
   queue: readonly FileIngestQueueItem[],

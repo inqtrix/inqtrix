@@ -320,7 +320,7 @@ def _read_tool(deps):
     from tests._catalog import bound_kernel_tools, kernel_segment
 
     kernel_segment(deps)
-    return _Reader(next(tool for tool in bound_kernel_tools() if tool.name == "read_canvas"))
+    return _Reader(next(tool for tool in bound_kernel_tools(deps) if tool.name == "read_canvas"))
 
 
 def _data(reply):
@@ -330,7 +330,7 @@ def _data(reply):
 
 
 def test_read_canvas_returns_exact_decoded_text_and_versioned_continuation():
-    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps
     from inqtrix.settings import AgentPlatformSettings
 
     store = MemoryAgentControlStore()
@@ -348,26 +348,22 @@ def test_read_canvas_returns_exact_decoded_text_and_versioned_continuation():
         timeout=1,
         tool_names=declared_tool_names(),
     )
-    set_kernel_deps(deps)
-    try:
-        tool = _read_tool(deps)
-        reply = tool.invoke({"artifact_id": row.artifact_id})
-        assert reply.count("</untrusted_content>") == 1
-        data = _data(reply)
-        assert data["text"] == body[:20_000] and data["is_full_source"] is False
-        arguments = json.loads(reply.split("these exact arguments: ", 1)[1])
-        last = _data(tool.invoke(arguments))
-        assert data["text"] + last["text"] == body
-        assert last["next_offset"] is None
-        invalid = tool.invoke({"artifact_id": row.artifact_id, "offset": 20_000})
-        assert invalid.startswith("Tool error (archive.read):")
-        assert body[-100:] not in invalid
-    finally:
-        set_kernel_deps(None)
+    tool = _read_tool(deps)
+    reply = tool.invoke({"artifact_id": row.artifact_id})
+    assert reply.count("</untrusted_content>") == 1
+    data = _data(reply)
+    assert data["text"] == body[:20_000] and data["is_full_source"] is False
+    arguments = json.loads(reply.split("these exact arguments: ", 1)[1])
+    last = _data(tool.invoke(arguments))
+    assert data["text"] + last["text"] == body
+    assert last["next_offset"] is None
+    invalid = tool.invoke({"artifact_id": row.artifact_id, "offset": 20_000})
+    assert invalid.startswith("Tool error (archive.read):")
+    assert body[-100:] not in invalid
 
 
 def test_read_canvas_catalogue_provides_executable_next_page_arguments():
-    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps
     from inqtrix.settings import AgentPlatformSettings
 
     store = MemoryAgentControlStore()
@@ -385,23 +381,19 @@ def test_read_canvas_catalogue_provides_executable_next_page_arguments():
         asyncio.run(
             store.put_context_archive(run_id=deps.run_id, title=title, text=title)
         )
-    set_kernel_deps(deps)
-    try:
-        tool = _read_tool(deps)
-        reply = tool.invoke({"artifact_id": deps.context_archive_prefix, "limit": 2})
-        first = _data(reply)
-        arguments = json.loads(reply.split("these arguments: ", 1)[1])
-        last_reply = tool.invoke(arguments)
-        last = _data(last_reply)
-        assert [entry["title"] for entry in first["sources"] + last["sources"]] == [
-            "Erste",
-            "Zweite",
-            "Dritte",
-        ]
-        assert first["total_sources"] == last["total_sources"] == 3
-        assert "End of this archive catalogue snapshot." in last_reply
-    finally:
-        set_kernel_deps(None)
+    tool = _read_tool(deps)
+    reply = tool.invoke({"artifact_id": deps.context_archive_prefix, "limit": 2})
+    first = _data(reply)
+    arguments = json.loads(reply.split("these arguments: ", 1)[1])
+    last_reply = tool.invoke(arguments)
+    last = _data(last_reply)
+    assert [entry["title"] for entry in first["sources"] + last["sources"]] == [
+        "Erste",
+        "Zweite",
+        "Dritte",
+    ]
+    assert first["total_sources"] == last["total_sources"] == 3
+    assert "End of this archive catalogue snapshot." in last_reply
 
 
 @pytest.mark.asyncio

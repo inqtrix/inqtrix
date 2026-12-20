@@ -1,10 +1,8 @@
 """Acceptance contract for workspace-free multi-admin installations.
 
-The reported sync failure appeared after adding a second instance admin while
-quotas were disabled. This test drives the public application factory with
-three independent cookie sessions. It pins the actual contract: instance-admin
-status does not create workspace membership, quota stays absent, pagination is
-not quota, and every per-user sync surface remains available and isolated.
+Three independent sessions exercise per-user synchronization with quotas
+disabled. Instance-admin status grants no workspace membership. Each user's
+data stays isolated, and pagination works independently of quotas.
 """
 
 from __future__ import annotations

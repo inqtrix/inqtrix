@@ -3,31 +3,30 @@
 One gateway serves one run: it knows the run's provider and what the run asked for (tier, model,
 effort). ``route`` resolves a purpose once: model, tier, effort, verbosity, the deadline of an
 attempt and the run's context budgets. ``invoke`` makes the call on the provider's async path and
-returns the harness's reply type; ``complete_structured`` returns a structured answer.
+returns the harness's reply type; ``stream`` delivers the same call in parts while the model writes;
+``complete_structured`` returns a structured answer.
 
 A structured answer is judged in one place for every caller: the provider's own structured output
 where the model has it, else the JSON body of a plain reply, else the visible fallback with its
-marker (``StructuredOutcome``). :func:`structured_call` is the synchronous form of the same call
-for the callers that do not await the gateway yet.
+marker (``StructuredOutcome``).
 """
 
 from __future__ import annotations
 
-import contextvars
 import json
 import logging
 import re
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from typing import Any, TypeVar
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from inqtrix.constants import REASONING_TIMEOUT
 from inqtrix.harness.contracts.model import (
     STRUCTURED_MARKER_FALLBACK,
     STRUCTURED_MARKER_NATIVE,
     STRUCTURED_MARKER_PARSED,
+    ModelDelta,
     ModelReply,
     ModelRequest,
     ModelRoute,
@@ -36,14 +35,11 @@ from inqtrix.harness.contracts.model import (
 )
 from inqtrix.model_routing import NODE_TIER_ASSIGNMENT, describe_resolution, describe_unresolved_resolution
 from inqtrix.observability.context import bind_purpose
-from inqtrix.providers.attempts import observe_retries
+from inqtrix.providers.attempts import count_attempts, output_limit
 from inqtrix.providers.base import (
-    ChatTurn,
-    ToolCallRequest,
-    counted_input_tokens,
-    provider_attempt_timeout,
-    verbosity_kwargs,
+    ChatTurn, LLMResponse, StructuredLLMResponse, ToolCallRequest, async_call, provider_attempt_timeout, verbosity_kwargs,
 )
+from inqtrix.harness.contracts.model import counted_input_tokens
 
 CONTEXT_TRIGGER_FLOOR_TOKENS = 128_000
 """The smallest compaction trigger for a model with a large window."""
@@ -51,41 +47,6 @@ CONTEXT_TRIGGER_FLOOR_TOKENS = 128_000
 log = logging.getLogger(__name__)
 
 _JSON_BLOCK = re.compile(r"\{.*\}", re.DOTALL)
-
-_ModelT = TypeVar("_ModelT", bound=BaseModel)
-_StructuredRetrySink = Callable[[str, dict[str, Any]], None]
-_STRUCTURED_RETRY_SINK: contextvars.ContextVar[_StructuredRetrySink | None] = contextvars.ContextVar(
-    "inqtrix_structured_retry_sink", default=None
-)
-
-
-@contextmanager
-def observe_structured_retries(sink: _StructuredRetrySink | None) -> Iterator[None]:
-    """Bind one retry sink across all synchronous structured calls of a segment.
-
-    The kernel segment owns the sink and :func:`structured_call` is the boundary every synchronous
-    structured call crosses; the binding lives in a context variable, so the shared compiled graph
-    needs no callback parameter on every call.
-    """
-    token = _STRUCTURED_RETRY_SINK.set(sink)
-    try:
-        yield
-    finally:
-        _STRUCTURED_RETRY_SINK.reset(token)
-
-
-@contextmanager
-def observe_bound_model_retries(node: str) -> Iterator[None]:
-    """Bind the current retry sink to the model retries of one call.
-
-    Without a sink nothing is bound, so a retry log bound further out keeps taking the retries.
-    """
-    retry_sink = _STRUCTURED_RETRY_SINK.get()
-    if retry_sink is None:
-        yield
-        return
-    with observe_retries("model", lambda notice: retry_sink(node, notice)):
-        yield
 
 
 def _usage(response: Any) -> dict[str, int]:
@@ -98,8 +59,9 @@ def _usage(response: Any) -> dict[str, int]:
 def _native_outcome(response: Any, schema: type[BaseModel], purpose: str) -> StructuredOutcome:
     """The answer of the provider's own structured output; a value off the schema is the fallback."""
     usage = _usage(response)
+    finish = getattr(response, "finish_reason", "") or ""
     try:
-        return StructuredOutcome(schema.model_validate(response.parsed), usage, STRUCTURED_MARKER_NATIVE)
+        return StructuredOutcome(schema.model_validate(response.parsed), usage, STRUCTURED_MARKER_NATIVE, finish)
     except ValidationError:
         log.warning(
             "Structured response (%s) violates schema %s; visibly discarding it (marker %s).",
@@ -107,17 +69,18 @@ def _native_outcome(response: Any, schema: type[BaseModel], purpose: str) -> Str
             schema.__name__,
             STRUCTURED_MARKER_FALLBACK,
         )
-        return StructuredOutcome(None, usage, STRUCTURED_MARKER_FALLBACK)
+        return StructuredOutcome(None, usage, STRUCTURED_MARKER_FALLBACK, finish)
 
 
 def _parsed_outcome(response: Any, schema: type[BaseModel], purpose: str) -> StructuredOutcome:
     """The answer in the JSON body of a plain reply; a reply without a valid one is the fallback."""
     usage = _usage(response)
+    finish = getattr(response, "finish_reason", "") or ""
     match = _JSON_BLOCK.search(getattr(response, "content", "") or "")
     if match is not None:
         try:
             return StructuredOutcome(
-                schema.model_validate(json.loads(match.group(0))), usage, STRUCTURED_MARKER_PARSED
+                schema.model_validate(json.loads(match.group(0))), usage, STRUCTURED_MARKER_PARSED, finish
             )
         except (ValueError, TypeError, ValidationError):
             pass
@@ -127,59 +90,7 @@ def _parsed_outcome(response: Any, schema: type[BaseModel], purpose: str) -> Str
         schema.__name__,
         STRUCTURED_MARKER_FALLBACK,
     )
-    return StructuredOutcome(None, usage, STRUCTURED_MARKER_FALLBACK)
-
-
-def structured_call(
-    llm: Any,
-    *,
-    prompt: str,
-    model_cls: type[_ModelT],
-    node: str,
-    system: str | None = None,
-    model: str | None = None,
-    reasoning_effort: str | None = None,
-    timeout: float = REASONING_TIMEOUT,
-    deadline: float | None = None,
-    state: dict[str, Any] | None = None,
-    max_output_tokens: int | None = None,
-) -> StructuredOutcome:
-    """One structured answer on the synchronous provider path, judged like :meth:`ModelGateway.complete_structured`.
-
-    Args:
-        llm: The :class:`~inqtrix.providers.base.LLMProvider`.
-        prompt: English instructions with the answer-language directive.
-        model_cls: The Pydantic model the reply must validate into.
-        node: The routing call site; the call's purpose on its span and in its retries.
-        system: Optional system instruction.
-        model: Resolved model id (``None`` inherits the provider default).
-        reasoning_effort: Resolved effort token (``""``/``None`` = default).
-        timeout: Per-call timeout budget in seconds.
-        deadline: Optional absolute monotonic deadline.
-        state: Optional provider accounting accumulator, also retained when native JSON parsing
-            raises after a response consumed tokens.
-        max_output_tokens: Optional small output budget for bounded tasks.
-    """
-    options: dict[str, Any] = {
-        "system": system,
-        "model": model,
-        "timeout": timeout,
-        "deadline": deadline,
-        "reasoning_effort": reasoning_effort,
-    }
-    if state is not None:
-        options["state"] = state
-    if max_output_tokens is not None:
-        options["max_output_tokens"] = max_output_tokens
-    native = llm.supports_structured_output(model=model)
-    with observe_bound_model_retries(node), bind_purpose(node):
-        if native:
-            response = llm.complete_structured(
-                prompt, schema=model_cls.model_json_schema(), schema_name=model_cls.__name__, **options
-            )
-        else:
-            response = llm.complete_with_metadata(prompt, **options)
-    return _native_outcome(response, model_cls, node) if native else _parsed_outcome(response, model_cls, node)
+    return StructuredOutcome(None, usage, STRUCTURED_MARKER_FALLBACK, finish)
 
 
 def _context_trigger_tokens(platform: Any, model_id: str | None) -> int:
@@ -277,8 +188,8 @@ class ModelGateway:
         self,
         spi: Any,
         *,
-        models: Any,
-        platform: Any,
+        models: Any = None,
+        platform: Any = None,
         timeout_seconds: float,
         requested_tier: str = "",
         requested_model: str = "",
@@ -353,6 +264,7 @@ class ModelGateway:
             effort=str(desc.get("effort") or ""),
             verbosity=str(desc.get("verbosity") or ""),
             timeout_seconds=self._timeout_seconds,
+            max_output_tokens=output_limit(purpose),
             input_budget=input_budget,
             context_trigger=capped,
             model_source=str(desc.get("model_source") or ""),
@@ -366,17 +278,81 @@ class ModelGateway:
         A refused turn (``AgentToolArgumentsError``, ``AgentRequiredToolCallMissing``) passes through
         unchanged with its ``turn``, so the caller can still bill it.
         """
-        route = request.route
-        turn = await self.spi.achat(
-            list(request.messages),
-            tools=list(request.tools) or None,
-            model=route.model or None,
-            timeout=provider_attempt_timeout(route.timeout_seconds),
-            reasoning_effort=route.effort or None,
-            tool_choice=request.tool_choice,
-            **verbosity_kwargs(self.spi, route.verbosity or None, model=route.model or None),
-        )
+        turn = await self.spi.achat(list(request.messages), **self._chat_options(request))
         return reply_from_turn(turn)
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[ModelDelta]:
+        """Run one model call on the provider's stream and deliver its turn in parts.
+
+        The parts add up to the reply of :meth:`invoke` for the same request, which goes to the
+        provider the same way. Closing this stream closes the provider's.
+        """
+        async with aclosing(self.spi.astream_chat(list(request.messages), **self._chat_options(request))) as deltas:
+            async for delta in deltas:
+                yield delta
+
+    def _chat_options(self, request: ModelRequest) -> dict[str, Any]:
+        """The keyword arguments of a chat turn on *request*'s route, for a whole turn and a stream alike."""
+        route = request.route
+        return {
+            "tools": list(request.tools) or None,
+            "model": route.model or None,
+            "timeout": provider_attempt_timeout(route.timeout_seconds),
+            "reasoning_effort": route.effort or None,
+            **({"max_output_tokens": route.max_output_tokens} if route.max_output_tokens else {}),
+            "tool_choice": request.tool_choice,
+            **verbosity_kwargs(self.spi, route.verbosity or None, model=route.model or None),
+        }
+
+    async def complete_text(
+        self,
+        route: ModelRoute | str,
+        prompt: str,
+        *,
+        system: str | None = None,
+        max_output_tokens: int | None = None,
+        deadline: float | None = None,
+        schema: dict[str, Any] | None = None,
+        schema_name: str = "",
+        schema_description: str = "",
+        text_only: bool = False,
+        verbosity: str | None = None,
+    ) -> LLMResponse | StructuredLLMResponse:
+        """Return the full receipt, including stop reason and any native JSON.
+
+        Callers with a dynamic schema validate its content themselves. A typed
+        request uses the same transport through complete_structured.
+        """
+        if isinstance(route, str):
+            route = self.route(route)
+        options: dict[str, Any] = {
+            "model": route.model or None,
+            "timeout": provider_attempt_timeout(route.timeout_seconds),
+        }
+        if system is not None:
+            options["system"] = system
+        if route.effort:
+            options["reasoning_effort"] = route.effort
+        ceiling = max_output_tokens if max_output_tokens is not None else route.max_output_tokens
+        if ceiling is not None:
+            options["max_output_tokens"] = ceiling
+        if deadline is not None:
+            options["deadline"] = deadline
+        with bind_purpose(route.purpose):
+            if schema is not None:
+                if schema_description:
+                    options["schema_description"] = schema_description
+                return await async_call(self.spi, "complete_structured")(
+                    prompt, schema=schema, schema_name=schema_name, **options
+                )
+            if verbosity:
+                options.update(verbosity_kwargs(self.spi, verbosity, model=route.model or None))
+            if text_only and not getattr(self.spi, "complete_uses_metadata", False):
+                # A custom provider may implement a distinct text-only operation.
+                with count_attempts() as attempts:
+                    content = await async_call(self.spi, "complete")(prompt, **options)
+                return LLMResponse(content=content, model=route.model, **attempts.text_usage())
+            return await async_call(self.spi, "complete_with_metadata")(prompt, **options)
 
     async def complete_structured(
         self,
@@ -386,26 +362,18 @@ class ModelGateway:
         schema: type[BaseModel],
         system: str | None = None,
         max_output_tokens: int | None = None,
+        deadline: float | None = None,
     ) -> StructuredOutcome:
         """One structured answer on *route*, on the provider's async path.
 
         The provider's own structured output where the route's model has it, else a plain reply whose
         JSON body is validated; a reply that never validates is the visible fallback and is never asked
-        again. As for :meth:`invoke`, the caller binds the purpose and observes the retries.
+        again. Bind the route inside the caller's retry observation. An outer deadline can
+        shorten the run of the whole call, including retries.
         """
-        model = route.model or None
-        options: dict[str, Any] = {
-            "system": system,
-            "model": model,
-            "timeout": provider_attempt_timeout(route.timeout_seconds),
-            "reasoning_effort": route.effort or None,
-        }
-        if max_output_tokens is not None:
-            options["max_output_tokens"] = max_output_tokens
-        if self.spi.supports_structured_output(model=model):
-            response = await self.spi.acomplete_structured(
-                prompt, schema=schema.model_json_schema(), schema_name=schema.__name__, **options
-            )
-            return _native_outcome(response, schema, route.purpose)
-        response = await self.spi.acomplete_with_metadata(prompt, **options)
-        return _parsed_outcome(response, schema, route.purpose)
+        native = self.spi.supports_structured_output(model=route.model or None)
+        response = await self.complete_text(
+            route, prompt, system=system, max_output_tokens=max_output_tokens, deadline=deadline,
+            schema=schema.model_json_schema() if native else None, schema_name=schema.__name__,
+        )
+        return _native_outcome(response, schema, route.purpose) if native else _parsed_outcome(response, schema, route.purpose)

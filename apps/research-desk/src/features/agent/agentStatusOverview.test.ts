@@ -2,13 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type {
   AgentLimitCapabilities,
   AgentPermissionModeEntry,
+  AgentTierCapability,
 } from '@/features/researchRuns/types'
 import {
   sourceAvailabilityFromOverviewSource,
   buildAgentOverview,
-  agentRunsAvailable,
+  agentRunsState,
   effectiveAgentAutonomy,
-  effectiveAgentDepth,
+  reviewOwed,
   type AgentOverviewSource,
 } from './agentStatusOverview'
 import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
@@ -69,19 +70,6 @@ describe('effectiveAgentAutonomy', () => {
   })
 })
 
-describe('effectiveAgentDepth', () => {
-  it('uses the capability default until the user makes an explicit choice', () => {
-    expect(effectiveAgentDepth(null, 'deep')).toBe('deep')
-    expect(effectiveAgentDepth('normal', 'deep')).toBe('normal')
-    expect(effectiveAgentDepth('deep', 'normal')).toBe('deep')
-  })
-
-  it('falls back to normal for older or malformed capability manifests', () => {
-    expect(effectiveAgentDepth(null, undefined)).toBe('normal')
-    expect(effectiveAgentDepth(null, 'ultra')).toBe('normal')
-  })
-})
-
 const BALANCED: AgentPermissionModeEntry = {
   kernel_gated_tools: ['load_skill', 'run_web_research', 'web_instant'],
   kernel_conditional_tools: ['search_project_knowledge'],
@@ -103,11 +91,7 @@ const LIMITS: AgentLimitCapabilities = {
     extendable: false,
     reason: 'operator_ceiling_exactly_once_required',
   },
-  kernel: {
-    schnell: { tool_calls: 30, tool_calls_ceiling: 30, steps: 57, steps_ceiling: 57 },
-    normal: { tool_calls: 30, tool_calls_ceiling: 60, steps: 73, steps_ceiling: 145 },
-    deep: { tool_calls: 60, tool_calls_ceiling: 120, steps: 121, steps_ceiling: 241 },
-  },
+
 }
 
 function source(overrides: Partial<AgentOverviewSource> = {}): AgentOverviewSource {
@@ -250,8 +234,33 @@ describe('agent desk and agent runs', () => {
   })
 
   it('starts a run only on the registered kernel', () => {
-    expect(agentRunsAvailable(features({ agent_desk: true, agent_kernel: true }), true)).toBe(true)
-    expect(agentRunsAvailable(features({ agent_desk: true, agent_kernel: false, workspace_agent: true }), true)).toBe(false)
-    expect(agentRunsAvailable(null, false)).toBe(true)
+    expect(agentRunsState(features({ agent_desk: true, agent_kernel: true }), true)).toBe('available')
+    expect(agentRunsState(features({ agent_desk: true, agent_kernel: false, workspace_agent: true }), true)).toBe('unavailable')
+    // The demo starts its runs without a server.
+    expect(agentRunsState(null, false)).toBe('available')
+  })
+})
+
+describe('what the desk says before the server answered', () => {
+  it('does not declare the agent unavailable while its capabilities load', () => {
+    expect(agentRunsState(null, true)).toBe('unknown')
+    expect(agentRunsState(undefined, true)).toBe('unknown')
+  })
+})
+
+describe('the review a run owes', () => {
+  const tiers = [
+    { id: 'schnell', verify: 'labels' },
+    { id: 'gruendlich', verify: 'standard' },
+    { id: 'tief', verify: 'escalating' },
+  ] as AgentTierCapability[]
+
+  it('is owed by a Stufe whose level is more than labels', () => {
+    expect(['schnell', 'gruendlich', 'tief'].map((tier) => reviewOwed(tier, tiers))).toEqual([false, true, true])
+  })
+
+  it('is not assumed where the Stufe is unknown', () => {
+    expect([reviewOwed(undefined, tiers), reviewOwed('gruendlich', null), reviewOwed('neu', tiers)])
+      .toEqual([false, false, false])
   })
 })

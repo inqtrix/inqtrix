@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.exceptions import RunNotFound
 from inqtrix.settings import AgentPlatformSettings
 from tests._catalog import bound_kernel_tools, kernel_segment
@@ -50,14 +50,11 @@ def _deps(store: Any, *attached: str) -> KernelDeps:
 
 
 def _read(deps: KernelDeps, report_id: str, call_id: str = "call_report") -> Any:
-    set_kernel_deps(kernel_segment(deps))
-    try:
-        tool = next(tool for tool in bound_kernel_tools() if tool.name == "read_research_report")
-        return tool.invoke({
-            "type": "tool_call", "name": "read_research_report", "id": call_id, "args": {"report_id": report_id},
-        })
-    finally:
-        set_kernel_deps(None)
+    kernel_segment(deps)
+    tool = next(tool for tool in bound_kernel_tools(deps) if tool.name == "read_research_report")
+    return tool.invoke({
+        "type": "tool_call", "name": "read_research_report", "id": call_id, "args": {"report_id": report_id},
+    })
 
 
 _FINISHED = (
@@ -79,6 +76,8 @@ def test_an_attached_report_hands_its_evidence_to_the_run_under_the_run_s_labels
     cited = next(ref for ref in deps.evidence_refs.values() if ref["url"].endswith("/satz"))
     assert cited["label"] == "W2"
     assert "Der Regelsatz beträgt 20 % [W2]." in message.content
+    assert "Displayed source 1: W2" in message.content
+    assert "Displayed source 1: W1" not in message.content
     assert cited["reference_id"] not in deps.gathered_reference_ids
     assert message.content.startswith("Research report run_report\n")
 

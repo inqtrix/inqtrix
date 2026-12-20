@@ -435,3 +435,94 @@ async def test_list_subjects_unions_usage_and_limits(store):
     subs = await store.list_subjects(tenant_id="default")
     assert set(subs) == {USAGE_USER_ID, LIMIT_USER_ID}
     assert DEFAULT_USER_ID not in subs
+
+
+@pytest.mark.asyncio
+async def test_native_run_uses_the_counter_returned_by_its_own_transaction(store, tmp_path, monkeypatch):
+    """A competing first insert and a later rollback leave only one charge and one dispatch."""
+    import asyncio
+    from threading import Barrier
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from sqlalchemy import event, select
+
+    from inqtrix.runs import postgres_store
+    from inqtrix.settings import QuotaSettings
+    from inqtrix.storage.runs_orm import runs
+    from tests.test_quota_enforcement import SUB_HEADER, USER_A, USER_B, _user_id, make_quota_client
+
+    engine = build_engine(TEST_DATABASE_URL)
+    factory = build_session_factory(engine)
+    actor, other = _user_id(USER_A), _user_id(USER_B)
+    async with factory.begin() as db:
+        await ensure_canonical_users(db, (actor, other))
+    queue = AsyncMock()
+    backend = postgres_store.PostgresRunStore(
+        engine=engine, app_role=APP_ROLE, dispatch_queue=queue, max_concurrent=4,
+        max_queue_size=8, completed_ttl_seconds=300, worker_id="quota-test", recover_orphans=False,
+    )
+    client, container = make_quota_client(tmp_path, QuotaSettings(enabled=True, runs_max=1))
+    container.run_service._run_store = backend
+    quota = container.quota_service
+    quota._store = PostgresQuotaStore(app_role=APP_ROLE, session_factory=factory)
+    quota._clock = lambda: JUNE
+    sql = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def count_queries(conn, cursor, statement, params, context, many):
+        if "quota_" in statement:
+            sql.append((conn.get_transaction(), statement))
+
+    async def usage(user, now=JUNE):
+        values = await store.read_usage(
+            tenant_id="default", subject_user_ids=[user], dimensions=[QuotaDimension.RUNS], now=now,
+        )
+        return values[user][QuotaDimension.RUNS]
+
+    submit = container.run_service.submit
+    waiting = Barrier(2, timeout=10)
+
+    def together(**kwargs):
+        waiting.wait()
+        return submit(**kwargs)
+
+    async def post(user):
+        return await http.post("/v1/runs", json={"question": "Testfrage?"}, headers={SUB_HEADER: user})
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://test") as http:
+            with monkeypatch.context() as patch:
+                patch.setattr(container.run_service, "submit", together)
+                results = await asyncio.gather(post(USER_A), post(USER_A))
+            accepted, refused = sorted(results, key=lambda r: r.status_code)
+            assert (accepted.status_code, refused.status_code) == (202, 429)
+            error = refused.json()["error"]
+            assert (error["dimension"], error["limit"], error["used"]) == ("runs", 1, 1)
+            assert error["reset_at"] == current_period_start(JULY)
+            assert await usage(actor) == 1
+            # Each token preflight reads usage and limits. Queue admission reads only
+            # the run limit and writes the counter, even when two first inserts race.
+            assert len(sql) == 8
+            assert sum(stmt.startswith("INSERT INTO quota_usage_counters") for _, stmt in sql) == 2
+            assert sum(stmt.startswith("SELECT quota_limits.") for _, stmt in sql) == 4
+            assert sum(stmt.startswith("SELECT quota_usage_counters.") for _, stmt in sql) == 2
+            assert len({tx for tx, _ in sql}) == 4
+            with monkeypatch.context() as patch:
+                patch.setattr(postgres_store, "append_events", AsyncMock(side_effect=RuntimeError("queue event")))
+                with pytest.raises(RuntimeError, match="queue event"):
+                    await post(USER_B)
+            assert await usage(other) == 0
+            async with factory.begin() as db:
+                queued = await db.scalars(select(runs.c.run_id).where(runs.c.created_by_user_id.in_([actor, other])))
+                assert queued.all() == [accepted.json()["run_id"]]
+            queue.enqueue.assert_awaited_once()
+            quota._clock = lambda: JULY
+            assert (await post(USER_A)).status_code == 202
+            assert await usage(actor) == 1
+            assert await usage(actor, JULY) == 1
+    finally:
+        async with factory.begin() as db:
+            await db.execute(runs.delete().where(runs.c.created_by_user_id.in_([actor, other])))
+        await backend.aclose()
+        await engine.dispose()

@@ -4,10 +4,43 @@
  * be tested without a stack.
  */
 
-export const STAGE_NAMES = Object.freeze(['smoke', 'l05', 'l1', 'l2'])
+export const STAGE_NAMES = Object.freeze(['smoke', 'l05', 'l1', 'l2', 'l1-live', 'fairness'])
+/**
+ * The one stage that changes the load picture. The orchestrator lists the scenario of the live
+ * channel's promises for it alone (`tests/verification/scenario-inventory.ts`).
+ */
+export const LIVE_PROMISES_STAGE = 'l1-live'
 export const NOT_MEASURED = 'not_measured'
 // A rule no base can judge yet: it stands as a visible warning, never as a pass.
 export const NO_BASE_MEASURE = 'no_base_measure'
+// A rule of the live channel without a report at one viewer per run to hold it against.
+export const NO_REFERENCE = 'no_reference'
+
+/** Several viewers of a run may cost this share more event reads per wake than one viewer. */
+export const VIEWER_READ_TOLERANCE = 0.1
+/** The tail kind whose reads serve the run streams (`job_kind` of the run store's `TailHub`). */
+export const RUN_TAIL_KIND = 'Native run'
+/** The Valkey stream that carries the live wakes (`src/inqtrix/runs/live_channel_valkey.py`). */
+export const WAKE_STREAM = 'inqtrix:live:wakes'
+/** A quiet stream passes its frame gate this often (`KEEPALIVE_SECONDS`, `src/inqtrix/server/event_stream.py`). */
+export const STREAM_KEEPALIVE_SECONDS = 5
+
+/**
+ * How the revocation probe proves itself and what it is held to. A flowing stream must end
+ * within a second of the revocation, a quiet one at its next keepalive plus a second. The
+ * reading counts only if the run delivered a frame at least every half second from a second
+ * before the revocation to a second after it, and the quiet stream was silent for a keepalive
+ * before it. A measuring procedure, no capacity assumption: it stays out of the scenario file.
+ */
+export const REVOCATION_PROBE = Object.freeze({
+  endWaitSeconds: STREAM_KEEPALIVE_SECONDS + 10,
+  flowingFrameSeconds: 0.5,
+  flowingLimitSeconds: 1,
+  quietMarginSeconds: 1,
+  scenario: 'research_compact',
+  windowAfterSeconds: 1,
+  windowBeforeSeconds: 1,
+})
 
 /** How many tabs a reload wave opens at once; anything but a positive whole number asks for none. */
 export function reloadWaveWidth(value) {
@@ -19,25 +52,139 @@ export const SCENARIO = Object.freeze({
   baseline: 'run-load.baseline-holds',
   connectionBudget: 'run-load.connection-budget',
   events: 'run-load.events-complete',
+  fairness: 'run-load.fairness',
+  livePromises: 'run-load.live-promises',
   loadApplied: 'run-load.load-applied',
   provisioned: 'run-load.provisioned',
   residue: 'run-load.no-residue',
   report: 'run-load.report-written',
   standIn: 'run-load.stand-in-covered',
+  valkeyLossWorkerStop: 'run-load.valkey-loss-worker-stop',
+  valkeyRestart: 'run-load.valkey-restart',
   workerStop: 'run-load.worker-stop',
   workload: 'run-load.workload-completed',
 })
 
 /**
- * The one disturbance of the plateau so far: one worker gets SIGTERM half way through,
- * is killed after the grace time and comes back a little later. No capacity assumption,
- * so these numbers stay out of the scenario file and a run's setup digest.
+ * A disturbance of the plateau: one worker gets SIGTERM half way through, is killed after
+ * the grace time and comes back a little later. No capacity assumption, so the numbers of
+ * a disturbance stay out of the scenario file and a run's setup digest.
  */
 export const WORKER_STOP = Object.freeze({
   downSeconds: 30,
   graceSeconds: 10,
   name: 'worker-stop',
+  scenario: SCENARIO.workerStop,
 })
+
+/**
+ * A disturbance of the plateau: half way through, the Valkey of the job queue stops and
+ * comes back a little later, empty, since it holds nothing on disk. It carries the live wakes
+ * too: while it is down the tails of the API read every 0.3 s and no run stream may end; once
+ * it is back the wakes come over it again, which the settle time leaves room to show.
+ */
+export const VALKEY_RESTART = Object.freeze({
+  downSeconds: 15,
+  graceSeconds: 5,
+  name: 'valkey-restart',
+  scenario: SCENARIO.valkeyRestart,
+  settleSeconds: 30,
+})
+
+/**
+ * Both at once, a node going down: the Valkey restarts as in `valkey-restart`, and a while after
+ * it is back one worker stops as in `worker-stop`. The runs that worker held at the restart have
+ * no entry left in the stream, so only their lease in Postgres brings them back: it runs out at
+ * most 75 s after the last renewal, the reconcile waits 120 s beyond that and looks once a minute.
+ */
+export const VALKEY_LOSS_WORKER_STOP = Object.freeze({
+  name: 'valkey-loss-worker-stop',
+  scenario: SCENARIO.valkeyLossWorkerStop,
+  takeoverLimitSeconds: 75 + 120 + 60,
+  workerAfterSeconds: 30,
+})
+
+export const FAULTS = Object.freeze([WORKER_STOP, VALKEY_RESTART, VALKEY_LOSS_WORKER_STOP])
+
+/**
+ * A run the end of the decay had to stop is lost when it waited for no person and no event of it came
+ * for longer than the slowest recovery takes, a takeover through a lease that ran out. Any other was
+ * only cut by the end of the decay: its person took longer than the decay lasts, or it still went on.
+ */
+export const LOST_AFTER_QUIET_SECONDS = VALKEY_LOSS_WORKER_STOP.takeoverLimitSeconds
+
+/** How often a disturbance asks whether the stopped worker still holds a run, and for how long beyond its limit. */
+export const HELD_RUNS_POLL_SECONDS = 5
+export const HELD_RUNS_WAIT_BEYOND_SECONDS = 60
+
+/**
+ * What the worker loops write about their job streams (`src/inqtrix/worker/loop.py`): a group
+ * created after the broker refused a group command, the refusal itself, a failed resend of the
+ * waiting jobs, a running job the reconcile resent because its lease ran out, and a takeover
+ * through heartbeat silence.
+ */
+export const WORKER_LOG = Object.freeze({
+  groupCreated: 'created the consumer group of ',
+  groupRefused: 'creating the consumer group again',
+  roundFailed: 'resending the waiting jobs failed',
+  runningResent: 'holds a lease that ran out',
+  silenceTakeover: 'is taking over job',
+})
+
+/**
+ * The stream each group line names: `Worker <id> created the consumer group of <stream>; …` and
+ * `Worker <id>: <refusal> on <stream>; creating the consumer group again.`
+ */
+const CREATED_STREAM = /created the consumer group of (\S+);/
+const REFUSED_STREAM = / on (\S+); creating the consumer group again/
+
+/**
+ * The lines the workers logged about their job streams, counted. A stream whose group several
+ * loops found missing counts once, and so do the refused streams that were created exactly once,
+ * so the creations can be held against the streams one by one.
+ */
+export function foldWorkerLog(lines) {
+  const refused = new Set()
+  const created = new Map()
+  const counts = {
+    group_creations: 0,
+    group_refusals: 0,
+    round_failures: 0,
+    running_resends: 0,
+    silence_takeovers: 0,
+  }
+  for (const line of lines) {
+    if (line.includes(WORKER_LOG.groupCreated)) {
+      counts.group_creations += 1
+      const stream = CREATED_STREAM.exec(line)?.[1]
+      if (stream) created.set(stream, (created.get(stream) ?? 0) + 1)
+    } else if (line.includes(WORKER_LOG.roundFailed)) counts.round_failures += 1
+    else if (line.includes(WORKER_LOG.runningResent)) counts.running_resends += 1
+    else if (line.includes(WORKER_LOG.silenceTakeover)) counts.silence_takeovers += 1
+    else if (line.includes(WORKER_LOG.groupRefused)) {
+      counts.group_refusals += 1
+      const stream = REFUSED_STREAM.exec(line)?.[1]
+      if (stream) refused.add(stream)
+    }
+  }
+  return {
+    ...counts,
+    refused_streams: refused.size,
+    refused_streams_created_once: [...refused].filter((stream) => created.get(stream) === 1).length,
+  }
+}
+
+/** The disturbance `INQTRIX_RUN_LOAD_FAULT` names; any other value applies none. */
+export function faultNamed(name) {
+  return FAULTS.find((fault) => fault.name === String(name ?? '').trim()) ?? null
+}
+
+/**
+ * The lines an API process writes when its reader of the live wakes loses Valkey and when
+ * it reads again (`src/inqtrix/runs/live_channel_valkey.py`).
+ */
+export const LIVE_WAKES_LOST = 'Reading the live wakes from Valkey failed'
+export const LIVE_WAKES_BACK = 'Reading the live wakes from Valkey works again'
 
 /** Plausibility of the workload, not an acceptance limit: below it the run
  * mostly measured failures, so its other numbers do not describe real work. */
@@ -106,7 +253,7 @@ export function validateConfig(config) {
     }
     for (const field of [
       'tabs',
-      'roots',
+      ...(name === 'fairness' ? ['blocks', 'blocks_per_draw'] : ['roots']),
       'rest_seconds',
       'idle_seconds',
       'ramp_seconds',
@@ -119,6 +266,10 @@ export function validateConfig(config) {
       || stage.collection_users < 1
       || stage.collection_users > stage.tabs
     ) errors.push(`stages.${name}.collection_users must lie between 1 and its tabs`)
+    errors.push(...loadPictureErrors(name, stage))
+    if (stage.revocation_probe === true && !config?.scenarios?.[REVOCATION_PROBE.scenario]) {
+      errors.push(`stages.${name}.revocation_probe needs the scenario ${REVOCATION_PROBE.scenario}`)
+    }
   }
   for (const [name, family] of Object.entries(config?.families ?? {})) {
     positive(`families.${name}.rate_per_user_hour`, family?.rate_per_user_hour)
@@ -202,6 +353,123 @@ export function validateConfig(config) {
   return config
 }
 
+function loadPictureErrors(name, stage) {
+  const path = `stages.${name}`
+  const errors = []
+  for (const field of ['viewers_per_run', 'tabs_per_user']) {
+    const value = stage[field]
+    if (value !== undefined && !(Number.isInteger(value) && value >= 1)) {
+      errors.push(`${path}.${field} must be a whole number of at least 1`)
+    }
+  }
+  for (const field of ['bundled', 'revocation_probe']) {
+    if (stage[field] !== undefined && typeof stage[field] !== 'boolean') errors.push(`${path}.${field} must be true or false`)
+  }
+  if (errors.length > 0) return errors
+  const tabsPerUser = stage.tabs_per_user ?? 1
+  if (stage.tabs % tabsPerUser !== 0) return [`${path}.tabs must split evenly into tabs_per_user`]
+  const accounts = stage.tabs / tabsPerUser
+  if (tabsPerUser > 1 && stage.roots > accounts) errors.push(`${path}.roots exceeds its accounts`)
+  if (tabsPerUser > 1 && stage.collection_users > accounts) {
+    errors.push(`${path}.collection_users must lie between 1 and its accounts`)
+  }
+  if (name !== LIVE_PROMISES_STAGE && hasLivePromises(loadPicture(stage))) {
+    errors.push(`${path}: only the stage ${LIVE_PROMISES_STAGE} changes the load picture`)
+  }
+  return errors
+}
+
+// ------------------------------------------------------------------ load picture
+
+/** How a stage loads the live channel; a stage without the parameters keeps the old picture. */
+export function loadPicture(stage) {
+  return {
+    bundled: stage?.bundled === true,
+    revocation_probe: stage?.revocation_probe === true,
+    tabs_per_user: stage?.tabs_per_user ?? 1,
+    viewers_per_run: stage?.viewers_per_run ?? 1,
+  }
+}
+
+/** Whether a load picture measures the promises of the live channel, which the old one does not. */
+export function hasLivePromises(picture) {
+  return picture.viewers_per_run > 1 || picture.tabs_per_user > 1 || picture.bundled || picture.revocation_probe
+}
+
+/** The signed-in users of a stage: its pages share one browser session per user. */
+export function stageAccounts(stage) {
+  return stage.tabs / loadPicture(stage).tabs_per_user
+}
+
+/**
+ * The streams that follow one active root run: its driver's own, then the further viewers of
+ * `viewers_per_run` over the same endpoint and account, and with `bundled` the bundled stream of
+ * its owner, which holds the run as a subscription.
+ */
+export function runViewerPlan(picture) {
+  return [
+    'driver',
+    ...Array.from({ length: picture.viewers_per_run - 1 }, () => 'viewer'),
+    ...(picture.bundled ? ['bundled'] : []),
+  ]
+}
+
+/** The streams one account holds for its pages: one bundled stream, or a user stream per page. */
+export function accountStreamPlan(picture) {
+  return picture.bundled
+    ? { bundled_streams: 1, user_streams: 0 }
+    : { bundled_streams: 0, user_streams: picture.tabs_per_user }
+}
+
+/**
+ * The subscriptions of one account's bundled stream (`GET /v1/events/stream`) and the cursor
+ * each resumes after: the user's invalidations and the account's active runs. The stream is
+ * opened anew from these cursors whenever the set changes, as the desk's control tab does.
+ */
+export function createBundledSubscriptions() {
+  const runs = new Map()
+  let userAfter = ''
+  return {
+    add(runId) {
+      if (runs.has(runId)) return false
+      runs.set(runId, 0)
+      return true
+    },
+    /** Take one frame's cursor; returns the subscription it names, or null. */
+    note(frame) {
+      const data = frame?.data ? parseJson(frame.data) : null
+      const stream = typeof data?.stream === 'string' ? data.stream : null
+      if (stream === 'user') {
+        if (frame.event === 'ready' && data.cursor !== undefined) userAfter = String(data.cursor)
+        else if (frame.event === 'invalidate' && frame.id) userAfter = String(frame.id)
+        else if (frame.event === 'reset') userAfter = ''
+      } else if (stream?.startsWith('run:') && Number.isInteger(data.sequence)) {
+        const runId = stream.slice('run:'.length)
+        if (runs.has(runId)) runs.set(runId, Math.max(runs.get(runId), data.sequence))
+      }
+      return stream
+    },
+    path() {
+      const named = [...runs].map(([runId, after]) => `${runId}:${after}`).join(',')
+      return `/v1/events/stream?user_after=${userAfter}${named ? `&runs=${named}` : ''}`
+    },
+    remove(runId) {
+      return runs.delete(runId)
+    },
+    get runs() {
+      return runs.size
+    },
+  }
+}
+
+function parseJson(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
 function questionsOf(path, questions, config, errors) {
   if (!Array.isArray(questions) || questions.length === 0) {
     errors.push(`${path}.questions is empty`)
@@ -230,6 +498,113 @@ export function createRng(seed) {
     between: (low, high) => low + next() * (high - low),
     int: (limit) => Math.floor(next() * limit),
     next,
+  }
+}
+
+/**
+ * Open-loop offers. Draw the four peers by Zipf rank without replacement
+ * across a batch of blocks so the comparison accounts do not saturate.
+ * Reserve a separate set of accounts for every fifth offer.
+ */
+export function fairnessPlan(config) {
+  const { blocks, blocks_per_draw: batch, tabs, ramp_seconds: duration, plateau_seconds: second } = config.stages.fairness
+  const pool = tabs - blocks
+  if (!Number.isInteger(blocks) || blocks < 1 || !Number.isInteger(batch) || batch < 1 || pool < 4 * batch || duration !== second) {
+    throw new Error('Fairness needs equal windows and disjoint account pools.')
+  }
+  const rng = createRng(config.seed)
+  const plan = []
+  let ranks
+  for (let block = 0; block < blocks; block += 1) {
+    const research = block % 2 ? 'research_compact' : 'research_deep'
+    const ids = ['research_compact', 'research_deep', 'agent_schnell_web', 'agent_tief_web', research]
+    // Exponential races with rate 1/rank give the weighted order.
+    if (block % batch === 0) {
+      ranks = Array.from({ length: pool }, (_, index) => ({
+        index, key: -Math.log(1 - rng.next()) * (index + 1),
+      })).sort((a, b) => a.key - b.key)
+    }
+    for (const [slot, id] of ids.entries()) {
+      const peer = slot !== 4
+      const control = peer ? ranks[(block % batch) * 4 + slot].index : pool + block
+      plan.push({ id, peer, control, concentrated: peer ? control : pool, at: duration * 1000 * plan.length / (5 * blocks) })
+    }
+  }
+  return plan
+}
+
+/** Root digests join the three worker samples in memory. Only counts and times enter the report. */
+export function fairnessWindow(offers, readings, before, after) {
+  const waits = { peers: [], fifth: [], schnell: [], tief: [] }
+  const attempts = { peers: 0, fifth: 0, schnell: 0, tief: 0 }
+  const rejected = {}
+  let completed = 0
+  let research = 0
+  let missing = 0
+  let started = 0
+  let fifthStarted = 0
+  for (const offer of offers) {
+    if (!offer.digest) {
+      const reason = offer.refusal ?? 'unconfirmed'
+      rejected[reason] = (rejected[reason] ?? 0) + 1
+      continue
+    }
+    started += 1
+    if (!offer.peer) fifthStarted += 1
+    if (offer.mode === 'research') research += 1
+    if (offer.completed) completed += 1
+    const rows = readings.flatMap((worker) => worker[offer.digest] ?? [])
+    if (!rows.some((row) => row.waits.length)) missing += 1
+    const groups = [offer.peer ? 'peers' : 'fifth']
+    if (offer.mode === 'agent_kernel') groups.push(offer.tier)
+    for (const group of groups) {
+      for (const row of rows) {
+        attempts[group] += row.attempts
+        waits[group].push(...row.waits)
+      }
+    }
+  }
+  const summary = Object.fromEntries(Object.entries(waits).map(([name, values]) => [name, {
+    admissions: values.length, attempts: attempts[name], immediate: values.filter((x) => x === 0).length, p95_ms: percentile(values, 95),
+  }]))
+  return {
+    ...summary, offered: offers.length, started, fifth_started: fifthStarted, completed, research, missing,
+    rejected, throttled: after.throttled, peak_requests: after.peak_requests, coverage: standInCoverage(before, after),
+  }
+}
+
+export function combinedCoverage(first, second) {
+  if (![first, second].every((row) => Number.isFinite(row.total_calls))) {
+    return { passed: false, status: NOT_MEASURED }
+  }
+  const merged = {}
+  for (const field of ['calls_per_operation', 'synthesised_replies', 'tool_calls_dropped', 'unmatched_instructions']) {
+    merged[field] = { ...first[field] }
+    for (const [name, value] of Object.entries(second[field] ?? {})) {
+      merged[field][name] = (merged[field][name] ?? 0) + value
+    }
+  }
+  merged.total_calls = first.total_calls + second.total_calls
+  merged.evidence_errors = first.evidence_errors + second.evidence_errors
+  const coverage = standInCoverage({}, merged)
+  return { ...coverage, passed: first.passed && second.passed && coverage.passed }
+}
+
+export function judgeFairness(control, concentrated, expected, places) {
+  const valid = (row) => row.offered === expected && row.research >= 150
+    && row.started === row.completed && row.missing === 0 && row.coverage.passed
+    && row.peak_requests === places && row.throttled.concurrency > 0
+    && row.throttled.wave > 0 && Number.isFinite(row.peers.p95_ms)
+    && Number.isFinite(row.schnell.p95_ms) && Number.isFinite(row.tief.p95_ms)
+    && row.schnell.p95_ms <= row.tief.p95_ms
+    && row.started + (row.rejected.concentrated_limit ?? 0) === expected
+    && Object.keys(row.rejected).every((key) => key === 'concentrated_limit' && row === concentrated)
+  const base = control.peers.p95_ms
+  const observed = concentrated.peers.p95_ms
+  return {
+    control, concentrated, expected_offers: 2 * expected,
+    peer_change: base > 0 && Number.isFinite(observed) ? (observed - base) / base : null,
+    passed: valid(control) && valid(concentrated) && base > 0 && observed * 5 < base * 6,
   }
 }
 
@@ -348,7 +723,7 @@ export function buildRunRequest({ collectionId, question, scenario, sessionId, w
   }
   const withCollection = scenario.needs_collection === true
   return {
-    agent_overrides: { agent_tier: scenario.tier },
+    agent_overrides: { tier: scenario.tier },
     autonomy: 'balanced',
     ...(withCollection ? { knowledge_filters: { collection_ids: [collectionId] } } : {}),
     mode: 'agent_kernel',
@@ -402,6 +777,7 @@ export function createRunState(runId) {
   return {
     children: new Map(),
     duplicates: 0,
+    execution: null,
     lastSequence: null,
     parked: null,
     received: new Set(),
@@ -423,6 +799,25 @@ export function deliveryAccount(state) {
       ? null
       : Math.max(0, state.terminalSequence - state.received.size),
   }
+}
+
+/**
+ * What a run the end of the decay stops was doing: the status the server gave (null when it gave
+ * none), whether it waited for its person, itself or a child at a gate, and how long no event came.
+ * Without its id, like every run in the report.
+ */
+export function cutRunRecord({ quietMs, state, status }) {
+  return {
+    quiet_seconds: round(quietMs / 1000),
+    status,
+    waiting_for_person: PARKED_STATUSES.has(status)
+      || [...state.children.values()].some((child) => PARKED_STATUSES.has(child)),
+  }
+}
+
+/** The runs the end of the decay stopped that count as lost (`LOST_AFTER_QUIET_SECONDS`). */
+export function lostRuns(cutRuns) {
+  return cutRuns.filter((run) => !run.waiting_for_person && run.quiet_seconds >= LOST_AFTER_QUIET_SECONDS).length
 }
 
 /**
@@ -455,10 +850,14 @@ export function applyRunEvent(state, event) {
     state.terminal = event.type
     state.terminalSequence = event.sequence ?? null
     state.parked = null
+  } else if (event.type === 'inqtrix.run.queued') {
+    state.execution = 'queued'
   } else if (event.type === 'inqtrix.run.waiting') {
+    state.execution = event.data?.status
     // A wait for children is not parked: they stream through this run.
     state.parked = PARKED_STATUSES.has(event.data?.status) ? event.data.status : null
   } else if (event.type === 'inqtrix.run.resumed' || event.type === 'inqtrix.run.started') {
+    state.execution = 'running'
     state.parked = null
   }
   return childGates
@@ -680,10 +1079,12 @@ const MAX_ENDPOINTS = 200
 const OTHER_ENDPOINT = 'other'
 
 export function createMetrics() {
+  const bytes = new Map()
   const counters = new Map()
   const endpoints = new Map()
   const groups = new Map()
   const lag = createHistogram()
+  const levels = new Map()
   const streamDrops = new Map()
   const endpoint = (key) => {
     const known = endpoints.get(key)
@@ -704,9 +1105,19 @@ export function createMetrics() {
     counter(name) {
       return counters.get(name) ?? 0
     },
+    /** The size of one response body; the histogram's buckets keep the median within 4 %. */
+    recordBytes(name, size) {
+      if (!bytes.has(name)) bytes.set(name, createHistogram())
+      bytes.get(name).record(size)
+    },
     recordGroup(name, ms) {
       if (!groups.has(name)) groups.set(name, createHistogram())
       groups.get(name).record(ms)
+    },
+    /** A count the load holds at a moment, such as the open streams of an account. */
+    recordLevel(name, value) {
+      if (!levels.has(name)) levels.set(name, createCountGauge())
+      levels.get(name).record(value)
     },
     recordLag(ms) {
       lag.record(ms)
@@ -726,12 +1137,19 @@ export function createMetrics() {
     },
     summary() {
       return {
+        bytes: Object.fromEntries([...bytes].sort(byKey).map(([name, histogram]) => {
+          const { max_ms: max, n, p50_ms: p50 } = histogram.summary()
+          return [name, { max_bytes: max, n, p50_bytes: Math.round(p50) }]
+        })),
         counters: Object.fromEntries([...counters].sort(byKey)),
         endpoints: Object.fromEntries(
           [...endpoints].sort(byKey).map(([key, row]) => [key, endpointSummary(row)]),
         ),
         groups: Object.fromEntries(
           [...groups].sort(byKey).map(([name, histogram]) => [name, histogram.summary()]),
+        ),
+        levels: Object.fromEntries(
+          [...levels].sort(byKey).map(([name, gauge]) => [name, { max: gauge.max, median: gauge.median(), n: gauge.n }]),
         ),
         sse_lag: lag.summary(),
         stream_drops: Object.fromEntries([...streamDrops].sort(byKey)),
@@ -777,7 +1195,9 @@ export function createPhasedMetrics(names) {
     },
     phaseCounter: (phase, name) => phases.get(phase)?.counter(name) ?? 0,
     phaseSummary: (phase) => phases.get(phase).summary(),
+    recordBytes: (name, size) => both((metrics) => metrics.recordBytes(name, size)),
     recordGroup: (name, ms) => both((metrics) => metrics.recordGroup(name, ms)),
+    recordLevel: (name, value) => both((metrics) => metrics.recordLevel(name, value)),
     recordLag: (ms) => both((metrics) => metrics.recordLag(ms)),
     recordRequest: (key, ms, status) => both((metrics) => metrics.recordRequest(key, ms, status)),
     recordRequestError: (key, kind) => both((metrics) => metrics.recordRequestError(key, kind)),
@@ -983,6 +1403,80 @@ export function parseValkeyCommands(text) {
   return match ? Number(match[1]) : null
 }
 
+/** The length of the wake stream, from the line the sampler prints after the broker's INFO. */
+export function parseWakeStreamLength(text) {
+  const match = /^live_wakes_length:(\d+)$/m.exec(String(text))
+  return match ? Number(match[1]) : null
+}
+
+/**
+ * What the API processes read to serve their live streams, by container: the reads of new run
+ * events by the tails, the wakes that reached one of their tails, and the frame gates' reads of a
+ * viewer's authorization generation. Only the probes of `compose.run-load.yaml` count them.
+ */
+export function liveReadReadings(probes) {
+  const readings = {}
+  for (const [name, probe] of Object.entries(probes ?? {})) {
+    if (probe?.service !== 'api') continue
+    const tail = probe?.values?.live_reads?.[RUN_TAIL_KIND]
+    const gate = probe?.values?.gate_reads
+    if (Number.isFinite(tail?.reads) && Number.isFinite(tail?.wakes) && Number.isFinite(gate)) {
+      readings[name] = { event_reads: tail.reads, gate_reads: gate, wakes: tail.wakes }
+    }
+  }
+  return readings
+}
+
+/**
+ * What the workers' renewals of the leases of their jobs add up to, by container: statements, the rows
+ * they asked for and the rows they renewed. Only the probes of `compose.run-load.yaml` count them.
+ */
+export function leaseRenewalReadings(probes) {
+  const readings = {}
+  for (const [name, probe] of Object.entries(probes ?? {})) {
+    const renewal = probe?.values?.lease_renewal
+    if (probe?.service !== 'worker') continue
+    if ([renewal?.statements, renewal?.rows, renewal?.renewed].every(Number.isFinite)) {
+      readings[name] = { renewed: renewal.renewed, rows: renewal.rows, statements: renewal.statements }
+    }
+  }
+  return readings
+}
+
+/**
+ * The renewals of leases between two readings over the workers, per second, and the rows they skipped
+ * because another transaction held them, which the next beat renews. A restarted worker counts from
+ * its new start.
+ */
+export function leaseRenewalBetween(first, last, seconds) {
+  const names = Object.keys(last ?? {}).filter((name) => first?.[name])
+  if (names.length === 0 || !(seconds > 0)) return NOT_MEASURED
+  const total = { renewed: 0, rows: 0, statements: 0 }
+  for (const name of names) {
+    const restarted = last[name].statements < first[name].statements
+    for (const key of Object.keys(total)) total[key] += restarted ? last[name][key] : last[name][key] - first[name][key]
+  }
+  return {
+    rows_per_second: round(total.rows / seconds, 3),
+    skipped_rows: total.rows - total.renewed,
+    statements_per_second: round(total.statements / seconds, 3),
+  }
+}
+
+/** The live reads between two readings over the API processes; a restarted one counts from its new start. */
+export function liveReadsBetween(first, last) {
+  const names = Object.keys(last ?? {}).filter((name) => first?.[name])
+  if (names.length === 0) return null
+  const total = { event_reads: 0, gate_reads: 0, wakes: 0 }
+  for (const name of names) {
+    for (const key of Object.keys(total)) {
+      const end = last[name][key]
+      total[key] += end >= first[name][key] ? end - first[name][key] : end
+    }
+  }
+  return total
+}
+
 // ------------------------------------------------------------------ database reads
 
 /** One row of counters, no row content: activity, totals, waiting locks, run states. */
@@ -998,7 +1492,9 @@ export const POSTGRES_SAMPLE_SQL = [
   "'wal', pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::bigint,",
   "'by_client', (select coalesce(json_object_agg(addr, n), '{}') from (select coalesce(host(client_addr), 'local') addr, count(*) n from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() group by 1) by_addr),",
   "'lock_waits', (select coalesce(json_agg(json_build_object('locktype', locktype, 'mode', mode, 'n', n)), '[]') from (select locktype, mode, count(*) n from pg_locks where not granted group by 1, 2) waiting),",
-  "'runs', (select coalesce(json_object_agg(status, n), '{}') from (select status, count(*) n from runs where status in ('queued', 'running', 'waiting_for_approval', 'waiting_for_input', 'waiting_for_children') group by 1) active)",
+  "'runs', (select coalesce(json_object_agg(status, n), '{}') from (select status, count(*) n from runs where status in ('queued', 'running', 'waiting_for_approval', 'waiting_for_input', 'waiting_for_children') group by 1) active),",
+  // Every write to a run row, the lease's renewal among them, and how many of them stayed on their page (HOT).
+  "'runs_table', (select json_build_object('n_tup_upd', n_tup_upd, 'n_tup_hot_upd', n_tup_hot_upd) from pg_stat_user_tables where relid = to_regclass('public.runs'))",
   ") from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()",
 ].join(' ')
 
@@ -1015,13 +1511,67 @@ function uuidList(userIds) {
   return `'{${userIds.join(',')}}'::uuid[]`
 }
 
+/**
+ * The events a claim writes when it opens a segment of a run, for its first start or a resume
+ * (`src/inqtrix/runs/postgres_store.py`, `_claim_db`). A claim that takes a running row over
+ * opens none, and every claim counts one more attempt.
+ */
+export const RUN_CLAIM_EVENTS = Object.freeze(['inqtrix.run.started', 'inqtrix.run.resumed'])
+
+/** How often a claim took run `s` over from a holder whose lease ran out: its attempts beyond the segments it opened. */
+const RUN_TAKEOVERS = [
+  's.attempt - (select count(*) from run_events c where c.run_id = s.run_id and c.type in (',
+  RUN_CLAIM_EVENTS.map((type) => `'${type}'`).join(', '),
+  '))',
+].join('')
+
+/** A list of text values for a query, each of which must match *shape*; nothing else enters it. */
+function textList(values, shape, what) {
+  for (const value of values) {
+    if (typeof value !== 'string' || !shape.test(value)) throw new Error(`A ${what} is invalid.`)
+  }
+  return `'{${values.join(',')}}'::text[]`
+}
+
+const RUN_ID = /^[A-Za-z0-9_-]{1,128}$/
+// A worker's id is its host name, its process id and a random suffix (`src/inqtrix/worker/__main__.py`).
+const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$/
+const WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/
+
+/** The runs the workers of one host still hold as running, and the ids of those workers. */
+export function heldRunsSql(hostName) {
+  if (typeof hostName !== 'string' || !HOST_NAME.test(hostName)) throw new Error('A host name is invalid.')
+  return [
+    "select json_build_object('holders', coalesce(json_agg(distinct claimed_by), '[]'), 'runs', coalesce(json_agg(run_id), '[]'))",
+    `from runs where status = 'running' and claimed_by like '${hostName}-%'`,
+  ].join(' ')
+}
+
+/** How many running rows these workers still hold. */
+export function stillHeldSql(holders) {
+  return `select count(*) from runs where status = 'running' and claimed_by = any(${textList(holders, WORKER_ID, 'worker id')})`
+}
+
+/** How these runs ended, and how often each was taken over. */
+export function heldRunsOutcomeSql(runIds) {
+  return [
+    `with held as (select s.status, ${RUN_TAKEOVERS} taken from runs s where s.run_id = any(${textList(runIds, RUN_ID, 'run id')}))`,
+    'select json_build_object(',
+    "'runs', (select count(*) from held),",
+    "'completed', (select count(*) from held where status = 'completed'),",
+    "'by_takeovers', (select coalesce(json_object_agg(taken, n), '{}') from (select taken, count(*) n from held group by 1) takeovers)",
+    ')',
+  ].join(' ')
+}
+
 /** What the runs of these accounts and their children did, in counts and bytes. */
 export function runDataSql(userIds) {
   const ids = uuidList(userIds)
   return [
     `with roots as (select run_id from runs where created_by_user_id = any(${ids})),`,
-    `scoped as (select run_id, status, kind, mode, parent_run_id, queued_seconds, active_seconds, waiting_seconds from runs where created_by_user_id = any(${ids}) or root_run_id in (select run_id from roots) or parent_run_id in (select run_id from roots))`,
+    `scoped as (select run_id, status, kind, mode, parent_run_id, attempt, queued_seconds, active_seconds, waiting_seconds from runs where created_by_user_id = any(${ids}) or root_run_id in (select run_id from roots) or parent_run_id in (select run_id from roots))`,
     'select json_build_object(',
+    `'takeovers_per_run', (select coalesce(json_object_agg(taken, n), '{}') from (select taken, count(*) n from (select ${RUN_TAKEOVERS} taken from scoped s) per_run group by 1) takeovers),`,
     "'runs', (select count(*) from scoped),",
     "'roots', (select count(*) from scoped where parent_run_id is null),",
     "'children', (select count(*) from scoped where parent_run_id is not null),",
@@ -1033,7 +1583,8 @@ export function runDataSql(userIds) {
     "'active_p95', (select percentile_cont(0.95) within group (order by active_seconds) from scoped),",
     "'waiting_p95', (select percentile_cont(0.95) within group (order by waiting_seconds) from scoped),",
     "'queued_by_lane', (select coalesce(json_object_agg(lane, json_build_object('runs', n, 'p50', p50, 'p95', p95)), '{}') from (select concat(mode, '/', kind) lane, count(*) n, percentile_cont(0.5) within group (order by queued_seconds) p50, percentile_cont(0.95) within group (order by queued_seconds) p95 from scoped group by 1) lanes),",
-    "'events', (select coalesce(json_agg(json_build_object('type', type, 'n', n, 'bytes', bytes) order by bytes desc), '[]') from (select e.type, count(*) n, sum(octet_length(e.data::text)) bytes from run_events e join scoped s using (run_id) group by e.type) by_type)",
+    "'events', (select coalesce(json_agg(json_build_object('type', type, 'n', n, 'bytes', bytes) order by bytes desc), '[]') from (select e.type, count(*) n, sum(octet_length(e.data::text)) bytes from run_events e join scoped s using (run_id) group by e.type) by_type),",
+    "'snapshot_bytes', (select json_build_object('max', max(pg_column_size(snapshot)), 'p50', percentile_cont(0.5) within group (order by pg_column_size(snapshot))) from runs where run_id in (select run_id from scoped))",
     ')',
   ].join(' ')
 }
@@ -1206,6 +1757,36 @@ export function ratePerSecond(first, last, seconds) {
 }
 
 /**
+ * The writes to run rows between two readings of the table's counters, and the share of them that
+ * stayed on their page as a HOT update and changed no index. Counters that fell were reset.
+ */
+export function runsTableUpdates(first, last) {
+  const change = (field) => {
+    const [before, after] = [first?.[field], last?.[field]]
+    return Number.isFinite(before) && Number.isFinite(after) && after >= before ? after - before : null
+  }
+  const updates = change('n_tup_upd')
+  const hot = change('n_tup_hot_upd')
+  if (updates === null || hot === null) return NOT_MEASURED
+  return { hot_share: updates > 0 ? round(hot / updates, 4) : NOT_MEASURED, hot_updates: hot, updates }
+}
+
+/**
+ * How often the runs of the load were taken over, from the count per run the database gave: how
+ * many runs at each count, how many were taken over at all, and the most any one run was.
+ */
+export function takeoverSummary(runData) {
+  const perRun = runData?.takeovers_per_run
+  if (!perRun || typeof perRun !== 'object') return NOT_MEASURED
+  const rows = Object.entries(perRun).map(([taken, runs]) => [Number(taken), Number(runs)])
+  return {
+    by_count: Object.fromEntries(rows.sort(([first], [second]) => first - second)),
+    most_per_run: rows.reduce((most, [taken, runs]) => (runs > 0 ? Math.max(most, taken) : most), 0),
+    runs_taken_over: rows.filter(([taken]) => taken > 0).reduce((sum, [, runs]) => sum + runs, 0),
+  }
+}
+
+/**
  * Transactions a unit of work caused on top of what the idle stack does anyway:
  * what the phase did, minus the idle rate over its length, per unit it finished.
  */
@@ -1353,6 +1934,19 @@ function timeLimit(bases, minShare = MIN_TIME_TOLERANCE_SHARE) {
  * model's limit makes it red. The other times only warn, because the load gate does
  * not decide on them.
  */
+/** Parts of the scenario file that describe a load and do not shape one. */
+const DESCRIPTIVE_CONFIG_KEYS = new Set(['load_matrix', 'notes'])
+
+/**
+ * What a run's setup takes from the scenario file, as the text its fingerprint is made of: the
+ * shared settings and its own stage. Other stages, the notes and the load matrix only describe, so
+ * a new stage or a changed note leaves the base reports of every other stage comparable.
+ */
+export function setupFingerprint(config, stageName) {
+  const shared = Object.entries(config ?? {}).filter(([key]) => !DESCRIPTIVE_CONFIG_KEYS.has(key) && key !== 'stages')
+  return JSON.stringify(canonical({ ...Object.fromEntries(shared), stage: { [stageName]: config?.stages?.[stageName] ?? null } }))
+}
+
 export function judgeBaseline(current, baselines) {
   const rules = []
   const unmeasured = (id) => rules.push({ id, status: 'failed', reason: NOT_MEASURED })
@@ -1534,13 +2128,15 @@ export function judgeLoadApplied(facts, limits, minActiveRootShare = limits.min_
   const checks = [
     check('no_stop_reason', !facts.stopReason, facts.stopReason ?? null, null),
     check('no_stray_failure', facts.strayFailures === 0, facts.strayFailures, 0),
-    check(
-      'active_roots',
-      Number.isFinite(facts.activeRootsMedian)
-        && facts.activeRootsMedian >= minActiveRootShare * facts.targetRoots,
-      facts.activeRootsMedian ?? NOT_MEASURED,
-      minActiveRootShare * facts.targetRoots,
-    ),
+    facts.offered !== undefined
+      ? check('scheduled_offers', facts.offered === facts.expectedOffers, facts.offered, facts.expectedOffers)
+      : check(
+        'active_roots',
+        Number.isFinite(facts.activeRootsMedian)
+          && facts.activeRootsMedian >= minActiveRootShare * facts.targetRoots,
+        facts.activeRootsMedian ?? NOT_MEASURED,
+        minActiveRootShare * facts.targetRoots,
+      ),
     check('every_tab_has_its_stream', facts.tabsOpen > 0 && facts.tabsWithStream === facts.tabsOpen, facts.tabsWithStream, facts.tabsOpen),
     check('no_tab_signed_out', facts.tabsSignedOut === 0, facts.tabsSignedOut, 0),
     check('rejected_share', share(facts.rejected, facts.rejected + facts.started) <= limits.max_rejected_share, round(share(facts.rejected, facts.rejected + facts.started), 4), limits.max_rejected_share),
@@ -1585,22 +2181,267 @@ export function judgeResidue({ accounts, cleanupFailures = 0, tables = {} }) {
   }
 }
 
+function check(id, passed, value) {
+  return { id, passed, value }
+}
+
 /**
- * What one stopped worker has to leave behind: its runs handed over to another worker
- * through heartbeat silence, and none of them lost. Without a takeover the stop hit no
- * run in flight, and the run says nothing about redelivery.
+ * A Valkey that came back empty: the workers found the group of its job streams gone, the group of
+ * each stream was created again exactly once, and its creator resent what waited without a failure.
+ * Several loops may find one group gone; only one of them creates it.
  */
-export function judgeWorkerStop({ activeRootsAtStop, failedAfterStop, restarted, stopped, takeovers, unfinished }) {
-  const check = (id, passed, value) => ({ id, passed, value })
+function groupChecks(workerLog) {
+  return [
+    check('valkey_came_back_empty', workerLog?.refused_streams > 0, workerLog?.refused_streams ?? NOT_MEASURED),
+    check(
+      'one_group_creation_per_stream',
+      Number.isFinite(workerLog?.group_creations)
+        && workerLog.group_creations === workerLog.refused_streams
+        && workerLog.refused_streams_created_once === workerLog.refused_streams,
+      workerLog?.group_creations ?? NOT_MEASURED,
+    ),
+    check('full_round_without_failure', workerLog?.round_failures === 0, workerLog?.round_failures ?? NOT_MEASURED),
+  ]
+}
+
+/**
+ * The runs a stopped worker held as running: each was taken over exactly once, so another worker
+ * carried it on, and it completed. Without such a run the stop hit nothing a takeover could show.
+ */
+function heldRunChecks(heldAtStop, heldRuns) {
+  // Two counts nobody took must not agree by being equally missing.
+  const counted = Number.isFinite(heldAtStop) && heldRuns?.runs === heldAtStop
+  const takenOnce = counted && (heldAtStop === 0 || heldRuns.by_takeovers?.['1'] === heldAtStop)
+  return [
+    check('runs_held_by_the_stopped_worker', heldAtStop > 0, heldAtStop ?? NOT_MEASURED),
+    check('each_held_run_taken_over_once', takenOnce, heldRuns?.by_takeovers ?? NOT_MEASURED),
+    check('each_held_run_completed', counted && heldRuns.completed === heldAtStop, heldRuns?.completed ?? NOT_MEASURED),
+  ]
+}
+
+function notTakenOverTwice(takeovers) {
+  return check(
+    'no_run_taken_over_twice',
+    Number.isFinite(takeovers?.most_per_run) && takeovers.most_per_run <= 1,
+    takeovers?.most_per_run ?? NOT_MEASURED,
+  )
+}
+
+/**
+ * What one stopped worker has to leave behind: each run it held taken over exactly once, through
+ * heartbeat silence and never through the reconcile, since the stream still holds their entries,
+ * and none of them lost.
+ */
+export function judgeWorkerStop({ activeRootsAtStop, failedAfterStop, heldAtStop, heldRuns, lost, restarted, stopped, takeovers, workerLog }) {
   const checks = [
     check('worker_stopped', stopped === true, stopped === true),
     check('worker_restarted', restarted === true, restarted === true),
     check('runs_in_flight_at_the_stop', activeRootsAtStop > 0, activeRootsAtStop),
-    check('runs_handed_over', takeovers > 0, takeovers),
-    check('no_run_lost', unfinished === 0, unfinished),
+    check('runs_handed_over', workerLog?.silence_takeovers > 0, workerLog?.silence_takeovers ?? NOT_MEASURED),
+    check('no_running_job_resent', workerLog?.running_resends === 0, workerLog?.running_resends ?? NOT_MEASURED),
+    ...heldRunChecks(heldAtStop, heldRuns),
+    notTakenOverTwice(takeovers),
+    check('no_run_lost', lost === 0, lost),
     check('no_run_failed_after_the_stop', failedAfterStop === 0, failedAfterStop),
   ]
-  return { checks, passed: checks.every((row) => row.passed) }
+  return { checks, kind: WORKER_STOP.name, passed: checks.every((row) => row.passed) }
+}
+
+/**
+ * What a restart of the job queue's Valkey has to leave behind: run streams that went on
+ * delivering live while it was down, over the 0.3-second poll of the tails, none of them
+ * ended, one warning and one line of return in each API process, wakes heard over the
+ * channel again afterwards. It came back empty, and the job streams were set up again; the
+ * running jobs went on where they ran, none resent and none taken over, and no run was lost or failed.
+ */
+export function judgeValkeyRestart({ apiProcesses, failedAfterStop, liveEventsWhileDown, lost, outageWarnings, restarted, returnLines, runStreamDrops, stopped, takeovers, wakesHeardAfter, workerLog }) {
+  const everyApiProcess = (count) => apiProcesses > 0 && count === apiProcesses
+  const checks = [
+    check('valkey_stopped', stopped === true, stopped === true),
+    check('valkey_restarted', restarted === true, restarted === true),
+    check('streams_delivered_while_down', liveEventsWhileDown > 0, liveEventsWhileDown),
+    check('no_stream_ended', runStreamDrops === 0, runStreamDrops),
+    check('one_warning_per_api_process', everyApiProcess(outageWarnings), outageWarnings),
+    check('read_again_in_every_api_process', everyApiProcess(returnLines), returnLines),
+    check('wakes_over_the_channel_again', wakesHeardAfter > 0, wakesHeardAfter),
+    ...groupChecks(workerLog),
+    check('no_running_job_resent', workerLog?.running_resends === 0, workerLog?.running_resends ?? NOT_MEASURED),
+    check('no_run_taken_over', takeovers?.runs_taken_over === 0, takeovers?.runs_taken_over ?? NOT_MEASURED),
+    check('no_run_lost', lost === 0, lost),
+    check('no_run_failed_after_the_restart', failedAfterStop === 0, failedAfterStop),
+  ]
+  return { checks, kind: VALKEY_RESTART.name, passed: checks.every((row) => row.passed) }
+}
+
+/**
+ * What a Valkey that lost everything and a worker stopped after it have to leave behind: the job
+ * streams set up again as after `valkey-restart`, and every run the worker held taken over exactly
+ * once, the last of them within the limit after the stop, by the reconcile where the restart took
+ * its entry; no run taken over twice, lost or failed.
+ */
+export function judgeValkeyLossWorkerStop({ failedAfterStop, heldAtStop, heldRuns, lost, takeoverSeconds, takeovers, valkeyRestarted, valkeyStopped, workerLog, workerRestarted, workerStopped }) {
+  const checks = [
+    check('valkey_stopped', valkeyStopped === true, valkeyStopped === true),
+    check('valkey_restarted', valkeyRestarted === true, valkeyRestarted === true),
+    check('worker_stopped', workerStopped === true, workerStopped === true),
+    check('worker_restarted', workerRestarted === true, workerRestarted === true),
+    ...groupChecks(workerLog),
+    ...heldRunChecks(heldAtStop, heldRuns),
+    check(
+      'taken_over_within_the_limit',
+      Number.isFinite(takeoverSeconds) && takeoverSeconds <= VALKEY_LOSS_WORKER_STOP.takeoverLimitSeconds,
+      takeoverSeconds ?? NOT_MEASURED,
+    ),
+    notTakenOverTwice(takeovers),
+    check('no_run_lost', lost === 0, lost),
+    check('no_run_failed_after_the_stop', failedAfterStop === 0, failedAfterStop),
+  ]
+  return { checks, kind: VALKEY_LOSS_WORKER_STOP.name, passed: checks.every((row) => row.passed) }
+}
+
+/**
+ * The wakes the API processes heard over the live channel between two probe readings. A
+ * process that started again in between counts from its new start; a reading without the
+ * probe is `not_measured`.
+ */
+export function liveWakesHeard(before, after) {
+  const names = Object.keys(after ?? {}).filter((name) => after[name]?.service === 'api')
+  if (names.length === 0) return NOT_MEASURED
+  let heard = 0
+  for (const name of names) {
+    const first = before?.[name]?.values?.live_wakes_heard
+    const last = after[name]?.values?.live_wakes_heard
+    if (!Number.isFinite(first) || !Number.isFinite(last)) return NOT_MEASURED
+    heard += last >= first ? last - first : last
+  }
+  return heard
+}
+
+/**
+ * When the revocation probe starts, in seconds after the ramp began, and how long it waits at most
+ * for a flowing run: a quarter into the plateau, done before its half, where a disturbance or a
+ * reload wave would start.
+ */
+export function planRevocationProbe(stage) {
+  return { start_seconds: stage.ramp_seconds + stage.plateau_seconds / 4, wait_seconds: stage.plateau_seconds / 4 }
+}
+
+/** The longest time between two frames in a window, its edges counted as frames. */
+export function largestGap(times, from, to) {
+  const points = [from, ...times.filter((at) => at > from && at < to).sort((first, second) => first - second), to]
+  let largest = 0
+  for (let index = 1; index < points.length; index += 1) largest = Math.max(largest, points[index] - points[index - 1])
+  return largest
+}
+
+/** Whether the probe may revoke now: the run flows, and the quiet stream is open and was silent for a keepalive. */
+export function readyToRevoke({ controlFrames, now, quietFrames }) {
+  return quietFrames.length > 0
+    && quietFrames.every((at) => at < now - STREAM_KEEPALIVE_SECONDS * 1000)
+    && largestGap(controlFrames, now - REVOCATION_PROBE.windowBeforeSeconds * 1000, now)
+      <= REVOCATION_PROBE.flowingFrameSeconds * 1000
+}
+
+/**
+ * One revocation, timed on the client's clock in milliseconds: from the answer to the sign-out to
+ * the end of each stream, and whether the probe proves itself. The run's frames come from a second
+ * session of the same account that the sign-out leaves open, so they show the flow after the
+ * revocation too. A stream that did not end has no time; one that ended before the sign-out was
+ * sent (*sentAt*) proves nothing about it.
+ */
+export function revocationReading({ controlFrames, flowingEndedAt, quietEndedAt, quietFrames, revokedAt, sentAt }) {
+  const endedBefore = (at) => Number.isFinite(at) && at < sentAt
+  const since = (at) => (Number.isFinite(at) ? round(Math.max(0, at - revokedAt) / 1000, 3) : NOT_MEASURED)
+  const gap = largestGap(
+    controlFrames,
+    revokedAt - REVOCATION_PROBE.windowBeforeSeconds * 1000,
+    revokedAt + REVOCATION_PROBE.windowAfterSeconds * 1000,
+  )
+  const quietNear = quietFrames.filter((at) => at >= revokedAt - STREAM_KEEPALIVE_SECONDS * 1000).length
+  return {
+    flowing_end_seconds: since(flowingEndedAt),
+    flowing_largest_gap_seconds: round(gap / 1000, 3),
+    flowing_valid: gap <= REVOCATION_PROBE.flowingFrameSeconds * 1000 && !endedBefore(flowingEndedAt),
+    keepalive_seconds: STREAM_KEEPALIVE_SECONDS,
+    quiet_end_seconds: since(quietEndedAt),
+    quiet_frames_near_revocation: quietNear,
+    quiet_valid: quietNear === 0 && !endedBefore(quietEndedAt),
+    status: 'measured',
+  }
+}
+
+function revocationRules(reading) {
+  const ids = ['revocation_ends_flowing_stream', 'revocation_ends_quiet_stream']
+  if (reading?.status !== 'measured') {
+    return ids.map((id) => ({ id, reason: reading?.reason ?? NOT_MEASURED, status: 'failed' }))
+  }
+  // A stream the revocation did not end is red whether or not the probe proved itself.
+  const rule = (id, seconds, valid, invalid, limit, holds) => {
+    if (!Number.isFinite(seconds)) return { id, limit, reason: 'not_ended', status: 'failed' }
+    if (!valid) return { current: seconds, id, limit, reason: invalid, status: 'warning' }
+    return { current: seconds, id, limit, status: holds(seconds, limit) ? 'passed' : 'failed' }
+  }
+  return [
+    rule(ids[0], reading.flowing_end_seconds, reading.flowing_valid, 'flow_not_proven', REVOCATION_PROBE.flowingLimitSeconds, (value, limit) => value < limit),
+    rule(ids[1], reading.quiet_end_seconds, reading.quiet_valid, 'quiet_stream_had_frames', STREAM_KEEPALIVE_SECONDS + REVOCATION_PROBE.quietMarginSeconds, (value, limit) => value <= limit),
+  ]
+}
+
+/**
+ * The promises of the live channel a stage of the new load picture measures. Several viewers of a
+ * run cost no more event reads per wake than one viewer, held against a report at one viewer per
+ * run; whether the API's threads grow with them is said, not judged. An account holds at most one
+ * bundled stream. A revocation ends a flowing stream within a second and a quiet one at its
+ * keepalive. A rule without its reference, and a probe reading that did not prove itself, stand as
+ * a warning; a value that was not measured cannot show that a promise holds and reads as failed.
+ */
+export function judgeLivePromises({ bundledStreamsPerAccount, comparison, picture, references = [], revocation }) {
+  const rules = []
+  if (picture.viewers_per_run > 1) {
+    const atOne = references.filter((reference) => reference?.viewers_per_run === 1)
+    const reads = numbersOf(atOne.map((reference) => reference.event_reads_per_wake))
+    const current = comparison?.event_reads_per_wake
+    if (reads.length === 0) {
+      rules.push({ id: 'event_reads_per_wake', reason: NO_REFERENCE, status: 'warning' })
+    } else if (!Number.isFinite(current)) {
+      rules.push({ id: 'event_reads_per_wake', reason: NOT_MEASURED, status: 'failed' })
+    } else {
+      const limit = round(Math.max(...reads) * (1 + VIEWER_READ_TOLERANCE), 3)
+      rules.push({ current, id: 'event_reads_per_wake', limit, status: current > limit ? 'failed' : 'passed' })
+    }
+    const threads = numbersOf(atOne.map((reference) => reference.threads_per_container_plateau_median?.api))
+    const value = comparison?.threads_per_container_plateau_median?.api
+    if (threads.length === 0 || !Number.isFinite(value)) {
+      const reason = threads.length === 0 ? NO_REFERENCE : NOT_MEASURED
+      rules.push({ id: 'api_threads_do_not_grow_with_viewers', reason, status: 'warning' })
+    } else {
+      const limit = round(Math.max(...threads) * (1 + BASELINE_THREAD_TOLERANCE), 1)
+      rules.push({ current: value, id: 'api_threads_do_not_grow_with_viewers', limit, status: value > limit ? 'warning' : 'passed' })
+    }
+  }
+  if (picture.bundled) {
+    rules.push(Number.isFinite(bundledStreamsPerAccount)
+      ? {
+          current: bundledStreamsPerAccount,
+          id: 'bundled_streams_per_account',
+          limit: 1,
+          status: bundledStreamsPerAccount > 1 ? 'failed' : 'passed',
+        }
+      : { id: 'bundled_streams_per_account', reason: NOT_MEASURED, status: 'failed' })
+  }
+  if (picture.revocation_probe) rules.push(...revocationRules(revocation))
+  return {
+    rules,
+    status: rules.some((rule) => rule.status === 'failed') ? 'failed' : 'passed',
+    warnings: rules.filter((rule) => rule.status === 'warning').map((rule) => rule.id),
+  }
+}
+
+/** How often the streams of one kind dropped, from the `stream_drops` of a metrics summary. */
+export function streamDropsOf(drops, stream) {
+  return Object.entries(drops ?? {})
+    .filter(([key]) => key.startsWith(`${stream}:`))
+    .reduce((sum, [, count]) => sum + count, 0)
 }
 
 /** New connections per minute a run may open beyond what the samplers themselves open. */
@@ -1670,12 +2511,12 @@ export function judgeConnectionBudget(report) {
     }
     const before = report.probes?.idle_end?.[name]?.null_pool_connects
     const after = report.probes?.plateau_end?.[name]?.null_pool_connects
-    const minutes = ((report.ramp?.seconds ?? 0) + (report.plateau?.seconds ?? 0)) / 60
-    if (Number.isFinite(before) && Number.isFinite(after)) {
+    const seconds = report.probes?.connection_window_seconds
+    if (Number.isFinite(before) && Number.isFinite(after) && Number.isFinite(seconds) && seconds > 0) {
       // A worker proves its contract once a minute on a connection of its own.
       // A process that restarted in between counts from its new start.
       const counted = after >= before ? after - before : after
-      const allowed = Math.ceil(minutes) + 2
+      const allowed = Math.ceil(seconds / 60) + 2
       rules.push({
         current: counted,
         id: `one_off_connections:${name}`,
@@ -1710,7 +2551,7 @@ export function judgeConnectionBudget(report) {
   }
 }
 
-export function judgeScenarios({ baseline, connectionBudget, coverage, events, fault, loadApplied, provisioned, residue, successRatioValue, workloadRan }) {
+export function judgeScenarios({ baseline, connectionBudget, coverage, events, fault, livePromises, loadApplied, provisioned, residue, successRatioValue, workloadRan }) {
   const verdict = (id, passed) => ({ id, status: passed ? 'passed' : 'failed' })
   const scenarios = [verdict(SCENARIO.provisioned, provisioned)]
   if (workloadRan) {
@@ -1730,7 +2571,8 @@ export function judgeScenarios({ baseline, connectionBudget, coverage, events, f
     scenarios.push(verdict(SCENARIO.connectionBudget, connectionBudget.status === 'passed'))
   }
   if (baseline) scenarios.push(verdict(SCENARIO.baseline, baseline.status === 'passed'))
-  if (fault) scenarios.push(verdict(SCENARIO.workerStop, fault.passed === true))
+  if (fault) scenarios.push(verdict(faultNamed(fault.kind).scenario, fault.passed === true))
+  if (livePromises) scenarios.push(verdict(SCENARIO.livePromises, livePromises.status === 'passed'))
   return scenarios
 }
 
@@ -1748,18 +2590,27 @@ function phaseSection(phase, metrics) {
   const finished = ['runs_cancelled', 'runs_completed', 'runs_failed', 'runs_unfinished']
     .reduce((sum, name) => sum + (summary.counters[name] ?? 0), 0)
   return {
+    api_threads_per_process: apiThreadsPerProcess(gauges?.containers),
+    bundled_streams_per_account_max: measured(summary.levels.bundled_streams_per_account?.max),
+    live_reads: liveReadsSection(liveReadsBetween(start?.live_reads, end?.live_reads), summary, seconds),
+    lease_renewal: leaseRenewalBetween(start?.lease_renewal, end?.lease_renewal, seconds),
+    runs_list_bytes: summary.bytes.runs_list ?? { n: 0 },
+    wake_stream_length: measured(end?.wake_stream_length),
     checkpoint_bytes_max: gauges?.checkpoint_bytes_max ?? NOT_MEASURED,
     client: summary,
     connections_new_per_minute: rate((row) => row?.pg?.sessions, 60),
     connections_per_container: gauges?.connections_per_container ?? {},
     containers: gauges?.containers ?? {},
     events_delivered_per_second: seconds > 0 ? round(delivered / seconds, 3) : NOT_MEASURED,
+    answer_forwarding: answerForwardingBetween(start?.answer_forwarding, end?.answer_forwarding),
+    event_flush: eventFlushBetween(start?.event_flush, end?.event_flush),
     events_written_per_second: rate((row) => row?.run_events),
     lock_samples: gauges?.lock_samples ?? [],
     postgres: gauges?.postgres ?? {},
     loop_lag: loopLagBetween(start?.loop, end?.loop),
     rollbacks_per_second: rate((row) => row?.pg?.rollbacks),
     runs_finished: finished,
+    runs_table_updates: runsTableUpdates(start?.pg?.runs_table, end?.pg?.runs_table),
     seconds: measured(seconds, 1),
     slots: gauges?.slots ?? {},
     stand_in_calls_per_second: rate((row) => row?.stand_in?.total_calls),
@@ -1773,6 +2624,39 @@ function phaseSection(phase, metrics) {
     transactions_per_second: rate((row) => row?.pg?.commits),
     valkey_commands_per_second: rate((row) => row?.valkey),
     wal_bytes_per_second: rate((row) => row?.pg?.wal),
+  }
+}
+
+/** The threads of the API processes in a phase: the highest peak and the highest median of one process. */
+function apiThreadsPerProcess(containers) {
+  const rows = Object.values(containers ?? {}).filter((row) => row.service === 'api')
+  const highest = (field) => {
+    const values = numbersOf(rows.map((row) => row[field]))
+    return values.length > 0 ? Math.max(...values) : NOT_MEASURED
+  }
+  return { max: highest('threads_max'), median: highest('threads_median') }
+}
+
+/**
+ * What the API read to serve the live streams in a phase. `event_reads` are the reads of new run
+ * events by the tails, one query each, not the replay a stream reads when it opens; `wakes_at_a_tail`
+ * the wakes that reached a tail with viewers; `gate_reads` the frame gates' reads of a viewer's
+ * authorization generation, one query each, at the first frame after each quarter of a second and
+ * at each keepalive. Per viewer means per run stream or run subscription the load held open, its
+ * median over the phase.
+ */
+function liveReadsSection(reads, summary, seconds) {
+  if (!reads) return NOT_MEASURED
+  const viewers = summary.levels.run_viewers?.median
+  const frames = summary.counters.stream_frames ?? 0
+  return {
+    event_reads: reads.event_reads,
+    event_reads_per_viewer_second: seconds > 0 && viewers > 0 ? round(reads.event_reads / seconds / viewers, 4) : NOT_MEASURED,
+    event_reads_per_wake: reads.wakes > 0 ? round(reads.event_reads / reads.wakes, 3) : NOT_MEASURED,
+    gate_reads: reads.gate_reads,
+    gate_reads_per_frame: frames > 0 ? round(reads.gate_reads / frames, 3) : NOT_MEASURED,
+    run_viewers_median: measured(viewers),
+    wakes_at_a_tail: reads.wakes,
   }
 }
 
@@ -1964,6 +2848,91 @@ export function loopLagBetween(first, last) {
   return result
 }
 
+/** What each process's event-flush histograms add up to at this moment, by container. */
+export function eventFlushReadings(probes) {
+  const readings = {}
+  for (const [name, probe] of Object.entries(probes ?? {})) {
+    const flush = probe?.values?.event_flush
+    if (flush?.events && flush?.lock_wait) readings[name] = { events: flush.events, lock_wait: flush.lock_wait }
+  }
+  return readings
+}
+
+/** Events per flush and the mean lock wait of the flushes between two readings, per container. */
+export function eventFlushBetween(first, last) {
+  const result = {}
+  for (const [name, end] of Object.entries(last ?? {})) {
+    const start = first?.[name]
+    if (!start) continue
+    const flushes = end.events.count - start.events.count
+    // A process that restarted inside the window began counting again.
+    if (!(flushes > 0)) continue
+    result[name] = {
+      flushes,
+      events_per_flush: round((end.events.sum - start.events.sum) / flushes, 3),
+      lock_wait_mean_ms: round(((end.lock_wait.sum - start.lock_wait.sum) / flushes) * 1000, 3),
+    }
+  }
+  return result
+}
+
+/** The answer forwarding histogram of each container's probe, by container (`with_probes.py`). */
+export function answerForwardingReadings(probes) {
+  const readings = {}
+  for (const [name, probe] of Object.entries(probes ?? {})) {
+    const forwarding = probe?.values?.answer_forwarding
+    if (forwarding?.buckets) readings[name] = forwarding
+  }
+  return readings
+}
+
+/**
+ * The answer frames each API process handed its viewers between two readings, per container: how many, and the
+ * mean, 50th and 95th percentile of the time from the answer writer to the viewer, in ms. A percentile is the upper
+ * bound of the bucket it falls in, so it errs high, never low; one beyond the last finite bound is `null`.
+ */
+export function answerForwardingBetween(first, last) {
+  const result = {}
+  for (const [name, end] of Object.entries(last ?? {})) {
+    const start = first?.[name]
+    if (!start) continue
+    const frames = end.count - start.count
+    // A process that restarted inside the window began counting again; one that forwarded nothing has no delay.
+    if (!(frames > 0)) continue
+    const bounds = Object.keys(end.buckets)
+      .filter((label) => label !== '+Inf')
+      .sort((left, right) => Number(left) - Number(right))
+    const percentile = (share) => {
+      const label = bounds.find((bound) => end.buckets[bound] - (start.buckets?.[bound] ?? 0) >= share * frames)
+      return label === undefined ? null : round(Number(label) * 1000, 1)
+    }
+    result[name] = {
+      frames,
+      mean_ms: round(((end.sum - start.sum) / frames) * 1000, 1),
+      p50_ms: percentile(0.5),
+      p95_ms: percentile(0.95),
+    }
+  }
+  return result
+}
+
+/** The transient types of a run's stream that carry its live answer rather than its events. */
+export const ANSWER_DELTA_EVENT = 'inqtrix.answer.delta'
+export const STREAM_GAP_EVENT = 'inqtrix.stream.gap'
+export const STREAM_DEGRADED_EVENT = 'inqtrix.stream.degraded'
+
+/**
+ * What a frame of a run's stream counts as: `answer` for a frame of the live answer, `live_gap` for a gap of live
+ * text, `degraded` for a stream that cannot read the live channel, else `event`. Only an `event` counts as one of
+ * the run's events, so the live answer leaves the event rates of a stage comparable with stages before it.
+ */
+export function frameKind(event) {
+  if (event?.type === ANSWER_DELTA_EVENT) return 'answer'
+  if (event?.type === STREAM_GAP_EVENT && event.scope === 'live') return 'live_gap'
+  if (event?.type === STREAM_DEGRADED_EVENT) return 'degraded'
+  return 'event'
+}
+
 /** The worst lag of any serving process in a window, or null without a reading. */
 export function worstLoopLag(lagPerContainer) {
   const values = Object.values(lagPerContainer ?? {}).map((row) => row.p99_ms)
@@ -2046,8 +3015,11 @@ export function buildReport(input) {
     const value = sections.plateau.client.groups?.[name]?.p95_ms
     return Number.isFinite(value) ? value : null
   }
+  const readsPerWake = sections.plateau.live_reads?.event_reads_per_wake
   const comparison = {
     connections_per_container_max: maxima.byService,
+    event_reads_per_wake: Number.isFinite(readsPerWake) ? readsPerWake : null,
+    viewers_per_run: input.loadPicture?.viewers_per_run ?? null,
     threads_per_container_max: maxima.threadsByService,
     threads_per_container_plateau_median: plateauThreadMedians(sections.plateau),
     first_event_p95_ms: groupP95('first_event'),
@@ -2068,6 +3040,9 @@ export function buildReport(input) {
   return {
     active_roots: input.activeRoots ?? NOT_MEASURED,
     baseline: input.baseline ?? { status: 'not_run' },
+    bundled_streams_per_account_max: measured(totals.levels.bundled_streams_per_account?.max),
+    load_picture: input.loadPicture ?? NOT_MEASURED,
+    ...(input.revocationProbe ? { revocation_probe: input.revocationProbe } : {}),
     cancel_probe: input.cancelProbe ?? { status: NOT_MEASURED },
     client: {
       event_loop_delay_ms: input.clientLoop ?? NOT_MEASURED,
@@ -2117,6 +3092,8 @@ export function buildReport(input) {
     },
     plateau: sections.plateau,
     probes: {
+      // The counters also run while outstanding work drains between paired workloads.
+      connection_window_seconds: measured(phases.plateau?.end?.at - phases.idle?.end?.at),
       final: probesSection(input.probes?.final),
       idle_end: probesSection(input.probes?.idle_end),
       plateau_end: probesSection(input.probes?.plateau_end),
@@ -2134,6 +3111,7 @@ export function buildReport(input) {
       rejected: metrics.counter('runs_rejected'),
       started,
       success_ratio: ratio === null ? NOT_MEASURED : round(ratio, 3),
+      takeovers: takeoverSummary(input.runData),
       unfinished: metrics.counter('runs_unfinished'),
     },
     samplers: input.samplers ?? {},

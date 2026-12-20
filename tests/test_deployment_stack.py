@@ -358,6 +358,27 @@ def test_bundled_broker_server_and_probe_share_one_engine_selector(
     assert definition["image"].startswith("${INQTRIX_BROKER_IMAGE:-")
 
 
+def test_job_broker_keeps_nothing_on_disk() -> None:
+    """The job broker writes no append-only file and no snapshot, and its
+    working directory is a tmpfs, so even a ``SAVE`` by hand stays in memory.
+    Postgres is the one durable store: the broker has no volume to back up,
+    and a restart starts it empty."""
+    stack = yaml.safe_load(
+        (_ROOT / "deploy" / "compose" / "compose.stack.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    valkey = stack["services"]["valkey"]
+    command = " ".join(valkey["command"])
+
+    assert "--appendonly no" in command
+    assert '--save ""' in command
+    assert "--appendfsync" not in command
+    assert valkey["tmpfs"] == ["/data"]
+    assert "volumes" not in valkey
+    assert "valkey_data" not in stack["volumes"]
+
+
 def test_direct_tls_uses_one_public_origin_across_runtime_services() -> None:
     stack = yaml.safe_load(
         (_ROOT / "deploy" / "compose" / "compose.stack.yaml").read_text(

@@ -143,7 +143,7 @@ def graph_tools(graph: Any) -> dict[str, str]:
 def kernel_interrupts() -> dict[str, list[str]]:
     """The interrupt kinds the kernel parks on, with the payload keys each needs."""
     from inqtrix.harness.contracts.workflows import CHILDREN_INTERRUPT
-    from inqtrix.agents.kernel.interrupts import translate_kernel_interrupt
+    from inqtrix.harness.runtime.interrupts import translate_kernel_interrupt
     from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT
 
     payloads = (
@@ -206,8 +206,9 @@ def resume_formats() -> dict[str, str]:
     from dataclasses import asdict
 
     from inqtrix.agents.kernel.algorithm import _tool_approval_id
-    from inqtrix.agents.kernel.interrupts import ask_user_clarification_id
-    from inqtrix.harness.contracts.markers import SKILL_INPUTS_RESOLVED_FLAG
+    from inqtrix.agents.kernel.projections.interaction import ask_user_clarification_id
+    from inqtrix.harness.contracts.markers import SKILL_INPUTS_RESOLVED_FLAG, USER_INPUT_FLAG
+    from inqtrix.harness.contracts.ports import INPUT_MESSAGE_PREFIX
     from inqtrix.agents.limit_contract import AgentLimitGate, parse_limit_gate
     from inqtrix.harness import gate_stamp_entry
     from inqtrix.harness import interrupt_config_hash
@@ -229,6 +230,8 @@ def resume_formats() -> dict[str, str]:
     )
     limit_read = parse_limit_gate(SimpleNamespace(clarification_id=limit_id))  # type: ignore[arg-type]
     return {
+        "user_input_flag": USER_INPUT_FLAG,
+        "input_message_prefix": INPUT_MESSAGE_PREFIX,
         "skill_inputs_resolved_flag": SKILL_INPUTS_RESOLVED_FLAG,
         "args_sha256": args_sha256({"query": "Marktlage Wärmepumpen 2026", "limit": 3, "window": {"b": [1, 2], "a": None}}),
         "ask_user_clarification_id": ask_user_clarification_id("run_example", "call_example"),
@@ -274,14 +277,14 @@ def current_shapes() -> dict[str, dict[str, Any]]:
     ]
     for label, autonomy, profile, policy in variants:
         graph = kernel._compiled_graph(
-            autonomy, source_policy=policy, max_tool_calls=30, profile=profile
+            autonomy, source_policy=policy, profile=profile
         )
         graphs[label] = graph_shape(graph)
         variant_tools[label] = graph_tools(graph)
         reducers[label] = graph_reducers(graph)
         tools.update(variant_tools[label])
     # The checkpointer's type list is part of what a stored run resumes into.
-    from inqtrix.agents.checkpointing import CHECKPOINT_TYPES
+    from inqtrix.runs.checkpointing import CHECKPOINT_TYPES
 
     checkpoint_types = [list(entry) for entry in sorted(CHECKPOINT_TYPES)]
     from inqtrix.agents.kernel.projections.editor import EDITOR_READ_MARKER

@@ -3,7 +3,7 @@ artifacts).
 
 Sits between the thin routers in
 :mod:`inqtrix.server.routers.agent_runs` and the store pair behind
-:class:`~inqtrix.agents.control_ports.AgentControlStore`. Responsibilities:
+:class:`~inqtrix.harness.contracts.control.AgentControlStore`. Responsibilities:
 
 * compose interrupt resolutions with the RUN STORE so the decision write
   and the ``waiting -> queued`` flip stay atomic per backend (the store's
@@ -31,6 +31,8 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
+from inqtrix.harness.contracts.budget import BudgetExtension, BudgetMeter
+
 from pydantic import ValidationError
 
 from inqtrix.harness.contracts.ports import (
@@ -46,6 +48,8 @@ from inqtrix.harness.contracts.ports import (
     ClarificationRecord,
 )
 from inqtrix.harness.contracts.ports import ArtifactRecord
+from inqtrix.harness.contracts.ports import ArtifactLocked, ArtifactRevisionConflict
+from inqtrix.source_list import source_list, source_markdown
 from inqtrix.auth.permissions import AuditEntry
 from inqtrix.exceptions import RunNotFound
 from inqtrix.runs.records import RunActive
@@ -57,9 +61,10 @@ from inqtrix.harness.contracts.events import (
 )
 
 if TYPE_CHECKING:
-    from inqtrix.agents.control_ports import AgentControlStore
+    from inqtrix.harness.contracts.control import AgentControlStore
     from inqtrix.auth.principal import Principal, UserContext
     from inqtrix.runs.ports import RunStorePort
+    from inqtrix.services.knowledge_service import KnowledgeService
     from inqtrix.services.editor_persistence_service import (
         EditorPersistenceService,
     )
@@ -281,12 +286,14 @@ class AgentControlService:
         store: "AgentControlStore",
         run_store: "RunStorePort",
         audit: Any = None,
+        knowledge: "KnowledgeService | None" = None,
         editor_persistence: "EditorPersistenceService | None" = None,
         durable: bool = False,
     ) -> None:
         self._store = store
         self._run_store = run_store
         self._audit = audit
+        self._knowledge = knowledge
         self._editor_persistence = editor_persistence
         self._durable = durable
         self._kernel_tools: Callable[[], list[Any]] = _no_kernel_tools
@@ -359,7 +366,8 @@ class AgentControlService:
         without adding another event consumer or persistence layer. The
         cancel route calls it for every run of the cancelled tree
         (:meth:`reconcile_terminal_run_tree`); a run the system ends (binding
-        end, wait sweep and expiry, restart sweep) does not pass through it.
+        end, waiting TTL, restart sweep, stuck-run failsafe, lost execution)
+        gets it from the sweep (:meth:`reconcile_ended_runs`).
 
         Returns:
             ``True`` when the run is cancelled/failed and reconciliation was
@@ -390,6 +398,25 @@ class AgentControlService:
         """Reconcile every run affected by one store-level tree cancel."""
         for run_id in run_ids:
             await self.reconcile_terminal_control_rows(run_id)
+
+    async def reconcile_ended_runs(self) -> None:
+        """The sweep's step after the run store's pass: no ended run keeps an open approval or a canvas ``writing``.
+
+        Every run that holds such a row is checked, and the one that has
+        ended (cancelled or failed, whichever way) gets the cancel route's
+        repair; a run still waiting keeps its rows. One run whose repair
+        fails is logged and left to the next sweep, the others go on.
+        """
+        for run_id in await self._store.runs_with_open_control_rows():
+            try:
+                await self.reconcile_terminal_control_rows(run_id)
+            except Exception as exc:  # noqa: BLE001 - the next sweep retries this run
+                log.warning(
+                    "Settling the control rows of ended run %s failed; the next sweep retries"
+                    " (error_type=%s).",
+                    run_id,
+                    type(exc).__name__,
+                )
 
     # -- approvals --------------------------------------------------------- #
 
@@ -638,6 +665,16 @@ class AgentControlService:
                 raise AgentControlValidationError(
                     [f'Unknown option {option_id!r}.']
                 )
+        from inqtrix.agents.limit_contract import LIMIT_CHOICE_EXTEND, limit_choice, parse_limit_gate
+
+        budget_extension = None
+        gate = parse_limit_gate(clarification)
+        if gate is not None and gate.kind in ("wall_seconds", "model_calls", "tokens", "cost_micros"):
+            choice = limit_choice(option_id or answer or "")
+            if choice is None or not any(option["id"] == choice for option in clarification.options):
+                raise AgentControlValidationError(["Choose a budget limit option."], error_type="invalid_limit_choice")
+            if choice == LIMIT_CHOICE_EXTEND:
+                budget_extension = ("tokens" if gate.kind == "tokens" else BudgetMeter(gate.kind), gate.proposed)
         normalized_answers: dict[str, Any] = {}
         if has_answers:
             normalized_answers = _validated_round_answers(
@@ -667,7 +704,7 @@ class AgentControlService:
                     option_id=normalized_option,
                     answers=normalized_answers,
                     answered_by_user_id=answered_by,
-                    resume=self._resume_callable(run_id, principal),
+                    resume=self._resume_callable(run_id, principal, budget_extension=budget_extension),
                 )
             )
         except Exception as exc:
@@ -855,6 +892,40 @@ class AgentControlService:
         )
         return artifact
 
+    async def export_markdown(
+        self,
+        *,
+        run_id: str,
+        artifact_id: str,
+        expected_revision: int | None,
+        visible_to: "UserContext | None",
+        language: str,
+    ) -> tuple[ArtifactRecord, str]:
+        """Bind the copy and its citations to one authorized artifact snapshot."""
+        artifact, _ = await self._store.get_artifact(run_id, artifact_id)
+        if expected_revision is not None and artifact.revision != expected_revision:
+            raise ArtifactRevisionConflict(artifact.revision)
+        if expected_revision is not None and artifact.status != "ready":
+            raise ArtifactLocked(artifact_id)
+        sources = source_list(artifact.content_markdown, artifact.refs)
+        documents = [ref for group in sources.groups for ref in group if ref.get("document_id")]
+        visible: dict[str, str | None] = {}
+        if documents and self._knowledge is not None:
+            try:
+                visible = await self._knowledge.citation_documents(
+                    {str(ref["document_id"]) for ref in documents}, visible_to=visible_to,
+                )
+            except Exception as exc:
+                log.warning("Citation access could not be established (%s).", type(exc).__name__)
+                raise AgentControlUnavailable("Citation access is unavailable.") from exc
+        allowed = {
+            str(ref["label"]) for ref in documents
+            if ref["document_id"] in visible and ref.get("revision_id") == visible[ref["document_id"]]
+        }
+        return artifact, source_markdown(
+            artifact.content_markdown, sources, allowed=allowed, language=language,
+        )
+
     async def export_artifact(
         self,
         *,
@@ -865,6 +936,9 @@ class AgentControlService:
         principal: "Principal | None",
         caller_user_id: uuid.UUID | None,
         workspace_id: str | None,
+        expected_revision: int | None = None,
+        visible_to: "UserContext | None" = None,
+        language: str = "en",
     ) -> dict[str, Any]:
         """Copy an artifact into a NEW editor document.
 
@@ -879,14 +953,15 @@ class AgentControlService:
             raise AgentControlUnavailable(
                 "Editor persistence is unavailable."
             )
-        artifact, _revisions = await self._store.get_artifact(
-            run_id, artifact_id
+        artifact, markdown = await self.export_markdown(
+            run_id=run_id, artifact_id=artifact_id, expected_revision=expected_revision,
+            visible_to=visible_to, language=language,
         )
         now = time.time()
         document = await self._editor_persistence.save_document(
             id=f"editor-doc-{uuid.uuid4().hex[:16]}",
             title=title or artifact.title or "Agent-Memo",
-            content_markdown=artifact.content_markdown,
+            content_markdown=markdown,
             folder_id=folder_id,
             # Distinct from a native research-report import: the UI reads
             # this + source_run_id to show agent-run provenance.
@@ -942,7 +1017,7 @@ class AgentControlService:
         return _authorize
 
     def _resume_callable(
-        self, run_id: str, principal: "Principal | None"
+        self, run_id: str, principal: "Principal | None", *, budget_extension: BudgetExtension | None = None
     ):
         """The resume hook the store composes its decision write with.
 
@@ -960,6 +1035,8 @@ class AgentControlService:
                     principal.scopes if principal is not None else frozenset()
                 ),
             }
+            if budget_extension is not None:
+                kwargs["budget_extension"] = budget_extension
             if control_write is not None:
                 kwargs["control_write"] = control_write
             return await self._run_store.aresume_run(

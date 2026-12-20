@@ -5,6 +5,11 @@
 
 const de = {
   requestErrors: {
+    admission: {
+      per_user_limit: 'Dein Limit für gleichzeitige Aufträge ist erreicht.',
+      queue_full: 'Die Warteschlange ist voll.',
+      retry: 'Bitte frühestens in {seconds} s erneut versuchen.',
+    },
     generic: 'Die Aktion ist fehlgeschlagen.',
     genericWithStatus: 'Die Aktion ist fehlgeschlagen (HTTP {status}).',
     status: {
@@ -20,6 +25,9 @@ const de = {
       unavailable: 'Der Dienst ist gerade nicht erreichbar. Bitte gleich erneut versuchen.',
     },
     types: {
+      model_unavailable: 'Dieses Modell wird nicht mehr angeboten. Wähle ein anderes Modell oder Auto.',
+      tier_unavailable: 'Diese Arbeitsstufe ist nicht verfügbar. Wähle eine freigegebene Stufe.',
+      cost_checkpoint_unavailable: 'Eine Kostennachfrage erfordert eine Geldgrenze und einen bekannten Modellpreis.',
       archive_immutable: 'Archivierte Inhalte lassen sich nicht ändern.',
       authentication_error: 'Die Anmeldung ist abgelaufen. Bitte erneut anmelden.',
       deletion_in_progress: 'Das wird gerade gelöscht.',
@@ -61,6 +69,11 @@ const de = {
 
 const en = {
   requestErrors: {
+    admission: {
+      per_user_limit: 'You have reached your concurrent request limit.',
+      queue_full: 'The queue is full.',
+      retry: 'Please try again in at least {seconds} s.',
+    },
     generic: 'The action failed.',
     genericWithStatus: 'The action failed (HTTP {status}).',
     status: {
@@ -76,6 +89,9 @@ const en = {
       unavailable: 'The service is unavailable right now. Please try again shortly.',
     },
     types: {
+      model_unavailable: 'This model is no longer available. Choose another model or Auto.',
+      tier_unavailable: 'This work mode is unavailable. Choose an enabled mode.',
+      cost_checkpoint_unavailable: 'A cost checkpoint requires a cost limit and a known model price.',
       archive_immutable: 'Archived content cannot be changed.',
       authentication_error: 'The sign-in has expired. Please sign in again.',
       deletion_in_progress: 'This is being deleted.',

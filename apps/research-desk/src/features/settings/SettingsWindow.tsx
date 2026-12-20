@@ -276,7 +276,7 @@ export function SettingsWindow({ instanceAdmin, onClose, patAvailable, request, 
               <div
                 className={cn('inqtrix-window-swap', section.layout === 'form' && 'inqtrix-window-reading')}
                 data-settings-content={section.id}
-                key={section.id}
+                key={kind === 'admin' && settings.isDemoMode ? `demo-${section.id}` : section.id}
               >
                 <section.Content settings={settings} />
               </div>

@@ -14,16 +14,20 @@ import logging
 import threading
 import time
 import uuid
-from functools import partial
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from fastapi.responses import JSONResponse
 
-from inqtrix.core.constants import MODEL_NAME
+from inqtrix import aio
+from inqtrix.constants import MODEL_NAME
 from inqtrix.core.context import RunContext, RuntimeContext
+from inqtrix.harness.contracts.budget import BudgetAccount, bind_budget_guard
+from inqtrix.quota.models import QuotaDimension
 from inqtrix.harness.contracts.results import RunRequest
-from inqtrix.exceptions import AgentCancelled, AgentTokenBudgetExceeded
+from inqtrix.harness.contracts.errors import AgentCancelled, BudgetExhausted
 from inqtrix.services.agent_context import ResolvedAgentContext
+from inqtrix.services.provider_budget import chat_budget_limits, ephemeral_guard
 from inqtrix.services.request_parsing import request_timeout_seconds
 from inqtrix.settings import AgentSettings
 from inqtrix.urls import sanitize_error
@@ -32,7 +36,9 @@ if TYPE_CHECKING:
     from concurrent.futures import Executor
 
     from inqtrix.auth.principal import Principal
-    from inqtrix.harness.contracts.workflows import WorkflowRegistry
+    from inqtrix.harness.contracts.results import RunResult
+    from inqtrix.harness.contracts.workflows import WorkflowDefinition, WorkflowRegistry
+    from inqtrix.services.quota_service import QuotaService
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +47,67 @@ class ChatLanes(Protocol):
     """The lane a chat turn runs its provider call on."""
 
     ai: "Executor"
+
+
+@dataclass(frozen=True)
+class ChatWork:
+    """The deadline covers execution. Usage is settled even if the caller leaves."""
+
+    execution: asyncio.Future[RunResult]
+    settled: asyncio.Task[BudgetAccount]
+
+    async def result(self, timeout: float) -> RunResult:
+        """Wait for a timely result and its booking without cancelling either."""
+        done, _ = await asyncio.wait((self.execution,), timeout=timeout)
+        if not done:
+            raise asyncio.TimeoutError
+        account = await asyncio.shield(self.settled)
+        result = self.execution.result()
+        result.raw["usage"] = account.measured_usage
+        return result
+
+
+async def start_chat_work(
+    workflow: WorkflowDefinition, request: RunRequest, *, runtime: RuntimeContext, context: RunContext,
+    lanes: ChatLanes, quota_service: QuotaService | None, streamed: bool, incognito: bool,
+) -> ChatWork:
+    """Run and account for one chat request even when its HTTP waiter times out."""
+    from inqtrix.observability.otel import chat_thread_call
+
+    limits = chat_budget_limits(
+        request.mode, token_limit=runtime.settings.quota.max_tokens_per_run if runtime is not None else 0,
+        settings=runtime.settings if runtime is not None else None,
+    )
+    guard = await ephemeral_guard(request.mode, limits)
+
+    def run() -> RunResult:
+        # The executor does not copy the request's context variables.
+        with bind_budget_guard(guard, subject=context.principal):
+            return workflow.runner.run_sync(request, runtime=runtime, context=context)
+
+    execution = asyncio.get_running_loop().run_in_executor(
+        lanes.ai,
+        chat_thread_call(
+            run, mode=request.mode, principal=context.principal, streamed=streamed, incognito=incognito,
+        ),
+    )
+
+    async def settle() -> BudgetAccount:
+        try:
+            await asyncio.wait((execution,))
+            if not execution.cancelled():
+                execution.exception()  # A departed waiter cannot retrieve a late failure.
+        finally:
+            account = await aio.on_process_loop(guard.fold_snapshot())
+            receipt = account.last_settlement
+            if quota_service is not None and receipt.llm_tokens:
+                await quota_service.record(context.principal, QuotaDimension.LLM_TOKENS, receipt.llm_tokens)
+        return account
+
+    task = asyncio.create_task(settle(), name="inqtrix-chat")
+    # A caller that left the connection will not retrieve the task's exception.
+    task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    return ChatWork(execution, task)
 
 
 class ChatService:
@@ -76,6 +143,7 @@ class ChatService:
         cancel_event: "threading.Event | None" = None,
         incognito: bool = False,
         ui_language: str = "",
+        quota_service: QuotaService | None = None,
     ) -> JSONResponse | dict[str, Any]:
         """Run the agent and build the OpenAI-compatible payload.
 
@@ -99,6 +167,7 @@ class ChatService:
                 answers 499 — visibly, though nobody receives it.
             incognito: Keep the turn's content out of every span it
                 records (metadata, usage and codes only).
+            quota_service: Books usage when the worker finishes, independently of the HTTP deadline.
             ui_language: Interface language of a knowledge ask, the
                 answer language where the question leaves it open.
 
@@ -126,32 +195,19 @@ class ChatService:
         )
 
         async with semaphore:
-            loop = asyncio.get_running_loop()
-            # Root span for the chat request, opened INSIDE the executor
-            # thread (run_in_executor copies no contextvars) so every
-            # provider span of this turn nests under it. Shared with the
-            # OpenAI-compatible streaming mouth — ONE definition.
-            from inqtrix.observability.otel import chat_thread_call
-
+            work = await start_chat_work(
+                workflow, run_request, runtime=self._runtime, context=run_context, lanes=lanes,
+                quota_service=quota_service, streamed=False, incognito=incognito,
+            )
             try:
-                agent_result = await asyncio.wait_for(
-                    loop.run_in_executor(
-                        lanes.ai,
-                        chat_thread_call(
-                            partial(
-                                workflow.runner.run_sync,
-                                run_request,
-                                runtime=self._runtime,
-                                context=run_context,
-                            ),
-                            mode=resolved.mode,
-                            principal=principal,
-                            incognito=incognito,
-                        ),
-                    ),
-                    timeout=request_timeout_seconds(chat_agent_settings),
-                )
+                agent_result = await work.result(request_timeout_seconds(chat_agent_settings))
+            except asyncio.CancelledError:
+                if cancel_event is not None:
+                    cancel_event.set()
+                raise
             except asyncio.TimeoutError:
+                if cancel_event is not None:
+                    cancel_event.set()
                 log.warning(
                     "Chat request timed out after %ds (mode=%s); the client gets 504.",
                     int(request_timeout_seconds(chat_agent_settings)),
@@ -160,22 +216,13 @@ class ChatService:
                 return JSONResponse(
                     status_code=504,
                     content={"error": {
-                        "message": "Recherche-Request Timeout",
+                        "message": "Chat request timed out.",
                         "type": "timeout_error",
                     }},
                 )
-            except AgentTokenBudgetExceeded as exc:
-                # Subclass of AgentCancelled with a DIFFERENT meaning: a
-                # resource stop, never a client disconnect. Its usage
-                # snapshot keeps quota truthful.
-                response = JSONResponse(
-                    status_code=502,
-                    content={"error": {
-                        "message": sanitize_error(exc),
-                        "type": "token_budget_exceeded",
-                    }},
-                )
-                response.inqtrix_usage = dict(exc.usage or {})  # type: ignore[attr-defined]
+            except BudgetExhausted as exc:
+                response = JSONResponse(status_code=502, content={"error": exc.public_error()})
+                response.inqtrix_usage = work.settled.result().measured_usage  # type: ignore[attr-defined]
                 return response
             except AgentCancelled as exc:
                 if cancel_event is None or not cancel_event.is_set():
@@ -193,10 +240,7 @@ class ChatService:
                         }},
                     )
                 log.warning(
-                    "Chat request cancelled after client disconnect; response "
-                    "discarded. Tokens of calls this request finished are not charged"
-                    " to the quota; the usage ledger records them. A call cut off by the"
-                    " disconnect reports none."
+                    "Chat request cancelled after client disconnect. Reported usage is retained."
                 )
                 return JSONResponse(
                     status_code=499,
@@ -250,9 +294,7 @@ class ChatService:
                         }
                     },
                 )
-                # The route owns quota recording for non-streaming calls.  A
-                # typed private projection preserves consumed usage without
-                # leaking it into the public error envelope.
+                # The route needs usage for the audit row, outside the public envelope.
                 response.inqtrix_usage = dict(usage)  # type: ignore[attr-defined]
                 return response
             model_resolution = (

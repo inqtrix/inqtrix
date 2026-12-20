@@ -19,6 +19,7 @@ from typing import Any, Callable
 import pytest
 
 from inqtrix.auth.principal import Principal, UserContext
+from inqtrix.harness.contracts.workflows import ChildOutcome, ChildStatus
 from inqtrix.runs.memory_store import RunStore
 from inqtrix.runs.records import RunStatus
 from tests._run_bodies import on_lane
@@ -57,6 +58,7 @@ def _submit_child(
     work,
     *,
     created_by_user_id: uuid.UUID | None = None,
+    task_id: str = "",
 ) -> str:
     summary = store.submit(
         mode="research",
@@ -68,6 +70,9 @@ def _submit_child(
         parent_run_id=parent_id,
         root_run_id=parent_id,
         created_by_user_id=created_by_user_id,
+        # The delegating call's task, as a batch names it: the link that
+        # projects the child's events into its parent's log.
+        request_payload={"body": {"parent_task_id": task_id}} if task_id else None,
     )
     return summary["run_id"]
 
@@ -77,7 +82,8 @@ class _SegmentedParent:
 
     Mirrors the checkpointed algorithm: the first dispatch submits the
     children and parks ``waiting_for_children``; the re-dispatch (after
-    the store woke the run) completes.
+    the store woke the run) reads where each child stands, as the
+    parent's child port does, and completes.
     """
 
     def __init__(
@@ -95,6 +101,7 @@ class _SegmentedParent:
         # per-user cap test relies on that inheritance.
         self.child_sub = child_sub
         self.child_ids: list[str] = []
+        self.outcomes: list[ChildStatus] = []
         self.segments = 0
         self.run_id = ""
 
@@ -105,13 +112,14 @@ class _SegmentedParent:
         self.run_id = handle.run_id
         self.segments += 1
         if self.segments == 1:
-            for work in self.child_works:
+            for index, work in enumerate(self.child_works):
                 self.child_ids.append(
                     _submit_child(
                         self.store,
                         self.run_id,
                         work,
                         created_by_user_id=self.child_sub,
+                        task_id=f"call_batch:{index}",
                     )
                 )
             if self.park_gate is not None:
@@ -120,7 +128,151 @@ class _SegmentedParent:
                 assert self.park_gate.wait(timeout=5.0)
             handle.wait(RunStatus.WAITING_FOR_CHILDREN)
             return
+        rows = {row["run_id"]: row for row in self.store.children(self.run_id)}
+        self.outcomes = [
+            ChildOutcome.from_row(child_id, rows[child_id]).status
+            for child_id in self.child_ids
+        ]
         handle.complete({"answer": "fertig", "metrics": {}})
+
+
+def _stopped_child(handle) -> None:
+    """A child that works until it is asked to stop."""
+    assert handle.cancel_event.wait(timeout=5.0)
+    handle.cancel("client_requested_cancel")
+
+
+def test_a_stopped_child_leaves_its_sibling_and_its_parent_running() -> None:
+    """The stop of one child ends that child alone: its sibling works on and the parent goes on waiting."""
+    store = _store(max_concurrent=3)
+    release_sibling = threading.Event()
+
+    def sibling(handle) -> None:
+        assert release_sibling.wait(timeout=5.0)
+        handle.complete({"answer": "zwei", "metrics": {}})
+
+    parent = _SegmentedParent(store, [_stopped_child, sibling])
+    parent.run_id = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="Agent-Auftrag",
+        stack_name="default",
+        work=on_lane(parent),
+        kind="agent",
+    )["run_id"]
+    try:
+        _wait_until(lambda: store.get(parent.run_id)["status"] == "waiting_for_children")
+        _wait_until(
+            lambda: [store.get(child_id)["status"] for child_id in parent.child_ids]
+            == ["running", "running"]
+        )
+        store.cancel(parent.child_ids[0])
+        _wait_until(lambda: store.get(parent.child_ids[0])["status"] == "cancelled")
+        assert store.get(parent.child_ids[1])["status"] == "running"
+        assert store.get(parent.run_id)["status"] == "waiting_for_children"
+    finally:
+        release_sibling.set()
+    _wait_until(lambda: store.get(parent.run_id)["status"] == "completed")
+    assert parent.outcomes == [ChildStatus.CANCELLED, ChildStatus.COMPLETED]
+
+
+def test_the_parent_wakes_when_its_last_child_was_stopped_and_reads_it_cancelled() -> None:
+    """A stop that ends the last running child wakes the parent, which reads that child as cancelled."""
+    store = _store(max_concurrent=3)
+
+    def sibling(handle) -> None:
+        handle.complete({"answer": "zwei", "metrics": {}})
+
+    parent = _SegmentedParent(store, [_stopped_child, sibling])
+    parent.run_id = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="Agent-Auftrag",
+        stack_name="default",
+        work=on_lane(parent),
+        kind="agent",
+    )["run_id"]
+    _wait_until(lambda: store.get(parent.run_id)["status"] == "waiting_for_children")
+    _wait_until(
+        lambda: [store.get(child_id)["status"] for child_id in parent.child_ids]
+        == ["running", "completed"]
+    )
+    # The sibling ended first: only the child about to be stopped keeps the parent waiting.
+    assert store.get(parent.run_id)["status"] == "waiting_for_children"
+
+    store.cancel(parent.child_ids[0])
+
+    _wait_until(lambda: store.get(parent.run_id)["status"] == "completed")
+    assert parent.segments == 2
+    assert parent.outcomes == [ChildStatus.CANCELLED, ChildStatus.COMPLETED]
+
+
+def _stop_rows(store: RunStore, parent_id: str, child_id: str) -> list[str]:
+    """The stop rows of one child in its parent's log: the request and the end, in order."""
+    subscription = store.subscribe(parent_id)
+    try:
+        return [
+            event["data"]["event_type"]
+            for event in subscription.replay
+            if event["type"] == "inqtrix.agent.child.progress"
+            and event["data"]["child_run_id"] == child_id
+            and event["data"]["event_type"]
+            in {"inqtrix.run.cancel_requested", "inqtrix.run.cancelled"}
+        ]
+    finally:
+        subscription.close()
+
+
+def test_the_stop_of_a_running_child_reaches_the_parent_log_before_its_end() -> None:
+    """The parent's log says that a child was asked to stop while the child still runs.
+
+    One row for the request; the end adds the row it always did, nothing else.
+    """
+    store = _store(max_concurrent=3)
+    may_end = threading.Event()
+    release_sibling = threading.Event()
+
+    def stopped(handle) -> None:
+        assert handle.cancel_event.wait(timeout=5.0)
+        assert may_end.wait(timeout=5.0)
+        handle.cancel("client_requested_cancel")
+
+    def sibling(handle) -> None:
+        assert release_sibling.wait(timeout=5.0)
+        handle.complete({"answer": "zwei", "metrics": {}})
+
+    parent = _SegmentedParent(store, [stopped, sibling])
+    parent.run_id = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="Agent-Auftrag",
+        stack_name="default",
+        work=on_lane(parent),
+        kind="agent",
+    )["run_id"]
+    try:
+        _wait_until(lambda: store.get(parent.run_id)["status"] == "waiting_for_children")
+        _wait_until(
+            lambda: [store.get(child_id)["status"] for child_id in parent.child_ids]
+            == ["running", "running"]
+        )
+        stopped_id = parent.child_ids[0]
+
+        store.cancel(stopped_id)
+
+        assert store.get(stopped_id)["status"] == "running"
+        assert _stop_rows(store, parent.run_id, stopped_id) == ["inqtrix.run.cancel_requested"]
+        may_end.set()
+        _wait_until(lambda: store.get(stopped_id)["status"] == "cancelled")
+        assert _stop_rows(store, parent.run_id, stopped_id) == [
+            "inqtrix.run.cancel_requested",
+            "inqtrix.run.cancelled",
+        ]
+        assert _stop_rows(store, parent.run_id, parent.child_ids[1]) == []
+    finally:
+        may_end.set()
+        release_sibling.set()
+    _wait_until(lambda: store.get(parent.run_id)["status"] == "completed")
 
 
 def test_children_run_through_a_single_slot_without_deadlock() -> None:
@@ -346,15 +498,7 @@ def test_per_user_cap_bounds_only_the_noisy_subject() -> None:
 
 
 def test_per_user_cap_ignores_parked_runs() -> None:
-    """A parked agent parent must not eat its owner's fairness budget.
-
-    Cap 2, sub user-a. The parent is submitted (RUNNING=1) and submits
-    its child (RUNNING=2 briefly), then parks. After the park user-a's
-    counted in-flight is just the RUNNING child (=1) — the WAITING
-    parent is excluded. Proof: one more user-a run is admitted (1<2);
-    if the parked parent still counted it would be 2>=2 and rejected.
-    A third run then trips the cap, and finishing the tree frees it.
-    """
+    """A parked root and its executing child both leave the two personal slots free."""
     from inqtrix.runs.records import RunPerUserLimit
 
     store = _store(max_concurrent=3, max_concurrent_per_user=2)
@@ -398,14 +542,12 @@ def test_per_user_cap_ignores_parked_runs() -> None:
             )["status"]
             == "waiting_for_children"
         )
-        # Parked parent excluded: counted in-flight is the child only,
-        # so this run is admitted (would be rejected if parked counted).
         submit_filler()
-        # Now child + filler = 2 = cap: the next one trips it.
+        submit_filler()
         with pytest.raises(RunPerUserLimit):
             submit_filler()
-        # Release everything: the tree completes and the budget frees.
         hold_child.set()
+        _wait_until(lambda: store.get(parent.run_id, visible_to=_visible_to(USER_A))["status"] == "queued")
         hold_filler.set()
         _wait_until(
             lambda: store.get(
@@ -428,55 +570,77 @@ def test_per_user_cap_ignores_parked_runs() -> None:
         hold_filler.set()
 
 
-def test_per_user_cap_excludes_agent_parents() -> None:
-    """A1xA1.3 review fix: an agent PARENT must not count against the cap.
-
-    The parent is RUNNING while it submits its children; counting it
-    would make it contend against its own children for the user's budget
-    (self-starvation). Only slot-occupying standard runs + agent children
-    count, so a RUNNING agent parent leaves the full cap free.
-    """
+def test_the_root_counts_once_and_its_children_always_fit_the_personal_limit():
     from inqtrix.runs.records import RunPerUserLimit
 
-    store = _store(max_concurrent=4, max_concurrent_per_user=2)
-    hold = threading.Event()
+    store = _store(max_concurrent=4, max_concurrent_per_user=1)
+    release = threading.Event()
+    child_started = threading.Event()
 
-    def blocking(handle) -> None:
-        hold.wait(timeout=10.0)
-        handle.complete({"answer": "ok", "metrics": {}})
+    def blocking(handle):
+        assert release.wait(timeout=5)
+        handle.complete({"answer": "ok"})
+
+    def child(handle):
+        child_started.set()
+        blocking(handle)
+
+    def root():
+        return store.submit(
+            mode="research", workflow_contract=1, question="Agent", stack_name="default",
+            work=on_lane(blocking), kind="agent", created_by_user_id=USER_A,
+        )["run_id"]
 
     try:
-        # A RUNNING agent parent (kind='agent') owned by user-a.
-        store.submit(
-            mode="research",
-            workflow_contract=1,
-            question="Agent",
-            stack_name="default",
-            work=on_lane(blocking),
-            kind="agent",
-            created_by_user_id=USER_A,
-        )
-        # The parent does NOT consume user-a's budget: both standard runs
-        # are admitted despite the parent running.
-        store.submit(
-            mode="research",
-            workflow_contract=1,
-            question="F", stack_name="default", work=on_lane(blocking),
-            created_by_user_id=USER_A,
-        )
-        store.submit(
-            mode="research",
-            workflow_contract=1,
-            question="F", stack_name="default", work=on_lane(blocking),
-            created_by_user_id=USER_A,
-        )
-        # Now 2 standard runs = cap: the third trips it (parent still free).
+        parent = root()
         with pytest.raises(RunPerUserLimit):
-            store.submit(
-                mode="research",
-                workflow_contract=1,
-                question="F", stack_name="default", work=on_lane(blocking),
-                created_by_user_id=USER_A,
-            )
+            root()
+        _submit_child(store, parent, child, created_by_user_id=USER_A)
+        assert child_started.wait(3)
     finally:
-        hold.set()
+        release.set()
+
+
+@pytest.mark.parametrize("expire", [False, True])
+def test_a_cancelled_parent_keeps_its_account_until_the_last_child_settles(expire):
+    from inqtrix.harness import BUDGET_TRANSITIONS
+    from inqtrix.harness.contracts.budget import BudgetLimits, RootBudget
+    from inqtrix.runs.records import RunActive
+
+    store = _store(max_concurrent=2)
+    store.budget_transitions = BUDGET_TRANSITIONS
+    stopping, release = threading.Event(), threading.Event()
+
+    def child(handle):
+        assert handle.cancel_event.wait(5)
+        stopping.set()
+        assert release.wait(5)
+        handle.cancel("parent_cancelled")
+
+    parent = _SegmentedParent(store, [child])
+    rid = store.submit(
+        mode="agent_kernel", workflow_contract=1, question="Auftrag", stack_name="default",
+        kind="agent", work=on_lane(parent), root_budget=RootBudget(tier="tief", limits=BudgetLimits()),
+    )["run_id"]
+    try:
+        _wait_until(lambda: store.get(rid)["status"] == "waiting_for_children")
+        _wait_until(lambda: store.get(parent.child_ids[0])["status"] == "running")
+        store.cancel(rid)
+        assert stopping.wait(5)
+        assert store.get(rid)["status"] == "cancelled"
+        if expire:
+            with store._lock:
+                store._records[rid].finished_monotonic -= 60
+            store.sweep()
+        else:
+            with pytest.raises(RunActive):
+                store.delete(rid)
+        assert store.budget_accounts[rid].children_active == 1
+    finally:
+        release.set()
+    _wait_until(lambda: store.budget_accounts[parent.child_ids[0]].folded)
+    if expire:
+        store.sweep()
+    else:
+        store.delete(rid)
+    assert rid not in store.budget_accounts

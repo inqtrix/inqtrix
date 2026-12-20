@@ -8,15 +8,11 @@ from pydantic import ValidationError
 from inqtrix.settings import AgentSettings, QueueSettings, ServerSettings
 
 
-def test_agent_depth_is_normalized_once_at_settings_boundary() -> None:
-    """Engines receive the canonical token instead of repeating fallbacks."""
-    assert AgentSettings(DEPTH=" Deep ").depth == "deep"
-
-
-def test_agent_depth_rejects_unknown_values() -> None:
-    """A typo must fail visibly instead of silently becoming normal depth."""
-    with pytest.raises(ValidationError):
-        AgentSettings(DEPTH="thorough")
+def test_agent_execution_choices_read_both_environment_settings(monkeypatch):
+    monkeypatch.setenv("AGENT_TIER", "schnell")
+    monkeypatch.setenv("AGENT_MAX_TIER", "standard")
+    agent = AgentSettings()
+    assert (agent.tier, agent.max_tier) == ("schnell", "standard")
 
 
 class TestServerSettings:

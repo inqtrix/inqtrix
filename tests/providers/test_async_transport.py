@@ -48,10 +48,14 @@ from inqtrix.providers import azure_web_search as foundry_module
 from inqtrix.providers import perplexity as perplexity_module
 from inqtrix.providers.azure_web_search import AzureFoundryWebSearch
 from inqtrix.providers.perplexity import PerplexitySearch
-from inqtrix.exceptions import AgentModelCapacityError, AzureOpenAIAPIError
+from inqtrix.exceptions import AzureOpenAIAPIError
+from inqtrix.harness.contracts.errors import AgentModelCapacityError
 from openai import APIStatusError
 
 from tests.providers._sdk_transport import sdk_async_client, sdk_async_transport
+
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
 
 # A handler reads the request of either stack (``httpx2`` for the SDK clients,
 # ``httpx`` for our own adapters); both share the request interface.
@@ -118,7 +122,7 @@ def test_each_request_is_one_attempt_of_the_one_loop() -> None:
     assert [notice["status_code"] for notice in notices] == [503, 503]
 
 
-def test_a_rate_limit_is_an_attempt_like_any_other() -> None:
+def test_a_throttle_is_physical_but_does_not_spend_the_error_allowance() -> None:
     gateway = Gateway(_error(429), _completion())
     llm = _openai(gateway)
     budget = ProviderAttemptBudget()
@@ -127,7 +131,7 @@ def test_a_rate_limit_is_an_attempt_like_any_other() -> None:
         assert llm.complete("Frage") == "ok"
 
     assert len(gateway.requests) == 2
-    assert budget.used == 2
+    assert budget.admissions == 2 and budget.used == 1
 
 
 @pytest.mark.parametrize("failure", [httpx2.ConnectError, httpx2.ReadTimeout], ids=["connect", "read-timeout"])
@@ -323,6 +327,18 @@ def _cohere(handler: Handler, *, timeout: float = 60.0) -> CohereRerank:
     )
     reranker._client_kwargs["transport"] = httpx.MockTransport(handler)
     return reranker
+
+
+def test_a_model_rerank_reports_retries_to_the_retrieval_step():
+    from inqtrix.providers.rerankers import LLMReranker
+
+    gateway = Gateway(_error(503), _completion('{"ranking":[2,1]}'))
+    reranker = LLMReranker(_openai(gateway))
+    notices = []
+    with observe_retries("rerank", notices.append):
+        [first] = reranker.rerank("question", ["a", "b"], top_n=1)
+    assert first.index == 1
+    assert [notice["status_code"] for notice in notices] == [503]
 
 
 def test_each_rerank_request_is_one_attempt_of_the_one_loop() -> None:
@@ -557,7 +573,7 @@ def test_the_generation_counts_the_requests_of_its_call() -> None:
     assert span.attributes[semconv.observation_metadata_key("attempts")] == 3
 
 
-def test_a_provider_outside_the_attempt_hook_reports_no_attempts() -> None:
+def test_a_simple_provider_reports_exactly_one_attempt() -> None:
     from inqtrix.observability import semconv
     from inqtrix.providers.base import LLMProvider, LLMResponse
 
@@ -576,7 +592,7 @@ def test_a_provider_outside_the_attempt_hook_reports_no_attempts() -> None:
     assert traced.complete_with_metadata("Frage").content == "ok"
 
     (span,) = exporter.get_finished_spans()
-    assert semconv.INQTRIX_PROVIDER_ATTEMPTS not in span.attributes
+    assert span.attributes[semconv.INQTRIX_PROVIDER_ATTEMPTS] == 1
 
 
 def test_thinking_reports_the_raised_output_budget_not_the_callers() -> None:
@@ -621,7 +637,7 @@ class _Recorder:
 
 def _probe_call(send: Callable[[], Awaitable[str]], *, model: str = "m", seconds: float = 5.0) -> Awaitable[str]:
     return call_with_retries(
-        send,
+        lambda _settlement: send(),
         provider_label="Probe",
         model=model,
         operation="chat",
@@ -693,6 +709,30 @@ def test_azure_and_bedrock_report_the_budget_they_send() -> None:
     azure_sent = json.loads(gateway.requests[0].content)
     assert azure_seen.infos[0].max_output_tokens == azure_sent[azure._token_budget_parameter] == 222
     assert bedrock_seen.infos[0].max_output_tokens == sent_params[0]["inferenceConfig"]["maxTokens"] == 333
+
+
+def test_a_broken_response_is_unmeasured_even_when_the_retry_succeeds():
+    seen = _Recorder()
+
+    async def send():
+        if len(seen.infos) == 1:
+            raise httpx.ReadError("connection closed")
+        return "ok"
+
+    with bind_attempt_observer(seen):
+        assert asyncio.run(_probe_call(send)) == "ok"
+    assert [outcome.status for outcome in seen.outcomes] == ["unknown", "ok"]
+
+
+def test_a_transport_timeout_before_the_deadline_keeps_its_own_cause():
+    seen = _Recorder()
+
+    async def timeout():
+        raise TimeoutError("transport timed out")
+
+    with bind_attempt_observer(seen), pytest.raises(TimeoutError, match="transport timed out"):
+        asyncio.run(_probe_call(timeout))
+    assert [outcome.status for outcome in seen.outcomes] == ["unknown"]
 
 
 def test_an_attempt_the_deadline_cuts_off_is_unknown() -> None:
@@ -768,7 +808,7 @@ def test_a_server_error_that_names_its_wait_is_retried_after_it(monkeypatch: pyt
 
 def test_a_cancelled_run_closes_the_request_it_waits_for() -> None:
     """The waiting caller ends the request at once instead of waiting for its answer."""
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
     from inqtrix.providers.base import provider_cancel_scope
 
     cancelled = threading.Event()
@@ -911,17 +951,17 @@ def test_a_cancelled_call_closes_its_request_and_ends_as_unknown(build: Callable
 
 
 def test_observers_see_a_rate_limit_and_a_last_failed_attempt() -> None:
-    """429, 503, 503: three attempts, the last one fails for good and announces no retry."""
-    gateway = Gateway(_error(429), _error(503), _error(503))
+    """Each throttle and transport failure is visible. The final failure announces no retry."""
+    gateway = Gateway(_error(429), _error(503), _error(503), _error(503))
     llm = _openai(gateway)
     seen = _Recorder()
 
     with bind_attempt_observer(seen), pytest.raises((APIStatusError, AgentModelCapacityError, AzureOpenAIAPIError)):
         llm.complete("Frage")
 
-    assert [info.attempt for info in seen.infos] == [1, 2, 3]
-    assert [outcome.status for outcome in seen.outcomes] == ["failed", "failed", "failed"]
-    assert [(outcome.retry or {}).get("status_code") for outcome in seen.outcomes] == [429, 503, None]
+    assert [info.attempt for info in seen.infos] == [1, 2, 3, 4]
+    assert [outcome.status for outcome in seen.outcomes] == ["failed"] * 4
+    assert [(outcome.retry or {}).get("status_code") for outcome in seen.outcomes] == [429, 503, 503, None]
 
 
 def test_a_chat_generation_shows_the_output_budget_it_sent() -> None:
@@ -1013,3 +1053,86 @@ def test_importing_the_package_loads_the_client_resources_the_adapters_call() ->
     assert done.returncode == 0, done.stderr[-2000:]
     assert done.stdout.strip().splitlines()[-1] == "[True, True, True]"
 
+
+
+@pytest.mark.parametrize("build, success", [
+    (_openai, _completion), (_anthropic, _message), (_foundry, _search_answer), (_perplexity, _search_answer),
+])
+def test_transport_rejection_and_the_following_usage_are_separate(build, success):
+    gateway = Gateway(_error(429), success())
+    adapter = build(gateway)
+    seen = _Recorder()
+    with bind_attempt_observer(seen):
+        if build in (_foundry, _perplexity):
+            adapter.search("Frage")
+        else:
+            adapter.complete("Frage")
+    refusal, answer = seen.outcomes
+    assert not refusal.sent and refusal.usage.input_tokens is None
+    assert answer.sent and (answer.usage.input_tokens, answer.usage.output_tokens) == (3, 2)
+
+
+def test_a_throttled_reply_that_reports_usage_keeps_the_report():
+    charged = httpx.Response(429, json={
+        "error": {"message": "busy"}, "usage": {"prompt_tokens": 2, "completion_tokens": 0},
+    })
+    seen = _Recorder()
+    with bind_attempt_observer(seen):
+        _openai(Gateway(charged, _completion())).complete("question")
+    first, _ = seen.outcomes
+    assert first.sent and (first.usage.input_tokens, first.usage.output_tokens) == (2, 0)
+
+
+def test_the_search_attempt_keeps_usage_when_a_filter_withholds_the_answer():
+    result = _search_answer().json()
+    result.update(status="incomplete", incomplete_details={"reason": "content_filter"}, output=[
+        {"type": "web_search_call", "id": "a", "status": "completed"},
+        {"type": "web_search_call", "id": "b", "status": "completed"},
+    ])
+    seen = _Recorder()
+    with bind_attempt_observer(seen):
+        reply = _foundry(Gateway(httpx.Response(200, json=result))).search("question")
+    assert not reply.answer and reply.notices[0].code == "content_filter"
+    usage = seen.outcomes[0].usage
+    assert (usage.input_tokens, usage.output_tokens, usage.search_tool_calls) == (3, 2, 2)
+
+
+def test_a_search_cache_hit_reuses_the_answer_but_never_the_bill(monkeypatch):
+    from inqtrix.observability.content import ContentCapturePolicy
+    from inqtrix.providers.tracing import instrument_search
+
+    rows = []
+    monkeypatch.setattr("inqtrix.providers.tracing._usage_sink", lambda **row: rows.append(row))
+    gateway = Gateway(_search_answer())
+    provider = instrument_search(_perplexity(gateway), policy=ContentCapturePolicy(
+        configured_capture=False, max_attr_bytes=32_768,
+    ))
+    with count_attempts() as count:
+        first = provider.search("Frage")
+        again = provider.search("Frage")
+    assert len(gateway.requests) == count.value == 1
+    assert (again.answer, again.sources) == (first.answer, first.sources)
+    assert (first.prompt_tokens, first.completion_tokens) == (3, 2)
+    assert (again.prompt_tokens, again.completion_tokens) == (0, 0)
+    assert [(row["input_tokens"], row["output_tokens"]) for row in rows] == [(3, 2)]
+
+
+def test_native_throttle_usage_includes_cache_writes_and_reads():
+    usage = {"inputTokens": 2, "outputTokens": 3, "cacheReadInputTokens": 5, "cacheWriteInputTokens": 7}
+    refused = _throttled("ThrottlingException")
+    refused.response["usage"] = usage
+    mocked = iter([refused, _converse()])
+
+    def send(**params):
+        item = next(mocked)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    seen = _Recorder()
+    with bind_attempt_observer(seen):
+        _bedrock(send).complete("question")
+    first, _ = seen.outcomes
+    assert first.sent
+    assert (first.usage.input_tokens, first.usage.output_tokens) == (14, 3)
+    assert (first.usage.cache_read_tokens, first.usage.cache_creation_tokens) == (5, 7)

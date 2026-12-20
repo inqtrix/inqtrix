@@ -1469,6 +1469,31 @@ class KnowledgeService:
             )
         return matches[0]
 
+    async def citation_documents(
+        self, ids: set[str], *, visible_to: "UserContext | None",
+    ) -> dict[str, str | None]:
+        """Current readable document revisions, without fetching their contents."""
+        if not ids or (visible_to is not None and self._authorization is None):
+            return {}
+        store = self._knowledge.store
+        optimized = getattr(store, "visible_citation_documents", None)
+        if callable(optimized):
+            return await optimized(ids, actor_user_id=self._actor_user_id(visible_to))
+        headers = await store.citation_document_headers(ids)
+        readable: dict[str, bool] = {}
+        result: dict[str, str | None] = {}
+        for key, (collection, revision) in headers.items():
+            if collection.id not in readable:
+                try:
+                    await self.collection_access(collection, visible_to)
+                except CollectionNotFound:
+                    readable[collection.id] = False
+                else:
+                    readable[collection.id] = True
+            if readable[collection.id] and not await self._document_deletion_active(key):
+                result[key] = revision
+        return result
+
     async def get_document(
         self,
         document_id: str,

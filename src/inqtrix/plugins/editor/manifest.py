@@ -1,9 +1,9 @@
 """The manifest of the editor plugin.
 
 The model reads a document and searches it through the tools its two readers declare; what the kernel still checks and records around them,
-it does through its host. A proposal to a document waits for an approval
-in every mode: the user's document is the one surface the agent never changes
-unreviewed.
+it does through its host. A proposal to a document changes nothing until the
+person accepts it in the editor, change by change: that acceptance is the
+review, so only the strict mode asks before a proposal as well.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, create_model
 
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.operations import (
     ApprovalRule,
     Effect,
@@ -24,6 +25,7 @@ from inqtrix.harness.contracts.operations import (
     OperationSpec,
     Presentation,
     PreviewContext,
+    TargetKind,
     ToolCallView,
     TrustedArtifact,
 )
@@ -48,7 +50,7 @@ from inqtrix.plugins.editor.operations import (
 from inqtrix.version import __display_version__
 
 PLUGIN_ID = "editor"
-REQUIRES = ("editor_documents", "editor_patches", "segment_host")
+REQUIRES = ("editor_documents", "editor_patches")
 
 def _document_preview(args: Mapping[str, object], context: PreviewContext) -> str:
     """Describe a read window of an editor document, or the next page of its comments, without its identifiers."""
@@ -63,7 +65,7 @@ _GATED_IN_STRICT = ApprovalRule(
 
 
 def _proposal_needs_review(call: ToolCallView, state: GateState) -> bool:
-    """Condition of the always-gated editor write: every proposal asks but one the tool refuses.
+    """Condition of the editor write's question in the strict mode: every proposal asks but one the tool refuses.
 
     A document the run last read in collaboration mode accepts no proposal of the agent, and
     the tool refuses such a call without effect. A card for it would park an approval whose
@@ -74,11 +76,10 @@ def _proposal_needs_review(call: ToolCallView, state: GateState) -> bool:
     return not (isinstance(document_id, str) and document_id in state.collaboration_documents)
 
 
-_GATED_ALWAYS = ApprovalRule(
+_PROPOSAL_GATE = ApprovalRule(
     strict=GateMode.GATE,
-    balanced=GateMode.GATE,
-    autonomous=GateMode.GATE,
-    always=True,
+    balanced=GateMode.FREE,
+    autonomous=GateMode.FREE,
     when=_proposal_needs_review,
 )
 
@@ -210,13 +211,11 @@ def _reader_tool(name: str, description: str, input_model: type[BaseModel], fiel
     )
 
 
-def build_manifest(
-    editor_documents: Any, editor_patches: Any, segment_host: Any
-) -> PluginManifest:
-    """The editor plugin over its two services; *segment_host* names the reader."""
+def build_manifest(editor_documents: Any, editor_patches: Any) -> PluginManifest:
+    """The editor plugin over its two services; the segment's host names the reader."""
     handlers = {
-        **build_document_handlers(editor_documents, segment_host),
-        **build_patch_handlers(editor_patches, segment_host),
+        **build_document_handlers(editor_documents),
+        **build_patch_handlers(editor_patches),
     }
     return PluginManifest(
         plugin_id=PLUGIN_ID,
@@ -227,6 +226,7 @@ def build_manifest(
         operations=(
             OperationSpec(
                 operation_id="editor.document.read",
+                budget_purpose=BudgetPurpose.EXTRACTION,
                 version=1,
                 summary="Read one editor document with its comments as context.",
                 input_model=DocumentContextInput,
@@ -237,7 +237,8 @@ def build_manifest(
                 approval=_GATED_IN_STRICT,
                 handler=as_operation(handlers["editor.document.read"]),
                 presentation=Presentation(
-                    label_key="agent.tools.readEditorDocument", icon_key=IconKey.DOCUMENT, preview=_document_preview
+                    label_key="agent.tools.readEditorDocument", icon_key=IconKey.DOCUMENT, preview=_document_preview,
+                    target_args=(("document_id", TargetKind.EDITOR_DOCUMENT),), phase_hint="read_evidence",
                 ),
                 source_kind=None,
                 model_tool=_reader_tool(
@@ -246,6 +247,7 @@ def build_manifest(
             ),
             OperationSpec(
                 operation_id="editor.document.search",
+                budget_purpose=BudgetPurpose.SEARCH,
                 version=1,
                 summary="Find exact, versioned anchors across an editor document.",
                 input_model=EditorDocumentSearchInput,
@@ -255,7 +257,10 @@ def build_manifest(
                 execution_kind=ExecutionKind.INLINE,
                 approval=_GATED_IN_STRICT,
                 handler=as_operation(handlers["editor.document.search"]),
-                presentation=Presentation(label_key="agent.tools.searchEditorDocument", icon_key=IconKey.DOCUMENT),
+                presentation=Presentation(
+                    label_key="agent.tools.searchEditorDocument", icon_key=IconKey.DOCUMENT,
+                    target_args=(("document_id", TargetKind.EDITOR_DOCUMENT),), phase_hint="research",
+                ),
                 source_kind=None,
                 model_tool=_reader_tool(
                     "search_editor_document", SEARCH_EDITOR_DOCUMENT_DESCRIPTION, EditorDocumentSearchInput,
@@ -264,6 +269,7 @@ def build_manifest(
             ),
             OperationSpec(
                 operation_id="editor.patch.propose",
+                budget_purpose=BudgetPurpose.AGENT_TURN,
                 version=1,
                 summary="Propose anchored edits against one editor document.",
                 input_model=PatchProposeInput,
@@ -271,13 +277,14 @@ def build_manifest(
                 effect=Effect.WRITE,
                 idempotent=False,
                 execution_kind=ExecutionKind.INLINE,
-                approval=_GATED_ALWAYS,
+                approval=_PROPOSAL_GATE,
                 handler=as_operation(handlers["editor.patch.propose"]),
                 presentation=Presentation(
                     label_key="agent.tools.proposeEditorPatch",
                     icon_key=IconKey.DOCUMENT,
                     gate_title_key="agent.timeline.gatePatchTitle",
                     approval_row="editor_patch",
+                    target_args=(("document_id", TargetKind.EDITOR_DOCUMENT),),
                 ),
                 source_kind=None,
                 model_tool=PROPOSE_EDITOR_PATCH_TOOL,
@@ -289,7 +296,5 @@ def build_manifest(
 FACTORY = PluginFactory(
     plugin_id=PLUGIN_ID,
     requires=REQUIRES,
-    build=lambda ports: build_manifest(
-        ports.editor_documents, ports.editor_patches, ports.segment_host
-    ),
+    build=lambda ports: build_manifest(ports.editor_documents, ports.editor_patches),
 )

@@ -11,9 +11,9 @@
  * downward (async markdown/code-highlight settle), so restoring it keeps the same
  * visual anchor even before the thread has finished laying out.
  *
- * Keys must be namespaced by surface (`chat:<id>` / `knowledge:<id>` /
- * `chat:incognito` / `knowledge:incognito`) because thread and session ids are
- * server-assigned and share no guaranteed namespace.
+ * Keys must be namespaced by surface (the Agent Desk uses `agent:<session id>`,
+ * see `agentScrollKey`) because ids of different surfaces are server-assigned
+ * and share no guaranteed namespace.
  */
 
 export type ScrollMemoryEntry = {
@@ -31,9 +31,8 @@ export function writeScrollMemory(key: string, entry: ScrollMemoryEntry): void {
   store.set(key, entry)
 }
 
-/** Drop a remembered position — call when a thread/session is deleted, cleared,
- * or an incognito session is reset, so a stale mid-scroll position can never
- * leak onto an emptied or recreated conversation. */
+/** Drop a remembered position — call when a session is deleted, so a stale
+ * mid-scroll position can never leak onto a conversation that reuses its key. */
 export function clearScrollMemory(key: string): void {
   store.delete(key)
 }

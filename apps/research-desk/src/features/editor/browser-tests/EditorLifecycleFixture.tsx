@@ -1,5 +1,3 @@
-import '@fontsource-variable/inter/index.css'
-import 'katex/dist/katex.min.css'
 import '@/styles/globals.css'
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type MouseEvent } from 'react'

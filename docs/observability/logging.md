@@ -200,6 +200,34 @@ Follow one user across the api and worker containers with:
 docker compose logs api worker | jq -c 'select(.user == "usr_ab12cd34ef56aa77")'
 ```
 
+## Capacity warnings
+
+The first rejection of a queued run or direct chat and the first upstream
+throttle warn immediately. Repeated occurrences for the same process, cause
+and target are grouped into minute summaries. Counts are cumulative since
+the initial warning. A successful admission or request on that source can
+report recovery. Silence and a successful request on another replica do
+not prove recovery.
+
+The instance administrator can inspect the most recent notice under
+**System** and expand individual reports under **Audit log → Operations**.
+The view contains up to 100 notices from the last 24 hours, held in memory
+or in a shared Valkey stream. It can lose entries on restart or during an
+outage. Use the service logs for longer retention. Source references
+distinguish processes. Target references group related reports without
+exposing deployment URLs or request content. The audit trail of user
+actions stays separate.
+
+| Signal | What to check |
+|---|---|
+| `queue_full` | Worker availability and throughput. `RUN_QUEUE_MAX_SIZE` increases waiting space only. |
+| `queue_wait` | A queued run waited at least five seconds before a successful claim, including any personal deferral. Check worker replicas and `INQTRIX_WORKER_CONCURRENCY`. Delivery time is known only after a worker picks up a job. Check worker availability separately if nothing starts. |
+| `chat_full` | Direct chat concurrency on this API replica, `MAX_CONCURRENT`. |
+| `provider_wait`, `provider_rate` | Admission waited at least five seconds on the local policy for concurrency or the rolling minute window. Compare `INQTRIX_PROVIDER_LIMITS` with the provider quota and cooldowns. |
+| `provider_throttled`, `provider_pause` | Check provider request rate and allocation. A higher internal ceiling can aggravate throttling. |
+| `provider_quota` | An explicit quota or billing rejection needs attention at the provider. |
+| `pool_budget` | Indexing and deletion can exhaust this process's database pool. Check all replica budgets before increasing `INQTRIX_DATABASE_POOL_SIZE`. This is a startup configuration check, not a measured wait. |
+
 ## Content rule and foreign libraries
 
 Logs never carry prompts, answers, document or source text, free URLs or queries, tokens, passwords or raw identities, on any level. Allowed are fixed English messages, ids, numbers, type names, configured model names and pseudonyms. Where a line needs to name something, a stand-in takes the place of the content:
@@ -392,7 +420,7 @@ Runs and chat turns write one `INFO` line when they start and one when they end,
 | Run, per execution segment | `Run <run_id> segment started (mode=<mode>).` and `Run <run_id> segment ended (<status>, mode=<mode>, seconds=<s>).` |
 | Chat turn, streamed or not | `Chat started (mode=<mode>).` and `Chat ended (<status>, mode=<mode>, seconds=<s>).` |
 
-`<status>` is one of `status=completed`, `status=parked` (the run waits to be resumed, which starts a new segment), `status=cancelled` or `status=failed, failure_code=<code>`, followed by `, error_type=<type>` when an exception ended the work. The failure code is the one the run records, for example `token_budget_exceeded`. The research loop's own `RUN start:` and `RUN end:` lines stay as they are.
+`<status>` is one of `status=completed`, `status=parked` (the run waits to be resumed, which starts a new segment), `status=cancelled` or `status=failed, failure_code=<code>`, followed by `, error_type=<type>` when an exception ended the work. The failure code is the one the run records, for example `budget_exhausted`. The research loop's own `RUN start:` and `RUN end:` lines stay as they are.
 
 An exception from a run's body, or from the end after it, writes `Run <run_id> failed.` as an `ERROR` with its traceback once the segment has written the run's end as failed. A stop that reaches the end after the body returned (while the answer is published) and a changed contract end the run as cancelled and write no `ERROR`; the run's span then reads `cancelled`. A provider call the stop abandons writes `<call> abandoned after run cancellation was requested.` as `INFO`: a stop is an ordinary end of a run, no warning. The end of a segment books its spend, writes the terminal state and then closes the run's thread; after a stop it first ends the calls the segment had left open and sends the run's outcome record. A closing step that fails writes a `WARNING` with its name, and the steps after it still run: `Run <run_id>: closing step quota failed.`, `open_calls`, `outcome` or `close_thread` in the same form; after a failed `close_thread` the run's checkpoint stays until the run is removed. A close that runs longer than ten seconds writes `Run <run_id>: closing step close_thread still runs after 10 s; it goes on in the background.`, and the worker's drain and the API's shutdown wait for it. A worker whose drain deadline passes first writes `Worker <worker id>: drain timed out while the end of a finished segment still ran.`
 
@@ -491,9 +519,9 @@ Every handler that `configure_logging(...)` builds carries `InqtrixLogFilter` fr
 - In every cookie-session mode the same warning, `PAT rejected: token
   reference res_<hex16> is <reason>.`, also names `foreign_issuer` (the running
   sign-in cannot sign the owner's account in, for example after a change of the
-  sign-in mode or the OIDC issuer). In `gateway` mode it also names `ttl_cap`
-  (the token is older than `INQTRIX_GATEWAY_PAT_MAX_TTL_DAYS`) and
-  `owner_inactive` (its owner started no gateway session within
+  sign-in mode or the OIDC issuer). In `oidc` and `gateway` mode it also names
+  `ttl_cap` (the token is older than `INQTRIX_GATEWAY_PAT_MAX_TTL_DAYS`) and
+  `owner_inactive` (its owner did not sign in within
   `INQTRIX_GATEWAY_PAT_INACTIVE_DAYS`).
 - Orphan-object cleanup diagnostics use `ten` references for tenant ids and
   `res` references for object keys. A key embeds its tenant and must not expose
@@ -573,12 +601,15 @@ See [Iteration log](iteration-log.md) for the structured marker view and the [Fo
 ## Kernel context compaction lines
 
 The agent kernel condenses older history with its own middleware (logger
-`inqtrix.agents.kernel.compaction`). The thread keeps every message; the model
+`inqtrix.harness.runtime.compaction`). The thread keeps every message; the model
 call sees a summary of the older part and the newest messages. Before a summary
 is considered, tool results the model has answered and that can be read again
 give way to placeholders in the model call's input, from 100,000 tokens or the
-trigger, whichever is lower; the newest three results stay. This writes no line
-of its own: the placeholders stand in the model input of the trace.
+trigger, whichever is lower. Failed results and the newest three results
+stay. The placeholders appear in the model input of the trace. A skipped
+compaction leaves the original view available. Its warning records an
+optimization that did not apply. Only a smaller, accepted view can produce
+a compaction event.
 
 - `Kernel context compacted: <n> messages summarized (generation <g>, archive
   <section>, trigger <t> tokens).` (INFO): one compaction landed after the model
@@ -605,9 +636,17 @@ of its own: the placeholders stand in the model input of the trace.
   capped at <b> tokens.` (WARNING, logger `inqtrix.agents.kernel.algorithm`, once
   per segment): with a model card the trigger never exceeds the input budget.
 
-A summary call that fails, comes back cut off or filtered, or would not fit the
+A summary call that fails, returns an invalid or incomplete result, or would not fit the
 model's input budget, and an archive that is unavailable, end the model call with
 their error; no compaction event is written for them.
+
+## Transcript line references
+
+- `Narration <id> names what its run does not know (<kind>=<key>, ...); it goes
+  out without those references.` (WARNING, logger `inqtrix.agents.narration`): a
+  transcript line named a call, a phase or an entity its run does not hold in
+  memory. The line still reaches the reader; each dropped reference is counted
+  in `inqtrix_narration_references_dropped_total` (label `kind`).
 
 ## Web search answer form line
 
@@ -670,10 +709,10 @@ The worker's durable-claim path emits two operator-relevant line families:
   the mode; it then logs `Run <run id> no longer holds this worker's claims
   (<state>)` and `Worker <id> claims runs again` at INFO. Both lines add `; the follow-up dispatch for job <run id> remains
   unacknowledged` when the claim was the successor of a parked segment.
-- `Run <run id> never ran under <mode> contract <n>; it runs under contract
-  <m>.` (INFO): a run accepted under an older contract that had not started
-  yet takes the worker's contract and runs. A run that had already run under
-  an older contract, or whose mode is retired, ends instead as `cancelled`
+- `Run <run id> has no checkpoint under <mode> contract <n> and runs under
+  contract <m>.` (INFO) means the worker can take a new run or restart a
+  read-only workflow whose previous input still validates. A run with state
+  from an older contract, or whose mode is retired, ends as `cancelled`
   with the reason `workflow_contract_changed` or `workflow_retired`; its
   checkpoint is deleted after that commit without being read. When that
   deletion fails, `Run <run id> ended for its workflow binding; its checkpoint
@@ -704,7 +743,7 @@ The worker's durable-claim path emits two operator-relevant line families:
   have no row, the owner is not recorded); a running one ends at its next step
   or when a worker takes it over.
 - `A checkpoint holds the type '<module>'.'<class>' outside the allowed list; it
-  loads as raw data.` (WARNING, logger `inqtrix.agents.checkpointing`): the
+  loads as raw data.` (WARNING, logger `inqtrix.runs.checkpointing`): the
   agent checkpointer loads only LangGraph's safe types plus its own list, which
   is empty, whatever `LANGGRAPH_STRICT_MSGPACK` says. Each such value is also
   counted in `inqtrix_checkpoint_types_blocked_total`. A kernel run whose

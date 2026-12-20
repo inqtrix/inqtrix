@@ -5,11 +5,11 @@ import type { ResearchRunSnapshot } from '@/features/researchRuns/types'
 import { translations } from '@/i18n/translations'
 import {
   agentRunCompletionRecap,
+  answerReviewLocation,
   artifactClaimMarks,
-  agentTodoReportAge,
-  latestChildActivity,
   retainHydratedAgentRunIds,
-  runClockParts,
+  runClockSeconds,
+  runQuietMinutes,
   runSettingsSummary,
   runTierBadge,
   shouldAnimateAgentNarration,
@@ -23,6 +23,24 @@ describe('agent run completion recap', () => {
     elapsedSeconds: 38, kind: 'agent' as const, lastSequence: 12,
     status: 'completed' as const,
   }
+
+  it('locates the verdict only where the complete review can be shown', () => {
+    const answer = { kind: 'answer', status: 'ready', updatedBy: 'agent' } as AgentArtifactRecord
+    const location = (overrides: Partial<AgentArtifactRecord>, status: 'running' | 'completed' = 'running') =>
+      answerReviewLocation({
+        status, artifacts: { answer: { ...answer, ...overrides } }, artifactOrder: ['answer'],
+        outcome: outcome('completed', 'Geprüft'),
+      })
+    const pending = { publicationNeedsReconcile: true, contentMarkdown: '' }
+    expect(location(pending)).toBeUndefined()
+    expect(location(pending, 'completed')).toBe('recap')
+    expect(location({ contentMarkdown: undefined })).toBeUndefined()
+    expect(location({ contentMarkdown: 'Published' })).toBe('answer')
+    expect(location({ contentMarkdown: 'Edited', updatedBy: 'user' }, 'completed')).toBeUndefined()
+    expect(answerReviewLocation({
+      status: 'completed', artifacts: {}, artifactOrder: [], outcome: outcome('completed', 'Geprüft'),
+    })).toBeUndefined()
+  })
 
   it('the recap takes its words from the record', () => {
     // A phase or an activity says only that a review step ran; how it
@@ -71,9 +89,18 @@ describe('agent run completion recap', () => {
       outcome: outcome('completed', 'Geprüft · ohne Befund'),
     }, memo)).toEqual({
       elapsedSeconds: 863,
+      waitedSeconds: undefined,
       referenceCount: 38,
       outcome: { summary: 'Geprüft · ohne Befund' },
     })
+  })
+
+  it('counts only work as the run time and names the wait for the person apart', () => {
+    const recap = agentRunCompletionRecap({ ...completed, elapsedSeconds: 116.7, waitedSeconds: 30.6 }, undefined)
+    expect(recap.elapsedSeconds).toBeCloseTo(86.1)
+    expect(recap.waitedSeconds).toBe(30.6)
+    // A wait that does not make a whole second is not named.
+    expect(agentRunCompletionRecap({ ...completed, waitedSeconds: 0.4 }, undefined).waitedSeconds).toBeUndefined()
   })
 })
 
@@ -99,9 +126,18 @@ describe('run settings line', () => {
     expect(runSettingsSummary({
       agentTier: 'gruendlich', autonomy: 'balanced', snapshot: execution(),
     }, t)).toEqual([
-      'Automatisch', 'Standard', 'Gründlich', 'gpt-5.4', 'Aufwand Med',
+      'Automatisch', 'Nachfragen', 'Gründlich', 'gpt-5.4', 'Aufwand mittel',
       'Web aus', 'Wissen 7 Suchen (alle Sammlungen)',
     ])
+    const detail = runSettingsSummary({
+      snapshot: execution({
+        consent_reason: 'autonomous_policy',
+        limits: { steps: { used: 7, limit: 30, ceiling: 60, recoverable: true, extendable: true } },
+      }),
+    }, t)
+    expect(detail).toContain('Automatische Freigabe')
+    expect(detail).toContain('Ausführungsschritte 7 / 30')
+    expect(detail.join(' ')).not.toContain('autonomous_policy')
   })
 
   it('counts the web searches its subtasks ran in a snapshot from before the search count', () => {
@@ -236,7 +272,7 @@ describe('run settings line', () => {
         knowledge_scope: 'inherited', knowledge_collection_count: 0,
         tool_use_counts: { web: 0, knowledge: 0 },
       }),
-    }, t)).toEqual(['Automatisch', 'Standard', 'Web 0 Suchen', 'Wissen 0 Suchen'])
+    }, t)).toEqual(['Automatisch', 'Nachfragen', 'Web 0 Suchen', 'Wissen 0 Suchen'])
     // A knowledge-off run says so instead of dropping the source.
     expect(runSettingsSummary({
       autonomy: 'balanced',
@@ -251,15 +287,12 @@ describe('run settings line', () => {
       snapshot: execution({ model: '', reasoning_effort: '' }),
     }, t)
     expect(parts).toContain('claude-opus-4-8')
-    expect(parts).toContain('Aufwand High')
+    expect(parts).toContain('Aufwand hoch')
   })
 
-  it('names a legacy deep run without a Stufe "Deep", as the header does', () => {
-    expect(runSettingsSummary({ autonomy: 'balanced', depth: 'deep' }, t))
-      .toEqual(['Standard', t.agent.composer.deep])
-    // A Stufe the desk does not know is no Stufe: the stored depth speaks.
-    expect(runSettingsSummary({ agentTier: 'standard', autonomy: 'balanced', depth: 'deep' }, t))
-      .toEqual(['Standard', t.agent.composer.deep])
+  it('does not infer an execution tier from missing or unknown values', () => {
+    expect(runSettingsSummary({ autonomy: 'balanced' }, t)).toEqual(['Nachfragen'])
+    expect(runSettingsSummary({ agentTier: 'unknown', autonomy: 'balanced' }, t)).toEqual(['Nachfragen'])
   })
 })
 
@@ -267,17 +300,13 @@ describe('the Stufe a run names in its header and its settings line', () => {
   const t = translations.de
 
   it.each([
-    ['schnell', undefined, { deep: false, label: 'Schnell' }],
-    ['gruendlich', undefined, { deep: false, label: 'Gründlich' }],
-    // A Tief run records depth "deep" as well; its Stufe is the name.
-    ['tief', 'deep', { deep: true, label: 'Tief' }],
-    // The legacy depth without budgets of a Stufe keeps its own word.
-    [undefined, 'deep', { deep: true, label: 'Deep' }],
-    ['standard', 'deep', { deep: true, label: 'Deep' }],
-    [undefined, undefined, null],
-    ['standard', undefined, null],
-  ] as const)('names agentTier %s with depth %s as %o', (agentTier, depth, badge) => {
-    expect(runTierBadge({ agentTier, depth }, t)).toEqual(badge)
+    ['schnell', { deep: false, label: 'Schnell' }],
+    ['standard', { deep: false, label: 'Standard' }],
+    ['gruendlich', { deep: false, label: 'Gründlich' }],
+    ['tief', { deep: true, label: 'Tief' }],
+    [undefined, null],
+  ] as const)('names the recorded tier %s as %o', (agentTier, badge) => {
+    expect(runTierBadge({ agentTier }, t)).toEqual(badge)
   })
 })
 
@@ -324,69 +353,42 @@ describe('agent transcript presentation provenance', () => {
   })
 })
 
-describe('agentTodoReportAge', () => {
-  it('says how old the list is once the run worked past it', () => {
-    // The regression: a todo written before a delegation kept naming a
-    // finished step as current for fifty minutes.
-    expect(
-      agentTodoReportAge(1000, [{ at: 1200 }, { at: 4020 }], 4000),
-    ).toBe(3000)
-  })
-
-  it('adds nothing while the list is the newest thing that happened', () => {
-    expect(agentTodoReportAge(1000, [{ at: 900 }], 4000)).toBeNull()
-  })
-
-  it('counts a delegated child\'s progress as work past the list', () => {
-    // A list written in the same second as the delegation would show no
-    // age while the child works — no step row follows, but the child
-    // projects progress all along.
-    expect(agentTodoReportAge(1000, [{ at: 1000 }], 4000, 3500)).toBe(3000)
-    expect(agentTodoReportAge(1000, [{ at: 1000 }], 4000, 1000)).toBeNull()
-    expect(latestChildActivity({ a: { updatedAt: 3500 }, b: {}, c: { updatedAt: 2000 } })).toBe(3500)
-  })
-
-  it('adds nothing when no list was ever reported', () => {
-    expect(agentTodoReportAge(undefined, [{ at: 900 }], 4000)).toBeNull()
-  })
-
-  it('never reports a negative age', () => {
-    expect(agentTodoReportAge(5000, [{ at: 6000 }], 4000)).toBe(0)
-  })
-})
-
 describe('run clock', () => {
-  const t = translations.de
   const startedAt = new Date(1_700_000_000 * 1000).toISOString()
   const at = (seconds: number) => 1_700_000_000 + seconds
 
-  it('ticks from the server start and stays quiet while updates arrive', () => {
-    expect(runClockParts({ lastProgressAt: at(70), now: at(72), startedAt, waiting: false }, t))
-      .toEqual({ elapsed: '00:01:12', note: '' })
+  it('counts the work since the server start, the ended waits for the person left out', () => {
+    expect(runClockSeconds({ now: at(72.6), startedAt, waitedSeconds: undefined, waitingSince: undefined }))
+      .toBe(72)
+    expect(runClockSeconds({ now: at(72.6), startedAt, waitedSeconds: 30.2, waitingSince: undefined }))
+      .toBe(42)
   })
 
-  it('names the age of the newest update after a quiet stretch', () => {
-    // The regression: "zuletzt gemeldet vor 00:00:06" stood still
-    // for thirty seconds — computed once per render, never ticking.
-    expect(runClockParts({ lastProgressAt: at(40), now: at(65), startedAt, waiting: false }, t)?.note)
-      .toBe('letzte Zwischenmeldung vor 00:00:25')
-    expect(runClockParts({ lastProgressAt: at(40), now: at(66), startedAt, waiting: false }, t)?.note)
-      .toBe('letzte Zwischenmeldung vor 00:00:26')
-  })
-
-  it('says plainly when nothing new arrived for a minute', () => {
-    expect(runClockParts({ lastProgressAt: at(10), now: at(75), startedAt, waiting: false }, t)?.note)
-      .toBe('keine neuen Zwischenstände seit 00:01:05')
-  })
-
-  it('does not count a wait for the user against the run', () => {
-    expect(runClockParts({ lastProgressAt: at(10), now: at(300), startedAt, waiting: true }, t)?.note)
-      .toBe('')
+  it('counts the wait itself while the run waits for the person', () => {
+    expect(runClockSeconds({ now: at(300), startedAt, waitedSeconds: 30, waitingSince: at(290.5) })).toBe(9)
   })
 
   it('shows nothing before the run has a start', () => {
-    expect(runClockParts({ lastProgressAt: undefined, now: at(5), startedAt: undefined, waiting: false }, t))
+    expect(runClockSeconds({ now: at(5), startedAt: undefined, waitedSeconds: undefined, waitingSince: undefined }))
       .toBeNull()
+  })
+})
+
+describe('the quiet line', () => {
+  const at = (seconds: number) => 1_700_000_000 + seconds
+
+  it('says nothing while a minute has not passed since the newest event', () => {
+    expect(runQuietMinutes({ lastProgressAt: at(10), now: at(69.9), waiting: false })).toBeNull()
+  })
+
+  it('counts whole minutes from the newest event once a minute passed', () => {
+    expect(runQuietMinutes({ lastProgressAt: at(10), now: at(70), waiting: false })).toBe(1)
+    expect(runQuietMinutes({ lastProgressAt: at(10), now: at(189), waiting: false })).toBe(2)
+  })
+
+  it('says nothing while the run waits for the person, or before any event', () => {
+    expect(runQuietMinutes({ lastProgressAt: at(10), now: at(300), waiting: true })).toBeNull()
+    expect(runQuietMinutes({ lastProgressAt: undefined, now: at(300), waiting: false })).toBeNull()
   })
 })
 

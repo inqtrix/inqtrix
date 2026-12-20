@@ -1,8 +1,6 @@
-import { readFileSync } from 'node:fs'
-import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-import { createCanvasSaveGate } from './saveGate'
+import { createCanvasDraft, createCanvasSaveGate } from './saveGate'
 
 describe('canvas save gate', () => {
   it('holds the loaded body, so an edit reverted before its save is no change', () => {
@@ -54,17 +52,15 @@ describe('canvas save gate', () => {
   })
 })
 
-// Source pin (DOM-less lane): the document view consults the gate before it
-// queues a save; the browser lane drives the mounted canvas.
-describe('DocumentCanvasView save wiring', () => {
-  const source = readFileSync(path.resolve(__dirname, './views.tsx'), 'utf-8')
-
-  it('drops a change back to the held body and its queued save', () => {
-    const start = source.indexOf('const handleChange = useCallback(')
-    const handler = source.slice(start, source.indexOf('CANVAS_SAVE_DEBOUNCE_MS)', start))
-    const guard = handler.slice(handler.indexOf('if (saveGate.holds(markdown)) {'))
-    expect(guard).toContain('pendingRef.current = null')
-    expect(handler.indexOf('if (saveGate.holds(markdown)) {'))
-      .toBeLessThan(handler.indexOf('pendingRef.current = markdown'))
+describe('canvas edit queue', () => {
+  it('cancels the queued write when the user returns to the held body', async () => {
+    const draft = createCanvasDraft(() => {})
+    draft.observe('original', 1)
+    draft.edit('modified')
+    expect(draft.snapshot()?.markdown).toBe('modified')
+    draft.edit('original')
+    expect(draft.snapshot()).toBeNull()
+    await draft.flush(async () => { throw new Error('unexpected save') })
+    expect(draft.snapshot()).toBeNull()
   })
 })

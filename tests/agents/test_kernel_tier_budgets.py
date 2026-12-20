@@ -1,4 +1,4 @@
-"""Tier source budgets at the kernel tool chokepoint (published == enforced)."""
+"""Tier caps apply to requests before approval. Published search counts track results."""
 
 from __future__ import annotations
 
@@ -6,58 +6,23 @@ from inqtrix.harness.contracts.context import ExecutionContext
 
 import pytest
 
-from inqtrix.agents.kernel.deps import KernelDeps
-from inqtrix.exceptions import AgentPolicyDenied
-from inqtrix.settings import AgentPlatformSettings
-from tests._process_loop import run_on_configured_loop
+from tests._process_loop import run_on_configured_loop, with_runtime
 
 
-def _deps(
-    tier: str, *, knowledge_searches: int = 0, web_searches: int = 0, **counts: int
-) -> KernelDeps:
-    """Deps of one run: its searches so far, and its source uses (*counts*)."""
-    deps = KernelDeps(
-        run_id="run_tier_budget",
-        control=None,  # type: ignore[arg-type]
-        platform=AgentPlatformSettings(),
-        llm=None,  # type: ignore[arg-type]
-        model=None,
-        reasoning_effort=None,
-        timeout=1.0,
-    )
-    deps.tier = tier
-    deps.knowledge_searches = knowledge_searches
-    deps.web_searches = web_searches
-    deps.tool_use_counts.update(counts)
-    return deps
+def test_search_requests_count_separately_and_a_failed_request_still_owns_its_slot():
+    from langchain_core.messages import AIMessage, ToolMessage
+    from inqtrix.harness.runtime.middleware.tool_budget import over_limit_calls
 
+    def turn(*calls):
+        return AIMessage(content="", tool_calls=[{"id": key, "name": name, "args": {}} for key, name in calls])
 
-def test_schnell_denies_the_second_knowledge_search_with_the_published_budget():
-    """A step ceiling bounds turns, not the searches a tier promises: without
-    a cap of its own a schnell run spends its turns on repeated searches. The
-    tier table's knowledge budget is enforced here, like the web budget, and
-    the model is told to answer from what it has."""
-    run_on_configured_loop(_deps("schnell").require_tool_allowed("search_project_knowledge"))
-    with pytest.raises(AgentPolicyDenied) as denied:
-        run_on_configured_loop(_deps("schnell", knowledge_searches=1).require_tool_allowed("search_project_knowledge"))
-    assert "at most 1 project-knowledge search" in str(denied.value)
-    assert "answer from the results you already have" in str(denied.value)
-
-
-def test_web_budget_reads_the_same_table():
-    run_on_configured_loop(_deps("schnell").require_tool_allowed("web_instant"))
-    with pytest.raises(AgentPolicyDenied):
-        run_on_configured_loop(_deps("schnell", web_searches=1).require_tool_allowed("web_instant"))
-
-
-def test_uncapped_tiers_and_tier_less_runs_keep_searching():
-    for tier in ("gruendlich", "tief", ""):
-        spent = {"knowledge_searches": 5, "web_searches": 5}
-        run_on_configured_loop(_deps(tier, **spent).require_tool_allowed("search_project_knowledge"))
-        run_on_configured_loop(_deps(tier, **spent).require_tool_allowed("web_instant"))
-
-
-# -- a search cap counts searches, through the real tools ------------------- #
+    caps = {"web_instant": 1, "search_project_knowledge": 1}
+    first = turn(("read", "read_project_document"), ("web", "web_instant"), ("knowledge", "search_project_knowledge"))
+    assert not over_limit_calls([first], caps)
+    failed = ToolMessage(content="Search failed.", status="error", tool_call_id="web")
+    second = turn(("w2", "web_instant"), ("k2", "search_project_knowledge"))
+    assert over_limit_calls([first, failed, second], caps) == {"w2": 1, "k2": 1}
+    assert not over_limit_calls([first, failed, second], {})
 
 
 def _knowledge_world():
@@ -70,29 +35,31 @@ def _knowledge_world():
     return service, document, deps, tools
 
 
-def _invoke(tools, name: str, arguments: dict, call_id: str):
+def _invoke(deps, tools, name: str, arguments: dict, call_id: str):
     from tests.agents.test_source_coverage import _call
 
-    return run_on_configured_loop(tools[name].ainvoke(_call(name, arguments, call_id)))
+    return run_on_configured_loop(tools[name].ainvoke(with_runtime(_call(name, arguments, call_id), deps.segment_context())))
 
 
 def test_reading_a_document_spends_no_search_budget():
-    """The schnell tier caps the searches of the knowledge base at one. A
-    window read opens a document, it searches nothing: after reads the one
-    search still runs, the second search is denied with the published budget,
-    and the published counter of source uses counts reads and searches alike."""
+    """Two reads and a search publish three source uses but only one search."""
     _service, document, deps, tools = _knowledge_world()
     for call_id in ("call_read_1", "call_read_2"):
-        read = _invoke(tools, "read_project_document", {"document_id": document.id}, call_id)
+        read = _invoke(deps, tools, "read_project_document", {"document_id": document.id}, call_id)
         assert not str(read.content).startswith("Tool blocked"), read.content
 
-    first = _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_1")
+    first = _invoke(deps, tools, "search_project_knowledge", {"query": "review step"}, "call_search_1")
     assert not str(first.content).startswith("Tool blocked"), first.content
-    second = _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_2")
-    assert "at most 1 project-knowledge search" in str(second.content)
-
     assert deps.knowledge_searches == 1
     assert deps.tool_use_counts["knowledge"] == 3
+
+
+def _blocked_message():
+    from langchain_core.messages import ToolMessage
+
+    return ToolMessage(
+        name="search_project_knowledge", tool_call_id="call_search_2", content="Tool blocked: limit", status="error",
+    )
 
 
 def test_the_search_count_after_a_resume_equals_the_live_count():
@@ -101,19 +68,19 @@ def test_the_search_count_after_a_resume_equals_the_live_count():
     a read, a citation or a search that was denied."""
     from types import SimpleNamespace
 
-    from inqtrix.agents.context_sources import SOURCE_COVERAGE
+    from inqtrix.harness.contracts.sources import SOURCE_COVERAGE
     from inqtrix.agents.kernel.algorithm import _checkpointed_knowledge_searches
     from tests.agents.test_kernel_cite_passages import QUOTE, _cite
 
     _service, document, deps, tools = _knowledge_world()
-    read = _invoke(tools, "read_project_document", {"document_id": document.id}, "call_read")
+    read = _invoke(deps, tools, "read_project_document", {"document_id": document.id}, "call_read")
     (window,) = read.artifact[SOURCE_COVERAGE]
     start, end = window["read_ranges"][0]
     messages = [
         read,
         _cite(tools, document.id, window["version"], start, end, [QUOTE]),
-        _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_1"),
-        _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_2"),
+        _invoke(deps, tools, "search_project_knowledge", {"query": "review step"}, "call_search_1"),
+        _blocked_message(),
     ]
     assert not str(messages[1].content).startswith("Tool")
     assert str(messages[3].content).startswith("Tool blocked")
@@ -121,13 +88,8 @@ def test_the_search_count_after_a_resume_equals_the_live_count():
     assert _checkpointed_knowledge_searches(snapshot) == deps.knowledge_searches == 1
 
 
-def test_a_search_that_failed_spends_no_search_budget():
-    """The cap counts searches that ran. A search the knowledge store did
-    not answer returned nothing to work with: it leaves the one search of
-    the tier unspent, live and after a resume alike, so the next search
-    still runs."""
+def test_a_failed_search_is_not_a_success_in_the_published_counter():
     from types import SimpleNamespace
-
     from inqtrix.agents.kernel.algorithm import _checkpointed_knowledge_searches
     from inqtrix.harness.contracts.errors import OperationError
 
@@ -149,21 +111,18 @@ def test_a_search_that_failed_spends_no_search_budget():
     from tests._catalog import kernel_tools
 
     tools = {tool.name: tool for tool in kernel_tools(deps.plugin_registry)}
-    failed = _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_1")
+    failed = _invoke(deps, tools, "search_project_knowledge", {"query": "review step"}, "call_search_1")
     assert "knowledge store did not respond" in str(failed.content)
     assert (deps.knowledge_searches, deps.tool_use_counts.get("knowledge", 0)) == (0, 0)
 
-    second = _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_2")
-    assert not str(second.content).startswith("Tool"), second.content
-    snapshot = SimpleNamespace(values={"messages": [failed, second]})
-    assert _checkpointed_knowledge_searches(snapshot) == deps.knowledge_searches == 1
+    snapshot = SimpleNamespace(values={"messages": [failed]})
+    assert _checkpointed_knowledge_searches(snapshot) == deps.knowledge_searches == 0
 
 
 def test_a_query_the_embedding_service_did_not_answer_fails_the_search_not_the_run(monkeypatch):
     """The query embedding is a call to the embedding service, made inside the
     search. When that service does not answer, the search fails with its own
-    text and the run goes on: the model reads why, the one search of the tier
-    stays unspent, and the next search still runs."""
+    text and the model sees the cause."""
     from inqtrix.providers.embeddings import EmbeddingProviderError
 
     service, _document, deps, tools = _knowledge_world()
@@ -176,32 +135,18 @@ def test_a_query_the_embedding_service_did_not_answer_fails_the_search_not_the_r
         return await searched(**kwargs)
 
     monkeypatch.setattr(service, "search_reported", once_timed_out)
-    failed = _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_1")
+    failed = _invoke(deps, tools, "search_project_knowledge", {"query": "review step"}, "call_search_1")
     assert "embedding service did not respond" in str(failed.content)
     assert "knowledge.embedding_unavailable" in str(failed.content)
     assert (deps.knowledge_searches, deps.tool_use_counts.get("knowledge", 0)) == (0, 0)
 
-    second = _invoke(tools, "search_project_knowledge", {"query": "review step"}, "call_search_2")
-    assert not str(second.content).startswith("Tool"), second.content
-    assert deps.knowledge_searches == 1
-
-
-def test_a_source_use_that_is_no_search_spends_no_search_budget():
-    """Each cap counts the successful calls of its own search tool, not every
-    use of the source the tool belongs to."""
-    run_on_configured_loop(_deps("schnell", knowledge=3, web=2).require_tool_allowed("search_project_knowledge"))
-    run_on_configured_loop(_deps("schnell", knowledge=3, web=2).require_tool_allowed("web_instant"))
-
 
 def test_a_resumed_run_still_knows_the_search_it_spent(monkeypatch):
-    """Each search waits for its approval, so the second one is decided in a
-    later segment. That segment rebuilds its counters from the checkpoint:
-    the search the run already spent still counts, and the second search is
-    denied instead of run."""
+    """The second call gets a refusal without a second approval card."""
     pytest.importorskip("langchain")
     from pydantic import BaseModel, Field
 
-    from tests._catalog import answering_plugin, install
+    from tests._catalog import answering_plugin, replace_plugin
     from tests.agents.test_kernel_read_tools_policy import (
         RecordingSearch,
         ScriptedToolLLM,
@@ -234,30 +179,96 @@ def test_a_resumed_run_still_knows_the_search_it_spent(monkeypatch):
         _tool_turn("call_k2", "search_project_knowledge", {"query": "Frage zwei"}),
         _text_turn("Antwort."),
     ])
-    install(monkeypatch, answering_plugin(
+    replace_plugin(monkeypatch, answering_plugin(
         "knowledge", {"knowledge.search": _handler}, models={"knowledge.search": (_Input, _Output)},
     ))
     client = make_client(llm, RecordingSearch())
     with client:
         response = client.post("/v1/runs", json={
             "question": "Was steht in den Unterlagen?", "mode": "agent_kernel",
-            "autonomy": "balanced", "agent_overrides": {"agent_tier": "schnell"},
+            "autonomy": "balanced", "agent_overrides": {"tier": "schnell"},
         })
         assert response.status_code == 202, response.text
         run_id = response.json()["run_id"]
-        for _ in range(2):
-            wait_status(client, run_id, {"waiting_for_approval"})
-            approval = _pending_tool_approval(client, run_id)
-            decided = client.post(
-                f"/v1/runs/{run_id}/approvals/{approval['approval_id']}",
-                json={"decision": "approve"},
-            )
-            assert decided.status_code == 200, decided.text
-        wait_status(client, run_id, {"completed"})
+        wait_status(client, run_id, {"waiting_for_approval"})
+        approval = _pending_tool_approval(client, run_id)
+        decided = client.post(
+            f"/v1/runs/{run_id}/approvals/{approval['approval_id']}",
+            json={"decision": "approve"},
+        )
+        assert decided.status_code == 200, decided.text
+        final = wait_status(client, run_id, {"completed", "waiting_for_approval", "failed"})
+        assert final["status"] == "completed"
     replies = [
         str(message.get("content"))
         for message in llm.chat_calls[-1]["messages"] if message.get("role") == "tool"
     ]
     assert searched == ["Frage eins"]
     assert len(replies) == 2 and replies[1].startswith("Tool blocked:"), replies
-    assert "at most 1 project-knowledge search" in replies[1]
+    assert "at most 1 request(s) for search_project_knowledge" in replies[1]
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_only_the_first_of_two_parallel_searches_reaches_the_approval_and_handler(decision):
+    from dataclasses import replace
+    from tests.agents.test_kernel_read_tools_policy import (
+        RecordingSearch, ScriptedToolLLM, _pending_tool_approval, _text_turn, _tool_turn, make_client, wait_status,
+    )
+
+    first, second = [_tool_turn(key, "web_instant", {"query": key}) for key in ("first", "second")]
+    turn = replace(first, tool_calls=first.tool_calls + second.tool_calls)
+    llm = ScriptedToolLLM([turn, _text_turn("Fertig.")])
+    search = RecordingSearch()
+    with make_client(llm, search) as client:
+        response = client.post("/v1/runs", json={
+            "question": "Was ist neu?", "mode": "agent_kernel", "autonomy": "strict",
+            "agent_overrides": {"tier": "schnell"},
+        })
+        rid = response.json()["run_id"]
+        wait_status(client, rid, {"waiting_for_approval"})
+        card = _pending_tool_approval(client, rid)
+        assert [action["args"]["query"] for action in card["payload"]["actions"]] == ["first"]
+        assert search.queries == []
+        answer = client.post(f"/v1/runs/{rid}/approvals/{card['approval_id']}", json={"decision": decision})
+        assert answer.status_code == 200
+        assert wait_status(client, rid, {"completed", "failed", "waiting_for_approval"})["status"] == "completed"
+    assert search.queries == (["first"] if decision == "approve" else [])
+    replies = [m for m in llm.chat_calls[-1]["messages"] if m.get("role") == "tool"]
+    assert sorted(m["tool_call_id"] for m in replies) == ["first", "second"]
+    assert next(m["content"] for m in replies if m["tool_call_id"] == "second").startswith("Tool blocked:")
+
+
+def test_plugin_profiles_and_caps_follow_the_same_tier():
+    from tests._catalog import declared_catalog
+    from inqtrix.harness.contracts.tiers import TierId
+
+    catalog = declared_catalog()
+    expected = [
+        ("schnell", None, 0), ("schnell", None, 1), ("standard", "schnell", 3),
+        ("standard", "compact", None), ("gruendlich", "deep", None), ("tief", "deep", None),
+    ]
+    for tier, (knowledge, web, cap) in zip(TierId, expected, strict=True):
+        plans = catalog.plans_for(tier)
+        with pytest.raises(TypeError):
+            plans["knowledge"].operation_caps["knowledge.search"] = 42
+        with pytest.raises(TypeError):
+            plans["web_research"] = plans["knowledge"]
+        assert plans["knowledge"].profile == knowledge
+        assert plans["web_research"].profile == web
+        assert plans["knowledge"].operation_caps.get("knowledge.search") == cap
+        assert plans["web_research"].operation_caps.get("web.search.instant") == cap
+
+
+def test_compacting_the_model_view_keeps_the_search_request_in_the_checkpoint():
+    from langchain_core.messages import AIMessage
+    from inqtrix.harness.runtime.compaction import InqtrixCompactionMiddleware
+    from inqtrix.harness.runtime.middleware.tool_budget import over_limit_calls
+    from tests.harness.runtime.test_compaction import _World, _messages, _request, _run, _summary_turn
+
+    world = _World("test", [_summary_turn("Summary.")])
+    request = _request(world, _messages("prior"))
+    seen = []
+    _run(InqtrixCompactionMiddleware(keep_messages=1), world, request, seen)
+    assert world.archives and len(seen[0]) == 2
+    latest = AIMessage(content="", tool_calls=[{"id": "next", "name": "search", "args": {}}])
+    assert over_limit_calls([*request.state["messages"], latest], {"search": 1}) == {"next": 1}

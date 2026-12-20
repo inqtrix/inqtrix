@@ -65,8 +65,8 @@ class AnalysisSourcesPort(Protocol):
         """Documents in the collections the run reaches, or ``None`` when that is not known."""
         ...
 
-    def claim_windows(self, ctx: ExecutionContext, wanted: int) -> int:
-        """Up to *wanted* windows from the run's window budget; what is granted stays booked, read or not."""
+    async def check_access(self, ctx: ExecutionContext, opened: Mapping[str, str]) -> None:
+        """Check that the parent may still read each document the child opened."""
         ...
 
     def frame(self, ctx: ExecutionContext) -> AnalysisFrame:

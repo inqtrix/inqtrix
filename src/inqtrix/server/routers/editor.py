@@ -21,11 +21,7 @@ from fastapi.responses import JSONResponse
 
 from inqtrix.auth.principal import Principal
 from inqtrix.observability.context import bound_thread_call
-from inqtrix.exceptions import (
-    AgentCancelled,
-    AgentStructuredOutputError,
-    AgentTokenBudgetExceeded,
-)
+from inqtrix.harness.contracts.errors import AgentCancelled, AgentStructuredOutputError, BudgetExhausted
 from inqtrix.quota.models import QuotaDimension
 from inqtrix.server.editor_instructions import (
     EditorInstructError,
@@ -48,6 +44,7 @@ from inqtrix.services.editor_assist_service import (
     run_editor_instruct,
     run_editor_suggest,
 )
+from inqtrix.services.provider_budget import standalone_call
 from inqtrix.services.request_parsing import (
     editor_wait_seconds,
     error_response,
@@ -79,7 +76,7 @@ def build_router(container: "AppContainer") -> APIRouter:
         Serves the editor's Direkt single-paragraph edit and each
         per-paragraph call of a Sammeln global run. Unlike
         ``/v1/text/improvements`` it routes by the composer-selected
-        tier (``agent_overrides.model_tier`` via the ``direct_chat``
+        tier (``agent_overrides.model_tier`` via the ``editor_assist``
         node) and prefers native structured output, with a visible
         prompt-JSON fallback.
         """
@@ -139,7 +136,7 @@ def build_router(container: "AppContainer") -> APIRouter:
                     result, consumed = await asyncio.wait_for(
                         loop.run_in_executor(
                             lanes.ai,
-                            bound_thread_call(partial(
+                            await standalone_call(bound_thread_call(partial(
                                 run_editor_suggest,
                                 suggest_request,
                                 llm=llm,
@@ -155,16 +152,12 @@ def build_router(container: "AppContainer") -> APIRouter:
                                 principal.tenant_id,
                                 principal.user_id,
                                 workspace_id,
-                            )),
+                            )), subject=principal),
                         ),
                         timeout=wait_timeout,
                     )
-            except AgentTokenBudgetExceeded as exc:
-                # Subclass of AgentCancelled with a DIFFERENT meaning: a
-                # resource stop, never a client disconnect.
-                return error_response(
-                    502, sanitize_error(exc), "token_budget_exceeded"
-                )
+            except BudgetExhausted as exc:
+                return error_response(502, sanitize_error(exc), exc.code.value)
             except AgentCancelled as exc:
                 if not cancel_event.is_set():
                     # No disconnect happened — do not claim the client left.
@@ -269,7 +262,7 @@ def build_router(container: "AppContainer") -> APIRouter:
                     result, consumed = await asyncio.wait_for(
                         loop.run_in_executor(
                             lanes.ai,
-                            bound_thread_call(partial(
+                            await standalone_call(bound_thread_call(partial(
                                 run_editor_instruct,
                                 instruct_request,
                                 llm=llm,
@@ -285,16 +278,12 @@ def build_router(container: "AppContainer") -> APIRouter:
                                 principal.tenant_id,
                                 principal.user_id,
                                 workspace_id,
-                            )),
+                            )), subject=principal),
                         ),
                         timeout=wait_timeout,
                     )
-            except AgentTokenBudgetExceeded as exc:
-                # Subclass of AgentCancelled with a DIFFERENT meaning: a
-                # resource stop, never a client disconnect.
-                return error_response(
-                    502, sanitize_error(exc), "token_budget_exceeded"
-                )
+            except BudgetExhausted as exc:
+                return error_response(502, sanitize_error(exc), exc.code.value)
             except AgentCancelled as exc:
                 if not cancel_event.is_set():
                     # No disconnect happened — do not claim the client left.

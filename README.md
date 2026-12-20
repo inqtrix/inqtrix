@@ -95,7 +95,7 @@ same API and brings research, conversations and authoring together.
 | **Research Desk** | Run iterative web research, inspect progress and evidence, and retain the cited report for later use. Web content comes from the configured search API; Inqtrix does not fetch the cited websites separately. |
 | **Agent Desk** | Give an assignment, request a named Canvas document, ask follow-up questions, and queue comments on selected passages for targeted changes. Attach a saved research report with `@` to bring its report and references into the conversation. |
 | **Chat** | Converse with the selected model and work with attached reports, files and reusable prompts. |
-| **Knowledge** | Index your documents and ask cited questions over permitted collections. In Agent Desk, `/wissen` enables the accessible collection scope; explicit collection chips narrow it. The web switch independently controls web access. |
+| **Knowledge** | Index your documents and ask cited questions over permitted collections. In Agent Desk, `/knowledge` enables the accessible collection scope. Explicit collection chips narrow it. The web switch independently controls web access. |
 | **Canvas and Editor** | Revisit agent documents in Canvas, or write in Editor with AI revisions presented as **accept/reject tracked changes**. Export to Word, also [into your own Word template](docs/deployment/react-ui.md#export-into-a-word-template); optionally collaborate on shared editor documents with `view`, `suggest` and `edit` permissions. |
 | **Prompt Library and Skills** | Reuse prompts and context packs; attach skills with instructions, clarification points and tool constraints. Share supported resources through explicit recipient consent. |
 
@@ -136,7 +136,7 @@ it empty.
 | **Docker or Podman** | runs the stack (no account needed) |
 | **Three secrets:** a Postgres password, `INQTRIX_SESSION_SECRET`, `INQTRIX_PAT_PEPPER` | local random strings you generate yourself (no account needed) |
 
-Want a knowledge base (RAG) over your own documents too? Then you also need an **embedding provider** for indexing. It runs on an OpenAI-compatible embeddings endpoint or an Azure deployment; Anthropic and Bedrock offer none, so with them you point it at one of those. A **reranker** (Cohere, or served via Azure or Bedrock; tested with Cohere) is optional but recommended for the best retrieval quality. You configure both in Step 2's optional block.
+Want a knowledge base (RAG) over your own documents too? Then you also need an **embedding provider** for indexing. It runs on an OpenAI-compatible embeddings endpoint or an Azure deployment; Anthropic and Bedrock offer none, so with them you point it at one of those. A **reranker** (Cohere, or served via Azure or Bedrock) is optional but recommended for the best retrieval quality. You configure both in Step 2's optional block.
 
 ### Step 2: Clone and configure
 
@@ -222,7 +222,7 @@ INQTRIX_EMBEDDING_MODEL=text-embedding-3-small
 INQTRIX_EMBEDDING_BASE_URL=https://your-gateway.example/v1
 # INQTRIX_EMBEDDING_PROVIDER=azure
 
-# --- Optional reranker for the best retrieval quality (tested with Cohere) ---
+# --- Optional reranker for retrieval quality ---
 # INQTRIX_RERANKER_PROVIDER=cohere
 # INQTRIX_RERANKER_BASE_URL=...    INQTRIX_RERANKER_MODEL=...
 ```
@@ -458,7 +458,7 @@ Every endpoint accepts a top-level `mode`: `research` (the full loop), `direct_l
 | `/v1/runs/{id}/cancel` | POST | Cancel a queued run immediately; a running run stops at the next node boundary. |
 | `/v1/runs/{id}` | DELETE | Permanently delete a terminal run (owner-only); 409 while the run is still active. *(gated)* |
 
-The SSE stream emits named lifecycle events (`inqtrix.run.queued/started/snapshot/completed/failed/cancelled`) plus progress (`inqtrix.node.started`, `inqtrix.progress.message`, `inqtrix.output_text.delta`).
+The SSE stream emits named lifecycle events (`inqtrix.run.queued/started/snapshot/completed/failed/cancelled`) plus progress (`inqtrix.agent.phase.changed`, `inqtrix.progress.message`, and the transient `inqtrix.operation.progress`) and the answer (`inqtrix.answer.started` and `inqtrix.answer.ready`, its text as transient `inqtrix.answer.delta` frames). The research nodes' `inqtrix.node.started/finished/failed` and `inqtrix.agent.activity` are retired since v0.2.0.15: a node runs as its phase, and stored runs keep their rows.
 
 **Auth gate.** `/health`, `/v1/models`, `/v1/capabilities`, `/v1/stacks` stay open; everything else is gated. With `INQTRIX_AUTH_MODE` unset (`infer`), a non-empty `INQTRIX_SERVER_API_KEY` enables a static Bearer gate; empty means open. A missing/wrong Bearer returns `401`.
 

@@ -198,7 +198,7 @@ def test_checkpointer_reports_the_pool_it_actually_opens() -> None:
     """The handle's declared size must be the size its pool is built with."""
     import inspect
 
-    from inqtrix.agents.checkpointing import CheckpointerHandle
+    from inqtrix.runs.checkpointing import CheckpointerHandle
 
     source = inspect.getsource(CheckpointerHandle)
     assert "max_size=self.max_connections" in source, (

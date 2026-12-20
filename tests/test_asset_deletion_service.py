@@ -151,7 +151,7 @@ class _BindBeforeFenceAuthority(MemorySourceLifecycleAuthority):
         return super().begin_delete_many(scopes, operation_id=operation_id)
 
 
-async def _fixture():
+async def _fixture(*, quota=None):
     owner = uuid.uuid4()
     principal = Principal(
         user_id=owner,
@@ -267,6 +267,7 @@ async def _fixture():
         files=files,  # type: ignore[arg-type]
         knowledge=knowledge,  # type: ignore[arg-type]
         vector_indexes=indexes,
+        quota=quota,
     )
     return service, assets, indexes, files, knowledge, principal, visible
 
@@ -782,7 +783,8 @@ async def test_delete_waits_for_running_upload_cleanup_before_terminal_success()
 
 @pytest.mark.asyncio
 async def test_legacy_shared_blob_is_deleted_and_released_once_in_same_bulk() -> None:
-    service, assets, _indexes, files, knowledge, principal, visible = await _fixture()
+    quota = _QuotaService()
+    service, assets, _indexes, files, knowledge, principal, visible = await _fixture(quota=quota)
     original = await assets.store.get_asset("fa_1")
     # Deliberately bypass the current one-file/one-asset invariant to model a
     # historical duplicate that predates the constraint.
@@ -792,8 +794,6 @@ async def test_legacy_shared_blob_is_deleted_and_released_once_in_same_bulk() ->
         title="Historical duplicate",
     )
     knowledge.active.add("asset:fa_2")
-    quota = _QuotaService()
-    service.bind_quota_service(quota)  # type: ignore[arg-type]
 
     started = await service.start_bulk(
         ("fa_1", "fa_2"),

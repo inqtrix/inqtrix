@@ -19,6 +19,9 @@ from tests._sdk_doubles import async_sdk
 # ---------------------------------------------------------------------------
 
 
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
+
 def _chat_completion_response(
     content: str = "Hallo Welt",
     prompt_tokens: int = 12,
@@ -34,7 +37,7 @@ def _chat_completion_response(
     usage.prompt_tokens = prompt_tokens
     usage.completion_tokens = completion_tokens
 
-    response = MagicMock()
+    response = MagicMock(model="gpt-4o")
     response.choices = [choice]
     response.usage = usage
     response.model_dump.return_value = {
@@ -136,16 +139,13 @@ def test_complete_with_metadata_returns_tokens(mock_azure_client):
         azure_endpoint="https://test.openai.azure.com/",
         api_key="test-key",
     )
-    state = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
-    resp = llm.complete_with_metadata("Frage", state=state)
+    resp = llm.complete_with_metadata("Frage")
 
     assert resp.content == "Antwort"
     assert resp.prompt_tokens == 10
     assert resp.completion_tokens == 5
     assert resp.finish_reason == "stop"
     assert resp.raw is not None
-    assert state["total_prompt_tokens"] == 10
-    assert state["total_completion_tokens"] == 5
 
 
 def test_complete_structured_sets_response_format(
@@ -362,7 +362,7 @@ def test_rate_limit_raises_agent_rate_limited(mock_azure_client):
 
     mock_response = MagicMock()
     mock_response.status_code = 429
-    mock_response.headers = {}
+    mock_response.headers = {"retry-after": "3600"}
     error = RateLimitError(
         message="rate limit",
         response=mock_response,
@@ -386,7 +386,7 @@ def test_api_status_error_429_raises_agent_rate_limited(mock_azure_client):
 
     mock_response = MagicMock()
     mock_response.status_code = 429
-    mock_response.headers = {}
+    mock_response.headers = {"retry-after": "3600"}
     error = APIStatusError(
         message="too many requests",
         response=mock_response,

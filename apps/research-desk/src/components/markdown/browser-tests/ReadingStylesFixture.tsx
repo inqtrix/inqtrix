@@ -1,5 +1,3 @@
-import '@fontsource-variable/inter/index.css'
-import 'katex/dist/katex.min.css'
 import '@/styles/globals.css'
 
 import { useEffect, useState } from 'react'

@@ -10,10 +10,9 @@ guard — never on workspace ownership. Two halves:
   missing/expired session, non-admin, disabled admin, admin) without HTTP.
 * HTTP tests drive the real cookie-session login (``run_login``), promote
   the session to instance admin, and exercise the four admin endpoints,
-  plus the negative cases that pin the fix: an instance admin with NO
-  workspace sees quotas (the reported UI symptom), a workspace OWNER who
-  is not an instance admin is denied (the escalation), and a demoted or
-  disabled admin loses access immediately (the demotion-retention bug).
+  including access for an instance admin without a workspace. Workspace
+  ownership alone grants no access. A demoted or disabled admin loses
+  access immediately.
 
 The metered subjects an admin administers are seeded directly through the
 quota service (``record_for_subject`` / the admin mutations) rather than by
@@ -331,7 +330,7 @@ def usage_limit(container, user_id: uuid.UUID, dimension: QuotaDimension):
 
 
 def test_instance_admin_without_workspace_sees_quotas(tmp_path):
-    """The reported symptom: an admin owning NO workspace can administer."""
+    """An instance admin can administer quotas without owning a workspace."""
     client, container, idp, _identity, users = make_world(
         QuotaSettings(enabled=True, runs_max=500)
     )

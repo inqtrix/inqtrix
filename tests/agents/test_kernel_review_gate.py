@@ -22,6 +22,7 @@ pytest.importorskip("langchain")
 
 from inqtrix.agents.phase_models import DeepReviewVerdict
 
+from tests.agents._agent_helpers import review_lines, rows
 from tests.agents.test_kernel_deep_mode import StructuredScriptedLLM
 from tests.agents.test_kernel_prompt_events import (
     _text_turn,
@@ -55,16 +56,35 @@ def _run(client, *, overrides: dict[str, Any]) -> str:
     return run_id
 
 
-def _activities(client, run_id: str, kind: str) -> list[dict[str, Any]]:
-    events = client.get(
+def _events(client, run_id: str) -> list[dict[str, Any]]:
+    return client.get(
         f"/v1/runs/{run_id}/events", params={"format": "json"}
     ).json()["data"]
+
+
+def _review_states(client, run_id: str) -> list[str]:
+    """Where the run's review phase stood, change by change."""
+    return [
+        item["data"]["state"]
+        for item in _events(client, run_id)
+        if item["type"] == "inqtrix.agent.phase.changed"
+        and item["data"].get("phase_id") == "review"
+    ]
+
+
+def _waived_lines(client, run_id: str) -> list[dict[str, Any]]:
+    """The run's transcript lines that say a review was left out."""
     return [
         item["data"]
-        for item in events
-        if item["type"] == "inqtrix.agent.activity"
-        and item["data"].get("kind") == kind
+        for item in _events(client, run_id)
+        if item["type"] == "inqtrix.agent.narration"
+        and str(item["data"].get("template_key") or "").startswith("kernel_review_waived")
     ]
+
+
+def _activity_rows(client, run_id: str) -> list[dict[str, Any]]:
+    """The run's rows of the retired activity type: a run sends none."""
+    return [item for item in _events(client, run_id) if item["type"] == "inqtrix.agent.activity"]
 
 
 def _outcome_records(client, run_id: str) -> list[dict[str, Any]]:
@@ -90,22 +110,17 @@ def _reviews(llm: StructuredScriptedLLM) -> list[dict[str, Any]]:
     ]
 
 
-def test_the_default_stufe_is_reviewed_although_its_depth_is_normal():
-    """THE regression: gruendlich promises verification and now gets it.
-
-    The Stufe maps onto depth ``normal`` for budgets, and the kernel used
-    to read that flag for its review gate — so the composer's default
-    Stufe published ``verify="standard"`` and verified nothing.
-    """
+def test_thorough_runs_get_the_review_the_preset_promises():
     llm = StructuredScriptedLLM(
         [_text_turn("Die Lage ist ruhig.")], [PASSING_VERDICT]
     )
     client = make_client(llm)
     with client:
-        run_id = _run(client, overrides={"agent_tier": "gruendlich"})
+        run_id = _run(client, overrides={"tier": "gruendlich"})
         assert len(_reviews(llm)) == 1
         assert _outcome_reviews(client, run_id) == ["completed"]
-        assert _activities(client, run_id, "deep_review_waived") == []
+        assert _review_states(client, run_id) == ["active", "done"]
+        assert _waived_lines(client, run_id) == []
 
 
 def test_a_stufe_that_verifies_nothing_says_so_instead_of_staying_silent():
@@ -113,40 +128,45 @@ def test_a_stufe_that_verifies_nothing_says_so_instead_of_staying_silent():
 
     Without the statement a waived review and a failed one look identical
     on the wire, and a reader cannot tell "this Stufe does not verify"
-    from "verification was supposed to happen".
+    from "verification was supposed to happen". The review phase says it
+    was left out, and a line names the Stufe that decided it.
     """
     llm = StructuredScriptedLLM([_text_turn("Kurz und knapp.")], [])
     client = make_client(llm)
     with client:
-        run_id = _run(client, overrides={"agent_tier": "schnell"})
+        run_id = _run(client, overrides={"tier": "schnell"})
         assert _reviews(llm) == []
-        waived = _activities(client, run_id, "deep_review_waived")
-        assert len(waived) == 1
-        assert waived[0]["verify"] == "labels"
-        assert "schnell" in waived[0]["label"]
+        assert _review_states(client, run_id) == ["skipped"]
+        (waived,) = _waived_lines(client, run_id)
+        assert (waived["kind"], waived["template_key"], waived["params"]) == (
+            "decision", "kernel_review_waived", {"tier": "schnell"},
+        )
+        assert _activity_rows(client, run_id) == []
         assert _outcome_reviews(client, run_id) == ["waived"]
 
 
-def test_a_request_without_a_stufe_keeps_the_legacy_depth_semantics():
-    """A pre-Stufen request behaves exactly as it did before the ladder."""
+def test_standard_waives_the_review_and_deep_reviews():
     normal = StructuredScriptedLLM([_text_turn("Direkte Antwort.")], [])
     client = make_client(normal)
     with client:
         run_id = _run(client, overrides={})
         assert _reviews(normal) == []
-        waived = _activities(client, run_id, "deep_review_waived")
-        assert len(waived) == 1
-        # No Stufe to name, so the statement names the mode instead.
-        assert "Tiefmodus" in waived[0]["label"]
+        assert _review_states(client, run_id) == ["skipped"]
+        (waived,) = _waived_lines(client, run_id)
+        assert (waived["kind"], waived["template_key"], waived["params"]) == (
+            "decision", "kernel_review_waived", {"tier": "standard"},
+        )
+        assert _activity_rows(client, run_id) == []
 
     deep = StructuredScriptedLLM(
         [_text_turn("Ausfuehrliche Antwort.")], [PASSING_VERDICT]
     )
     client = make_client(deep)
     with client:
-        run_id = _run(client, overrides={"depth": "deep"})
+        run_id = _run(client, overrides={"tier": "tief"})
         assert len(_reviews(deep)) == 1
-        assert _activities(client, run_id, "deep_review_waived") == []
+        assert _review_states(client, run_id) == ["active", "done"]
+        assert _waived_lines(client, run_id) == []
 
 
 def test_material_that_fits_is_reviewed_in_one_call_without_a_child_run():
@@ -161,7 +181,7 @@ def test_material_that_fits_is_reviewed_in_one_call_without_a_child_run():
     )
     client = make_client(llm)
     with client:
-        run_id = _run(client, overrides={"depth": "deep"})
+        run_id = _run(client, overrides={"tier": "tief"})
         children = client.get(f"/v1/runs/{run_id}/children").json()["data"]
         assert [child for child in children if child.get("work_profile")] == []
         assert len(_reviews(llm)) == 1
@@ -180,7 +200,7 @@ def test_the_review_call_follows_the_selected_model_not_the_deep_effort():
     )
     client = make_client(llm)
     with client:
-        _run(client, overrides={"depth": "deep"})
+        _run(client, overrides={"tier": "tief"})
         review = _reviews(llm)[0]
         assert review["reasoning_effort"] != "high"
 
@@ -199,9 +219,11 @@ def test_the_single_call_review_is_booked_on_the_run():
         llm = StructuredScriptedLLM(
             [_text_turn("Die Lage ist ruhig.")], [PASSING_VERDICT]
         )
-        client = make_client(llm)
+        from tests.contract._app import metered_llm
+
+        client = make_client(metered_llm(llm))
         with client:
-            run_id = _run(client, overrides={"agent_tier": tier})
+            run_id = _run(client, overrides={"tier": tier})
             return client.get(f"/v1/runs/{run_id}/result").json()["usage"]
 
     waived, reviewed = usage_at("schnell"), usage_at("gruendlich")
@@ -224,46 +246,45 @@ def test_a_review_that_was_owed_and_did_not_run_is_visible(caplog):
     llm.complete_structured = refuse  # type: ignore[method-assign]
     client = make_client(llm)
     with client, caplog.at_level("WARNING", logger="inqtrix"):
-        run_id = _run(client, overrides={"agent_tier": "gruendlich"})
-        unavailable = _activities(client, run_id, "deep_review_unavailable")
-        assert len(unavailable) == 1
-        assert unavailable[0]["reason"] == "failed"
+        run_id = _run(client, overrides={"tier": "gruendlich"})
+        # The review phase failed, and the review's line names the reason.
+        assert _review_states(client, run_id) == ["active", "failed"]
+        assert _review_templates(client, run_id)[-1] == "kernel_review_failed"
         assert _outcome_reviews(client, run_id) == ["unavailable"]
         # The record under the answer names the reason too, not only the
-        # activity in the work log.
+        # line in the work log.
         (record,) = _outcome_records(client, run_id)
         assert record["unavailable_reason"] == "failed"
         assert record["summary"] == "Prüfung gescheitert, Ergebnis ungeprüft"
-        assert _activities(client, run_id, "deep_review_waived") == []
-    assert any(
-        "owes a review pass" in record.getMessage() for record in caplog.records
-    )
+        assert _waived_lines(client, run_id) == []
+        assert _activity_rows(client, run_id) == []
+    # The log names the reason, the transport and the length of what the review left instead of a
+    # verdict, never that text.
+    (warning,) = [record.getMessage() for record in caplog.records if "owes a review pass" in record.getMessage()]
+    assert "reason=failed" in warning and "transport=" in warning and "detail_chars=" in warning
 
-def _narrations(client, run_id: str) -> list[str]:
+def _review_templates(client, run_id: str) -> list[str]:
+    """The templates of the review's transcript lines, in the order sent."""
     events = client.get(
         f"/v1/runs/{run_id}/events", params={"format": "json"}
     ).json()["data"]
-    return [
-        item["data"]["text"]
-        for item in events
-        if item.get("data", {}).get("narration_id") == "kernel_deep_review"
-    ]
+    return [line["template_key"] for line in review_lines(rows(events))]
 
 
 def test_a_failed_review_names_no_role_that_never_ran():
-    """A failure text must describe what actually happened.
+    """A failure line must describe what actually happened.
 
     The review has two transports; naming the role in every failure
-    reports a child run to a reader who never had one. Every reason also
-    needs its own text: an unregistered key renders as its own name, so a
-    missing one puts an identifier on the reader's screen.
+    reports a child run to a reader who never had one, so the line names
+    the reason by a template the desk words transport-neutrally. Every
+    reason also needs a template of its own: a line without one is not sent.
     """
     from inqtrix.agents.work_profiles import (
         WORK_RESULT_BUDGET_EXHAUSTED,
         WORK_RESULT_MISSING,
         WORK_RESULT_SCHEMA_INVALID,
     )
-    from inqtrix.i18n import MESSAGES
+    from inqtrix.harness.contracts.narration import NARRATION_TEMPLATES
 
     llm = StructuredScriptedLLM([_text_turn("Die Lage ist ruhig.")], [])
 
@@ -273,12 +294,10 @@ def test_a_failed_review_names_no_role_that_never_ran():
     llm.complete_structured = refuse  # type: ignore[method-assign]
     client = make_client(llm)
     with client:
-        run_id = _run(client, overrides={"agent_tier": "gruendlich"})
-        closing = _narrations(client, run_id)[-1]
-        assert "Prüfrolle" not in closing and "review role" not in closing
-        assert "Prüfung abgebrochen" in closing
+        run_id = _run(client, overrides={"tier": "gruendlich"})
+        assert _review_templates(client, run_id)[-1] == "kernel_review_failed"
 
-    # Every reason the pass can end on has a text of its own.
+    # Every reason the pass can end on has a template of its own.
     reasons = {
         "failed",
         "context",
@@ -287,7 +306,7 @@ def test_a_failed_review_names_no_role_that_never_ran():
         WORK_RESULT_BUDGET_EXHAUSTED,
     }
     for reason in reasons:
-        assert f"kernel_review_{reason}" in MESSAGES, reason
+        assert f"kernel_review_{reason}" in NARRATION_TEMPLATES, reason
 
 
 def test_each_attached_rule_is_judged_on_its_own_and_reads_by_its_title():
@@ -315,7 +334,7 @@ def test_each_attached_rule_is_judged_on_its_own_and_reads_by_its_title():
         ))
         response = client.post("/v1/runs", json={
             "question": "Wie ist die Lage?", "mode": "agent_kernel", "autonomy": "autonomous",
-            "agent_overrides": {"agent_tier": "gruendlich"}, "report_rule_ids": [rule.id],
+            "agent_overrides": {"tier": "gruendlich"}, "report_rule_ids": [rule.id],
         })
         assert response.status_code == 202, response.text
         run_id = response.json()["run_id"]

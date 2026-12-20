@@ -1,6 +1,6 @@
 """The operations the kernel brings itself: they register before every plugin and run through ``dispatch``.
 
-``agent.delegate`` starts up to :data:`~inqtrix.harness.children.MAX_BATCH_ASSIGNMENTS` children of the
+``agent.delegate`` starts independent children of the
 run at once and answers once all of them are terminal; while any of them still runs, its call is deferred
 and the run parks. ``evidence.read`` reads what the runs a selection of evidence comes from retained, and
 writes nothing. ``interaction.ask_user`` asks the run's user one clarification round and is deferred until
@@ -16,7 +16,7 @@ from collections.abc import Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, create_model
 
-from inqtrix.harness.children import MAX_BATCH_ASSIGNMENTS
+from inqtrix.harness.contracts.budget import BudgetPurpose
 from inqtrix.harness.contracts.errors import ErrorCode, OperationError
 from inqtrix.harness.contracts.events import CLARIFICATION_REQUESTED_EVENT
 from inqtrix.harness.contracts.evidence import EVIDENCE_READ_WINDOW_CHARS, RetainedEvidence, SourceKind
@@ -35,11 +35,12 @@ from inqtrix.harness.contracts.operations import (
     OperationSpec,
     Presentation,
     PreviewContext,
+    TargetKind,
     ToolCallView,
     TrustedArtifact,
 )
 from inqtrix.harness.contracts.plugins import BUILTIN_PLUGIN_ID, PLUGIN_CONTRACT_VERSION, PluginManifest
-from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT, ClarificationNotFound, ClarificationRecord
+from inqtrix.harness.contracts.ports import CLARIFICATION_INTERRUPT, ClarificationRecord
 from inqtrix.harness.contracts.workflows import CHILD_RUNS_UNAVAILABLE, ChildRequest
 from inqtrix.harness.core_guards import CORE_GUARDS
 from inqtrix.harness.preview import intent_preview
@@ -50,7 +51,7 @@ PLUGIN_ID = BUILTIN_PLUGIN_ID
 VERSION = "1.0.0"
 """The version of the kernel's own operations, published for information."""
 
-DELEGATE_DESCRIPTION = """Start up to 3 subtasks IN PARALLEL and wait for all of them.
+DELEGATE_DESCRIPTION = """Start subtasks within the tier limit and wait for all of them.
 
         Each element: {"objective": <complete assignment>, "mode":
         "research" | "knowledge"}. research: a multi-step
@@ -62,10 +63,10 @@ DELEGATE_DESCRIPTION = """Start up to 3 subtasks IN PARALLEL and wait for all of
         subtask calls in one turn — the single tools remain right for ONE
         subtask. Per assignment you receive a compact summary (max. 300
         words) with sources and the child run id; the children run
-        concurrently. Note: children consume their own token budget.
+        concurrently. Children draw a share of this run's budget.
 
         Args:
-            assignments: 1-3 independent assignments with objective and
+            assignments: independent tasks with objective and
                 mode, a research assignment optionally with recency.
 
         Returns:
@@ -103,7 +104,7 @@ def _batch_consented(call: ToolCallView, state: GateState) -> bool:
     search a boundary the user never picked. A knowledge assignment searches the run's whole
     boundary. Unless the user picked that boundary, it is the broad internal search the
     balanced mode asks about first: such a batch asks again unless the user granted the
-    knowledge search itself, or granted for the run a batch whose card named the collections.
+    knowledge search for the run, as a grant of any reading tool does.
 
     Only the run's own scope counts. A batch takes no collections of its own, so nothing in the
     call's arguments can narrow the search and nothing there may silence the question.
@@ -112,11 +113,11 @@ def _batch_consented(call: ToolCallView, state: GateState) -> bool:
         return False
     if not batch_reaches_knowledge(call.args):
         return True
-    return state.knowledge_scope_picked or state.knowledge_search_granted or state.knowledge_batch_granted
+    return state.knowledge_scope_picked or state.knowledge_search_granted
 
 DELEGATE_GUIDANCE = (
     "You work in parallel only on GENUINELY independent strands (different topics, markets or source "
-    "situations): then {tool:agent.delegate} with up to three assignments, never several subtask "
+    "situations): then {tool:agent.delegate} within the stated limit, never several subtask "
     "tools in one turn. ONE topic needs ONE search or ONE subtask, not a fan."
 )
 """What the kernel's system prompt says of the tool, among the notes of the tools a run has."""
@@ -126,7 +127,8 @@ DELEGATE_TOOL = ModelToolSpec(
     description=DELEGATE_DESCRIPTION,
     prompt_guidance=DELEGATE_GUIDANCE,
     args_model=DelegateArgs,
-    trusted_artifacts=frozenset({TrustedArtifact.MATERIAL_DEPENDENCIES}),
+    # The reports of its children carry text of the project documents behind the evidence they hand over.
+    trusted_artifacts=frozenset({TrustedArtifact.MATERIAL_DEPENDENCIES, TrustedArtifact.EVIDENCE_IDS}),
     skill_restrictable=True,
     blocked_hint="use the existing results",
     interrupts=InterruptKind.CHILDREN,
@@ -158,7 +160,7 @@ class DelegateInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    assignments: list[DelegateAssignment] = Field(..., min_length=1, max_length=MAX_BATCH_ASSIGNMENTS)
+    assignments: list[DelegateAssignment] = Field(..., min_length=1)
 
 
 class DelegateSlot(BaseModel):
@@ -214,6 +216,7 @@ async def _delegate(payload: DelegateInput, call: HandlerContext) -> OperationRe
             )
             continue
         request = ChildRequest(
+            batch_size=len(payload.assignments),
             origin_key=keys[index],
             workflow_id=assignment.workflow_id,
             question=assignment.objective,
@@ -244,8 +247,9 @@ async def _delegate(payload: DelegateInput, call: HandlerContext) -> OperationRe
 
 AGENT_DELEGATE = OperationSpec(
     operation_id="agent.delegate",
+    budget_purpose=BudgetPurpose.PLANNING,
     version=1,
-    summary="Start up to three child runs of the run at once and wait for all of them.",
+    summary="Start independent child runs together and wait for all of them.",
     input_model=DelegateInput,
     output_model=DelegateOutput,
     effect=Effect.READ,
@@ -265,6 +269,8 @@ AGENT_DELEGATE = OperationSpec(
         approval_row="research",
         # Shown for a batch with a knowledge assignment only (``batch_reaches_knowledge``).
         gate_context=frozenset({"knowledge_scope"}),
+        # Its children search, the web or the knowledge base.
+        phase_hint="research",
     ),
     model_tool=DELEGATE_TOOL,
     source_kind=None,
@@ -307,6 +313,7 @@ WEB_RESEARCH_GUIDANCE = (
 
 WEB_RESEARCH_TOOL = ModelToolSpec(
     name="run_web_research",
+    trusted_artifacts=frozenset({TrustedArtifact.EVIDENCE_IDS}),
     description=WEB_RESEARCH_DESCRIPTION,
     prompt_guidance=WEB_RESEARCH_GUIDANCE,
     args_model=create_model("run_web_research", question=(str, ...), recency=(str | None, None)),
@@ -368,6 +375,7 @@ async def _web_research(payload: WebResearchInput, call: HandlerContext) -> Oper
 
 WEB_RESEARCH = OperationSpec(
     operation_id="web.research",
+    budget_purpose=BudgetPurpose.SEARCH,
     version=1,
     summary="Start one multi-step web research as a child run and wait for its report.",
     input_model=WebResearchInput,
@@ -388,6 +396,7 @@ WEB_RESEARCH = OperationSpec(
         gate_hint_key="agent.timeline.gateWebResearchHint",
         approval_row="research",
         gate_context=frozenset({"recency"}),
+        phase_hint="research",
     ),
     model_tool=WEB_RESEARCH_TOOL,
     source_kind=SourceKind.WEB,
@@ -527,6 +536,7 @@ def _evidence_preview(args: Mapping[str, object], context: PreviewContext) -> st
 
 EVIDENCE_READ = OperationSpec(
     operation_id="evidence.read",
+    budget_purpose=BudgetPurpose.EXTRACTION,
     version=1,
     summary="Read the evidence the run holds, one window at a time, without a new search.",
     input_model=EvidenceReadInput,
@@ -536,7 +546,9 @@ EVIDENCE_READ = OperationSpec(
     execution_kind=ExecutionKind.INLINE,
     approval=ApprovalRule(strict=GateMode.FREE, balanced=GateMode.FREE, autonomous=GateMode.FREE),
     handler=_read_evidence,
-    presentation=Presentation(label_key="agent.tools.readEvidence", group_key="evidence", preview=_evidence_preview),
+    presentation=Presentation(
+        label_key="agent.tools.readEvidence", group_key="evidence", preview=_evidence_preview, phase_hint="read_evidence"
+    ),
     model_tool=READ_EVIDENCE_TOOL,
     source_kind=None,
     counts_source_use=False,
@@ -649,9 +661,18 @@ async def _ask_user(payload: AskUserInput, call: HandlerContext) -> OperationRes
     if port is None:
         raise OperationError(ErrorCode.RESOURCE_UNAVAILABLE, INTERACTION_UNAVAILABLE)
     clarification_id = payload.clarification_id
-    try:
-        record = await port.get(clarification_id)
-    except ClarificationNotFound:
+    rounds = await port.question_rounds()
+    record = next((row for row in rounds if row.clarification_id == clarification_id), None)
+    if record is None:
+        limit = call.ctx.policy.clarification_rounds if call.ctx.policy else None
+        if limit is not None and len(rounds) >= limit:
+            raise OperationError(
+                ErrorCode.POLICY_DENIED,
+                "The clarification limit for this assignment has been reached. "
+                "Use the answers already given and state any remaining uncertainty.",
+            )
+        # The round is its own write: the events before it are in the log first.
+        await call.ctx.events.flush()
         record = await port.ensure_clarification(
             ClarificationRecord(
                 clarification_id=clarification_id,
@@ -662,7 +683,7 @@ async def _ask_user(payload: AskUserInput, call: HandlerContext) -> OperationRes
                 default_assumption=payload.default_assumption,
             )
         )
-        await call.ctx.events.emit(
+        call.ctx.events.emit(
             CLARIFICATION_REQUESTED_EVENT,
             {
                 "clarification_id": record.clarification_id,
@@ -687,6 +708,7 @@ async def _ask_user(payload: AskUserInput, call: HandlerContext) -> OperationRes
 
 INTERACTION_ASK_USER = OperationSpec(
     operation_id="interaction.ask_user",
+    budget_purpose=BudgetPurpose.AGENT_TURN,
     version=1,
     summary="Ask the run's user one clarification round and wait for the answer.",
     input_model=AskUserInput,
@@ -747,6 +769,7 @@ class ResearchReportReadOutput(BaseModel):
 
 READ_RESEARCH_REPORT_TOOL = ModelToolSpec(
     name="read_research_report",
+    trusted_artifacts=frozenset({TrustedArtifact.EVIDENCE_IDS}),
     description=READ_RESEARCH_REPORT_DESCRIPTION,
     args_model=ResearchReportReadInput,
 )
@@ -787,6 +810,7 @@ def _report_preview(args: Mapping[str, object], context: PreviewContext) -> str:
 
 RESEARCH_REPORT_READ = OperationSpec(
     operation_id="research.report.read",
+    budget_purpose=BudgetPurpose.EXTRACTION,
     version=1,
     summary="Read a finished research report the user attached to the run, with the evidence it cites.",
     input_model=ResearchReportReadInput,
@@ -797,7 +821,8 @@ RESEARCH_REPORT_READ = OperationSpec(
     approval=ApprovalRule(strict=GateMode.GATE, balanced=GateMode.FREE, autonomous=GateMode.FREE),
     handler=_read_report,
     presentation=Presentation(
-        label_key="agent.tools.readResearchReport", icon_key=IconKey.WEB, preview=_report_preview, target_args=("report_id",)
+        label_key="agent.tools.readResearchReport", icon_key=IconKey.WEB, preview=_report_preview,
+        target_args=(("report_id", TargetKind.REPORT),), phase_hint="read_evidence",
     ),
     model_tool=READ_RESEARCH_REPORT_TOOL,
     source_kind=None,

@@ -3,7 +3,9 @@
 The orchestrator mounts this fixture into the existing API/worker images and
 restores their normal commands afterwards. It neither reads secrets nor
 replaces provider construction. Requests outside the exact verification marker
-continue through the original SDK method.
+continue through the original SDK method. Both APIs of the SDK client are
+controlled: Responses, which every model with an OpenAI card uses, and Chat
+Completions, which a model without a card uses.
 """
 
 from __future__ import annotations
@@ -16,10 +18,22 @@ import runpy
 import sys
 import threading
 from functools import wraps
+from unittest.mock import MagicMock
 
 import httpx
 from openai import BadRequestError, InternalServerError, PermissionDeniedError, RateLimitError
 from openai.types.chat import ChatCompletion
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFunctionCallArgumentsDeltaEvent,
+    ResponseFunctionToolCall,
+    ResponseOutputItemAddedEvent,
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseTextDeltaEvent,
+    ResponseUsage,
+)
 
 from inqtrix.observability.context import current_purpose
 
@@ -41,6 +55,61 @@ CASES = {
 }
 
 
+def kernel_segment():
+    """The deps of the kernel segment whose graph runs the current call; ``None`` outside such a graph."""
+    from langgraph.runtime import get_runtime
+
+    try:
+        runtime = get_runtime()
+    except RuntimeError:
+        return None
+    return getattr(getattr(runtime, "context", None), "product", None)
+
+
+def chat_view(items):
+    """The input of a Responses request in the chat form the cases read: a tool reply becomes a tool message."""
+    return [
+        {"role": "tool", "content": item.get("output")} if item.get("type") == "function_call_output" else item
+        for item in items or [] if isinstance(item, dict)
+    ]
+
+
+def responses_reply(model, *, text, name, arguments, call_id):
+    """The fixture's answer as the Responses API gives it; the adapter reads it like any Responses reply."""
+    output = []
+    if text:
+        output.append(ResponseOutputMessage(
+            id="verification-message", role="assistant", status="completed", type="message",
+            content=[ResponseOutputText(annotations=[], text=text, type="output_text")],
+        ))
+    if name is not None:
+        output.append(ResponseFunctionToolCall(
+            id="verification-call", call_id=call_id, name=name, arguments=arguments,
+            type="function_call", status="completed",
+        ))
+    return Response.model_construct(
+        id="verification-response", created_at=0.0, model=model, object="response", status="completed",
+        output=output, usage=ResponseUsage.model_construct(input_tokens=31, output_tokens=7, total_tokens=38),
+    )
+
+
+def response_events(reply: Response):
+    """Emit the same tool call or text and final usage as the non-streamed fixture."""
+    for index, item in enumerate(reply.output):
+        if item.type == "function_call":
+            yield ResponseOutputItemAddedEvent.model_construct(
+                type="response.output_item.added", output_index=index, item=item.model_copy(update={"arguments": ""}),
+            )
+            yield ResponseFunctionCallArgumentsDeltaEvent.model_construct(
+                type="response.function_call_arguments.delta", output_index=index, item_id=item.id, delta=item.arguments,
+            )
+        elif item.type == "message":
+            yield ResponseTextDeltaEvent.model_construct(
+                type="response.output_text.delta", output_index=index, item_id=item.id, delta=item.content[0].text,
+            )
+    yield ResponseCompletedEvent.model_construct(type="response.completed", response=reply)
+
+
 class ProviderFaults:
     def __init__(self, run_id):
         if not re.fullmatch(r"inqv-[a-z0-9][a-z0-9-]{7,75}", run_id):
@@ -52,6 +121,14 @@ class ProviderFaults:
 
     @staticmethod
     def response(kwargs, *, text="", name=None, arguments=None, call_id="fixture_call"):
+        if "input" in kwargs:
+            reply = responses_reply(kwargs["model"], text=text, name=name, arguments=arguments, call_id=call_id)
+            if not kwargs.get("stream"):
+                return reply
+            stream = MagicMock()
+            stream.__aenter__.return_value = stream
+            stream.__aiter__.return_value = response_events(reply)
+            return stream
         calls = None if name is None else [{
             "id": call_id, "type": "function",
             "function": {"name": name, "arguments": arguments},
@@ -78,13 +155,11 @@ class ProviderFaults:
         purpose = current_purpose()
         if purpose is None or purpose.purpose != "agent_kernel":
             return await original(**kwargs)
-        from inqtrix.agents.kernel.deps import kernel_deps
-
-        try:
-            question = kernel_deps().question
-        except RuntimeError:
+        segment = kernel_segment()
+        if segment is None:
             return await original(**kwargs)
-        messages = kwargs.get("messages") or []
+        question = segment.question
+        messages = kwargs.get("messages") or chat_view(kwargs.get("input"))
         marker = next((
             candidate for candidate in CASES
             if question.startswith(f"{self.run_id} {candidate} ") and any(
@@ -102,7 +177,7 @@ class ProviderFaults:
         if count > 12:
             raise RuntimeError("Verification provider call ceiling exceeded.")
         fingerprint = hashlib.sha256(json.dumps(
-            {key: kwargs.get(key) for key in ("messages", "tools", "model")},
+            {key: kwargs.get(key) for key in ("messages", "input", "tools", "model")},
             sort_keys=True, ensure_ascii=False,
         ).encode()).hexdigest()
         # Only controlled case identifiers and hashes enter the fixture log.
@@ -126,7 +201,7 @@ class ProviderFaults:
                 }), call_id="fixture_seed")
             return self.response(kwargs, text="Das Quelldokument ist vorbereitet.")
         if case in {"archive_window", "archive_catalogue"}:
-            deps = kernel_deps()
+            deps = segment
             if count == 1:
                 if case == "archive_window":
                     # Only storage receives the tail fact. It cannot reach the
@@ -202,6 +277,19 @@ class ProviderFaults:
             raise self.error(RateLimitError, 429, code="rate_limit_exceeded", retry_after="10")
         raise RuntimeError("Unknown verification case.")
 
+    def control(self, resource):
+        """Send the ``create`` calls of one SDK resource through the cases, once per client."""
+        if getattr(resource, "_verification_run", None) == self.run_id:
+            return
+        original = resource.create
+
+        @wraps(original)
+        async def controlled(**create_kwargs):
+            return await self.adispatch(original, create_kwargs)
+
+        resource.create = controlled
+        resource._verification_run = self.run_id
+
     def install(self):
         import inqtrix.providers as providers
 
@@ -219,16 +307,8 @@ class ProviderFaults:
             @wraps(client_of_loop)
             def controlled_client():
                 client = client_of_loop()
-                resource = client.chat.completions
-                if getattr(resource, "_verification_run", None) != self.run_id:
-                    original = resource.create
-
-                    @wraps(original)
-                    async def controlled(**create_kwargs):
-                        return await self.adispatch(original, create_kwargs)
-
-                    resource.create = controlled
-                    resource._verification_run = self.run_id
+                self.control(client.chat.completions)
+                self.control(client.responses)
                 return client
 
             provider._async_client = controlled_client
@@ -245,14 +325,10 @@ class ProviderFaults:
 
             @wraps(original)
             def controlled_search(*args, **kwargs):
-                from inqtrix.agents.kernel.deps import kernel_deps
                 from inqtrix.search_result import GroundedSearchResult, GroundedSource
 
-                try:
-                    question = kernel_deps().question
-                except RuntimeError:
-                    return original(*args, **kwargs)
-                if not question.startswith(f"{self.run_id} MARKE15 "):
+                segment = kernel_segment()
+                if segment is None or not segment.question.startswith(f"{self.run_id} MARKE15 "):
                     return original(*args, **kwargs)
                 body = "Neutrales Quellenmaterial. " * 3_000 + "\nAbschließender Prüfwert: 93.\n"
                 return GroundedSearchResult(answer=body, sources=[GroundedSource(

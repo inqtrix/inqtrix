@@ -27,7 +27,8 @@ from openai.types.responses import (
 )
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 
-from inqtrix.exceptions import AgentRateLimited, AgentToolArgumentsError
+from inqtrix.exceptions import AgentRateLimited
+from inqtrix.harness.contracts.errors import AgentToolArgumentsError
 from inqtrix.providers import base as provider_base
 from inqtrix.providers._openai_responses import (
     OUTPUT_ITEMS_FIELD,
@@ -39,7 +40,11 @@ from inqtrix.providers._openai_responses import (
     uses_responses,
 )
 from inqtrix.providers.azure import AzureOpenAIAPIError, AzureOpenAILLM
-from inqtrix.providers.base import PROVIDER_STATE_FIELD, ChatTurn, LLMProvider, redact_thinking
+from inqtrix.providers.base import ChatTurn, LLMProvider, redact_thinking
+from inqtrix.harness.contracts.model import PROVIDER_STATE_FIELD
+
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
 
 _URL = "https://t.openai.azure.com/openai/v1/responses"
 _TOOL = {
@@ -146,10 +151,15 @@ def test_the_card_names_the_api() -> None:
     assert uses_responses("gpt-6.1-terra")
     assert uses_responses("gpt-6.1-terra-2026-10-26")
     assert uses_responses("openai/gpt-6-luna")
-    assert not uses_responses("gpt-5.4")
+    # Every OpenAI card takes the one path, the small and the older models too.
+    assert uses_responses("gpt-5.5")
+    assert uses_responses("gpt-5.4")
+    assert uses_responses("gpt-5.4-mini")
+    assert uses_responses("gpt-4.1")
+    # Chat Completions carries only a model without OpenAI rules.
     assert not uses_responses("gpt-4o")
     assert not uses_responses("claude-opus-4-8")
-    assert (api_name("gpt-6-luna"), api_name("gpt-5.4")) == ("responses", "chat_completions")
+    assert (api_name("gpt-6-luna"), api_name("gpt-4o")) == ("responses", "chat_completions")
 
 
 def test_the_request_asks_what_the_chat_request_asks() -> None:
@@ -186,6 +196,20 @@ def test_the_request_asks_what_the_chat_request_asks() -> None:
     }
 
 
+def test_a_card_without_reasoning_levels_asks_for_no_encrypted_reasoning() -> None:
+    """GPT-4.1 never reasons, so there is no reasoning to encrypt and the request does not ask for it."""
+    client = _FakeClient(responses=[_text_response("Hi")])
+    asyncio.run(_azure(client).achat([{"role": "user", "content": "Hi"}], model="gpt-4.1"))
+    assert "reasoning.encrypted_content" not in client.responses_calls[0].get("include", [])
+
+
+def test_a_card_with_reasoning_levels_still_asks_for_its_encrypted_reasoning() -> None:
+    """Without it the next turn would lose the reasoning that led to the model's tool calls."""
+    client = _FakeClient(responses=[_text_response("Hi")])
+    asyncio.run(_azure(client).achat([{"role": "user", "content": "Hi"}], model="gpt-5-nano"))
+    assert client.responses_calls[0]["include"] == ["reasoning.encrypted_content"]
+
+
 def test_a_chat_only_parameter_fails_before_the_request_naming_key_and_model() -> None:
     with pytest.raises(ValueError, match=r"'gpt-6\.1-terra'.*seed, stop"):
         responses_request({"model": "gpt-6.1-terra", "messages": [], "stop": ["x"], "seed": 7}, provider="azure")
@@ -195,7 +219,7 @@ def test_the_size_estimate_counts_what_goes_out() -> None:
     """Reasoning of another model stays out of the Responses request, so it stays out of the estimate too."""
     other_model = {"role": "assistant", "content": "Luna said so.",
                    PROVIDER_STATE_FIELD: {"provider": "azure", "model": "gpt-6-luna", "content": [dict(_REASONING, encrypted_content="x" * 4000)]}}
-    chat = {"model": "gpt-5.4", "messages": [other_model]}
+    chat = {"model": "gpt-4o", "messages": [other_model]}
     assert sent_form(chat, provider="azure") is chat
     sent = sent_form({"model": "gpt-6.1-terra", "messages": [other_model]}, provider="azure")
     assert sent["input"] == [{"role": "assistant", "content": "Luna said so."}]
@@ -287,6 +311,28 @@ def test_the_answer_reads_like_a_chat_completion() -> None:
     assert getattr(completion, OUTPUT_ITEMS_FIELD) == [_REASONING, _dumped(_call())]
 
 
+@pytest.mark.parametrize("writes", [None, 0, 5])
+def test_cache_writes_survive_the_responses_conversion_without_inventing_a_count(writes):
+    usage = SimpleNamespace(
+        input_tokens=12, output_tokens=7, total_tokens=19,
+        input_tokens_details=SimpleNamespace(cached_tokens=2, cache_write_tokens=writes),
+    )
+    completion = chat_completion_from_response(_response(_message("Hi"), usage=usage), url=_URL)
+    turn = provider_base.chat_turn_from_openai_response(completion, model="m")
+    assert (turn.prompt_tokens, turn.cache_read_tokens, turn.cache_creation_tokens) == (12, 2, writes)
+
+
+def test_the_attempt_receipt_keeps_cache_writes_in_the_charged_prompt(standalone_provider_calls):
+    usage = _usage()
+    usage.input_tokens_details.cache_write_tokens = 5
+    client = _FakeClient(responses=[_response(_message("Hi"), usage=usage)])
+    turn = asyncio.run(_azure(client).achat([], model="gpt-6.1-terra"))
+    [receipt] = standalone_provider_calls.receipts
+    assert receipt.cache_creation_tokens == turn.cache_creation_tokens == 5
+    assert receipt.cache_read_tokens == turn.cache_read_tokens == 2
+    assert standalone_provider_calls.measured == [(10, 7)]
+
+
 def test_several_messages_join_with_a_blank_line() -> None:
     completion = chat_completion_from_response(
         _response(_message("Checked.", phase="commentary"), _message("It is sunny.", phase="final_answer", item_id="msg_2")), url=_URL)
@@ -347,14 +393,16 @@ def test_a_failed_server_answer_is_retried_like_an_http_server_error(monkeypatch
 
 
 def test_a_failed_answer_maps_like_its_http_failure_and_the_log_names_the_api(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, standalone_provider_calls,
 ) -> None:
-    monkeypatch.setattr(provider_base, "_retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
+    monkeypatch.setattr(provider_base, "_retry_delay_seconds", lambda attempt, *_args: 0.0 if attempt < 2 else 3600.0)
     caplog.set_level(logging.ERROR, logger="inqtrix.providers.azure")
     limited = _FakeClient(responses=[_failed("rate_limit_exceeded") for _ in range(3)])
     with pytest.raises(AgentRateLimited):
         asyncio.run(_azure(limited).achat([{"role": "user", "content": "q"}], model="gpt-6.1-terra"))
     assert len(limited.responses_calls) == 3
+    from inqtrix.harness import InMemoryCapacityGate
+    standalone_provider_calls.capacity = InMemoryCapacityGate({})
     with pytest.raises(AzureOpenAIAPIError) as caught:
         asyncio.run(_azure(_FakeClient(responses=[_failed("invalid_prompt")])).achat([{"role": "user", "content": "q"}], model="gpt-6.1-terra"))
     assert caught.value.status_code == 400
@@ -390,14 +438,14 @@ def test_a_rejected_tool_batch_keeps_the_reasoning_that_led_to_it() -> None:
     assert state is not None and state["content"][0] == _REASONING
 
 
-def test_a_chat_completions_model_stays_on_chat_completions() -> None:
+def test_a_model_without_a_card_stays_on_chat_completions() -> None:
     completion = ChatCompletion.model_validate({
-        "id": "c", "object": "chat.completion", "created": 0, "model": "gpt-5.4-2026-03-05",
+        "id": "c", "object": "chat.completion", "created": 0, "model": "gpt-4o-2024-08-06",
         "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hi"}}],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
     })
     client = _FakeClient(completions=[completion])
-    turn = asyncio.run(_azure(client).achat([{"role": "user", "content": "Hi"}], tools=[_TOOL], model="gpt-5.4"))
+    turn = asyncio.run(_azure(client).achat([{"role": "user", "content": "Hi"}], tools=[_TOOL], model="gpt-4o"))
     assert client.responses_calls == []
     assert len(client.chat_calls) == 1
     assert turn.provider_state is None
@@ -508,3 +556,21 @@ def test_a_failed_answer_names_its_response_id() -> None:
                                      output=[], error=SimpleNamespace(code="invalid_prompt", message="boom")),
             url=_URL,
         )
+
+
+@pytest.mark.parametrize("reported", [False, True])
+def test_failure_after_acceptance_keeps_the_responses_usage(reported, monkeypatch):
+    from inqtrix.providers.attempts import bind_attempt_observer
+    from tests.providers._stream_contract import AttemptRecorder
+
+    monkeypatch.setattr(provider_base, "_retry_delay_seconds", lambda attempt, *_args: 0.0 if attempt < 2 else 3600.0)
+    failure = _failed("rate_limit_exceeded")
+    failure.usage = _usage() if reported else None
+    seen = AttemptRecorder()
+    with bind_attempt_observer(seen), pytest.raises(AgentRateLimited):
+        asyncio.run(_azure(_FakeClient(responses=[failure] * 3)).achat([], model="gpt-6.1-terra"))
+    assert len(seen.outcomes) == 3
+    for outcome in seen.outcomes:
+        assert outcome.sent
+        assert outcome.usage.input_tokens == (12 if reported else None)
+        assert outcome.usage.cache_creation_tokens == (0 if reported else None)

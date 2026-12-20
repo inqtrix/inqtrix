@@ -17,7 +17,9 @@ import pytest
 pytest.importorskip("langgraph.checkpoint.postgres")
 
 from inqtrix import aio
-from inqtrix.agents.checkpointing import CheckpointerHandle
+from inqtrix.runs.checkpointing import CheckpointerHandle
+from inqtrix.storage.migrate import run_migrations
+from tests.storage.test_checkpoint_ownership_postgres import claim_config, running_attempt
 from tests._process_loop import run_on_configured_loop
 from tests.agents.test_checkpoint_types import ForeignThing, _put_and_load
 
@@ -27,25 +29,24 @@ pytestmark = pytest.mark.postgres
 
 
 def test_a_lane_thread_uses_the_saver_the_process_loop_opened() -> None:
+    run_migrations(TEST_DATABASE_URL)
+
     async def scenario() -> dict[str, object]:
-        handle = CheckpointerHandle(database_url=TEST_DATABASE_URL, max_connections=2)
-        await handle.aopen()
-        try:
-            await handle.adelete_thread_strict("foreign")
+        async with running_attempt() as (handle, store, _, claim):
+            config = claim_config(claim)
             saver = handle.saver()
-            value, blocked = await aio.run_legacy_segment(lambda: _put_and_load(handle.saver()))
-            stored = await saver.aget_tuple({"configurable": {"thread_id": "foreign"}})
-            await aio.run_legacy_segment(lambda: handle.delete_thread_strict("foreign"))
+            value, blocked = await aio.run_legacy_segment(lambda: _put_and_load(saver, config))
+            stored = await saver.aget_tuple(config)
+            assert await store.acomplete(claim.run_id, {"answer": "done"}, fence_attempt=claim.attempt)
+            await aio.run_legacy_segment(lambda: handle.delete_thread_strict(claim.run_id))
             return {
                 "on_this_loop": saver.loop is asyncio.get_running_loop(),
                 "pool_size": saver.conn.max_size,
                 "built": isinstance(value, ForeignThing),
                 "blocked": blocked,
                 "stored": stored is not None,
-                "after_delete": await saver.aget_tuple({"configurable": {"thread_id": "foreign"}}),
+                "after_delete": await saver.aget_tuple(config),
             }
-        finally:
-            await handle.aclose()
 
     outcome = run_on_configured_loop(scenario())
 

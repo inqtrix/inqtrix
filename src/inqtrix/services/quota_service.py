@@ -1,24 +1,22 @@
 """Quota enforcement service — admission, recording, and the UI view.
 
 Constructor-first, injected into the cost-incurring surfaces by the
-container (only when quotas are enabled and the auth mode is oidc, so
-none/apikey/demo deployments never construct it). Authorization stays
+container for metered users. Authorization stays
 in the AuthorizationService; this service answers a different question —
 how much, not who.
 
-Two checks, two records:
+A native root books its run unit in the queue transaction through
+``run_quota``. Other costs have separate admission and accounting:
   * ``check`` runs BEFORE the cost in the async request layer and
     raises :class:`QuotaExceeded` (HTTP 429) when the action would
     cross the user's effective limit.
   * ``record`` books the actual cost AFTER the fact. Most surfaces are
-    synchronous-in-an-async-route and record inline; a research run
-    completes on a worker thread, so its token consumption is booked
-    through :meth:`record_blocking` (a sync bridge to the process loop).
+    synchronous-in-an-async-route and record inline. Native runs charge
+    the current actor once, together with the segment settlement.
 
 Unscoped principals (anonymous/static) are never metered: every entry
 resolves them to ``None`` and short-circuits, so existing deployments
-stay byte-identical even if a misconfiguration enables quotas outside
-oidc.
+stay byte-identical even where no user identity is available.
 """
 
 from __future__ import annotations
@@ -29,6 +27,7 @@ from typing import TYPE_CHECKING, Sequence
 
 from inqtrix import aio
 from inqtrix.auth.log_redaction import pseudonymous_log_reference
+from inqtrix.quota.memory import MemoryQuotaStore
 from inqtrix.quota.models import (
     DEFAULT_USER_ID,
     STOCK_PERIOD,
@@ -36,6 +35,7 @@ from inqtrix.quota.models import (
     QuotaDimension,
     QuotaExceeded,
     QuotaSubject,
+    RunQuota,
     StockLifecycleState,
     current_period_start,
     effective_limit,
@@ -132,10 +132,12 @@ class QuotaService:
         principal: "Principal | None",
         dimension: QuotaDimension,
         amount: int = 1,
-    ) -> None:
-        """Raise :class:`QuotaExceeded` if *amount* more would exceed
-        the caller's effective limit for *dimension*. No-op when the
-        principal is exempt."""
+    ) -> int | None:
+        """Check admission and return the unspent allowance from the same read.
+
+        Raise :class:`QuotaExceeded` if *amount* would exceed the limit.
+        An exempt principal or an unlimited dimension returns ``None``.
+        """
         subject = self.subject_for(principal)
         if subject is None:
             return
@@ -147,7 +149,33 @@ class QuotaService:
             dimensions=[dimension],
             now=now,
         )
-        used = usage[subject.user_id][dimension]
+        return self._check_amount(subject, now, dimension, usage[subject.user_id][dimension], limits, amount)
+
+    def memory_segment_charge(self, subject: QuotaSubject):
+        """Bind the in-process quota counters to the actor starting this execution."""
+        from functools import partial
+
+        if not isinstance(self._store, MemoryQuotaStore):
+            raise TypeError("In-process run accounting requires the in-process quota store.")
+        return partial(self._store.charge_segment, subject)
+
+    def run_quota(self, principal: "Principal | None") -> RunQuota | None:
+        """Bind the account and month once. The submitting store supplies the actual counts."""
+        subject = self.subject_for(principal)
+        if subject is None:
+            return None
+        now = self._now()
+
+        def check(used: int, limits: dict[uuid.UUID | None, dict[QuotaDimension, int]]) -> None:
+            self._check_amount(subject, now, QuotaDimension.RUNS, used, limits, 1)
+
+        local = self._store.admit_run if isinstance(self._store, MemoryQuotaStore) else None
+        return RunQuota(subject, now, check, local)
+
+    def _check_amount(
+        self, subject: QuotaSubject, now: float, dimension: QuotaDimension, used: int,
+        limits: dict[uuid.UUID | None, dict[QuotaDimension, int]], amount: int,
+    ) -> int | None:
         limit = self._resolve_limit(dimension, limits, subject.user_id)
         if limit is not None and used + amount > limit:
             # No silent fallbacks: every block is
@@ -166,6 +194,7 @@ class QuotaService:
                 used=used,
                 reset_at=period_end(_active_period(dimension, now)),
             )
+        return None if limit is None else limit - used
 
     async def record(
         self,
@@ -309,10 +338,9 @@ class QuotaService:
     ) -> None:
         """Book *amount* against *subject* on the process loop; the run segment's booking.
 
-        No-op for an exempt subject or a zero amount. Recording is a
-        non-fatal side-effect (see :meth:`_record_subject`): a store failure
-        is logged, never raised, so a completed run is never lost to a
-        bookkeeping error.
+        No-op for an exempt subject or a zero amount. The store write
+        logs failures without interrupting completed work. The blocking
+        caller still needs a working bridge to the process loop.
         """
         if subject is None or amount == 0:
             return

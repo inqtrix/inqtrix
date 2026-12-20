@@ -1,7 +1,7 @@
 """SQLAlchemy Core table for the usage ledger (runtime shape).
 
 Own MetaData snapshot (immutable-snapshot rule, see quota_orm). The
-authoritative DDL lives in migration 0073 — including the server
+authoritative DDL lives in migrations 0073 and 0114, including the server
 defaults, CHECK constraints, indexes, RLS policy, and grants. This
 module carries ONLY what the store's Core INSERT/SELECT statements need
 (column names and types); it is deliberately not a full DDL mirror and
@@ -34,5 +34,8 @@ llm_usage = Table(
     sa.Column("request_count", sa.Integer(), nullable=False),
     sa.Column("duration_ms", sa.BigInteger(), nullable=False),
     sa.Column("outcome", sa.Text(), nullable=False),
+    sa.Column("usage_status", sa.Text()),
+    sa.Column("search_tool", sa.Text()),
+    sa.Column("search_tool_calls", sa.BigInteger()),
     sa.Column("created_at", sa.Float(), nullable=False),
 )

@@ -44,6 +44,7 @@ services:
       # 1.0 reproduces real provider latency. Lower it only to rehearse the
       # harness -- it makes wall clock incomparable and unusable as a result.
       INQTRIX_MOCK_LATENCY_SCALE: ${INQTRIX_MOCK_LATENCY_SCALE:-1.0}
+      INQTRIX_MOCK_STREAM_RATE: ${INQTRIX_MOCK_STREAM_RATE:-50}
       # Holds run depth constant when two configurations are compared. Unset,
       # replies follow the captured distribution -- which includes a classify
       # answer that decides against searching and collapses the run.

@@ -443,6 +443,8 @@ def test_tenant_integrity_migration_repairs_and_enforces_scoped_references(
 
     assert set(migration._TENANT_RLS_TABLES).issubset(TENANT_RLS_TABLES)
     assert set(TENANT_RLS_TABLES) - set(migration._TENANT_RLS_TABLES) == {
+        "agent_inputs",
+        "run_budget_accounts",
         "deletion_operation_assets",
         "deletion_operation_events",
         "quota_usage_adjustments",

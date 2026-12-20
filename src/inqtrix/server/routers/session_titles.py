@@ -26,6 +26,7 @@ from inqtrix.storage.scoped_upsert import ResourceScope
 from inqtrix.quota.models import QuotaDimension
 from inqtrix.server.routers import quota_admission, stack_error_response
 from inqtrix.services.agent_context import StackResolutionError
+from inqtrix.services.provider_budget import standalone_call
 from inqtrix.services.request_parsing import error_response, workspace_id_from_request
 from inqtrix.services.session_titler import (
     TITLE_TIMEOUT_SECONDS,
@@ -203,9 +204,9 @@ def build_router(container) -> APIRouter:
         context = contextvars.copy_context()
         try:
             future = asyncio.get_running_loop().run_in_executor(
-                container.execution_lanes.titles, context.run, traced
+                container.execution_lanes.titles, context.run, await standalone_call(traced, subject=principal),
             )
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             admission.release()
             raise
 

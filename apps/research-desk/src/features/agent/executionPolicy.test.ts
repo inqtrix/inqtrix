@@ -12,7 +12,6 @@ import {
   normalizeAgentSourcePolicy,
   normalizeAgentExecutionSnapshot,
   resolveAgentExecutionDisplay,
-  toolUseCountsFromSnapshot,
 } from './executionPolicy'
 import { COMPOSER_COMMAND_OPTIONS } from './skillSlash'
 
@@ -22,8 +21,8 @@ describe('extractTrailingComposerCommand', () => {
       command: 'web',
       question: 'Wer gewann heute?',
     })
-    expect(extractTrailingComposerCommand('Fasse den Bestand zusammen /WISSEN  ')).toEqual({
-      command: 'wissen',
+    expect(extractTrailingComposerCommand('Fasse den Bestand zusammen /KNOWLEDGE  ')).toEqual({
+      command: 'knowledge',
       question: 'Fasse den Bestand zusammen',
     })
     expect(extractTrailingComposerCommand('Vergleiche die Optionen /canvas')).toEqual({
@@ -36,10 +35,8 @@ describe('extractTrailingComposerCommand', () => {
     expect(extractTrailingComposerCommand('https://example.com/web')).toBeNull()
     expect(extractTrailingComposerCommand('Nutze /web und antworte')).toBeNull()
     expect(extractTrailingComposerCommand('Frage /recherche')).toBeNull()
-    // `/chat` is deliberately not a command: it would only serve to escape a
-    // canvas raised without being asked, and the run-setup menu still offers
-    // the chat form explicitly.
-    expect(extractTrailingComposerCommand('Antworte hier /chat')).toBeNull()
+    expect(extractTrailingComposerCommand('Antworte hier /chat')).toEqual({ command: 'chat', question: 'Antworte hier' })
+    expect(extractTrailingComposerCommand('Zitat /followup')).toBeNull()
   })
 })
 
@@ -56,12 +53,12 @@ describe('knowledge switch', () => {
 
   it('gives every command one session effect and never a collection list', () => {
     expect(composerCommandEffect('web')).toEqual({ web: 'available' })
-    expect(composerCommandEffect('wissen')).toEqual({ knowledgeSwitch: 'all' })
+    expect(composerCommandEffect('knowledge')).toEqual({ knowledgeSwitch: 'all' })
     expect(composerCommandEffect('canvas')).toEqual({ responseForm: 'canvas' })
-    expect(Object.keys(composerCommandEffect('wissen'))).not.toContain('collectionIds')
+    expect(Object.keys(composerCommandEffect('knowledge'))).not.toContain('collectionIds')
     // Each command touches exactly ONE axis — a command that changed two
     // pieces of session state would be unpredictable from its name.
-    for (const command of ['web', 'wissen', 'canvas'] as const) {
+    for (const command of ['web', 'knowledge', 'canvas', 'chat'] as const) {
       expect(Object.keys(composerCommandEffect(command))).toHaveLength(1)
     }
   })
@@ -104,7 +101,7 @@ describe('normalizeAgentExecutionSnapshot', () => {
       execution: {
         effective_mode: 'agent_kernel',
         response_form: 'chat',
-        depth: 'normal',
+        tier: 'standard',
         model: 'model-x',
         reasoning_effort: 'high',
         source_policy: { web: 'available', knowledge: 'disabled' },
@@ -135,7 +132,7 @@ describe('normalizeAgentExecutionSnapshot', () => {
     })).toEqual({
       effectiveMode: 'agent_kernel',
       responseForm: 'chat',
-      depth: 'normal',
+      tier: 'standard',
       model: 'model-x',
       reasoningEffort: 'high',
       sourcePolicy: { web: 'available', knowledge: 'disabled' },
@@ -191,14 +188,12 @@ describe('normalizeAgentExecutionSnapshot', () => {
     })
     expect(normalized?.limits).toEqual({})
   })
-})
 
-describe('toolUseCountsFromSnapshot', () => {
-  it('reads only finite non-negative source counts', () => {
-    expect(toolUseCountsFromSnapshot({
+  it('reads the source counts, and nothing without an execution block', () => {
+    expect(normalizeAgentExecutionSnapshot({
       execution: { tool_use_counts: { web: 1, knowledge: 2 } },
-    })).toEqual({ web: 1, knowledge: 2 })
-    expect(toolUseCountsFromSnapshot({})).toBeNull()
+    })?.toolUseCounts).toEqual({ web: 1, knowledge: 2 })
+    expect(normalizeAgentExecutionSnapshot({})).toBeNull()
   })
 })
 
@@ -207,10 +202,10 @@ describe('resolveAgentExecutionDisplay', () => {
     expect(resolveAgentExecutionDisplay({
       execution: null,
       selectedResponseForm: 'canvas',
-      selectedDepth: 'deep',
+      selectedTier: 'tief',
     })).toEqual({
       responseForm: 'canvas',
-      depth: 'deep',
+      tier: 'tief',
     })
   })
 
@@ -219,7 +214,7 @@ describe('resolveAgentExecutionDisplay', () => {
       execution: {
         effective_mode: 'agent_kernel',
         response_form: 'chat',
-        depth: 'normal',
+        tier: 'standard',
         source_policy: { web: 'available', knowledge: 'disabled' },
         tool_use_counts: { web: 1, knowledge: 0 },
       },
@@ -227,10 +222,10 @@ describe('resolveAgentExecutionDisplay', () => {
     expect(resolveAgentExecutionDisplay({
       execution,
       selectedResponseForm: 'canvas',
-      selectedDepth: 'deep',
+      selectedTier: 'tief',
     })).toEqual({
       responseForm: 'chat',
-      depth: 'normal',
+      tier: 'standard',
     })
   })
 })
@@ -241,7 +236,7 @@ describe('toolGrants normalization', () => {
       execution: {
         effective_mode: 'agent_kernel',
         response_form: 'chat',
-        depth: 'normal',
+        tier: 'standard',
         model: '',
         reasoning_effort: '',
         source_policy: { web: 'available', knowledge: 'available' },
@@ -259,7 +254,7 @@ describe('toolGrants normalization', () => {
       execution: {
         effective_mode: 'agent_kernel',
         response_form: 'chat',
-        depth: 'normal',
+        tier: 'standard',
         model: '',
         reasoning_effort: '',
         source_policy: { web: 'available', knowledge: 'available' },
@@ -285,10 +280,12 @@ describe('the /canvas command', () => {
   // form on their own; the command only arms them without opening a submenu.
   // It therefore sets the EXISTING form and introduces no second output
   // switch.
-  it('is one of the composer commands, and /chat is not', () => {
+  it('offers both explicit formats without making a follow-up a trailing command', () => {
     const tokens = COMPOSER_COMMAND_OPTIONS.map((command) => command.token)
     expect(tokens).toContain('canvas')
-    expect(tokens).not.toContain('chat')
+    expect(tokens).toContain('chat')
+    expect(composerCommandEffect('chat')).toEqual({ responseForm: 'chat' })
+    expect(tokens).not.toContain('followup')
   })
 
   it('reaches the same effect through the palette and a trailing token', () => {
@@ -356,8 +353,8 @@ describe('the switch capsules live in the text, derived not remembered', () => {
     expect(composer).toContain('trailing?.question ?? written.trim()')
   })
 
-  it('keeps /wissen one capsule instead of a chip per collection', () => {
-    expect(composerCommandEffect('wissen')).toEqual({ knowledgeSwitch: 'all' })
+  it('keeps /knowledge one capsule instead of a chip per collection', () => {
+    expect(composerCommandEffect('knowledge')).toEqual({ knowledgeSwitch: 'all' })
     const pick = composer.slice(
       composer.indexOf('function selectSlashOption'),
       composer.indexOf('function handleKeyDown'),

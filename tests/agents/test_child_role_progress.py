@@ -11,13 +11,14 @@ so a batch of parallel calls crosses like the same calls one by one.
 
 import json
 
-from inqtrix.runs.shared import (
-    CHILD_TOOL_PROGRESS_EVERY,
-    build_child_progress_payload,
-    should_project_child_event,
-)
+from inqtrix.harness.events import CHILD_TOOL_PROGRESS_EVERY
+from inqtrix.runs.shared import child_progress_payload, event_catalog
 
 FINISHED = "inqtrix.agent.tool.finished"
+
+
+def _crosses(payload: dict | None, *, work_profile: str | None = None) -> bool:
+    return event_catalog().crosses_to_parent(FINISHED, payload or {}, role_child=bool(work_profile))
 
 
 def _finished(tool: str, used: int, *, ordinal: int | None = None, **extra) -> dict:
@@ -39,9 +40,7 @@ def test_a_role_childs_tool_steps_cross_at_a_bounded_rate() -> None:
     crossed = [
         used
         for used in range(1, 21)
-        if should_project_child_event(
-            FINISHED, _finished("read_evidence", used, ordinal=used), work_profile="review"
-        )
+        if _crosses(_finished("read_evidence", used, ordinal=used), work_profile="review")
     ]
     assert crossed == [1, *range(CHILD_TOOL_PROGRESS_EVERY, 21, CHILD_TOOL_PROGRESS_EVERY)]
 
@@ -53,9 +52,7 @@ def test_a_batch_of_parallel_calls_crosses_by_each_calls_position() -> None:
     crossed = [
         ordinal
         for ordinal in range(4, 12)
-        if should_project_child_event(
-            FINISHED, _finished("read_evidence", 11, ordinal=ordinal), work_profile="review"
-        )
+        if _crosses(_finished("read_evidence", 11, ordinal=ordinal), work_profile="review")
     ]
     assert crossed == [5, 10]
 
@@ -63,29 +60,22 @@ def test_a_batch_of_parallel_calls_crosses_by_each_calls_position() -> None:
 def test_a_step_without_its_position_does_not_cross() -> None:
     """The counter alone says how many calls settled, not which one this is;
     a step without its position stays in the child (fail closed)."""
-    assert not should_project_child_event(
-        FINISHED, _finished("read_evidence", 5), work_profile="review"
-    )
+    assert not _crosses(_finished("read_evidence", 5), work_profile="review")
 
 
 def test_a_mission_childs_tool_rows_and_a_roles_result_call_stay_their_own() -> None:
     # A mission child has no work profile; its section rows stay its own.
-    assert not should_project_child_event(FINISHED, _finished("write_section", 5, ordinal=5))
+    assert not _crosses(_finished("write_section", 5, ordinal=5))
     # The role's typed result is no step of its work.
-    assert not should_project_child_event(
-        FINISHED,
-        _finished("DeepReviewVerdict", 5, ordinal=5, result_call=True),
-        work_profile="review",
-    )
+    assert not _crosses(_finished("DeepReviewVerdict", 5, ordinal=5, result_call=True), work_profile="review")
     # Without a payload or a server counter there is nothing to say.
-    assert not should_project_child_event(FINISHED, None, work_profile="review")
-    assert not should_project_child_event(
-        FINISHED, {"tool": "read_evidence", "snapshot": {}}, work_profile="review"
-    )
+    assert not _crosses(None, work_profile="review")
+    assert not _crosses({"tool": "read_evidence", "snapshot": {}}, work_profile="review")
 
 
 def test_only_the_tools_name_and_the_server_counter_cross() -> None:
-    projected = build_child_progress_payload(
+    projected = child_progress_payload(
+        event_catalog(),
         child_run_id="run_role",
         parent_task_id="call_review",
         run_status="running",

@@ -10,6 +10,8 @@ from typing import Any
 
 from pydantic import BaseModel, create_model
 
+from inqtrix.harness.contracts.budget import BudgetPurpose
+from inqtrix.harness.contracts.events import CHILD_SUMMARY_FIELDS, EventTypeSpec
 from inqtrix.harness.contracts.evidence import SourceKind
 from inqtrix.harness.contracts.operations import (
     ApprovalRule,
@@ -22,6 +24,7 @@ from inqtrix.harness.contracts.operations import (
     OperationSpec,
     Presentation,
     PreviewContext,
+    TargetKind,
     ToolCallView,
     TrustedArtifact,
 )
@@ -43,11 +46,13 @@ from inqtrix.plugins.knowledge.operations import (
     KnowledgeSearchOutput,
     as_operation,
     build_handlers,
+    search_facts,
 )
+from inqtrix.plugins.knowledge.plan import resolve_plan
 from inqtrix.version import __display_version__
 
 PLUGIN_ID = "knowledge"
-REQUIRES = ("knowledge", "segment_host")
+REQUIRES = ("knowledge",)
 
 def _document_preview(args: Mapping[str, object], context: PreviewContext) -> str:
     """Describe a read window of a project document without its identifiers."""
@@ -146,7 +151,7 @@ KNOWLEDGE_SEARCH_TOOL = ModelToolSpec(
     args_model=KnowledgeSearchArgs,
     to_input=_search_input,
     skill_restrictable=True,
-    trusted_artifacts=frozenset({TrustedArtifact.MATERIAL_DEPENDENCIES}),
+    trusted_artifacts=frozenset({TrustedArtifact.MATERIAL_DEPENDENCIES, TrustedArtifact.EVIDENCE_IDS}),
 )
 
 
@@ -210,11 +215,82 @@ CiteDocumentPassagesArgs = create_model(
 """The arguments the model sees: one window it read and the passages it copied; the kernel builds the quotes."""
 
 
-def build_manifest(knowledge: Any, segment_host: Any) -> PluginManifest:
-    """The knowledge plugin over the service *knowledge*; *segment_host* names the reader."""
-    handlers = build_handlers(knowledge, segment_host)
+_PARENT_FIELDS: dict[str, frozenset[str]] = {
+    # The verdict of a grounding check and its counters; quote and source text stay in the child.
+    "grounding.checked": frozenset(
+        {
+            "status",
+            "failure_code",
+            "marker",
+            "format_repaired",
+            "metrics.quotes_total=quotes_total",
+            "metrics.quotes_verified=quotes_verified",
+        }
+    ),
+    # A regenerated answer stays visible across the run boundary by its counters; its own attempt goes
+    # under its own name, apart from the attempt of the child's task.
+    "answer.retry": frozenset(
+        {
+            "metrics.quotes_total=quotes_total",
+            "metrics.quotes_unverified=quotes_unverified",
+            "metrics.answer_attempt=attempt",
+        }
+    ),
+    # Why retrieval degraded and its bounded counters; queries and sources stay in the child.
+    "retrieval.degraded": frozenset(
+        {
+            "reason",
+            "retrieval_mode",
+            "stage",
+            "requested_candidate_pool",
+            "returned_candidate_pool",
+            "final_top_k",
+            "final_evidence_complete",
+            "requested_top_k",
+            "returned_hits",
+            "candidate_cap",
+        }
+    ),
+    # Sources left out for their integrity, as bounded aggregate data; their ids stay in the child.
+    "retrieval.warning": frozenset({"code", "reason", "stage", "count", "recommended_action"}),
+}
+"""The knowledge types a parent learns of from its child, each with its own fields beside the summary."""
+
+KNOWLEDGE_EVENTS: tuple[EventTypeSpec, ...] = tuple(
+    EventTypeSpec(
+        event_type=f"inqtrix.knowledge.{name}",
+        owner=PLUGIN_ID,
+        child_visible=name in _PARENT_FIELDS,
+        projected_fields=CHILD_SUMMARY_FIELDS | _PARENT_FIELDS[name] if name in _PARENT_FIELDS else frozenset(),
+    )
+    for name in (
+        "answer.retry",
+        "contextualized",
+        "decomposition.completed",
+        "evidence.truncated",
+        "gate.evaluated",
+        "gate.exhausted",
+        "grounding.checked",
+        "profile.resolved",
+        "rerank.retry",
+        "retrieval.completed",
+        "retrieval.degraded",
+        "retrieval.warning",
+        "scope.empty",
+        "scope.unscoped_principal",
+        "sparse.tokenizer_mismatch",
+    )
+)
+"""The run event types the knowledge engine sends."""
+
+
+def build_manifest(knowledge: Any) -> PluginManifest:
+    """The knowledge plugin over the service *knowledge*; the segment's host names the reader."""
+    handlers = build_handlers(knowledge)
     return PluginManifest(
         plugin_id=PLUGIN_ID,
+        plan_resolver=resolve_plan,
+        events=KNOWLEDGE_EVENTS,
         version=__display_version__,
         contract_version=PLUGIN_CONTRACT_VERSION,
         namespaces=("knowledge",),
@@ -222,6 +298,7 @@ def build_manifest(knowledge: Any, segment_host: Any) -> PluginManifest:
         operations=(
             OperationSpec(
                 operation_id="knowledge.collections.list",
+                budget_purpose=BudgetPurpose.EXTRACTION,
                 version=1,
                 summary="List the knowledge collections the caller can see.",
                 input_model=CollectionsListInput,
@@ -239,6 +316,7 @@ def build_manifest(knowledge: Any, segment_host: Any) -> PluginManifest:
             ),
             OperationSpec(
                 operation_id="knowledge.search",
+                budget_purpose=BudgetPurpose.SEARCH,
                 version=1,
                 summary=(
                     "Search project knowledge collections; requested collections "
@@ -250,7 +328,7 @@ def build_manifest(knowledge: Any, segment_host: Any) -> PluginManifest:
                 idempotent=True,
                 execution_kind=ExecutionKind.INLINE,
                 approval=_SEARCH_GATE,
-                handler=as_operation(handlers["knowledge.search"]),
+                handler=as_operation(handlers["knowledge.search"], facts=search_facts),
                 presentation=Presentation(
                     label_key="agent.tools.knowledgeSearch",
                     icon_key=IconKey.KNOWLEDGE,
@@ -258,12 +336,14 @@ def build_manifest(knowledge: Any, segment_host: Any) -> PluginManifest:
                     gate_hint_key="agent.timeline.gateKnowledgeHint",
                     approval_row="knowledge_search",
                     gate_context=_KNOWLEDGE_SCOPE,
+                    phase_hint="research",
                 ),
                 source_kind=SourceKind.KNOWLEDGE,
                 model_tool=KNOWLEDGE_SEARCH_TOOL,
             ),
             OperationSpec(
                 operation_id="knowledge.document.read",
+                budget_purpose=BudgetPurpose.EXTRACTION,
                 version=1,
                 summary="Read one knowledge document's full text and provenance.",
                 input_model=DocumentReadInput,
@@ -278,7 +358,8 @@ def build_manifest(knowledge: Any, segment_host: Any) -> PluginManifest:
                     icon_key=IconKey.KNOWLEDGE,
                     gate_context=_KNOWLEDGE_SCOPE,
                     preview=_document_preview,
-                    target_args=("document_id",),
+                    target_args=(("document_id", TargetKind.DOCUMENT),),
+                    phase_hint="read_evidence",
                 ),
                 source_kind=SourceKind.KNOWLEDGE,
                 model_tool=ModelToolSpec(
@@ -293,6 +374,7 @@ def build_manifest(knowledge: Any, segment_host: Any) -> PluginManifest:
             # A citation labels text the run already read: it reaches no new source.
             OperationSpec(
                 operation_id="knowledge.document.cite",
+                budget_purpose=BudgetPurpose.EXTRACTION,
                 version=1,
                 summary=(
                     "Map verbatim quotes from windows of one pinned document "
@@ -306,7 +388,10 @@ def build_manifest(knowledge: Any, segment_host: Any) -> PluginManifest:
                 approval=_FREE,
                 handler=as_operation(handlers["knowledge.document.cite"]),
                 presentation=Presentation(
-                    label_key="agent.tools.citeDocumentPassages", icon_key=IconKey.KNOWLEDGE, preview=_cite_preview
+                    label_key="agent.tools.citeDocumentPassages",
+                    icon_key=IconKey.KNOWLEDGE,
+                    preview=_cite_preview,
+                    phase_hint="read_evidence",
                 ),
                 source_kind=SourceKind.KNOWLEDGE,
                 counts_source_use=False,
@@ -316,7 +401,7 @@ def build_manifest(knowledge: Any, segment_host: Any) -> PluginManifest:
                     args_model=CiteDocumentPassagesArgs,
                     # Citing is part of reading: a skill that lets the run read lets it cite.
                     skill_check_as="read_project_document",
-                    trusted_artifacts=frozenset({TrustedArtifact.MATERIAL_DEPENDENCIES}),
+                    trusted_artifacts=frozenset({TrustedArtifact.MATERIAL_DEPENDENCIES, TrustedArtifact.EVIDENCE_IDS}),
                 ),
             ),
         ),
@@ -326,5 +411,5 @@ def build_manifest(knowledge: Any, segment_host: Any) -> PluginManifest:
 FACTORY = PluginFactory(
     plugin_id=PLUGIN_ID,
     requires=REQUIRES,
-    build=lambda ports: build_manifest(ports.knowledge, ports.segment_host),
+    build=lambda ports: build_manifest(ports.knowledge),
 )

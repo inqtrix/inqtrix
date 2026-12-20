@@ -24,15 +24,15 @@ from tests.architecture.tool_name_exceptions import (
 from tests.contract.http_routes import HAND_CHECKED
 
 PINNED = {
-    "boundary exceptions": 75,
-    "async exceptions": 56,
-    "async violations the exceptions tolerate": 319,
+    "boundary exceptions": 33,
+    "async exceptions": 50,
+    "async violations the exceptions tolerate": 309,
     "transition seams of the tool host": 5,
     "lasting questions of the tool host": 5,
-    "tool name literals in Python": 89,
-    "tool names written by hand in texts": 5,
-    "tool name literals in the interface": 55,
-    "operation id literals in Python": 59,
+    "tool name literals in Python": 70,
+    "tool names written by hand in texts": 0,
+    "tool name literals in the interface": 52,
+    "operation id literals in Python": 58,
     "http routes checked by hand": 75,
 }
 """The size of every exception list, as it stands."""

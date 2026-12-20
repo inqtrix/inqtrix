@@ -121,7 +121,7 @@ def vcr_config() -> dict:
 
 @pytest.fixture(autouse=True)
 def disable_backoff_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Skip the waits between attempts for the duration of each replay test.
+    """Skip local backoff, retaining explicit server hints for deadline tests.
 
     Every provider retries in one loop that waits ``_retry_delay_seconds``
     between attempts: exponential backoff with jitter, or a server's
@@ -130,7 +130,10 @@ def disable_backoff_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     reverted automatically at the end of each test, so non-replay tests
     remain unaffected.
     """
-    monkeypatch.setattr(provider_base, "_retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
+    delay = provider_base._retry_delay_seconds
+    monkeypatch.setattr(provider_base, "_retry_delay_seconds", lambda n, retry_after=None: (
+        delay(n, retry_after) if retry_after else 0.0
+    ))
 
 
 @pytest.fixture(autouse=True)

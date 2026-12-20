@@ -107,7 +107,7 @@
    custom properties (the inline block above is not emitted). This lets both
    Tailwind's font-sans/font-mono utilities and the runtime var(--font-sans)/
    var(--font-mono) references further down resolve to the same self-hosted
-   stack. Inter is bundled via @fontsource-variable/inter (imported in main.tsx)
+   stack. Inter is bundled via @fontsource-variable/inter (imported in globals.css)
    so the UI renders identically regardless of locally installed fonts. */
 @theme {
   --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system,

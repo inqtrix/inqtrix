@@ -390,11 +390,29 @@ class ProviderCall(Generic[T]):
         return asyncio.wrap_future(self.future).__await__()
 
 
+_provider_futures: contextvars.ContextVar[list[Future[Any]] | None] = contextvars.ContextVar(
+    "provider_futures", default=None,
+)
+
+
+@contextlib.contextmanager
+def track_provider_threads(futures: list[Future[Any]]):
+    """Retain the provider work started inside a transport step until it really exits."""
+    token = _provider_futures.set(futures)
+    try:
+        yield
+    finally:
+        _provider_futures.reset(token)
+
+
 def run_provider_blocking(fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> ProviderCall[T]:
     """Start a long sync provider call on its own lane, in a copy of this context."""
     state = _state_of_running_loop()
     context = contextvars.copy_context()
-    return ProviderCall(state.provider.submit(context.run, fn, *args, **kwargs))
+    future = state.provider.submit(context.run, fn, *args, **kwargs)
+    if (futures := _provider_futures.get()) is not None:
+        futures.append(future)
+    return ProviderCall(future)
 
 
 async def run_legacy_segment(fn: Callable[[], T]) -> T:
@@ -455,17 +473,30 @@ def start_task(
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
-    if _running_loop() is loop:
+    # Not call_on: a start on a loop that closed meanwhile raises, it is never dropped.
+    if running_loop() is loop:
         start()
     else:
         loop.call_soon_threadsafe(start)
 
 
-def _running_loop() -> asyncio.AbstractEventLoop | None:
+def running_loop() -> asyncio.AbstractEventLoop | None:
+    """The event loop this thread runs, if any."""
     try:
         return asyncio.get_running_loop()
     except RuntimeError:
         return None
+
+
+def call_on(loop: asyncio.AbstractEventLoop, callback: Callable[..., None], *args: Any) -> None:
+    """Run *callback* on *loop*: at once on that loop's own thread, else as soon as the loop turns.
+
+    Callable from any thread; once *loop* is closed, nothing runs.
+    """
+    if running_loop() is loop:
+        callback(*args)
+    elif not loop.is_closed():
+        loop.call_soon_threadsafe(callback, *args)
 
 
 def _on_blocking_lane() -> bool:
@@ -490,7 +521,7 @@ def _refusal_for(loop: asyncio.AbstractEventLoop | None) -> RuntimeError | None:
     may wait for the library loop only, blocking its own loop as any sync call does;
     in a process with an owner every loop thread is refused, as before.
     """
-    running = _running_loop()
+    running = running_loop()
     if running is not None and (running is loop or not _is_library(loop)):
         return CalledOnLoopThread("call_from_thread on a loop thread; await the coroutine instead")
     if _on_blocking_lane():

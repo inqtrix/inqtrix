@@ -394,9 +394,10 @@ def test_the_service_reader_chain_reaches_the_backend() -> None:
     """AuthorizationService -> PostgresIdentityBackend -> table.
 
     The routes wire the gate through this chain via getattr: a renamed
-    backend method would silently degrade every stream to
-    full-chain-per-frame forever (warn-once, security intact, the whole
-    phase's win gone). Memory backends return None by contract.
+    backend method would silently degrade every stream to the full chain
+    at every decision, the first frame after each quarter of a second,
+    forever (warn-once, security intact, the whole phase's win gone).
+    Memory backends return None by contract.
     """
     from inqtrix.auth.identity_memory import MemoryIdentityStore
     from inqtrix.auth.permissions import AuthorizationService

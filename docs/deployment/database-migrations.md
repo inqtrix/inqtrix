@@ -730,6 +730,253 @@ so a version saved under it would keep its old writer: code and schema go
 back together, and the readiness check holds the API until both match. Back
 up the database before the upgrade.
 
+### The end time of terminal runs (`0106_runs_terminal_finished`)
+
+The run sweep deletes a terminal run once its retention has passed, once a
+minute and in batches, and finds such runs by status and end time. The partial
+index `ix_runs_terminal_finished` holds the end time of terminal runs
+(`cancelled`, `completed`, `failed`) only, so a batch no longer reads through
+every run. The revision adds no data and changes no row. On a large `runs`
+table the index build takes a while and holds a lock that blocks writes to
+`runs` until it is done; the canonical workflow has stopped the clients
+before it runs. The downgrade drops the index.
+
+### The envelope of a run's events (`0107_run_events_envelope_v2`)
+
+Each row of a run's event log names, beside its type and payload, the version
+of its payload model (`schema_version`), the execution segment and the claim
+attempt that wrote it (`segment_id`, `attempt`) and the call it belongs to
+(`invocation_id`). The revision adds these four columns to `run_events`.
+`schema_version` is `SMALLINT NOT NULL DEFAULT 1`: a constant default, so the
+column rewrites no row, and every existing row reads 1. The other three are
+nullable and stay `NULL` on existing rows: which segment wrote them was never
+recorded. Rows no segment writes, the run's state changes and a user's own
+writes, keep them `NULL` as well.
+
+The rows a child run projects into its parent's log
+(`inqtrix.agent.child.progress`) name the child's place in the parent's tree
+from this version on: `path` (the child's run id), `depth` (1) and
+`parent_invocation_id` (the parent's call that started the child, the part of
+`task_id` before its first `:`). One statement gives the stored child rows
+these keys, with `origin_sequence` set to `null`; a row without `task_id`
+gets no `parent_invocation_id`. `run_events.data` is `json`, so the statement
+converts through `jsonb`, and the keys of a rewritten payload may come back
+in another order. The migration job logs how many rows it rewrote at `INFO`:
+
+```text
+Child rows of the run logs given their place in the child tree: 12.
+```
+
+To know the number before the upgrade, count on the old schema:
+
+```sql
+SELECT count(*) FROM run_events WHERE type = 'inqtrix.agent.child.progress';
+```
+
+Adding the columns takes a lock on `run_events` that blocks its readers and
+writers until the revision's transaction ends, the rewrite of the child rows
+included; the canonical workflow has stopped the clients before it runs.
+
+**Downgrade.** The downgrade removes the four keys from every child row that
+has them, rows written after the upgrade included, and drops the four columns
+with the values they held. Back up the database before the upgrade.
+
+### The statuses of an artifact's revisions (`0108_artifact_revision_status`)
+
+Each revision of an artifact records the status of its write (since
+`0084_revision_status`): `writing` for a write the agent had not finished,
+`ready` for a finished write or a user edit. The answer of a run records two
+statuses of its own from this version on: `draft`, the answer a reviewed run
+shows while its review runs, and `interrupted`, the answer text a stop cut
+off. A draft leaves the artifact's own row `writing` while the review runs;
+the stop's write releases the row to `ready`. The row keeps its two statuses
+and its own check. The revision adds the check
+`ck_run_artifact_revisions_status`, which admits these four values and no
+other; every stored revision carries `writing` or `ready` and stays valid.
+The revision rewrites no row. Adding the check reads every row of
+`run_artifact_revisions` once and holds a lock that blocks its readers and
+writers until it is done; the canonical workflow has stopped the clients
+before it runs.
+
+**Downgrade.** The downgrade drops the check and changes no row. A `draft` or
+`interrupted` revision stays as it is, and the previous code lists it among
+the versions a reader may pick, like a finished write.
+
+### Until when a running job lives (`0109_job_leases`)
+
+A worker that claims a run, an indexing job or a deletion writes a lease into
+the job's row: `lease_until`, the database clock in epoch seconds plus one
+heartbeat less than the reclaim threshold (`INQTRIX_WORKER_CLAIM_IDLE_SECONDS`
+minus `INQTRIX_WORKER_HEARTBEAT_SECONDS`, 75 s by default). The worker renews
+it on every heartbeat. Whether a running job may be taken over, the lease
+decides by the database clock: a job whose lease ran out has lost its worker,
+and the next claim takes it over; a living lease no claim takes, whatever
+message arrives. A claim of a process that renews nothing (the API process
+without a queue, the account erasure) writes `NULL`; such a row never runs
+out, and only a redelivery from the job stream takes it, as before this
+version. Uploads keep their own lease, the update time of their row.
+
+The revision adds the nullable column `lease_until` without a default to
+`runs`, `indexing_jobs` and `deletion_operations`, so adding it rewrites no
+row, and no index covers it. The canonical workflow has stopped every service
+before the revision runs, so a row still running then has no worker left: the
+revision gives every `running` run, every `running` or `cancelling` indexing
+job and every `running` deletion a lease that has already run out (the
+revision's own clock), and the first claim after the start may take it over.
+Queued and finished rows keep `NULL`. To know the number of such rows before
+the upgrade, count on the old schema:
+
+```sql
+SELECT (SELECT count(*) FROM runs WHERE status = 'running')
+     + (SELECT count(*) FROM indexing_jobs WHERE status IN ('running', 'cancelling'))
+     + (SELECT count(*) FROM deletion_operations WHERE status = 'running');
+```
+
+Adding the columns takes a lock on each of the three tables that blocks their
+readers and writers until the revision's transaction ends; the canonical
+workflow has stopped the clients before it runs.
+
+**Downgrade.** The downgrade drops the three columns with the leases they
+held. The previous code takes a running job over only on a redelivery from
+the job stream; start it only once no row is `running`.
+
+### The stored parts of an answer's text (`0110_drop_output_text_delta`)
+
+**This revision is irreversible. Back up the database before the upgrade.**
+
+A finished answer used to be published as `inqtrix.output_text.delta` rows of
+its run's event log: its text in parts of at most 2 KB, each a durable row.
+From this version on no code writes or reads such a row (run event contract
+version 3): the run's result holds the text of the answer whole, an agent
+run's answer artifact too, and a reader of a run's stream gets the text as
+transient `inqtrix.answer.delta` frames. The revision deletes every row of
+this type, in every run and every tenant, and no other row.
+
+`run_events` has no index on `type`, so the revision reads the runs page by
+page, 500 run ids at a time in their order, and deletes the rows of the type
+of each page through the primary key `(run_id, sequence)`; all pages run in
+the revision's one transaction. The rows that stay keep their
+`(run_id, sequence)` and their payload: nothing is renumbered, and each run's
+counter `runs.event_seq` stays where it is, so no sequence a deleted row held
+is given out again. A client that resumes a stream after the sequence of a
+deleted row (`after=`) gets the next stored row, which names that sequence as
+its `prev_sequence`, so it sees no gap. The migration job logs how many rows
+it deleted at `INFO`:
+
+```text
+Rows of the answer text a publication stored in parts deleted from the run logs: 41830.
+```
+
+To know the number, and the time the deletion takes, before the upgrade,
+count on the old schema, and run the upgrade once against a restored copy of
+the backup:
+
+```sql
+SELECT count(*) FROM run_events WHERE type = 'inqtrix.output_text.delta';
+```
+
+The deletes take row locks on `run_events` until the revision's transaction
+ends; the canonical workflow has stopped the clients before it runs. The
+space the rows held stays with the table and is reused for new rows; a
+`VACUUM` of `run_events` after the upgrade makes it reusable at once, and only
+`VACUUM FULL`, which locks the table while it runs, gives it back to the file
+system.
+
+**Downgrade.** The downgrade refuses: the deleted rows exist nowhere else. To
+go back, stop the services and restore the backup taken before the upgrade.
+A database restored from an older backup stands on an older revision; the
+server's runtime contract refuses it (its revision is not the packaged head)
+until the migration has run again, and the revision then deletes that
+backup's rows of the type too.
+
+### Agent session inputs (`0111_agent_inputs`)
+
+The upgrade adds a counter starting at zero to each agent session and
+creates an empty, tenant-isolated table for its messages. The session owns
+these rows. Removing the target run clears the target link and retains the
+request identity and any follow-up receipt. Deleting the session removes
+its inputs.
+
+Before rolling back, stop the services. The managed migration checks the
+entire table under an exclusive lock. Outside owner maintenance even the
+table owner can have a filtered view. A manual count is valid only when
+`row_security_active('agent_inputs'::regclass)` is false. Any retained input,
+including a cancelled message or a completed receipt, prevents the downgrade.
+Preserve the backup taken before the upgrade. Restoring that backup after
+new messages have arrived would lose those messages.
+
+### Agent follow-up eligibility (`0112_agent_followup`)
+
+Stop all API and worker processes before migrating and restart them together
+on the same version. The upgrade adds a nullable run reference to agent
+sessions and indexes populated references for run deletion. Existing
+sessions start without an eligible predecessor. Timestamps alone cannot
+establish which run finished last or whether its result was partial.
+Removing a run clears the reference without removing the session.
+
+The downgrade removes this derived reference only when the migration can
+verify that `agent_inputs` is empty across all tenants. The same backup and
+maintenance requirements apply as for `0111_agent_inputs`.
+
+### Run budget accounts (`0113_run_budget_accounts`)
+
+Before the upgrade, pause new submissions and let queued and running work
+finish, including automatic follow-ups. Resolve parked work with its owners.
+If that is not possible, postpone the upgrade. Check all tenants. Stopping
+the workers alone leaves open jobs in the database.
+
+Take a matching backup of PostgreSQL and object storage. Follow the
+quiescence procedure above. The migration refuses to proceed if a run is
+unfinished, a follow-up is ready for automatic submission, or row security
+prevents an unfiltered check. It never cancels a run or discards a pending
+message. A failed precondition rolls back the migration transaction.
+
+The account table starts empty. Completed usage is not charged again.
+A stored run error of type `token_budget_exceeded` becomes
+`budget_exhausted` with `meter` set to `tokens`, the combined input and
+output allowance. Other error fields are preserved. The change is
+irreversible. To roll back, restore the matching pre-upgrade backup.
+
+### Provider usage (`0114_provider_usage`)
+
+The existing usage ledger accepts separate reranking attempts and stores
+measurement status, search tool identifier and reported tool count. Existing
+rows keep those fields empty. The upgrade changes the operation constraint
+and validates the added checks. Allow time for PostgreSQL to check the table
+while it is locked. The application role retains its existing access.
+
+A downgrade requires an unfiltered view of every tenant and no rows using
+the added fields or operation. Otherwise restore a matching backup.
+
+### Agent execution tiers (`0115_agent_overrides_tier`)
+
+**Back up PostgreSQL and object storage together. This migration is
+irreversible.** Pause new submissions and drain the queue, including
+automatic follow-ups. Resolve paused runs with their owners before
+stopping the services. The same checks as in
+[run budget accounts](#run-budget-accounts-0113_run_budget_accounts)
+require an unfiltered view across tenants and refuse the upgrade if a
+run is unfinished or an automatic follow-up is ready to start.
+
+The migration replaces `agent_tier` and `depth` with `tier` in the
+`agent_overrides` of agent runs, including child runs. It writes the
+same tier to the run summary and the saved request body when present.
+
+| Stored selection | Resulting `tier` |
+|---|---|
+| Nonempty `agent_tier` | Keep that tier |
+| No explicit tier and `depth=deep` | `tief` |
+| No explicit tier and any other or missing depth | `gruendlich` |
+
+For each field, the run summary takes precedence over the saved request
+when the summary value is nonempty. The migration logs a warning with
+the number of runs that contain an explicitly empty `agent_tier`.
+It leaves held input receipts intact.
+
+Verify that the schema head is `0115_agent_overrides_tier`. Restart the
+API and workers together on the same version. To roll back, restore the
+matching pre-upgrade backup.
+
 ## Readiness and incident diagnosis
 
 Runtime readiness validates more than `SELECT 1`: the database must be at the

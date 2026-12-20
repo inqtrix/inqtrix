@@ -11,6 +11,26 @@ WebSockets for optional live collaboration. The full Compose stack serves the
 bundle through the Python web gateway, which forwards both transports to the
 API under the same browser origin.
 
+## Citing and copying answers
+
+Finished answers and canvas documents number sources in order of appearance.
+Open the sources under a text to find the original link or the cited passage.
+Several locations in one document can share a number. The number belongs to
+that answer or document. A later question about an ambiguous number may need
+the document or passage to be identified.
+
+Copy the complete answer or use **Copy Markdown** in the canvas or the open
+report's menu. A whole copy includes the sources even when the list is folded.
+An earlier research report's downloadable file includes metadata that its
+clipboard text omits. A selection copies just the selected text or Markdown.
+Public links remain links. A project document uses a readable citation instead
+of a private reader address. Inaccessible evidence is marked unavailable.
+
+When a concurrent edit reaches the server first, compare your draft with
+the saved version. Choose which version to use. A second concurrent change
+requires a new comparison. Keep the tab open until your edits are saved.
+Finish saving before copying or exporting the document into the editor.
+
 ## Shared Markdown rendering
 
 The development fixture at `browser-tests/fixtures/markdown-rendering.html`
@@ -253,46 +273,54 @@ follow is in [`docs/extending/ui.md`](../extending/ui.md).
 
 ### Agent Desk composer and routing
 
-The Agent Desk composer separates context and edit targets, the Source Dock,
-the Execution Capsule, and the transparency row. Four of those separations are
-deliberate and must survive a rebuild:
+The composer keeps rules, document references, edit targets and skills in the
+text where you select them. Collection chips above the text limit the scope
+of project knowledge.
 
-- Source availability is never a context chip; the chip row holds only
-  selected collections, an edit target, and attached skills.
-- The web switch has exactly two visible states (on: brand chip, off:
-  struck-through glyph); `/web` sets the same stored session state instead
-  of a per-message override. Project knowledge follows the same pattern:
-  `/wissen` switches the session's knowledge on (`knowledge_filters.scope =
-  "all"`, every collection the user may see), a knowledge glyph appears next
-  to the web glyph and toggles it off and on, and the switch is stored with
-  the session (`items_json.knowledge_switch`). An attached `@`-collection
-  pins the scope to that chip and hides the glyph; a session that never
-  asked shows no glyph and sends no knowledge scope. While the server reports
-  the knowledge control unavailable (`source_controls[].reason_code`), the
-  glyph is greyed out with the reason and `/wissen` is not offered.
-- The run overview trigger stays an independent control; it is not moved into
-  Run Setup on narrow layouts.
+- `/web` turns on web access for the session. Use the web button to turn it
+  off again. The agent decides when to search.
+- `/knowledge` enables all collections you can access. The inline knowledge
+  chip shows that the switch is on. Remove it to turn the switch off.
+  The crossed-out knowledge icon can enable it again. The session stores
+  this choice in `items_json.knowledge_switch`. Selecting collections with
+  `@` limits the request to those collections and hides the switch icon.
+  If the knowledge store is unavailable, the menu omits `/knowledge` and
+  the disabled icon, when shown, explains why.
+- Open the working tier menu to inspect the run overview. It identifies
+  the active execution or previews the next request. The permission menu
+  shows which actions require approval.
 - Once a run exists, `snapshot.execution` is authoritative and replaces client
   inference, so “Web available” and “Web used: 1 search” stay distinct rows
   ([`agent-platform.md`](../architecture/agent-platform.md)).
 
-Run Setup reads the server's permission and depth manifests
-([`agent-platform.md`](../architecture/agent-platform.md)). Runs start only on
-the registered kernel (`features.agent_kernel`): without it the composer names
-the server's reason and sends nothing, and it never falls back to another
-engine. The effective depth is always serialized, including an explicit
-`normal` selection when the server capability default is `deep`, so display
-and submission consume the same value.
+Type `/` at a word boundary to filter commands and available skills.
+Use the arrow keys to highlight an entry, Enter or Tab to select it,
+and Escape to dismiss the list. Select `/canvas` for a document or
+`/chat` for an answer in the conversation. Removing the format chip
+restores automatic selection. Use the plus menu or `@` for attachments.
 
-The slash menu sets a visible one-shot execution directive; the field
-semantics behind `/web` and `/wissen` are in
+While your agent is working, send a hint for the next model turn or
+select `/followup` and add a task. Selection alone sends nothing. Sending
+the marked draft requests a separate run after full success and counts
+against the run quota when admitted. Removing the chip leaves the text
+in place. A clarification accepts an answer in the question card or
+the input field. If a question arrives mid-draft, choose explicitly
+whether to use that draft as the answer. A tool approval always requires
+its own decision. See [session inputs](../extending/runs-api.md) for
+delivery, withdrawal and recovery.
+
+The composer reads the available permissions and execution tiers from
+`/v1/capabilities`. Choose an available entry in `agent.tiers`. The
+composer sends the selected work level as `agent_overrides.tier`.
+The execution tier sets the default reasoning effort. You can choose
+the model and permissions separately. If the agent kernel is unavailable
+(`features.agent_kernel`), the composer displays the server's reason
+and blocks submission. See
+[Agent platform](../architecture/agent-platform.md).
+
+For the request fields behind `/web` and `/knowledge`, see
 [`agent-platform.md`](../architecture/agent-platform.md) and
-[`webserver-mode.md`](webserver-mode.md). The client-state rule is local: the
-UI clears the directive only after `POST /v1/runs` is admitted and a run
-summary is returned, so validation, quota, or transport failure leaves it
-visible for retry, and that reset never mutates the persistent session source
-policy. `/web` is the deterministic one-search path, while Automatic remains
-the ordinary front door that may choose instant web itself.
+[`webserver-mode.md`](webserver-mode.md).
 
 The demo manifest publishes the same `capabilities.agent` blocks as a live
 server, so source states, slash routes, responsive model trigger, and run
@@ -318,16 +346,14 @@ knowledge boundary — read from the accepted run's execution snapshot
 snapshot shows only permission and Stufe, and a failed or cancelled turn
 carries the same line. The engine is named only where the snapshot reports
 the kernel (`effective_mode` `agent_kernel`): a stored run of the retired
-mission engine keeps its line without it, and the run overview in the
-composer then shows what the next run would do, not that run's model, depth
-or spend.
+mission engine keeps its line without it. The recap also shows recorded
+grants and measured consumption when available. Once the run ends, the
+composer previews the next request.
 
-The meta line above the question names the run's Stufe in every status, so
-a turn that is still working shows the Stufe it was accepted with before its
-recap exists. The meta line and the recap follow one rule (`runTierBadge`):
-the Stufe the run recorded comes first; a stored run without one that ran
-with the legacy deep depth says “Deep”, because that depth had no budgets of
-a Stufe; any other run shows none. Tief keeps the accent the deep badge had.
+The label above the question and the run recap show the execution tier
+recorded when the server accepted the run. Changing the selection for
+the next request leaves earlier labels unchanged. If a run has no
+recognized tier, the Desk omits the label.
 
 How the run's review ended comes from its outcome record
 (`inqtrix.agent.outcome`) and nowhere else: the recap, a line under the chat
@@ -632,17 +658,21 @@ dependency stays authoritative. For TLS and the CORS origin allow-list see
 [Security model](security-model.md); add a restrictive Content Security
 Policy at the hosting/reverse-proxy layer to reduce XSS token-exfiltration risk.
 
-The chat workspace is separate from the research-run lifecycle: it sends
-OpenAI-compatible requests to `POST /v1/chat/completions` with
-`mode="direct_llm"` and `include_progress=false`. It sends `stack` with the
-selected stack whenever stack discovery succeeded, and omits it only when the
-server reports no multi-stack support or discovery failed -- then the server's
-default stack handles the request. A message sent from the incognito chat adds
-`incognito: true`, so the server keeps the turn out of its traces; the thread
-itself stays in the browser. An incognito Knowledge Desk ask sends
-`incognito: true` with `POST /v1/runs` and no session: its trace carries no
-content, and the server deletes the run shortly after it ended, also when the
-page is reloaded before the browser could remove it.
+The desk starts every run with `POST /v1/runs` and `mode: "agent_kernel"`: the
+kernel is the only engine a run of the desk starts on. The request carries the
+session the run belongs to (`session_id`), the interface language
+(`ui_language`), the browser's time zone (`time_zone`) and, once
+`GET /v1/stacks` succeeded, the chosen `stack`; until then the desk leaves
+`stack` out and the server's default stack runs the request. The desk does not
+call `POST /v1/chat/completions`.
+
+Incognito is not part of the desk; it is an option of the API (see
+[Webserver mode](webserver-mode.md)). `POST /v1/runs` accepts
+`"incognito": true` only for a `mode: "knowledge"` ask without `session_id` and
+refuses it otherwise with HTTP 400; the spans of such a run carry no content,
+and the server deletes the run `RUN_INCOGNITO_RETENTION_SECONDS` after it
+ended. `POST /v1/chat/completions` takes the same flag and keeps the turn's
+content out of the traces.
 
 Every server answers `GET /v1/stacks`, the one source of model data; a server
 built from injected providers lists them as one stack, `default`. The app
@@ -650,12 +680,6 @@ reads the models of the chosen stack there for the picker, the connection
 settings and the system panel, and shows the stack selection from two stacks
 on. A 404 from `/v1/capabilities` (an older backend) is swallowed; every
 capability-gated affordance then stays hidden.
-
-If a streaming chat request fails before any content arrives, or if the server
-answers the streaming path without `text/event-stream` (typical for a buffering
-or rewriting proxy), the UI retries the same messages once with `stream=false`.
-That fallback is visible: the Streaming toggle switches off and the composer
-shows a compact warning.
 
 Project export persists completed runs as Markdown files under `search-history/`.
 The YAML frontmatter carries the canonical `events` array for the agent protocol
@@ -703,7 +727,7 @@ The research composer starts with the report profile the user picked last
 (Schnell, Kompakt or Tief), together with that profile's preset for the
 confidence target, the first queries and the rounds; without a pick it starts
 on Tief as before. The Agent Desk composer starts with the Stufe the user
-picked last while the server still publishes it in `agent.tiers`, and on
+picked last while the server marks it available in `agent.tiers`, and on
 `agent.default_tier` otherwise. Only a pick in a composer menu changes the
 saved value. A Stufe picked on a page stays for that page; the research
 composer keeps the picked profile across view switches, while confidence,

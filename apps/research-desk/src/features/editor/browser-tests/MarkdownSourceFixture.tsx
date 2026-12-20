@@ -1,4 +1,3 @@
-import '@fontsource-variable/inter/index.css'
 import '@/styles/globals.css'
 
 import { useCallback, useEffect, useState } from 'react'

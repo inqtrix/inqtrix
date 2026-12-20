@@ -12,11 +12,11 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from inqtrix.harness.contracts.errors import ErrorCode, OperationError
-from inqtrix.harness.contracts.events import ACTIVITY_EVENT
+from inqtrix.harness.contracts.events import EventOutcome
 from inqtrix.harness.contracts.ports import (
     ArtifactNotFound,
     ArtifactPort,
-    ArtifactPublicationFenced,
+    RunAttemptFenced,
     ArtifactRevisionConflict,
     ChildRunPort,
     ClarificationNotFound,
@@ -24,6 +24,7 @@ from inqtrix.harness.contracts.ports import (
     EventSinkPort,
     InteractionPort,
 )
+from inqtrix.harness.testing import PROBE_EVENT
 
 if TYPE_CHECKING:
     from inqtrix.harness.contracts.context import ExecutionContext
@@ -135,39 +136,42 @@ async def check_artifact_fence(stale: ArtifactPort, current: ArtifactPort, *, ar
         current: The port bound to the attempt that owns it.
         artifact_id: An id no document carries yet.
     """
-    await _refused(_write(stale, artifact_id, "Zombie", 0), ArtifactPublicationFenced, "a superseded attempt's write")
+    await _refused(_write(stale, artifact_id, "Zombie", 0), RunAttemptFenced, "a superseded attempt's write")
     await _refused(current.get(artifact_id), ArtifactNotFound, "a read of the fenced document")
     assert (await _write(current, artifact_id, "Gültig", 0)).revision == 1
 
 
 async def check_event_sink(port: EventSinkPort, read_events: ReadEvents) -> None:
-    """Two events reach the run's stream in order, with their data, and the port says that they landed.
+    """Two events reach the run's stream in order, with their data, and the flush says that each landed.
 
     Args:
         port: The event port of a running segment.
         read_events: Reads the run's events.
     """
     before = len(await read_events())
-    landed = [await port.emit(ACTIVITY_EVENT, {"probe": 1}), await port.emit(ACTIVITY_EVENT, {"probe": 2})]
-    assert landed == [True, True], landed
+    first, second = port.emit(PROBE_EVENT, {"probe": 1}), port.emit(PROBE_EVENT, {"probe": 2})
+    outcomes = await port.flush()
+    assert outcomes == [EventOutcome.LANDED, EventOutcome.LANDED], outcomes
+    assert (first.outcome, second.outcome) == (EventOutcome.LANDED, EventOutcome.LANDED)
     new = (await read_events())[before:]
     assert [(event.get("type"), dict(event.get("data") or {}).get("probe")) for event in new] == [
-        (ACTIVITY_EVENT, 1),
-        (ACTIVITY_EVENT, 2),
+        (PROBE_EVENT, 1),
+        (PROBE_EVENT, 2),
     ], new
 
 
 async def check_event_fence(stale: EventSinkPort, read_events: ReadEvents) -> None:
-    """An event of a superseded attempt never reaches the run's stream.
+    """An event of a superseded attempt never reaches the run's stream, and the flush says it was superseded.
 
     Args:
         stale: The event port bound to an attempt that no longer owns the run.
         read_events: Reads the run's events.
     """
     before = len(await read_events())
-    landed = await stale.emit(ACTIVITY_EVENT, {"probe": "superseded"})
+    stale.emit(PROBE_EVENT, {"probe": "superseded"})
+    outcomes = await stale.flush()
     assert len(await read_events()) == before, "an event of a superseded attempt reached the run"
-    assert landed is False, "the port did not say that it dropped the event"
+    assert outcomes == [EventOutcome.SUPERSEDED], "the flush did not say that it dropped the event"
 
 
 async def check_interaction_rounds(

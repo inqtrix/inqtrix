@@ -4,28 +4,26 @@ from __future__ import annotations
 
 from typing import Any
 
-from inqtrix.agents.kernel.deps import kernel_deps
-from inqtrix.agents.kernel.projections.common import _offload_bulky_result, _ref_note
+from inqtrix.agents.kernel.deps import KernelDeps
+from inqtrix.agents.kernel.projections.common import _evidence_ids, _offload_bulky_result, _ref_note
 from inqtrix.markdown_text import normalize_agent_markdown
-from inqtrix.untrusted_content import (
+from inqtrix.harness.contracts.untrusted_content import (
     neutralize_fence_delimiters as _neutralize,
     untrusted_fence as _untrusted_fence,
 )
 from inqtrix.urls import normalize_url
 
 
-async def web_instant_text(output: Any) -> str:
+async def web_instant_text(deps: KernelDeps, output: Any) -> tuple[str, dict[str, list[str]]]:
     """What the model reads of one instant web search, and what the run counts of it.
 
     The kernel still does this for the tool generated from ``web.search.instant``: it
-    books the provider's usage, registers the delivered sources as evidence and lists
+    registers the delivered sources as evidence and lists
     them with their labels, counts the search and the use of the web, and leads with a
     note when the provider took no answer form.
     """
-    deps = kernel_deps()
     deps.record_source_tool_use("web")
     deps.web_searches += 1
-    deps.book_usage(output.prompt_tokens, output.completion_tokens)
     registered_rows = await deps.register_instant_web_search(output)
     registered = {
         normalize_url(str(ref.get("url") or "")): ref
@@ -55,9 +53,11 @@ async def web_instant_text(output: Any) -> str:
     answer = normalize_agent_markdown(
         output.answer or "(no answer text)"
     )
-    return await _offload_bulky_result(
+    text = await _offload_bulky_result(
+        deps,
         f"{form_note}{_untrusted_fence(answer, 'web')}"
         f"\n\nSources:\n{sources or '- none'}{ledger_note}",
         tool="web_instant",
         reference_lines=sources,
     )
+    return text, _evidence_ids(ref["reference_id"] for ref in registered_rows)

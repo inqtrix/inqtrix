@@ -26,7 +26,6 @@ from inqtrix.harness.contracts.plugins import (
 from inqtrix.plugins import PluginPorts, bootstrap
 
 PORTS = PluginPorts(
-    segment_host=object(),
     context_sources=object(),
     knowledge=object(),
     search=object(),
@@ -102,15 +101,11 @@ def test_a_plugin_without_its_port_is_left_out_aloud(caplog):
 def test_a_plugin_missing_two_ports_names_both():
     registry = PluginRegistry()
 
-    statuses = bootstrap(registry, dataclasses.replace(PORTS, editor_documents=None, segment_host=None))
+    statuses = bootstrap(registry, dataclasses.replace(PORTS, editor_documents=None, editor_patches=None))
 
     by_plugin = {status.plugin_id: status for status in statuses}
-    assert by_plugin["editor"].detail == "editor_documents, segment_host"
-    assert by_plugin["knowledge"].detail == "segment_host"
-    # The analysis reads through the knowledge plugin: it stays out with it.
-    assert by_plugin["documents"].detail == "segment_host"
-    assert by_plugin["web_research"].detail == "segment_host"
-    assert by_plugin["context"].registered
+    assert by_plugin["editor"].detail == "editor_documents, editor_patches"
+    assert [status.plugin_id for status in statuses if not status.registered] == ["editor"]
 
 
 def test_without_any_port_the_catalog_is_still_frozen_with_the_plugins_that_need_none():

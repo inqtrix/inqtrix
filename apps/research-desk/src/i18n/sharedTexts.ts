@@ -37,6 +37,7 @@ const de = {
     remove: 'Entfernen',
     deleting: 'Wird gelöscht',
     deleteFailed: 'Löschen fehlgeschlagen',
+    tooLargeToUpload: 'Zu groß zum Hochladen (höchstens {limit}): {names}',
   },
   status: {
     cancelled: 'Abgebrochen',
@@ -87,6 +88,7 @@ const en = {
     remove: 'Remove',
     deleting: 'Being deleted',
     deleteFailed: 'Deletion failed',
+    tooLargeToUpload: 'Too large to upload (at most {limit}): {names}',
   },
   status: {
     cancelled: 'Cancelled',

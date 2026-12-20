@@ -75,11 +75,11 @@ def test_answer_body_is_hidden_until_final_revision_precedes_ready() -> None:
     ))
 
     event_types = [event_type for event_type, _payload in events.events]
-    assert event_types[0:2] == [
+    # The publication carries no row of the text: the finalized revision
+    # holds it, and the run's live answer stream showed it as it was written.
+    assert event_types == [
         "inqtrix.agent.artifact.created",
         "inqtrix.answer.started",
-    ]
-    assert event_types[-2:] == [
         "inqtrix.agent.artifact.updated",
         "inqtrix.answer.ready",
     ]
@@ -89,9 +89,6 @@ def test_answer_body_is_hidden_until_final_revision_precedes_ready() -> None:
         if snapshot[0] == "inqtrix.answer.started"
     )
     assert started[1:] == ("writing", "", 1)
-    for snapshot in events.snapshots:
-        if snapshot[0] == "inqtrix.output_text.delta":
-            assert snapshot[1:] == ("writing", "", 1)
     ready = next(
         snapshot
         for snapshot in events.snapshots
@@ -193,9 +190,9 @@ def test_fenced_worker_attempt_reaches_both_artifact_transactions() -> None:
 def test_publication_fence_with_pending_cancel_is_a_cancellation() -> None:
     """A fence that fires because the user's cancel superseded the attempt
     must terminalize as cancelled, not as a technical failure."""
-    from inqtrix.harness.contracts.ports import ArtifactPublicationFenced
+    from inqtrix.harness.contracts.ports import RunAttemptFenced
     from inqtrix.harness.contracts.ports import ArtifactNotFound
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
 
     class _FencingStore:
         def __init__(self) -> None:
@@ -214,7 +211,7 @@ def test_publication_fence_with_pending_cancel_is_a_cancellation() -> None:
             raise ArtifactNotFound(artifact_id)
 
         async def upsert_artifact(self, **_kwargs: Any) -> Any:
-            raise ArtifactPublicationFenced(
+            raise RunAttemptFenced(
                 expected_attempt=1, current_attempt=2, status="running"
             )
 
@@ -233,7 +230,7 @@ def test_publication_fence_with_pending_cancel_is_a_cancellation() -> None:
 
 def test_publication_fence_without_cancel_stays_a_typed_failure() -> None:
     """Without a pending cancel the fence keeps its honest failure type."""
-    from inqtrix.harness.contracts.ports import ArtifactPublicationFenced
+    from inqtrix.harness.contracts.ports import RunAttemptFenced
     from inqtrix.harness.contracts.ports import ArtifactNotFound
 
     class _FencingStore:
@@ -250,7 +247,7 @@ def test_publication_fence_without_cancel_stays_a_typed_failure() -> None:
             raise ArtifactNotFound(artifact_id)
 
         async def upsert_artifact(self, **_kwargs: Any) -> Any:
-            raise ArtifactPublicationFenced(
+            raise RunAttemptFenced(
                 expected_attempt=1, current_attempt=2, status="running"
             )
 
@@ -270,9 +267,9 @@ def test_fence_with_committed_cancel_flag_cancels_before_poller_notices() -> Non
     """The store's own fence status carries the committed cancel flag; the
     classification must not depend on the 2s cancel poller having set the
     local event yet."""
-    from inqtrix.harness.contracts.ports import ArtifactPublicationFenced
+    from inqtrix.harness.contracts.ports import RunAttemptFenced
     from inqtrix.harness.contracts.ports import ArtifactNotFound
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
 
     class _FencingStore:
         async def aemit(
@@ -288,7 +285,7 @@ def test_fence_with_committed_cancel_flag_cancels_before_poller_notices() -> Non
             raise ArtifactNotFound(artifact_id)
 
         async def upsert_artifact(self, **_kwargs: Any) -> Any:
-            raise ArtifactPublicationFenced(
+            raise RunAttemptFenced(
                 expected_attempt=1,
                 current_attempt=1,
                 status="cancel_requested",

@@ -17,19 +17,34 @@ Algorithms receive both and must read execution state from
 
 from __future__ import annotations
 
+import logging
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from queue import Queue
-from typing import Any, Callable, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
-from inqtrix.core.events import AsyncEventSink, EventSink
 from inqtrix.harness.contracts.segments import SegmentBinding
 
 if TYPE_CHECKING:
     from inqtrix.auth.principal import Principal
+    from inqtrix.harness.contracts.workflows import PhaseReporter, WorkflowPhase
     from inqtrix.providers.base import ProviderContext
     from inqtrix.settings import AgentSettings, Settings
     from inqtrix.strategies import StrategyContext
+
+log = logging.getLogger(__name__)
+
+
+EventSink = Callable[[str, dict[str, Any]], None]
+"""Callable emitting one ``(event_type, payload)`` event for a run.
+
+The shape of ``RunHandle.emit``, so an algorithm's events reach the run's
+log by passing the handle's method through.
+"""
+
+AsyncEventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
+"""The :data:`EventSink` of a body on the process loop: the emission is awaited."""
 
 
 @dataclass(frozen=True)
@@ -77,12 +92,6 @@ class RunContext:
             for protocols without an event stream.
         progress_queue: Legacy coarse progress channel used by the
             streaming chat protocol; ``None`` elsewhere.
-        token_budget: Optional HARD per-run LLM-token budget. ``0``
-            (default) = off; when positive, the graph aborts at the
-            next node boundary via *cancel_token* once cumulative
-            tokens reach it (a graceful stop, the opt-in quota cap).
-            Set only by the native-run path; request/response
-            protocols leave it at ``0``.
         aevent_sink: The awaited :attr:`event_sink` of a body on the process
             loop, where the synchronous one refuses; ``None`` where
             *event_sink* is.
@@ -106,7 +115,6 @@ class RunContext:
     event_sink: EventSink | None = None
     aevent_sink: AsyncEventSink | None = None
     progress_queue: Queue | None = field(default=None, repr=False)
-    token_budget: int = 0
     park: Any = None
     authority_check: Callable[[], None] | None = field(
         default=None, repr=False
@@ -124,3 +132,28 @@ class RunContext:
     child_workflows: frozenset[str] = frozenset()
     """The workflows the running workflow declares for its children; empty
     where no run starts a child (request/response and library protocols)."""
+
+    def phases(self, declared: Sequence["WorkflowPhase"]) -> "PhaseReporter":
+        """The run's phase reporter over the phases its workflow *declares*.
+
+        Its rows go where the run's events go (:attr:`event_sink`), and
+        nowhere on a protocol without an event stream; like the research
+        graph's own events they are observability only, so a sink that fails
+        costs the row, logged, never the run. Each block of a phase runs in
+        its span, whose attributes carry the phase's count: a workflow of
+        this kind has no progress publisher.
+        """
+        from inqtrix.harness import EventPhaseReporter, phase_progress, phase_rows
+        from inqtrix.observability.otel import phase_span
+
+        sink = self.event_sink
+
+        def emit(event_type: str, payload: dict[str, Any]) -> None:
+            if sink is None:
+                return
+            try:
+                sink(event_type, payload)
+            except Exception as exc:  # noqa: BLE001 - phase rows are observability only
+                log.warning("Phase row sink failed (error_code=%s)", type(exc).__name__)
+
+        return EventPhaseReporter(declared, emit=phase_rows(emit), progress=phase_progress(None), span=phase_span)

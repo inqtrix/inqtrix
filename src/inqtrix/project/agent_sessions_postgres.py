@@ -2,16 +2,28 @@
 
 Sessions persist relationally, scoped per ``(tenant_id, created_by_user_id,
 workspace_id)`` with the inherited tenant-session lifecycle
-(:class:`BaseSessionStore`). ``list_sessions`` SELECTs metadata columns only
-(NOT the heavy ``items_json``); ``get_session`` SELECTs the full row.
+(:class:`BaseSessionStore`). Session history includes the settings
+body. Metadata-only access checks do not read it.
 """
 
 from __future__ import annotations
 
 import uuid
+from dataclasses import asdict
+from typing import Any
 
 from sqlalchemy import and_, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from inqtrix.harness.contracts.ports import AgentInput
+from inqtrix.storage.agent_control_orm import run_artifact_revisions, run_artifacts
+from inqtrix.storage.identity_orm import active_account, users
+from inqtrix.storage.resource_access import append_resource_effects
+from inqtrix.storage.runs_orm import runs
+from inqtrix.artifact_names import NAMED_ARTIFACT_KINDS
+from inqtrix.project.agent_inputs import (
+    MAX_INPUTS, MAX_TOTAL_INPUT_BYTES, InputSourceDenied, InputSpace, Submission, input_effect, withdraw,
+)
 
 from inqtrix.project.base_session_store import (
     BaseSessionStore,
@@ -22,6 +34,8 @@ from inqtrix.project.agent_sessions_ports import (
     AgentSession,
     AgentSessionGroup,
     AgentSessionGroupNotFound,
+    FOLLOWUP_BATCH,
+    Followup,
     AgentSessionNotFound,
 )
 from inqtrix.project.session_titles import TitleSource, check_legacy_title_conflict, generated_title_update, legacy_title_condition, title_update_columns
@@ -32,6 +46,10 @@ from inqtrix.storage.scoped_upsert import (
     scoped_postgres_upsert,
 )
 from inqtrix.storage.agent_sessions_orm import (
+    agent_inputs,
+    stored_input,
+    first_turn_id,
+    waiting_turns,
     agent_session_groups,
     agent_sessions,
 )
@@ -58,6 +76,162 @@ _META_COLUMNS = (
 class PostgresAgentSessionStore(BaseSessionStore):
     """Durable
     :class:`~inqtrix.project.agent_sessions_ports.AgentSessionStore`."""
+
+    @staticmethod
+    async def _lock_input_owner(db, owner: AgentSession, target: str | None = None, *, reading: bool = False):
+        """Lock the live author, then the addressed root, then the private session.
+
+        A missing target still permits a retry: retention leaves the digest on the receipt.
+        """
+        author = owner.created_by_user_id
+        if author is not None and not await db.scalar(
+            select(users.c.id).where(
+                users.c.tenant_id == owner.tenant_id, users.c.id == author, active_account(),
+            ).with_for_update(read=True)
+        ):
+            raise AgentSessionNotFound(owner.id)
+        root = None
+        if target is not None:
+            root = (await db.execute(
+                select(runs.c.status, runs.c.cancel_requested).where(
+                    runs.c.run_id == target, runs.c.tenant_id == owner.tenant_id,
+                    runs.c.session_id == owner.id, runs.c.kind == "agent", runs.c.mode == "agent_kernel",
+                    runs.c.parent_run_id.is_(None),
+                    runs.c.created_by_user_id.is_not_distinct_from(author),
+                    func.coalesce(runs.c.created_by_tenant_id, "default") == owner.tenant_id,
+                    runs.c.workspace_id.is_not_distinct_from(owner.workspace_id),
+                ).with_for_update()
+            )).first()
+        current = (await db.execute(
+            select(agent_sessions.c.input_seq, agent_sessions.c.followup_after_run_id).where(
+                *_session_filters(owner),
+            ).with_for_update(read=reading)
+        )).first()
+        if current is None:
+            raise AgentSessionNotFound(owner.id)
+        return current, root
+
+    @staticmethod
+    async def _receipt(db, owner: AgentSession, submission: Submission) -> AgentInput | None:
+        previous = (await db.execute(
+            select(agent_inputs).where(*_input_filters(owner), agent_inputs.c.client_key == submission.client_key)
+        )).first()
+        if previous is None:
+            return None
+        return submission.replay(stored_input(previous), previous.request_digest)
+
+    async def due_followups(self, session_id: str | None) -> list[Followup]:
+        query = select(
+            agent_inputs, agent_sessions.c.workspace_id, agent_sessions.c.followup_after_run_id,
+        ).select_from(agent_inputs).join(
+            agent_sessions, agent_sessions.c.id == agent_inputs.c.session_id,
+        ).where(
+            *waiting_turns(_DEFAULT_TENANT, agent_sessions.c.id),
+            agent_inputs.c.input_id == first_turn_id(_DEFAULT_TENANT, agent_sessions.c.id),
+            agent_sessions.c.tenant_id == _DEFAULT_TENANT, agent_sessions.c.lifecycle_status == "active",
+            agent_sessions.c.followup_after_run_id.is_not(None),
+            agent_inputs.c.author_user_id.is_not_distinct_from(agent_sessions.c.created_by_user_id),
+        )
+        if session_id is not None:
+            query = query.where(agent_sessions.c.id == session_id)
+        async with self._session() as db:
+            rows = await db.execute(query.order_by(agent_inputs.c.created_at, agent_inputs.c.input_id).limit(FOLLOWUP_BATCH))
+            return [Followup(stored_input(row), row.followup_after_run_id, row.tenant_id,
+                             row.author_user_id, row.workspace_id, row.options) for row in rows]
+
+    async def hold_followups(self, order: Followup, reason: str) -> None:
+        sid = order.row.session_id
+        async with self._session() as db:
+            previous = await db.scalar(select(agent_sessions.c.followup_after_run_id).where(
+                agent_sessions.c.tenant_id == order.tenant_id, agent_sessions.c.id == sid,
+                agent_sessions.c.created_by_user_id.is_not_distinct_from(order.author),
+                agent_sessions.c.lifecycle_status == "active",
+            ).with_for_update())
+            if previous != order.predecessor:
+                return
+            changed = await db.execute(update(agent_inputs).where(
+                *waiting_turns(order.tenant_id, sid),
+                first_turn_id(order.tenant_id, sid) == order.row.input_id,
+            ).values(hold_reason=reason))
+            if changed.rowcount:
+                await append_resource_effects(db, **input_effect(sid, order.author, "agent_input.held"))
+
+    async def replay_input(self, owner: AgentSession, submission: Submission) -> AgentInput | None:
+        async with self._session() as db:
+            await self._lock_input_owner(db, owner, reading=True)
+            return await self._receipt(db, owner, submission)
+
+    async def submit_input(
+        self, owner: AgentSession, submission: Submission, options: dict[str, Any],
+    ) -> AgentInput:
+        async with self._session() as db:
+            current, root = await self._lock_input_owner(db, owner, submission.target_run_id)
+            previous = await self._receipt(db, owner, submission)
+            if previous is not None:
+                return previous
+            if root is None:
+                raise AgentSessionNotFound(owner.id)
+            for ref in submission.source_refs:
+                readable = await db.scalar(
+                    select(run_artifacts.c.artifact_id)
+                    .join(runs, runs.c.run_id == run_artifacts.c.run_id)
+                    .join(run_artifact_revisions, run_artifact_revisions.c.artifact_id == run_artifacts.c.artifact_id)
+                    .where(
+                        run_artifact_revisions.c.tenant_id == owner.tenant_id,
+                        run_artifact_revisions.c.revision == ref.revision,
+                        run_artifacts.c.artifact_id == ref.artifact_id, run_artifacts.c.session_id == owner.id,
+                        run_artifacts.c.tenant_id == owner.tenant_id, run_artifacts.c.kind.in_(NAMED_ARTIFACT_KINDS),
+                        runs.c.tenant_id == owner.tenant_id,
+                        runs.c.created_by_user_id.is_not_distinct_from(owner.created_by_user_id),
+                        runs.c.session_id == owner.id, runs.c.workspace_id.is_not_distinct_from(owner.workspace_id),
+                    )
+                )
+                if readable is None:
+                    raise InputSourceDenied("The document is not readable in this session.")
+            if submission.replaces_input_id:
+                await self._withdraw(db, owner, submission.replaces_input_id, replacing=True)
+            row = submission.admit(
+                session_id=owner.id, sequence=current.input_seq + 1, status=root.status,
+                stopping=root.cancel_requested, predecessor=current.followup_after_run_id,
+                remaining=await _remaining(db, owner, submission.target_run_id),
+            )
+            await db.execute(update(agent_sessions).where(*_session_filters(owner)).values(input_seq=row.sequence))
+            await db.execute(agent_inputs.insert().values(
+                **asdict(row), tenant_id=owner.tenant_id, author_user_id=owner.created_by_user_id,
+                request_digest=submission.digest(), options=options,
+            ))
+            await append_resource_effects(db, **input_effect(owner.id, owner.created_by_user_id, "agent_input.saved"))
+            return row
+
+    @staticmethod
+    async def _withdraw(db, owner: AgentSession, input_id: str, *, replacing: bool = False) -> AgentInput:
+        filters = (*_input_filters(owner), agent_inputs.c.input_id == input_id)
+        stored = (await db.execute(select(agent_inputs).where(*filters).with_for_update())).first()
+        previous = stored_input(stored) if stored is not None else None
+        row = withdraw(previous, replacing=replacing)
+        if row is not previous:
+            await db.execute(update(agent_inputs).where(*filters).values(state=row.state, hold_reason=None))
+            if not replacing:
+                await append_resource_effects(db, **input_effect(owner.id, owner.created_by_user_id, "agent_input.cancelled"))
+        return row
+
+    async def cancel_input(self, owner: AgentSession, input_id: str) -> AgentInput:
+        async with self._session() as db:
+            await self._lock_input_owner(db, owner)
+            return await self._withdraw(db, owner, input_id)
+
+    async def list_inputs(
+        self, owner: AgentSession, after: int, limit: int, target_run_id: str | None,
+    ) -> tuple[list[AgentInput], InputSpace | None]:
+        async with self._session() as db:
+            await self._lock_input_owner(db, owner, reading=True)
+            query = select(agent_inputs).where(*_input_filters(owner), agent_inputs.c.sequence > after)
+            remaining = None
+            if target_run_id:
+                query = query.where(agent_inputs.c.target_run_id == target_run_id)
+                remaining = await _remaining(db, owner, target_run_id)
+            rows = await db.execute(query.order_by(agent_inputs.c.sequence).limit(limit))
+            return [stored_input(row) for row in rows], remaining
 
     async def claim_session(
         self, *, id: str, title: str, created_at: float,
@@ -188,8 +362,8 @@ class PostgresAgentSessionStore(BaseSessionStore):
             rows = (await session.execute(query)).all()
         return [_from_row(row) for row in rows]
 
-    async def get_session(self, session_id: str) -> AgentSession:
-        query = select(agent_sessions).where(
+    async def get_session(self, session_id: str, *, metadata_only: bool = False) -> AgentSession:
+        query = (select(*_META_COLUMNS) if metadata_only else select(agent_sessions)).where(
             agent_sessions.c.tenant_id == _DEFAULT_TENANT,
             agent_sessions.c.id == session_id,
         )
@@ -385,3 +559,28 @@ def _scoped_query(
     if workspace_id is not None:
         query = query.where(table.c.workspace_id == workspace_id)
     return query
+
+
+def _session_filters(owner: AgentSession):
+    return (
+        agent_sessions.c.id == owner.id, agent_sessions.c.tenant_id == owner.tenant_id,
+        agent_sessions.c.created_by_user_id.is_not_distinct_from(owner.created_by_user_id),
+        agent_sessions.c.workspace_id.is_not_distinct_from(owner.workspace_id),
+        agent_sessions.c.lifecycle_status == "active",
+    )
+
+
+def _input_filters(owner: AgentSession):
+    return (
+        agent_inputs.c.tenant_id == owner.tenant_id, agent_inputs.c.session_id == owner.id,
+        agent_inputs.c.author_user_id.is_not_distinct_from(owner.created_by_user_id),
+    )
+
+
+async def _remaining(db, owner: AgentSession, target: str) -> InputSpace:
+    count, size = (await db.execute(
+        select(func.count(), func.sum(func.octet_length(agent_inputs.c.text))).where(
+            *_input_filters(owner), agent_inputs.c.target_run_id == target, agent_inputs.c.state != "cancelled",
+        )
+    )).one()
+    return InputSpace(MAX_INPUTS - count, MAX_TOTAL_INPUT_BYTES - (size or 0))

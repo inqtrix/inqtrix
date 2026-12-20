@@ -20,15 +20,21 @@ import {
   streamResearchRunEvents,
   type ClientOptions,
 } from '@/api/inqtrixClient'
+import { followUntilLast, type BrowserEventStream } from './browserEventStream'
+import type { EventContractGate } from './eventContract'
+import { isLiveGap, STREAM_GAP_TYPE } from './liveFrames'
 import type { ResearchRunEvent } from './types'
 
-/** `parked` polls too, but by choice: the run waits for a person and has
- * nothing to send, so nothing is degraded. Only `polling` is the fallback. */
+/** `parked` holds no stream either, but by choice: the run waits for a person
+ * and has nothing to send, so nothing is degraded. Only `polling` is the
+ * fallback. */
 export type RunEventTransport = 'sse' | 'polling' | 'parked'
 
 export type RunEventsPage = {
   events: ResearchRunEvent[]
   terminal: boolean
+  /** The next page follows at once (the server's page limit was reached). */
+  hasMore?: boolean
 }
 
 export type RunEventChannelDeps = {
@@ -43,7 +49,8 @@ export type RunEventChannelDeps = {
   ) => Promise<{ sawTerminal: boolean }>
   /** One polling page over the same replay buffer. */
   pollOnce: (afterSequence: number | null) => Promise<RunEventsPage>
-  /** Whether this run should currently POLL instead of holding a stream.
+  /** Whether this run is parked: it holds no stream and reads its events
+   * only when it is woken.
    *
    * A parked run produces no events, but its SSE stream still occupies
    * one of the browser's six connections per origin — and the gateway
@@ -51,13 +58,16 @@ export type RunEventChannelDeps = {
    * approval gates never rendered, `/quota/usage` and even
    * `/api/auth/session` hung while the server answered curl in 27 ms.
    *
-   * Polling costs one SHORT request per cycle and hands the connection
-   * back between them. The wake signal is unchanged — same replay
-   * buffer, same sequence numbers, applied idempotently downstream. */
+   * A parked run reads one SHORT page after its last sequence when it is
+   * woken (`parkedWake`), and at the latest after `parkedSafetyPollMs`.
+   * Same replay buffer, same sequence numbers, applied idempotently
+   * downstream. */
   preferPolling?: () => boolean
-  /** Poll cadence while parked. Slower than the outage cadence on
-   * purpose: a parked run has nothing to report. */
-  parkedPollIntervalMs?: number
+  /** Resolves when a parked run should look again: a `runs` invalidation
+   * (the run resumed or ended) or a reconnect of the user's stream. */
+  parkedWake?: (signal: AbortSignal) => Promise<void>
+  /** The safety look of a parked run that nothing woke (default 120 s). */
+  parkedSafetyPollMs?: number
   onEvent: (event: ResearchRunEvent) => void
   /** HISTORY delivery: events the transport replayed as catch-up (SSE frames
    * before the server's `inqtrix.stream.live` boundary marker, or the first
@@ -81,6 +91,16 @@ export type RunEventChannelDeps = {
    * lock for 404, loud auth error for 401 -- cookie mode reloads
    * globally, apikey mode has no reload) is the consumer's call. */
   onUnavailable?: (status: 401 | 404) => void
+  /** The frame chain broke again before the reload of its gap closed it:
+   * the consumer reads the run again from its summary (rows are the
+   * truth). The channel has logged a warning and goes on; the surface
+   * shows nothing of it. */
+  onChainReset?: () => void
+  /** The event contract the page applies frames under: the live marker's
+   * version is compared before the replay it closes is delivered, and no
+   * frame reaches `onEvent` or `onHistory` while the versions differ. The
+   * cursor still moves. Omitted: every frame is applied. */
+  contract?: Pick<EventContractGate, 'appliesFrames' | 'compare'>
   signal: AbortSignal
   /** Poll cadence while degraded (default 3000 ms). */
   pollIntervalMs?: number
@@ -145,13 +165,29 @@ export async function subscribeRunEventsWithFallback(
     pollsPerSseRetry = 10,
     firstActivityTimeoutMs = 15_000,
     inactivityTimeoutMs = 30_000,
-    parkedPollIntervalMs = 15_000,
+    parkedSafetyPollMs = 120_000,
     maxOutagePolls = 6,
     outageBackoffMaxMs = 30_000,
     sleep = defaultSleep,
   } = deps
-  /** A parked run polls; everything else streams. */
+  /** A parked run reads when it is woken; everything else streams. */
   const shouldStream = () => !deps.preferPolling?.()
+  /** A parked run looks again when it is woken, at the latest after the
+   * safety interval: it has no cadence of its own. */
+  const waitParked = async () => {
+    const waiting = new AbortController()
+    const stop = () => waiting.abort()
+    signal.addEventListener('abort', stop, { once: true })
+    try {
+      await Promise.race([
+        sleep(parkedSafetyPollMs, waiting.signal),
+        ...(deps.parkedWake ? [deps.parkedWake(waiting.signal)] : []),
+      ])
+    } finally {
+      waiting.abort()
+      signal.removeEventListener('abort', stop)
+    }
+  }
   let lastSequence: number | null = null
   let reportedTransport: RunEventTransport | null = null
   const reportTransport = (transport: RunEventTransport) => {
@@ -159,26 +195,45 @@ export async function subscribeRunEventsWithFallback(
     reportedTransport = transport
     onTransportChange?.(transport)
   }
-  const noteSequence = (event: ResearchRunEvent) => {
-    if (typeof event.sequence === 'number') {
-      lastSequence
-        = lastSequence === null
-          ? event.sequence
-          : Math.max(lastSequence, event.sequence)
+  // The frame chain. A frame at or below the last sequence is a duplicate
+  // and is dropped first. A frame whose `prev_sequence` lies beyond the last
+  // sequence shows that a frame went missing: the gap is reloaded once, from
+  // the last sequence. Breaking again before that reload closed the gap
+  // resets from the run summary instead, so a broken delivery never loops.
+  let reloadUntil: number | null = null
+  const admit = (event: ResearchRunEvent): 'deliver' | 'drop' | 'reload' => {
+    if (typeof event.sequence !== 'number') return 'deliver'
+    if (lastSequence !== null && event.sequence <= lastSequence) return 'drop'
+    if (
+      typeof event.prev_sequence === 'number'
+      && event.prev_sequence > (lastSequence ?? 0)
+    ) {
+      if (reloadUntil === null) {
+        reloadUntil = event.sequence
+        return 'reload'
+      }
+      console.warn(
+        `Inqtrix run event chain broke again after a reload (frame ${event.sequence}`
+          + ` follows ${event.prev_sequence}, last sequence ${lastSequence}); resetting from the run summary.`,
+      )
+      reloadUntil = null
+      deps.onChainReset?.()
     }
+    lastSequence = event.sequence
+    if (reloadUntil !== null && lastSequence >= reloadUntil) reloadUntil = null
+    return 'deliver'
   }
-  const deliver = (event: ResearchRunEvent) => {
-    noteSequence(event)
-    onEvent(event)
+  const appliesFrames = () => deps.contract?.appliesFrames() !== false
+  const deliverLive = (event: ResearchRunEvent) => {
+    if (appliesFrames()) onEvent(event)
   }
   const deliverHistory = (events: ResearchRunEvent[]) => {
-    if (events.length === 0) return
-    for (const event of events) noteSequence(event)
+    if (events.length === 0 || !appliesFrames()) return
     if (onHistory) onHistory(events)
     else for (const event of events) onEvent(event)
   }
 
-  const trySse = async (): Promise<'terminal' | 'ended' | 'failed'> => {
+  const trySse = async (): Promise<'terminal' | 'ended' | 'failed' | 'reload'> => {
     if (signal.aborted) return 'terminal'
     const attemptController = new AbortController()
     let attemptActive = true
@@ -194,6 +249,8 @@ export async function subscribeRunEventsWithFallback(
       catchUp = null
       deliverHistory(buffered)
     }
+    // A broken chain ends this attempt; the next one replays the gap.
+    let reloading = false
     let activitySeen = false
     let watchdog: number | null = null
     let rejectInterruption: (reason: unknown) => void = () => undefined
@@ -252,23 +309,48 @@ export async function subscribeRunEventsWithFallback(
             onActivity()
             if (event.type === STREAM_LIVE_MARKER_TYPE) {
               // Transport state, never a run event: consume it here — it must
-              // not reach consumers and carries no sequence to track.
+              // not reach consumers and carries no sequence to track. Its
+              // contract version decides before the replay it closes lands.
+              deps.contract?.compare(
+                (event as { event_contract_version?: unknown }).event_contract_version,
+              )
               flushCatchUp()
+              return
+            }
+            if (event.type === STREAM_GAP_TYPE && !isLiveGap(event as { scope?: unknown })) {
+              // The server dropped this viewer: it fell too far behind its
+              // run. Transport state too, never a run event: resume from the
+              // last sequence at once and quietly, the way a broken chain does.
+              // A gap of live text ends nothing: it goes on to the run, which
+              // drops the live text of that one attempt.
+              reloading = true
+              interrupt('Inqtrix run event stream fell behind; resuming from the last sequence.')
+              attemptActive = false
+              return
+            }
+            const verdict = admit(event)
+            if (verdict === 'drop') return
+            if (verdict === 'reload') {
+              reloading = true
+              interrupt('Inqtrix run event chain broke; reloading from the last sequence.')
+              attemptActive = false
               return
             }
             if (catchUp) {
               catchUp.push(event)
               return
             }
-            deliver(event)
+            deliverLive(event)
           },
           { signal: attemptController.signal, onActivity },
         ),
         interruption,
       ])
+      if (reloading) return 'reload'
       return sawTerminal ? 'terminal' : 'ended'
     } catch (error) {
       if (signal.aborted) return 'terminal'
+      if (reloading) return 'reload'
       console.warn('Inqtrix run event stream failed; polling instead.', error)
       return 'failed'
     } finally {
@@ -280,9 +362,14 @@ export async function subscribeRunEventsWithFallback(
     }
   }
 
-  let outcome: 'terminal' | 'ended' | 'failed' | 'parked'
+  let outcome: 'terminal' | 'ended' | 'failed' | 'parked' | 'reload'
     = shouldStream() ? await trySse() : 'parked'
   while (outcome !== 'terminal' && !signal.aborted) {
+    if (outcome === 'reload') {
+      // The gap is reloaded at once, quietly, after the last sequence.
+      outcome = shouldStream() ? await trySse() : 'parked'
+      continue
+    }
     // WHY this episode polls decides how it ends. Parked: back to the
     // stream the moment the run wakes. Transport outage: keep the full
     // retry budget, so a flaky network is not hammered with reconnects.
@@ -290,9 +377,10 @@ export async function subscribeRunEventsWithFallback(
     reportTransport(parked ? 'parked' : 'polling')
     let pollsSinceRetry = 0
     // First page of each polling episode = catch-up (everything missed while
-    // the stream was down); later pages arrive on cadence and count as live.
+    // the stream was down), and so is every page that follows a page with
+    // more to come; later pages arrive on cadence and count as live.
     // Decided here in the transport — no timestamp heuristics, no clock skew.
-    let firstPollPage = true
+    let catchingUp = true
     let failedPolls = 0
     for (;;) {
       if (signal.aborted) return
@@ -329,16 +417,28 @@ export async function subscribeRunEventsWithFallback(
       }
       if (failedPolls > 0) reportTransport(parked ? 'parked' : 'polling')
       failedPolls = 0
-      if (firstPollPage) {
-        firstPollPage = false
-        deliverHistory(page.events)
-      } else {
-        for (const event of page.events) deliver(event)
+      const admitted: ResearchRunEvent[] = []
+      let reload = false
+      for (const event of page.events) {
+        const verdict = admit(event)
+        if (verdict === 'reload') {
+          reload = true
+          break
+        }
+        if (verdict === 'deliver') admitted.push(event)
       }
+      if (catchingUp) deliverHistory(admitted)
+      else for (const event of admitted) deliverLive(event)
+      // A gap is reloaded at once, after the last sequence.
+      if (reload) continue
       if (page.terminal) return
+      // Only a page that moved the cursor is followed at once.
+      catchingUp = page.hasMore === true && admitted.length > 0
+      if (catchingUp) continue
       pollsSinceRetry += 1
       if (parked ? shouldStream() : pollsSinceRetry >= pollsPerSseRetry) break
-      await sleep(parked ? parkedPollIntervalMs : pollIntervalMs, signal)
+      if (parked) await waitParked()
+      else await sleep(pollIntervalMs, signal)
     }
     if (signal.aborted) return
     outcome = shouldStream() ? await trySse() : 'parked'
@@ -356,25 +456,59 @@ const TERMINAL_EVENT_TYPES = new Set([
   'inqtrix.run.cancelled',
 ])
 
+/** The run's frames from the browser's one event stream, as `streamSse`
+ * hands them on: until the run's last event, or until the attempt ends. */
+export function sharedRunStream(
+  events: BrowserEventStream,
+  runId: string,
+): RunEventChannelDeps['streamSse'] {
+  return async (afterSequence, deliver, attempt) => ({
+    sawTerminal: await followUntilLast(events, `run:${runId}`, afterSequence, {
+      lastTypes: TERMINAL_EVENT_TYPES,
+      onActivity: attempt.onActivity,
+      onFrame: (frame) => deliver(frame.data as ResearchRunEvent),
+      signal: attempt.signal,
+    }),
+  })
+}
+
+/** An event as the stream of *streamRunId* delivered it. A run's stream also
+ * brings the progress of every run below it; such a frame names the stream it
+ * came on, so it reaches the record of the run the stream belongs to. */
+export function deliveredOn(streamRunId: string, event: ResearchRunEvent): ResearchRunEvent {
+  return event.run_id === streamRunId ? event : { ...event, stream_run_id: streamRunId }
+}
+
 /** The client-bound channel: SSE via the shared reader, polling via the
  * `?format=json` page — the ONE subscription entry point for run event
- * consumers. */
+ * consumers. With the browser's one event stream the run's frames come from
+ * there instead of a stream of its own. Every event names the stream it came
+ * on where it is of another run (`deliveredOn`). */
 export function subscribeRunEvents(params: {
   eventsUrl: string
+  /** The browser's one event stream; `null` holds a stream of the run's own. */
+  events?: BrowserEventStream | null
   options: ClientOptions
+  runId: string
   signal: AbortSignal
   /** See RunEventChannelDeps.preferPolling. */
   preferPolling?: () => boolean
+  /** See RunEventChannelDeps.parkedWake. */
+  parkedWake?: (signal: AbortSignal) => Promise<void>
   onEvent: (event: ResearchRunEvent) => void
   /** Catch-up batches (see RunEventChannelDeps.onHistory). */
   onHistory?: (events: ResearchRunEvent[]) => void
   onTransportChange?: (transport: RunEventTransport) => void
   /** See RunEventChannelDeps.onUnavailable. */
   onUnavailable?: (status: 401 | 404) => void
+  /** See RunEventChannelDeps.onChainReset. */
+  onChainReset?: () => void
+  /** See RunEventChannelDeps.contract. */
+  contract?: RunEventChannelDeps['contract']
 }): Promise<void> {
   const separator = params.eventsUrl.includes('?') ? '&' : '?'
   return subscribeRunEventsWithFallback({
-    streamSse: async (afterSequence, deliver, attempt) => {
+    streamSse: params.events ? sharedRunStream(params.events, params.runId) : async (afterSequence, deliver, attempt) => {
       let sawTerminal = false
       const url
         = afterSequence === null
@@ -396,12 +530,17 @@ export function subscribeRunEvents(params: {
         ...params.options,
         signal: params.signal,
       })
-      return { events: page.data, terminal: page.terminal }
+      return { events: page.data, terminal: page.terminal, hasMore: page.has_more === true }
     },
-    onEvent: params.onEvent,
-    onHistory: params.onHistory,
+    onEvent: (event) => params.onEvent(deliveredOn(params.runId, event)),
+    onHistory: params.onHistory
+      ? (events) => params.onHistory?.(events.map((event) => deliveredOn(params.runId, event)))
+      : undefined,
     onTransportChange: params.onTransportChange,
     onUnavailable: params.onUnavailable,
+    onChainReset: params.onChainReset,
+    contract: params.contract,
+    parkedWake: params.parkedWake,
     preferPolling: params.preferPolling,
     signal: params.signal,
   })

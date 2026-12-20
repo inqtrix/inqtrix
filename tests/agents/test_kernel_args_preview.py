@@ -6,22 +6,36 @@ mid-token — rubble for the reader and unparseable for the surface, which
 then renders it verbatim.
 """
 
+from typing import Any
+
 import pytest
 
-from inqtrix.agents.context_sources import SourceCoverageLedger
-from inqtrix.agents.kernel.algorithm import (
-    _checkpointed_tool_event_ids,
-    _observe_update,
-    _row_preview,
-)
+from inqtrix.harness.runtime.transcript import checkpointed_tool_event_ids
+from inqtrix.agents.kernel.deps import KernelDeps
+from inqtrix.harness.runtime.stream import _row_preview, observe_update
 from inqtrix.harness import tool_presentations
 from inqtrix.harness import PROSE_PREVIEW_LIMIT, intent_preview
+from inqtrix.harness.contracts.segments import SegmentCounters
 from inqtrix.prompt_language import resolve_answer_language
 from tests._catalog import declared_catalog
 from tests._process_loop import run_on_configured_loop
+from tests._segments import kernel_phases, stream_context
 from tests.agents._agent_helpers import event_recorder
 
 PRESENTATIONS = tool_presentations(declared_catalog())
+
+
+def _deps(**fields: Any) -> KernelDeps:
+    """A segment's deps over no services: the run a tool row's preview reads, with *fields* of the product set."""
+    return KernelDeps(
+        run_id="run_preview", control=None, platform=None, llm=None, model=None, reasoning_effort=None, timeout=1,
+        answer_language=resolve_answer_language("Welche Voraussetzungen gelten?"), phases=kernel_phases(), **fields,
+    )
+
+
+def _context_of(deps: Any) -> Any:
+    """The segment context the stream reads: a real deps hands its own, a stand-in context is one already."""
+    return deps.segment_context() if isinstance(deps, KernelDeps) else deps
 """How every tool's row shows, as the kernel reads it from the catalog."""
 
 
@@ -42,7 +56,8 @@ def test_a_long_assignment_is_cut_as_a_sentence_not_as_json() -> None:
     preview = intent_preview({"assignment": "A" * 900, "depth": "deep"})
     assert preview.startswith("A")
     assert preview.endswith("…")
-    assert len(preview) == PROSE_PREVIEW_LIMIT + 1
+    # The cut marker counts toward the cap: the line is never longer than it.
+    assert len(preview) == PROSE_PREVIEW_LIMIT
 
 
 def test_a_bare_query_still_previews_as_prose() -> None:
@@ -89,19 +104,12 @@ def test_a_research_question_previews_as_prose() -> None:
 def test_a_long_title_is_still_visibly_clipped() -> None:
     preview = intent_preview({"title": "T" * 900, "content_markdown": "body"})
     assert preview.endswith("…")
-    assert len(preview) == PROSE_PREVIEW_LIMIT + 1
+    assert len(preview) == PROSE_PREVIEW_LIMIT
 
 
 def test_evidence_preview_names_only_the_registered_selection() -> None:
-    from threading import RLock
-    from types import SimpleNamespace
 
-    deps = SimpleNamespace(
-        _evidence_lock=RLock(),
-        run_id="run_preview",
-        answer_language=resolve_answer_language("Welche Voraussetzungen gelten?"),
-        attached_report_titles={},
-        offered_skills={},
+    deps = _deps(
         evidence_refs={
             "ref_a": {"title": "Bedingungen des Förderprogramms", "url": "https://example.org/program"},
             "ref_b": {"url": "https://example.org/method"},
@@ -109,7 +117,7 @@ def test_evidence_preview_names_only_the_registered_selection() -> None:
         web_search_ledger={"searches": {
             "query_a": {"query": "Welche Voraussetzungen gelten?"},
         }},
-    )
+    ).segment_context()
     assert _row_preview(PRESENTATIONS["read_evidence"], {"reference_id": "ref_a"}, deps) == "Bedingungen des Förderprogramms"
     assert _row_preview(PRESENTATIONS["read_evidence"], {"reference_id": "ref_b"}, deps) == "https://example.org/method"
     assert _row_preview(PRESENTATIONS["read_evidence"], {"query_id": "query_a"}, deps) == "Welche Voraussetzungen gelten?"
@@ -119,74 +127,34 @@ def test_evidence_preview_names_only_the_registered_selection() -> None:
 
 
 def test_registered_evidence_preview_keeps_the_visible_length_boundary() -> None:
-    from threading import RLock
-    from types import SimpleNamespace
 
-    deps = SimpleNamespace(
-        _evidence_lock=RLock(),
-        run_id="run_preview",
-        answer_language=resolve_answer_language("Welche Voraussetzungen gelten?"),
-        attached_report_titles={},
-        offered_skills={},
-        evidence_refs={"ref_a": {"title": "T" * 900}},
-        web_search_ledger={},
-    )
-    assert _row_preview(PRESENTATIONS["read_evidence"], {"reference_id": "ref_a"}, deps) == "T" * PROSE_PREVIEW_LIMIT + "…"
+    deps = _deps(evidence_refs={"ref_a": {"title": "T" * 900}}).segment_context()
+    assert _row_preview(PRESENTATIONS["read_evidence"], {"reference_id": "ref_a"}, deps) == "T" * (PROSE_PREVIEW_LIMIT - 1) + "…"
 
 
 def test_an_attached_report_previews_its_title_and_never_its_id() -> None:
-    from threading import RLock
     from types import SimpleNamespace
 
     events = []
-    deps = SimpleNamespace(
-        _evidence_lock=RLock(),
-        run_id="run_preview",
-        answer_language=resolve_answer_language("Welche Voraussetzungen gelten?"),
-        attached_report_titles={"run_8198": "ASR A3.5 Raumtemperatur"},
-        offered_skills={},
-        evidence_refs={},
-        web_search_ledger={},
-        emitted_tool_start_ids={},
-        tool_call_ordinals={},
-        tool_calls_used=0,
-        todo_in_progress_index=None,
-        work_profile=None,
-        aemit=event_recorder(events),
-    )
+    deps = _deps(attached_report_titles={"run_8198": "ASR A3.5 Raumtemperatur"}, aevent_sink=event_recorder(events))
     message = SimpleNamespace(type="ai", id="message_r", tool_calls=[
         {"id": "call_r", "name": "read_research_report", "args": {"report_id": "run_8198"}},
         {"id": "call_u", "name": "read_research_report", "args": {"report_id": "run_gone"}},
     ])
-    run_on_configured_loop(_observe_update(deps, {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS))
+    run_on_configured_loop(observe_update(_context_of(deps), {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
     started = [data for kind, data in events if kind == "inqtrix.agent.tool.started"]
     assert [data["args_preview"] for data in started] == ["ASR A3.5 Raumtemperatur", ""]
 
 
 def test_tool_start_event_uses_the_registered_evidence_title() -> None:
-    from threading import RLock
     from types import SimpleNamespace
 
     events = []
-    deps = SimpleNamespace(
-        _evidence_lock=RLock(),
-        run_id="run_preview",
-        answer_language=resolve_answer_language("Welche Voraussetzungen gelten?"),
-        attached_report_titles={},
-        offered_skills={},
-        evidence_refs={"ref_a": {"title": "Original study"}},
-        web_search_ledger={},
-        emitted_tool_start_ids={},
-        tool_call_ordinals={},
-        tool_calls_used=0,
-        todo_in_progress_index=None,
-        work_profile=None,
-        aemit=event_recorder(events),
-    )
+    deps = _deps(evidence_refs={"ref_a": {"title": "Original study"}}, aevent_sink=event_recorder(events))
     message = SimpleNamespace(type="ai", id="message_a", tool_calls=[
         {"id": "call_a", "name": "read_evidence", "args": {"reference_id": "ref_a"}},
     ])
-    run_on_configured_loop(_observe_update(deps, {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS))
+    run_on_configured_loop(observe_update(_context_of(deps), {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
     started = [data for kind, data in events if kind == "inqtrix.agent.tool.started"]
     assert len(started) == 1
     assert started[0]["args_preview"] == "Original study"
@@ -197,18 +165,7 @@ def test_nameless_tool_rejection_keeps_the_requested_tool(tool_name: str) -> Non
     from types import SimpleNamespace
 
     events = []
-    deps = SimpleNamespace(
-        run_id="run_rejection",
-        answer_language=resolve_answer_language("Lies das Dokument."),
-        emitted_tool_start_ids={},
-        emitted_tool_finish_ids=set(),
-        tool_call_ordinals={},
-        source_coverage=SourceCoverageLedger(),
-        tool_calls_used=0,
-        todo_in_progress_index=None,
-        work_profile=None,
-        aemit=event_recorder(events),
-    )
+    deps = stream_context(event_recorder(events))
     call = SimpleNamespace(type="ai", id="message", tool_calls=[
         {"id": "call_a", "name": tool_name, "args": {}},
     ])
@@ -216,15 +173,15 @@ def test_nameless_tool_rejection_keeps_the_requested_tool(tool_name: str) -> Non
         type="tool", tool_call_id="call_a", name=None,
         status="error", content="Rejected by middleware",
     )
-    run_on_configured_loop(_observe_update(deps, {"model": {"messages": [call]}}, lambda: {}, PRESENTATIONS))
-    run_on_configured_loop(_observe_update(deps, {"tools": {"messages": [reply]}}, lambda: {}, PRESENTATIONS))
+    run_on_configured_loop(observe_update(_context_of(deps), {"model": {"messages": [call]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
+    run_on_configured_loop(observe_update(_context_of(deps), {"tools": {"messages": [reply]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
     # Replaying the same update must not invent another call or completion.
-    run_on_configured_loop(_observe_update(deps, {"tools": {"messages": [reply]}}, lambda: {}, PRESENTATIONS))
+    run_on_configured_loop(observe_update(_context_of(deps), {"tools": {"messages": [reply]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
     finished = [data for kind, data in events if kind == "inqtrix.agent.tool.finished"]
     assert len(finished) == 1
     assert finished[0]["tool"] == tool_name
-    assert finished[0]["status"] == "error"
-    assert deps.tool_calls_used == 1
+    assert finished[0]["outcome"] == "invalid_input"
+    assert deps.counters.tool_calls_used == 1
 
 
 @pytest.mark.parametrize("dictionary_messages", [False, True])
@@ -239,23 +196,18 @@ def test_resumed_tool_rejection_keeps_checkpointed_tool_identity(
         if dictionary_messages
         else SimpleNamespace(type="ai", id="earlier", tool_calls=[call])
     )
-    starts, finishes = _checkpointed_tool_event_ids(
+    starts, finishes = checkpointed_tool_event_ids(
         SimpleNamespace(values={"messages": [message]})
     )
     events = []
-    deps = SimpleNamespace(
-        emitted_tool_start_ids=starts,
-        emitted_tool_finish_ids=finishes,
-        tool_call_ordinals={},
-        source_coverage=SourceCoverageLedger(),
-        work_profile=None,
-        aemit=event_recorder(events),
+    deps = stream_context(
+        event_recorder(events), counters=SegmentCounters(emitted_tool_start_ids=starts, emitted_tool_finish_ids=finishes)
     )
     reply = SimpleNamespace(
         type="tool", tool_call_id="pending_call", name="",
         status="error", content="Rejected by middleware",
     )
-    run_on_configured_loop(_observe_update(deps, {"tools": {"messages": [reply]}}, lambda: {}, PRESENTATIONS))
+    run_on_configured_loop(observe_update(_context_of(deps), {"tools": {"messages": [reply]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
     assert len(events) == 1
     assert events[0][1]["tool"] == "write_todos"
     assert events[0][1]["invocation_id"] == "pending_call"
@@ -265,16 +217,12 @@ def test_tool_reply_name_is_preserved_without_a_recorded_start() -> None:
     from types import SimpleNamespace
 
     events = []
-    deps = SimpleNamespace(
-        emitted_tool_start_ids={}, emitted_tool_finish_ids=set(), tool_call_ordinals={},
-        source_coverage=SourceCoverageLedger(), work_profile=None,
-        aemit=event_recorder(events),
-    )
+    deps = stream_context(event_recorder(events))
     reply = SimpleNamespace(
         type="tool", tool_call_id="call_a", name="read_canvas",
         status="success", content="Stored document",
     )
-    run_on_configured_loop(_observe_update(deps, {"tools": {"messages": [reply]}}, lambda: {}, PRESENTATIONS))
+    run_on_configured_loop(observe_update(_context_of(deps), {"tools": {"messages": [reply]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
     assert events[0][1]["tool"] == "read_canvas"
 
 
@@ -299,7 +247,7 @@ def test_archive_tool_events_describe_continuations_without_exposing_arguments(q
         run_id="run_archive_preview", question=question, control=None,
         answer_language=resolve_answer_language(question),
         platform=None, llm=None, model=None, reasoning_effort=None, timeout=1,
-        aevent_sink=event_recorder(events),
+        aevent_sink=event_recorder(events), phases=kernel_phases(),
     )
     prefix = deps.context_archive_prefix
     calls = [
@@ -313,12 +261,12 @@ def test_archive_tool_events_describe_continuations_without_exposing_arguments(q
         message = SimpleNamespace(type="ai", id=f"message_{index}", tool_calls=[
             {"id": f"call_{index}", "name": "read_canvas", "args": arguments},
         ])
-        run_on_configured_loop(_observe_update(deps, {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS))
+        run_on_configured_loop(observe_update(_context_of(deps), {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
     started = [payload for kind, payload in events if kind == "inqtrix.agent.tool.started"]
     assert [payload["args_preview"] for payload in started] == list(labels)
     assert calls == original
     # A canvas document has no words here; its id travels as data.
-    assert _row_preview(PRESENTATIONS["read_canvas"], {"artifact_id": "art_memo"}, deps) == ""
+    assert _row_preview(PRESENTATIONS["read_canvas"], {"artifact_id": "art_memo"}, deps.segment_context()) == ""
 
 
 def test_a_canvas_document_read_carries_its_id_as_data_never_as_words() -> None:
@@ -334,14 +282,14 @@ def test_a_canvas_document_read_carries_its_id_as_data_never_as_words() -> None:
         run_id="run_canvas_preview", question="Lies bitte den archivierten Text.", control=None,
         answer_language=resolve_answer_language("Lies bitte den archivierten Text."),
         platform=None, llm=None, model=None, reasoning_effort=None, timeout=1,
-        aevent_sink=event_recorder(events),
+        aevent_sink=event_recorder(events), phases=kernel_phases(),
     )
     calls = [{"artifact_id": "art_memo"}, {"artifact_id": deps.context_archive_prefix}]
     for index, arguments in enumerate(calls):
         message = SimpleNamespace(type="ai", id=f"message_{index}", tool_calls=[
             {"id": f"call_{index}", "name": "read_canvas", "args": arguments},
         ])
-        run_on_configured_loop(_observe_update(deps, {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS))
+        run_on_configured_loop(observe_update(_context_of(deps), {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
     started = [payload for kind, payload in events if kind == "inqtrix.agent.tool.started"]
     assert (started[0]["args_preview"], started[0]["artifact_id"]) == ("", "art_memo")
     assert started[1]["args_preview"] == "Archivübersicht"
@@ -370,7 +318,7 @@ def test_document_window_tool_events_describe_positions_without_exposing_argumen
         run_id="run_document_preview", question=question, control=None,
         answer_language=resolve_answer_language(question),
         platform=None, llm=None, model=None, reasoning_effort=None, timeout=1,
-        aevent_sink=event_recorder(events),
+        aevent_sink=event_recorder(events), phases=kernel_phases(),
     )
     calls = [
         ("read_project_document", {"document_id": "kd_guide"}),
@@ -387,7 +335,7 @@ def test_document_window_tool_events_describe_positions_without_exposing_argumen
         message = SimpleNamespace(type="ai", id=f"message_{index}", tool_calls=[
             {"id": f"call_{index}", "name": tool, "args": arguments},
         ])
-        run_on_configured_loop(_observe_update(deps, {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS))
+        run_on_configured_loop(observe_update(_context_of(deps), {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
     started = [payload for kind, payload in events if kind == "inqtrix.agent.tool.started"]
     assert [payload["args_preview"] for payload in started] == list(labels)
     assert calls == original
@@ -414,7 +362,7 @@ def test_a_citation_previews_its_window_and_count_without_identifiers_or_passage
         run_id="run_cite_preview", question=question, control=None,
         answer_language=resolve_answer_language(question),
         platform=None, llm=None, model=None, reasoning_effort=None, timeout=1,
-        aevent_sink=event_recorder(events),
+        aevent_sink=event_recorder(events), phases=kernel_phases(),
     )
     calls = [
         {"document_id": "kd_guide", "version": "rev_1:" + "a" * 64, "window_start": 0,
@@ -426,7 +374,7 @@ def test_a_citation_previews_its_window_and_count_without_identifiers_or_passage
         message = SimpleNamespace(type="ai", id=f"message_{index}", tool_calls=[
             {"id": f"call_{index}", "name": "cite_document_passages", "args": arguments},
         ])
-        run_on_configured_loop(_observe_update(deps, {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS))
+        run_on_configured_loop(observe_update(_context_of(deps), {"model": {"messages": [message]}}, lambda: {}, PRESENTATIONS, result_calls=frozenset()))
     started = [payload for kind, payload in events if kind == "inqtrix.agent.tool.started"]
     assert [payload["args_preview"] for payload in started] == list(labels)
     assert not any(

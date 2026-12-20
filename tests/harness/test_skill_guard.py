@@ -114,7 +114,7 @@ def test_the_canvas_and_evidence_readers_stay_free_under_a_skills_list_and_a_wri
 
 
 def test_the_kernels_tools_say_which_of_their_calls_halt_the_segment():
-    from inqtrix.agents.kernel.middleware import halting_tools
+    from inqtrix.harness.runtime.middleware.child_batch import halting_tools
 
     declared = {
         spec.model_tool.name: (spec.model_tool.interrupts, spec.model_tool.skill_exempt)
@@ -129,19 +129,11 @@ def test_the_kernels_tools_say_which_of_their_calls_halt_the_segment():
     assert (load.model_tool.name, load.model_tool.interrupts, load.model_tool.skill_exempt) == (
         "load_skill", InterruptKind.INPUT, False
     )
-    # The batch guard reads them from the catalog of the bound segment; without one the kernel's own
-    # manifest stands for the catalog.
-    assert halting_tools(InterruptKind.INPUT) == {"ask_user"}
-    from inqtrix.agents.kernel.deps import KernelDeps, bound_kernel_deps, set_kernel_deps
-    from tests._catalog import StandIn, catalog
+    # The batch guard reads them from the catalog the graph is compiled for; without one the kernel's
+    # own manifest stands for the catalog.
+    assert halting_tools(InterruptKind.INPUT, None) == {"ask_user"}
+    from tests._catalog import catalog
 
-    previous = bound_kernel_deps()
-    set_kernel_deps(KernelDeps(
-        run_id="run_halts", control=None, platform=None, llm=None, model=None, reasoning_effort=None, timeout=1,
-        plugin_registry=catalog(host=StandIn("segment host")),
-    ))
-    try:
-        assert halting_tools(InterruptKind.CHILDREN) == {"delegate_batch", "run_web_research"}
-        assert halting_tools(InterruptKind.INPUT) == {"ask_user", "load_skill"}
-    finally:
-        set_kernel_deps(previous)
+    compiled_for = catalog()
+    assert halting_tools(InterruptKind.CHILDREN, compiled_for) == {"delegate_batch", "run_web_research"}
+    assert halting_tools(InterruptKind.INPUT, compiled_for) == {"ask_user", "load_skill"}

@@ -21,7 +21,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from inqtrix.observability.context import bind_purpose
+from inqtrix.providers.attempts import call_on_loop
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.prompts import build_knowledge_gate_prompt
 
 log = logging.getLogger(__name__)
@@ -90,10 +91,8 @@ def evaluate_evidence(
     prompt = build_knowledge_gate_prompt(
         question, evidence_block, vocabulary_bridge=vocabulary_bridge
     )
-    with bind_purpose("knowledge_gate"):
-        response = llm.complete_with_metadata(
-            prompt, model=model, timeout=timeout
-        )
+    gateway = ModelGateway(llm, timeout_seconds=timeout, requested_model=model or "")
+    response = call_on_loop(gateway.complete_text("knowledge_gate", prompt))
     usage = {
         "prompt_tokens": getattr(response, "prompt_tokens", 0) or 0,
         "completion_tokens": getattr(response, "completion_tokens", 0) or 0,

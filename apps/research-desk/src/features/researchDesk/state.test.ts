@@ -272,6 +272,41 @@ function makeRunSummary(overrides: Partial<ResearchRunSummary> = {}): ResearchRu
   }
 }
 
+describe('the agent sessions after a reload', () => {
+  // The runs list newest first, as `GET /v1/runs` does.
+  const sessionRuns = ['new', 'middle', 'old'].map((name, index) => makeRunSummary({
+    created_at: Date.parse(`2026-01-0${3 - index}T00:00:00.000Z`) / 1000,
+    kind: 'agent',
+    mode: 'workspace_agent',
+    question: `Frage ${name}`,
+    run_id: `run-${name}`,
+    session_id: `session-${name}`,
+    status: 'completed',
+  }))
+
+  it('puts the session of the newest run first', () => {
+    const state = researchDeskReducer(createEmptyProjectState(), {
+      summaries: sessionRuns,
+      type: 'replaceApiRunSummaries',
+    })
+
+    expect(state.agentSessionOrder).toEqual(['session-new', 'session-middle', 'session-old'])
+  })
+
+  it('opens the session opened last, and the newest one once that is gone', () => {
+    const reload = (remembered: string) => researchDeskReducer(
+      researchDeskReducer(createEmptyProjectState(), {
+        sessionId: remembered,
+        type: 'restoreAgentSessionChoice',
+      }),
+      { summaries: sessionRuns, type: 'replaceApiRunSummaries' },
+    )
+
+    expect(reload('session-middle').selectedAgentSessionId).toBe('session-middle')
+    expect(reload('session-deleted').selectedAgentSessionId).toBe('session-new')
+  })
+})
+
 describe('authoritative run replacement', () => {
   it('adopts the server-generated id for an imported run and its selection', () => {
     const imported = {
@@ -605,6 +640,30 @@ describe('ui visibility reducer actions', () => {
       type: 'setPanelLayoutSize',
     })
     expect(editorTooNarrow.ui.panelLayout.editorComments).toBe(20)
+  })
+})
+
+describe('a frame of the live text on a research run', () => {
+  it('takes a frame without a payload and leaves the run as it stands', () => {
+    // A live gap and a stream without live text carry their fields in the
+    // frame itself; a research run's record has no live text to change.
+    const base = {
+      ...researchDeskReducer(createEmptyProjectState(), {
+        summary: makeRunSummary({ run_id: 'run-live', status: 'running' }),
+        type: 'upsertApiRunSummary',
+      }),
+      dirty: false,
+    }
+    const frames = [
+      { type: 'inqtrix.stream.degraded', run_id: 'run-live', reason: 'live_channel_unavailable' },
+      {
+        type: 'inqtrix.stream.gap', run_id: 'run-live', scope: 'live',
+        message: { message_id: 'msg_run-live_1_final', attempt: 1 }, requested_ordinal: 256, earliest_ordinal: 256,
+      },
+    ] as unknown as ResearchRunEvent[]
+    const after = frames.map((event) => researchDeskReducer(base, { event, receivedAt: 1, type: 'appendApiRunEvent' }))
+    expect(after.map((state) => state.researchRuns['run-live'] === base.researchRuns['run-live'])).toEqual([true, true])
+    expect(after.map((state) => state.dirty)).toEqual([false, false])
   })
 })
 
@@ -1027,6 +1086,17 @@ describe('editor folder reducer actions', () => {
 
     expect(next.editorFolders['folder-1']).toBeUndefined()
     expect(next.editorDocuments['doc-1']).toMatchObject({ folderId: null })
+  })
+})
+
+describe('creating an editor document', () => {
+  it('names it with the title the surface brings, in the language the person reads', () => {
+    const next = researchDeskReducer(createEmptyProjectState(), {
+      title: 'Unbenannt.md',
+      type: 'createEditorDocument',
+    })
+
+    expect(Object.values(next.editorDocuments).map((document) => document.title)).toEqual(['Unbenannt.md'])
   })
 })
 
@@ -3720,6 +3790,36 @@ describe('gate-tray approvals reconcile with exclusive membership', () => {
     expect(raced.approvals[0].status).toBe('approved')
   })
 
+  it('marks the stop of a child on the parent record at once', () => {
+    let state = researchDeskReducer(createEmptyProjectState(), {
+      summary: agentSummary({ status: 'waiting_for_children' }),
+      type: 'upsertAgentRunSummary',
+    })
+    state = {
+      ...state,
+      agentRuns: {
+        ...state.agentRuns,
+        'r-gate': {
+          ...state.agentRuns['r-gate'],
+          children: {
+            'r-child': { childRunId: 'r-child', runStatus: 'running', taskId: 'call_batch:0' },
+          },
+        },
+      },
+    }
+
+    state = researchDeskReducer(state, {
+      childRunId: 'r-child',
+      runId: 'r-gate',
+      type: 'markAgentChildCancelRequested',
+    })
+
+    expect(state.agentRuns['r-gate'].children['r-child']).toMatchObject({
+      cancelRequested: true,
+      runStatus: 'running',
+    })
+  })
+
   it('retains an in-flight answer publication across a stale artifact-list response', () => {
     let state = researchDeskReducer(createEmptyProjectState(), {
       summary: agentSummary({ status: 'running' }),
@@ -3747,7 +3847,6 @@ describe('gate-tray approvals reconcile with exclusive membership', () => {
               updatedAt: 1_700_000_000,
               contentMarkdown: '**Zwischenstand**',
               publicationId: 'publication-r-gate',
-              publicationOffset: 18,
             },
           },
         },
@@ -3822,24 +3921,6 @@ describe('gate-tray approvals reconcile with exclusive membership', () => {
     expect(kept.publicationNeedsReconcile).toBe(true)
     // The announced labels bridge the citations until the refs arrive.
     expect(kept.publicationRefLabels).toEqual(['W1'])
-
-    // A gapped stream is never kept, reconcile flag or not.
-    state = {
-      ...state,
-      agentRuns: {
-        ...state.agentRuns,
-        'r-gate': {
-          ...state.agentRuns['r-gate'],
-          artifacts: { 'answer-r-gate': { ...streamed, revision: 1, publicationGap: true } },
-        },
-      },
-    }
-    state = researchDeskReducer(state, {
-      artifacts: [row as never],
-      runId: 'r-gate',
-      type: 'setAgentRunArtifacts',
-    })
-    expect(state.agentRuns['r-gate'].artifacts['answer-r-gate'].contentMarkdown).toBeUndefined()
 
     // Without the reconcile flag the existing guard still drops an older body.
     state = {
@@ -3990,6 +4071,27 @@ describe('agent session selection mirrors into persisted ui intent', () => {
 })
 
 describe('agent session source-policy hydration', () => {
+  it('only a complete list retires confirmed unchanged sessions, including its last one', () => {
+    const row = { id: 'first', title: 'First', group_id: null, created_at: 12, updated_at: 12 }
+    const action = { groups: [], sessions: [row], type: 'upsertServerAgentSessions' as const }
+    const first = researchDeskReducer(createEmptyProjectState(), { ...action, selectSessionId: row.id })
+    const before = first.agentSessions
+    const next = researchDeskReducer(first, { ...action, sessions: [{ ...row, id: 'second' }] })
+    expect(next.agentSessionOrder).toEqual(['first', 'second'])
+    const complete = { ...action, sessions: [], missing: [before.first] }
+    const other = researchDeskReducer(next, complete)
+    expect(other.agentSessionOrder).toEqual(['second'])
+    expect(other.agentSessions.first).toBeUndefined()
+    expect(other.selectedAgentSessionId).toBeNull()
+    expect(other.ui.selectedAgentSessionId).toBeNull()
+    expect(other.dirty).toBe(first.dirty)
+    expect(researchDeskReducer(first, complete).agentSessionOrder).toEqual([])
+    const refreshedRuns = researchDeskReducer(first, { type: 'replaceApiRunSummaries', summaries: [] })
+    expect(researchDeskReducer(refreshedRuns, complete).agentSessionOrder).toEqual([])
+    const edited = { ...first, agentSessions: { first: { ...before.first, title: 'Renamed' } } }
+    expect(researchDeskReducer(edited, complete).agentSessions.first.title).toBe('Renamed')
+  })
+
   it('atomically selects a newly confirmed server session', () => {
     const base = createEmptyProjectState()
     const next = researchDeskReducer(base, {
@@ -4263,21 +4365,14 @@ describe('agent model selection actions', () => {
       model: 'claude-opus-4-8',
       type: 'setSelectedAgentModel',
     })
-    state = researchDeskReducer(state, {
-      effort: 'high',
-      type: 'setSelectedAgentEffort',
-    })
     expect(state.ui.selectedAgentModel).toBe('claude-opus-4-8')
-    expect(state.ui.selectedAgentEffort).toBe('high')
     expect(state.ui.selectedAgentModelTier).toBeNull()
-    // Tier pick clears model AND effort (effort is model-dependent).
     state = researchDeskReducer(state, {
       tier: 'mid',
       type: 'setSelectedAgentModelTier',
     })
     expect(state.ui.selectedAgentModelTier).toBe('mid')
     expect(state.ui.selectedAgentModel).toBeNull()
-    expect(state.ui.selectedAgentEffort).toBeNull()
     // Model pick clears the tier again.
     state = researchDeskReducer(state, {
       model: 'claude-haiku-4-5',

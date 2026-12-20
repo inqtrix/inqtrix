@@ -11,7 +11,7 @@ import logging
 
 import pytest
 
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.services import run_service
 from inqtrix.services.run_service import drain_segment_rest
 from tests._segment_frame import TimelineBody as _Body
@@ -32,6 +32,23 @@ async def test_the_answer_is_published_before_the_thread_closes() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_stop_during_the_publication_sends_the_stop_record_before_the_end() -> None:
+    """The body said completed; a stop while its answer is published cancels the run, and the stop's record
+    follows before the terminal write: readers take the last, so the run never ends as completed."""
+    timeline: list[str] = []
+
+    class StoppedWhilePublishing(_Handle):
+        async def emit_answer(self, _answer, **_kwargs):
+            self.timeline.append("publish")
+            raise AgentCancelled("Run stopped while its answer was published.")
+
+    await _execute(StoppedWhilePublishing(timeline), _Body(timeline), quota=_Quota(timeline))
+    await drain_segment_rest()
+
+    assert timeline == ["quota:10", "publish", "outcome:cancelled", "cancel:client_requested_cancel", "close_thread"]
+
+
+@pytest.mark.asyncio
 async def test_a_cancel_raised_after_the_review_books_the_segment_usage() -> None:
     """A stop the body saw itself takes the frame's way: open calls, usage, outcome, end, thread."""
     timeline: list[str] = []
@@ -48,15 +65,16 @@ async def test_a_cancel_raised_after_the_review_books_the_segment_usage() -> Non
 async def test_a_failing_step_is_named_and_the_steps_after_it_still_run(caplog) -> None:
     timeline: list[str] = []
 
-    def usage_gone() -> dict[str, int]:
-        raise RuntimeError("usage gone")
+    class FailedQuota(_Quota):
+        async def record_subject(self, _subject, _dimension, amount):
+            raise RuntimeError("usage gone")
 
     async def close_gone() -> None:
         raise RuntimeError("archive down")
 
     with caplog.at_level(logging.WARNING, logger="inqtrix"):
         await _execute(
-            _Handle(timeline), _Body(timeline, usage=usage_gone, close_thread=close_gone), quota=_Quota(timeline)
+            _Handle(timeline), _Body(timeline, close_thread=close_gone), quota=FailedQuota(timeline)
         )
         await drain_segment_rest()
 

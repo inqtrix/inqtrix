@@ -104,7 +104,7 @@ export function adaptiveMermaidWidth(type: string | null, containerWidth: number
 /** Below this share of its natural width a diagram stops shrinking and the
  * figure scrolls horizontally instead, with a shade at the edge where it
  * goes on — labels stay legible on a phone. */
-export const MERMAID_MIN_SCALE = 0.7
+export const MERMAID_MIN_SCALE = 0.85
 
 /** Taller diagrams (a long sequence) scroll vertically inside the figure
  * beyond this height so one picture never owns the whole column. */
@@ -479,9 +479,9 @@ export function mermaidDiagramConfig({
     fontSize,
     flowchart: {
       curve: 'basis',
-      nodeSpacing: 44,
+      nodeSpacing: 32,
       padding: 4,
-      rankSpacing: 52,
+      rankSpacing: 28,
       useMaxWidth: true,
     },
     sequence: {

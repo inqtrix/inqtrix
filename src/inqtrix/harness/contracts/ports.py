@@ -2,7 +2,7 @@
 
 A port is bound to one run segment by the host; every call that does I/O is async. The records,
 errors and value sets of the agent control store (approvals, stored plans, artifact revisions)
-stand here too; the store's protocol is ``inqtrix.agents.control_ports.AgentControlStore``.
+stand here too; the store's protocol is :class:`~inqtrix.harness.contracts.control.AgentControlStore`.
 """
 
 from __future__ import annotations
@@ -10,13 +10,127 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
+    from inqtrix.harness.contracts.budget import (
+        BudgetAccount, BudgetExtension, BudgetLimits, BudgetMeter, SegmentLease, UsageReceipt,
+    )
     from inqtrix.harness.contracts.context import ExecutionContext
+    from inqtrix.harness.contracts.events import EmittedEvent, EventOutcome
     from inqtrix.harness.contracts.evidence import RetainedEvidence
     from inqtrix.harness.contracts.sources import ArchiveCataloguePage, ArchiveWindow
     from inqtrix.harness.contracts.workflows import ChildOutcome, ChildRequest
+
+
+INPUT_MESSAGE_PREFIX = "agent-input:"
+
+
+@dataclass(frozen=True)
+class InputSource:
+    """A session document selected by the author, at the revision they saw."""
+
+    artifact_id: str
+    revision: int
+
+
+@dataclass(frozen=True)
+class AgentInput:
+    """One message addressed to a session root, with its current delivery receipt."""
+
+    input_id: str
+    session_id: str
+    target_run_id: str | None
+    sequence: int
+    client_key: uuid.UUID
+    delivery: Literal["next_step", "next_turn"]
+    text: str = field(repr=False)
+    source_refs: tuple[InputSource, ...]
+    state: Literal["pending", "claimed", "consumed", "cancelled"]
+    hold_reason: str | None
+    followup_run_id: str | None
+    created_at: float
+    consumed_at: float | None
+
+    @property
+    def message_id(self) -> str:
+        """Stable reducer identity across attempts and lost acknowledgements."""
+        return INPUT_MESSAGE_PREFIX + self.input_id
+
+
+@dataclass(frozen=True)
+class BudgetTransitions:
+    """Pure accounting operations supplied to stores by the composition root."""
+
+    human_wait: Callable[[BudgetAccount, bool, float, BudgetExtension | None], BudgetAccount]
+    open_child: Callable[[Mapping[str, BudgetAccount], str, str, int], dict[str, BudgetAccount]]
+    end_run: Callable[[Mapping[str, BudgetAccount], str, Callable[[str], bool]], dict[str, BudgetAccount]]
+    lease_segment: Callable[[BudgetAccount, str, int, float, int | None], BudgetAccount]
+    extend_lease: Callable[[BudgetAccount, SegmentLease, Mapping[BudgetMeter, int]], BudgetAccount]
+    fold_segment: Callable[[BudgetAccount, SegmentLease, Sequence[UsageReceipt]], BudgetAccount]
+
+
+class BudgetLedgerPort(Protocol):
+    """Storage operations for a segment. Normal admission and settlement are local."""
+
+    async def open_root(self, run_id: str, tier: str, limits: BudgetLimits) -> BudgetAccount: ...
+
+    async def lease_segment(
+        self, run_id: str, segment_id: str, attempt: int, *, now: float, remaining_tokens: int | None = None,
+    ) -> BudgetAccount: ...
+
+    async def extend_lease(
+        self, lease: SegmentLease, required: Mapping[BudgetMeter, int],
+    ) -> BudgetAccount: ...
+
+    async def fold_segment(
+        self, lease: SegmentLease, receipts: Sequence[UsageReceipt], *, now: float,
+    ) -> BudgetAccount: ...
+
+    async def snapshot(self, run_id: str) -> BudgetAccount: ...
+
+
+class InputInboxPort(Protocol):
+    """The host's inbox for the one session root this segment runs."""
+
+    @property
+    def settled(self) -> bool:
+        """Whether the segment checked the inbox and no claim still needs its checkpoint."""
+        ...
+
+    @property
+    def claimed(self) -> Sequence[AgentInput]:
+        """Rows this attempt must check against the durable graph before closing."""
+        ...
+
+    @property
+    def user_words(self) -> Sequence[str]:
+        """Previously delivered hints in session order, without model or tool text."""
+        ...
+
+    async def release_claimed(self, message_ids: frozenset[str]) -> None:
+        """Return only hints absent from both checkpoint views."""
+        ...
+
+    async def restore(self) -> Sequence[AgentInput]:
+        """Load unresolved claims and return the receipts the resumed thread must contain."""
+        ...
+
+    async def claim_next_step(self) -> Sequence[AgentInput]:
+        """Take the pending hints in order without waking a gate or creating another run."""
+        ...
+
+    async def reconcile(self, committed: frozenset[str], projected: frozenset[str]) -> None:
+        """Settle saved messages, retain projected ones, release only proven absences."""
+        ...
+
+    async def mark_consumed(self, message_ids: frozenset[str]) -> None:
+        """Record claimed messages present at the synchronized model boundary."""
+        ...
+
+
+InputAction = Literal["claim", "adopt", "consume", "release"]
+"""An atomic transition of a batch of hints, scoped to one current attempt."""
 
 
 class ArtifactNotFound(KeyError):
@@ -36,13 +150,14 @@ class ArtifactRevisionConflict(Exception):
         self.current_revision = current_revision
 
 
-class ArtifactPublicationFenced(Exception):
-    """A durable answer write belongs to a superseded run attempt.
+class RunAttemptFenced(Exception):
+    """A durable write belongs to a superseded run attempt.
 
     Artifact revision CAS protects the document row; this separate fence
     binds the write to the durable run claim.  It prevents a reclaimed worker
-    from advancing the answer artifact after a newer attempt owns the run, after a stop was
-    requested, or once the run no longer runs.
+    from advancing the run's artifacts, asking a question or starting a child
+    after a newer attempt owns the run, after a stop was requested, or once the
+    run no longer runs.
     """
 
     def __init__(
@@ -56,10 +171,34 @@ class ArtifactPublicationFenced(Exception):
         self.current_attempt = current_attempt
         self.status = status
         super().__init__(
-            "answer publication attempt was fenced "
+            "run attempt was fenced "
             f"(expected={expected_attempt}, current={current_attempt}, "
             f"status={status})"
         )
+
+
+def ensure_run_attempt(
+    *,
+    status: str | None,
+    attempt: int | None,
+    cancel_requested: bool,
+    expected_attempt: int,
+    stop_allowed: bool = False,
+) -> None:
+    """Raise :class:`RunAttemptFenced` unless the run row is running, not stopping and at *expected_attempt*.
+
+    The one decision every durable writer of a run applies to the run row it has locked; a missing
+    row is ``status=None``. A stop may preserve work already done: checkpoint writes and the
+    interrupted answer use ``stop_allowed``. A newer attempt or a terminal run still fences both.
+    """
+    stopping = cancel_requested and not stop_allowed
+    if status == "running" and not stopping and attempt == expected_attempt:
+        return
+    raise RunAttemptFenced(
+        expected_attempt=expected_attempt,
+        current_attempt=attempt,
+        status="cancel_requested" if stopping else (status or "missing"),
+    )
 
 
 @dataclass(frozen=True)
@@ -141,13 +280,13 @@ class ArtifactPort(Protocol):
             ArtifactRevisionConflict: The stored revision is not ``expected_revision``;
                 ``0`` expects to create.
             ArtifactNotFound: An update names a document the segment may not read.
-            ArtifactPublicationFenced: The run is no longer this segment's to write: a newer attempt
+            RunAttemptFenced: The run is no longer this segment's to write: a newer attempt
                 owns it, a stop was requested, or it is no longer running.
         """
         ...
 
-    async def get(self, artifact_id: str) -> ArtifactRecord:
-        """One document of the segment's session, with its body; raises :class:`ArtifactNotFound`."""
+    async def get(self, artifact_id: str, *, require_revision: int | None = None) -> ArtifactRecord:
+        """Read the current document, optionally requiring a named revision to exist in its history."""
         ...
 
     async def list_for_session(self) -> tuple[ArtifactRecord, ...]:
@@ -156,13 +295,22 @@ class ArtifactPort(Protocol):
 
 
 class EventSinkPort(Protocol):
-    """The run's event stream in its present form: one event per call."""
+    """The run's event stream for one segment: events are queued, and a flush writes them."""
 
-    async def emit(self, event_type: str, data: Mapping[str, Any]) -> bool:
-        """Append one event of the run and say whether it landed.
+    def emit(self, event_type: str, data: Mapping[str, Any]) -> EmittedEvent:
+        """Queue one event of the run; the type must be in the event catalog.
 
-        ``False`` where the stream took no event: the run has ended, or it belongs to another
-        attempt by now. A store that cannot answer raises.
+        The event is written by a flush: the segment's own timer and size limits, or :meth:`flush`.
+        The returned place holds the event's outcome once that flush has run.
+        """
+        ...
+
+    async def flush(self) -> list[EventOutcome]:
+        """Write everything queued so far and give the outcome of each event queued since the last call.
+
+        Raises:
+            Exception: The write failed, or an earlier one did and the stream is unusable; nothing
+                is repeated.
         """
         ...
 
@@ -343,12 +491,19 @@ class ClarificationRecord:
 CLARIFICATION_INTERRUPT = "clarification"
 """The kind of a call that waits for the answer to a clarification round it asked."""
 
+TOOL_APPROVAL_INTERRUPT = "tool_approval"
+"""The kind of a turn whose gated calls wait for the decision on their approval card."""
+
 
 class InteractionPort(Protocol):
     """Asks the run's user clarification rounds and reads their answers; the host binds it to one run.
 
     A round's id is deterministic, so a call that runs again after the run woke finds the round it asked.
     """
+
+    async def question_rounds(self) -> tuple[ClarificationRecord, ...]:
+        """The run's own questions, excluding budget decisions."""
+        ...
 
     async def ensure_clarification(self, clarification: ClarificationRecord) -> ClarificationRecord:
         """The round under *clarification*'s id: the stored one where it exists, else *clarification*, stored pending.
@@ -365,9 +520,10 @@ class InteractionPort(Protocol):
 class SegmentHost(Protocol):
     """What an operation still asks the host for, per segment, until the plugin ports take over.
 
-    The principal and the visibility of the actor are resolved once per segment
-    and stay with the host; the context carries the subjects by their ids only.
-    Every method refuses a context that is not the segment the host runs.
+    The segment's context carries its host (``ExecutionContext.host``). The principal and
+    the visibility of the actor are resolved once per segment and stay with the host; the
+    context carries the subjects by their ids only. Every method refuses a context that is
+    not the segment the host runs.
     """
 
     def principal(self, ctx: ExecutionContext) -> Any:
@@ -391,10 +547,8 @@ class SegmentHost(Protocol):
         """The search provider of the run, guarded by its authority; ``None`` without one."""
         ...
 
-    def provider_retry_observer(
-        self, ctx: ExecutionContext
-    ) -> Callable[[dict[str, object]], None] | None:
-        """The observer of one visible provider retry; ``None`` without an event stream."""
+    def attached_skills(self, ctx: ExecutionContext) -> tuple[Any, ...]:
+        """The skills the run was started with, at the revisions the segment admitted."""
         ...
 
 
@@ -476,6 +630,17 @@ pending — held once here so the twins can never drift apart."""
 ARTIFACT_STATUSES = ("writing", "ready")
 """``writing`` locks the artifact against user edits: the canvas is
 read-only while the agent streams into it."""
+
+REVISION_STATUSES = ("writing", "ready", "draft", "interrupted")
+"""What a revision of an artifact records: the status of the row its write
+left (:data:`ARTIFACT_STATUSES`), or one of the answer's own. ``draft`` is the
+answer a reviewed run shows while its review runs, ``interrupted`` the answer
+text a stop cut off; both leave the row ``writing``. A version list skips
+``writing`` revisions and names the other two."""
+
+COMPLETE_ANSWER_REVISION_STATUSES = frozenset({"draft", "ready"})
+"""The revisions that hold a whole answer. Where one stands, the stop path
+keeps no partial text: a complete answer wins over a cut one."""
 
 SESSION_SINGLETON_ARTIFACT_KINDS = frozenset({"memo"})
 """Session-scoped artifact kinds addressed by ``(session_id, kind)``.
@@ -731,10 +896,12 @@ class ArtifactRevisionRecord:
         content_markdown: Full body at that revision (revision diffs are
             computed client-side from two full bodies).
         created_at: Unix seconds.
-        status: The artifact status the write carried: ``writing`` for a
-            write the agent had not finished (the empty answer artifact a
-            publication starts with; in a stored mission run, each memo
-            flush), ``ready`` for a finished write or a user edit.
+        status: What the write recorded (:data:`REVISION_STATUSES`):
+            ``writing`` for a write the agent had not finished (the empty
+            answer artifact a publication starts with; in a stored mission
+            run, each memo flush), ``ready`` for a finished write or a user
+            edit, ``draft`` for the answer a reviewed run shows before its
+            review, ``interrupted`` for the answer text a stop cut off.
             ``writing`` snapshots stay in the history for diffs and recovery
             but are not versions a reader picks from.
     """

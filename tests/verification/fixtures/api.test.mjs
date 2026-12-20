@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { fetchActorJson, isExpectedBrowserRequestAbort } from './api.mjs'
+import { fetchActorJson, fetchRunEvents, isExpectedBrowserRequestAbort } from './api.mjs'
 
 function actorWith(fetch) {
   return {
@@ -51,6 +51,28 @@ test('a resource that belongs to no workspace is read without one', async () => 
 
   assert.equal('X-Inqtrix-Workspace-Id' in sent[0], false)
   assert.equal(sent[1]['X-Inqtrix-Workspace-Id'], 'workspace-1')
+})
+
+test("a run's events are read page by page until no page follows", async () => {
+  const paths = []
+  const pages = {
+    0: { data: [{ sequence: 1 }, { sequence: 2 }], has_more: true, next_after: 2, terminal: false },
+    2: { data: [{ sequence: 3 }], has_more: false, next_after: 3, terminal: true },
+  }
+  const actor = actorWith(async (path) => {
+    paths.push(path)
+    const after = new URL(path, 'http://desk.test').searchParams.get('after')
+    return { status: () => 200, text: async () => JSON.stringify(pages[after]) }
+  })
+
+  const events = await fetchRunEvents(actor, 'run_1')
+
+  assert.deepEqual(events.data.map((event) => event.sequence), [1, 2, 3])
+  assert.equal(events.terminal, true)
+  assert.deepEqual(paths, [
+    '/v1/runs/run_1/events?format=json&after=0',
+    '/v1/runs/run_1/events?format=json&after=2',
+  ])
 })
 
 test('browser navigation cancellation codes have one shared meaning', () => {

@@ -26,7 +26,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from inqtrix.i18n import t
-from inqtrix.untrusted_content import INVISIBLE_GAP, neutralize_fence_delimiters
+from inqtrix.harness.contracts.untrusted_content import INVISIBLE_GAP, neutralize_fence_delimiters
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -59,17 +59,20 @@ offender; nothing is ever shortened behind the user's back.
 """
 
 
-_QUOTE = r"['\"\u2018\u2019\u201a\u201b\u201c\u201d\u201e`]"
+_QUOTE = r"['\"\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f`]"
 """The quotes a skill label may stand in: straight ones, typographic single
 and double ones (U+2018, U+2019, U+201C, U+201D), low and reversed ones
-(U+201A, U+201B, U+201E) and a backtick."""
+(U+201A, U+201B, U+201E, U+201F) and a backtick."""
 
 _LABEL_BRACKETS = str.maketrans({"[": "(", "]": ")", "\uff3b": "(", "\uff3d": ")"})
 """Every bracket a label may close a marker with — ASCII and fullwidth
 (U+FF3B, U+FF3D) — folded to a parenthesis."""
 
+_COLON = r"[:\uff1a]"
+"""The colon of a rule marker: ASCII or fullwidth (U+FF1A), which reads alike."""
+
 _FRAME_MARKER_OPENING = re.compile(
-    rf"[\[\uff3b](?={INVISIBLE_GAP}*(?:rule{INVISIBLE_GAP}*:|end{INVISIBLE_GAP}+rule{INVISIBLE_GAP}*:"
+    rf"[\[\uff3b](?={INVISIBLE_GAP}*(?:rule{INVISIBLE_GAP}*{_COLON}|end{INVISIBLE_GAP}+rule{INVISIBLE_GAP}*{_COLON}"
     rf"|free{INVISIBLE_GAP}+requirement{INVISIBLE_GAP}*[\]\uff3d]"
     rf"|skill{INVISIBLE_GAP}*{_QUOTE}|end{INVISIBLE_GAP}+of{INVISIBLE_GAP}+skill{INVISIBLE_GAP}*{_QUOTE}))",
     re.IGNORECASE,
@@ -78,12 +81,13 @@ _FRAME_MARKER_OPENING = re.compile(
 recognises: ``[Rule:``, ``[End rule:``, ``[Free requirement]``, ``[Skill '``
 and ``[End of skill '`` in any letter case, opened by an ASCII or a
 fullwidth bracket (U+FF3B; the free requirement may also close with
-U+FF3D), with any character of :data:`~inqtrix.untrusted_content.INVISIBLE_GAP` after the bracket, between
-the words and before the colon or quote, and with any quote of
-:data:`_QUOTE` around a skill label.
+U+FF3D), with any character of :data:`~inqtrix.harness.contracts.untrusted_content.INVISIBLE_GAP` after the bracket, between
+the words and before the colon or quote, with an ASCII or a fullwidth
+colon (:data:`_COLON`), and with any quote of :data:`_QUOTE` around a skill
+label.
 
 Not recognised: letters from other scripts that look like Latin ones (a
-Cyrillic small ie, U+0435, in ``rule``), a fullwidth colon (U+FF1A), and
+Cyrillic small ie, U+0435, in ``rule``) and
 ``[Skill:`` — a spelling the skill frame does not use."""
 
 

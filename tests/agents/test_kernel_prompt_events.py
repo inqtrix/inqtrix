@@ -84,7 +84,7 @@ def test_kernel_cognition_prompt_rules_are_present():
     )
     # Positive clarification trigger with every guardrail kept.
     assert "the BETTER work" in prompt
-    assert "At most two clarification rounds" in prompt
+    assert "At most two clarification rounds" not in prompt
     assert "auto mode" in prompt
 
 
@@ -124,8 +124,29 @@ def test_kernel_user_message_composes_context_sections():
     bare = build_kernel_user_message("Nur die Frage.", tool_names=declared_tool_names(), answer_language=resolve_answer_language("Nur die Frage."))
     assert bare == (
         f"{directive_for('de')}\n\nToday's date: {today()}.\n\n"
+        "Tier: standard. Subtasks: up to 1 at once, 1 in total.\n\n"
+        "Clarification rounds for this assignment: 1.\n\n"
         "Assignment:\nNur die Frage."
     )
+
+
+@pytest.mark.parametrize("context", [
+    {"history_block": "Agent: Text."},
+    {"prior_evidence_count": 1},
+    {"artifact_registry": [{"artifact_id": "art_1", "revision": 1}]},
+    {"attached_reports": [{"report_id": "report_1"}]},
+    {"canvas_context_section": "Canvas selection"},
+    {"target_document_id": "doc_1"},
+])
+def test_numbered_source_guidance_belongs_to_the_assignment_with_context(context):
+    message = build_kernel_user_message(
+        "Which source?", tool_names=declared_tool_names(),
+        answer_language=AnswerLanguage("en", "detected"), **context,
+    )
+    instruction = "When the user refers to a numbered source"
+    assert message.count(instruction) == 1
+    assert "If the document or mapping is ambiguous or missing, ask which source they mean." in message
+    assert instruction not in kernel_system_prompt()
 
 
 def test_kernel_user_message_directive_follows_the_question_language() -> None:
@@ -345,18 +366,6 @@ def test_a_run_dates_its_assignment_in_the_users_zone_else_the_operators(sent):
     assert _date_in(other) not in user_message
 
 
-def test_previews_mark_their_cut_visibly():
-    """No silent caps: a clipped preview must SHOW the cut."""
-    from inqtrix.agents.kernel.algorithm import _RESULT_PREVIEW_LIMIT
-    from inqtrix.harness import clip
-
-    assert clip("kurz", _RESULT_PREVIEW_LIMIT) == "kurz"
-    clipped = clip("x" * 500, _RESULT_PREVIEW_LIMIT)
-    assert clipped.endswith("…")
-    assert len(clipped) == 201
-    assert clip("y" * 200, _RESULT_PREVIEW_LIMIT) == "y" * 200
-
-
 def test_follow_events_cover_tools_narration_and_phases():
     llm = ScriptedToolLLM([_web_turn(), _text_turn("Fertig.")])
     client = make_client(llm)
@@ -378,10 +387,17 @@ def test_follow_events_cover_tools_narration_and_phases():
         for event in events:
             by_type.setdefault(event["type"], []).append(event["data"])
 
+        # A request without a Stufe leaves the review out, inside the answer turn.
         assert [
-            entry["phase"]
+            (entry["phase_id"], entry["state"])
             for entry in by_type["inqtrix.agent.phase.changed"]
-        ] == ["execution", "done"]
+        ] == [
+            ("research", "active"),
+            ("research", "done"),
+            ("write", "active"),
+            ("review", "skipped"),
+            ("write", "done"),
+        ]
         started = by_type["inqtrix.agent.tool.started"]
         assert started[0]["tool"] == "web_instant"
         assert started[0]["invocation_id"] == started[0]["tool_call_id"]
@@ -396,19 +412,8 @@ def test_follow_events_cover_tools_narration_and_phases():
         snapshot = finished[0]["snapshot"]
         assert set(snapshot) >= {"current_node", "phase", "execution"}
         assert snapshot["execution"]["limits"]["tool_calls"]["used"] == 1
-        # every model turn brackets as ONE upserting activity row
-        # (constant activity_id -> started/completed on the same row).
-        model_turns = [
-            entry
-            for entry in by_type["inqtrix.agent.activity"]
-            if entry.get("operation") == "agent.model.turn"
-        ]
-        assert [entry["status"] for entry in model_turns] == [
-            "started", "completed", "started", "completed",
-        ]
-        assert {entry["activity_id"] for entry in model_turns} == {
-            "model-turn",
-        }
+        # A model turn is told by its progress scope, never by a stored row.
+        assert "inqtrix.agent.activity" not in by_type
         # No intent sentence: the tool row carries tool and subject, and
         # the final tool-free AI markdown is published through the
         # answer channel — never as narration.
@@ -508,8 +513,11 @@ def test_tool_accompanying_answer_draft_never_enters_plain_narration(
         ]
 
         # Provider prose accompanying a tool call is never narrated —
-        # neither verbatim nor paraphrased. The row is the status.
-        assert narrations == []
+        # neither verbatim nor paraphrased. The row is the status; the one
+        # line is the runtime's own, that the run leaves its review out.
+        assert [(line["template_key"], line["text"]) for line in narrations] == [
+            ("kernel_review_waived", None)
+        ]
         started = [
             event["data"]
             for event in events
@@ -559,7 +567,10 @@ def test_tool_rows_are_per_invocation_and_carry_the_query() -> None:
             for event in events
             if event["type"] == "inqtrix.agent.narration"
         ]
-        assert narrations == []
+        # The one line is the runtime's own, that the run leaves its review out.
+        assert [(line["template_key"], line["text"]) for line in narrations] == [
+            ("kernel_review_waived", None)
+        ]
         started = [
             event["data"]
             for event in events
@@ -580,8 +591,7 @@ def test_schnell_graph_run_makes_one_web_instant_call():
     turn, so a schnell run that (correctly) used its published
     ``web_instant_budget=1`` would die in ``GraphRecursionError``, and a
     one-turn clamp kills the ordinary two-tool-turn trajectory. The clamp
-    is derived (``_ANSWER_TURN_SUPERSTEPS + _SCHNELL_TOOL_TURNS *
-    _SUPERSTEPS_PER_TOOL_TURN``); this drives a real schnell GRAPH run
+    follows the remaining model allowance. This drives a real graph run
     with a todo turn BEFORE the search and pins that the published call
     is executable.
     """
@@ -616,7 +626,7 @@ def test_schnell_graph_run_makes_one_web_instant_call():
                 "question": "Was gibt es Neues dazu?",
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
-                "agent_overrides": {"agent_tier": "schnell"},
+                "agent_overrides": {"tier": "schnell"},
             },
         ).json()["run_id"]
         summary = wait_status(client, run_id, {"completed", "failed"})
@@ -692,7 +702,7 @@ def test_schnell_affords_retained_evidence_reads_before_its_search():
                 "question": "Was gilt hier?",
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
-                "agent_overrides": {"agent_tier": "schnell"},
+                "agent_overrides": {"tier": "schnell"},
             },
         ).json()["run_id"]
         # A limit clarification parks the run: include it so the old clamp
@@ -959,7 +969,7 @@ def test_an_attached_requirement_is_recorded_once_per_run():
         # assignment the requirement is part of.
         reviewed_id = client.post("/v1/runs", json={
             "question": "Und gruendlich?", "mode": "agent_kernel",
-            "agent_overrides": {"agent_tier": "gruendlich"},
+            "agent_overrides": {"tier": "gruendlich"},
             "report_guidance": "Kurz.",
         }).json()["run_id"]
         wait_status(client, reviewed_id, {"completed", "failed"})
@@ -972,7 +982,7 @@ def test_an_attached_requirement_is_recorded_once_per_run():
     assert attached == [{
         "rules": [{"template_id": rule.id, "label": "briefing", "title": "Briefing", "revision": 1}],
         "free_text_chars": len("Fuer den Vorstand."),
-        # A run without a tier keeps the legacy level, which owes no review.
+        # The default tier owes no review.
         "review": "none",
     }]
     assert plain == []
@@ -1051,3 +1061,21 @@ def test_a_tool_row_points_at_the_todo_updated_in_its_own_turn():
             if e["type"] == "inqtrix.agent.tool.started"
         }
         assert rows["web_instant"]["todo_index"] == 1
+
+
+@pytest.mark.parametrize(("tier", "rounds"), [("standard", 1), ("gruendlich", 1), ("tief", 2)])
+def test_clarification_limit_is_a_property_of_the_assignment(tier, rounds):
+    message = build_kernel_user_message(
+        "Which source?", tool_names=declared_tool_names(), tier=tier, prior_evidence_count=1,
+        answer_language=AnswerLanguage("en", "detected"),
+    )
+    assert f"Clarification rounds for this assignment: {rounds}." in message
+
+
+def test_a_number_without_a_source_mapping_does_not_invite_a_guess_or_a_forbidden_question():
+    message = build_kernel_user_message(
+        "Use source 2.", tool_names=declared_tool_names(), tier="schnell", prior_evidence_count=1,
+        answer_language=AnswerLanguage("en", "detected"),
+    )
+    assert "ask which source they mean" not in message
+    assert "do not guess" in message

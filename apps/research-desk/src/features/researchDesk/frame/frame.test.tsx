@@ -82,6 +82,7 @@ function accountProps(overrides: Partial<AccountMenuProps> = {}): AccountMenuPro
     onLoadProject: () => undefined,
     onLogin: () => undefined,
     onLogout: () => undefined,
+    onOpenQuota: () => undefined,
     onOpenSettings: () => undefined,
     onSaveProject: () => undefined,
     pendingShares: 0,

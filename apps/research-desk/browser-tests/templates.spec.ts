@@ -292,6 +292,10 @@ async function rulesOnOffer(page: Page): Promise<string[]> {
     if (await page.getByRole('button', { name: new RegExp(`^${rule}`) }).count() > 0) offered.push(rule)
   }
   await page.keyboard.press('Escape')
+  // Leave the session without the probe's unsent search text.
+  await composer.press('ControlOrMeta+a')
+  await composer.press('Backspace')
+  await expect(composer).toHaveText('')
   return offered
 }
 
@@ -448,6 +452,22 @@ async function leaveAndReturn(page: Page) {
   await openView(page, 'Vorlagen')
   await expect(templates(page)).toBeVisible()
 }
+
+test('the last editor notice leaves the skill title and call readable', async ({ page }, info) => {
+  await open(page)
+  const skill = card(page, 'E-Mail-Stil')
+  await expect(skill.locator('[data-card-detail]')).toHaveText('/email-stil')
+  for (const width of [1440, 360]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.evaluate(() => document.fonts.ready)
+    await skill.screenshot({ path: info.outputPath(`skill-${width}.png`) })
+    for (const selector of ['[data-card-title]', '[data-card-detail]', '[data-skill-last-editor]']) {
+      const field = skill.locator(selector)
+      await expect(field).toBeVisible()
+      expect(await field.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
+    }
+  }
+})
 
 test('a skill another user saved says so, and adopting it makes the version the owner\'s own', async ({ page }) => {
   // The owner's model does not load such a version on its own until the

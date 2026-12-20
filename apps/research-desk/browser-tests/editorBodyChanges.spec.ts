@@ -385,6 +385,67 @@ test('a canvas stored with escaped labels heals on the next edit, never on open'
   expect(await renderedCitations(page)).toEqual(['#kref-K1', '#kref-K2', '#kref-W7'])
 })
 
+test('a canvas conflict after loss of edit access still lets the reader release the draft', async ({ page }) => {
+  await page.goto(`${fixturePath}?scenario=canvas&body=paragraph&answer=held&competing=2`)
+  const button = (name: RegExp) => page.getByRole('button', { name })
+  await button(/^(Memo bearbeiten|Edit memo)$/).click()
+  await placeCanvasCaretAfterFirstParagraph(page)
+  await page.keyboard.type(' localA')
+  await answerSavesOnceSent(page, 'localA')
+  await expect(page.getByRole('alert')).toBeVisible()
+  await button(/^Read only$/).click()
+  await button(/^(Vergleichen|Compare)$/).click()
+  await expect(button(/^(Meine Fassung speichern|Save my version)$/)).toHaveCount(0)
+  await button(/^(Gespeicherte Fassung übernehmen|Use saved version)$/).click()
+  await expect(button(/^(Markdown kopieren|Copy Markdown)$/)).toBeEnabled()
+  expect(await canvasSaves(page)).toHaveLength(1)
+})
+
+async function checkCanvasConflict(page: Page, more: boolean) {
+  await page.goto(`${fixturePath}?scenario=canvas&body=paragraph&answer=held&competing=3`)
+  const button = (name: RegExp) => page.getByRole('button', { name })
+  await button(/^(Memo bearbeiten|Edit memo)$/).click()
+  await placeCanvasCaretAfterFirstParagraph(page)
+  await page.keyboard.type(' localA')
+  await expect.poll(async () => (await canvasSaves(page)).length).toBe(1)
+  if (more) await page.keyboard.type(' localB')
+  await page.evaluate(() => window.__answerCanvasSaves!())
+  await page.waitForTimeout(CANVAS_SAVE_WINDOW_MS)
+  const text = more ? 'localA localB' : 'localA'
+  expect(await canvasSaves(page)).toHaveLength(1)
+  await expect(firstParagraph(page)).toContainText(text)
+  await button(/^Remount$/).click()
+  await expect(firstParagraph(page)).toContainText(text)
+  await button(/^(Vergleichen|Compare)$/).click()
+  await expect(page.getByText('Remote 2', { exact: false }).first()).toBeVisible()
+  if (!more) {
+    await button(/^(Gespeicherte Fassung übernehmen|Use saved version)$/).click()
+    await expect(firstParagraph(page)).toContainText('Remote 2')
+    expect(await canvasSaves(page)).toHaveLength(1)
+    return
+  }
+  const save = button(/^(Meine Fassung speichern|Save my version)$/)
+  await save.click()
+  await expect.poll(async () => (await canvasSaves(page)).length).toBe(2)
+  await page.evaluate(() => window.__answerCanvasSaves!())
+  await button(/^(Vergleichen|Compare)$/).click()
+  await expect(page.getByText('Remote 3', { exact: false }).first()).toBeVisible()
+  await save.click()
+  await expect.poll(async () => (await canvasSaves(page)).length).toBe(3)
+  await page.evaluate(() => window.__answerCanvasSaves!())
+  await expect(firstParagraph(page)).toContainText(text)
+  await expect(button(/^(Vergleichen|Compare)$/)).toHaveCount(0)
+  expect((await canvasSaves(page)).map((item) => item.expectedRevision)).toEqual([1, 2, 3])
+}
+
+test('a canvas conflict preserves the draft and waits for a decision', async ({ page }) => {
+  await checkCanvasConflict(page, false)
+})
+
+test('a canvas conflict preserves further typing and compares every competing revision', async ({ page }) => {
+  await checkCanvasConflict(page, true)
+})
+
 test('a save answered after further typing keeps the newer text and the caret', async ({ page }) => {
   // The server's answer reloads the saved body into the canvas; typed on
   // since, the editor holds newer text that the answer must not replace.

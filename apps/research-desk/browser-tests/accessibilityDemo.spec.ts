@@ -9,6 +9,7 @@ import {
   closeSettings,
   enableDemoMode,
   installBackendFreeDiscoveryRoutes,
+  installEmptyDeletionFeed,
   openAdmin,
   openSettings,
   openView,
@@ -180,7 +181,7 @@ test('demo workspaces have no automated WCAG A or AA violations', async ({ page 
     surface: 'Overview of a research',
     viewport: 'wide',
   })))
-  await page.locator('[data-research-report] a').filter({ hasText: /^E13$/ }).first().click()
+  await page.locator('[data-research-report] a[href="#kref-E13"]').first().click()
   await expect(page.locator('[data-research-source="E13"]')).toHaveAttribute('data-focused', '')
   violations.push(...(await scanVisibleSurface(page)).map((violation) => ({
     ...violation,
@@ -552,6 +553,7 @@ test('demo workspaces have no automated WCAG A or AA violations', async ({ page 
       }
     },
   )
+  await installEmptyDeletionFeed(page)
   for (const viewport of VIEWPORTS) {
     await page.setViewportSize(viewport)
     await page.goto('/browser-tests/fixtures/index-pause.html?embedded=file-a&own=1&placed=1')
@@ -602,14 +604,6 @@ test('demo workspaces have no automated WCAG A or AA violations', async ({ page 
     })))
   }
 
-  // NOT scanned: the execution menu of the Agent Desk. Adding it here turns
-  // this gate red on a real but unrelated defect — its 10-11px caption rows
-  // use muted-foreground at 50/65/70% and reach only 2.02-2.61:1 on white,
-  // under the 4.5:1 AA minimum. Those opacity variants appear in ten files,
-  // so raising them is a design decision, not a fix to slip in here. A
-  // permanently red gate hides everything that runs after it, so that scan
-  // waits for the decision.
-
   const deduplicated = deduplicateViolations(violations)
   if (deduplicated.length > 0) {
     const evidencePath = testInfo.outputPath('axe-wcag-a-aa-violations.json')
@@ -626,6 +620,38 @@ test('demo workspaces have no automated WCAG A or AA violations', async ({ page 
     deduplicated,
     accessibilityFailureMessage(testInfo, deduplicated),
   ).toEqual([])
+})
+
+test('the Agent Desk execution menu meets the contrast of the reading surface', async ({ page }) => {
+  await page.goto('/', { waitUntil: 'domcontentloaded' })
+  await enableDemoMode(page)
+  await openView(page, 'Agent Desk')
+  await installAxe(page)
+  await openSettings(page, 'Allgemein')
+  await settleLayout(page)
+  await expect(settingsWindow(page).getByText('Kontingent', { exact: true })).toBeVisible()
+  expect(await scanVisibleSurface(page)).toEqual([])
+  await closeSettings(page)
+  for (const viewport of VIEWPORTS) {
+    await page.setViewportSize(viewport)
+    await page.getByTestId('agent-composer-input').getByRole('textbox').focus()
+    await page.locator('.agent-model-trigger').click()
+    await page.getByRole('menuitem').filter({ hasText: 'Claude Opus' }).click()
+    await expect(page.getByRole('slider', { name: 'Denktiefe' })).toHaveCount(0)
+    expect(await scanOpenMenu(page)).toEqual([])
+    await closeMenu(page)
+    await page.getByRole('button', { exact: true, name: 'Ausführung' }).click()
+    await expect(page.getByRole('menu').getByText('Arbeitsweise', { exact: true })).toBeVisible()
+    expect(await scanOpenMenu(page)).toEqual([])
+    await page.getByRole('menuitem', { name: /Lauf-Übersicht/ }).click()
+    await expect(page.getByText('Nächster Auftrag', { exact: true })).toBeVisible()
+    expect(await scanOpenMenu(page)).toEqual([])
+    await closeMenu(page)
+    await page.getByRole('button', { name: /^Berechtigung/ }).click()
+    await expect(page.getByRole('menu').getByText('Berechtigung', { exact: true })).toBeVisible()
+    expect(await scanOpenMenu(page)).toEqual([])
+    await closeMenu(page)
+  }
 })
 
 test('an open menu keeps the keyboard to itself', async ({ page }) => {

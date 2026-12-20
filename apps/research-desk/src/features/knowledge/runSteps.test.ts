@@ -319,9 +319,8 @@ describe('applyKnowledgeRunEvent', () => {
   })
 
   it('represents the gate early-stop and still appends + resolves the answer step', () => {
-    // The reported Deep scenario: round 1 insufficient + rewrite, the rewrite
-    // adds no new evidence (gate.exhausted), then grounding runs. The ledger
-    // must show the exhaustion AND a completed answer step (not a frozen list).
+    // When a rewrite adds no evidence, the ledger still records grounding
+    // and answer completion after the gate is exhausted.
     const progress = reduceEvents([
       profileResolved,
       event('inqtrix.knowledge.retrieval.completed', { candidate_count: 16, top_k: 8 }),

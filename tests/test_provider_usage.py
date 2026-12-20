@@ -51,7 +51,7 @@ def completion_payload():
     }
 
 
-def _assert_traced_native_text(llm, state, *, input_tokens, reasoning_tokens):
+def _assert_traced_native_text(llm, *, input_tokens, reasoning_tokens):
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -62,7 +62,7 @@ def _assert_traced_native_text(llm, state, *, input_tokens, reasoning_tokens):
     tracer = TracerProvider()
     tracer.add_span_processor(SimpleSpanProcessor(exporter))
     wrapped = instrument_llm(llm, provider_name="test", policy=ContentCapturePolicy(configured_capture=True, max_attr_bytes=32768), tracer_provider=tracer)
-    assert wrapped.complete("test", state=state) == "{}"
+    assert wrapped.complete("test") == "{}"
     tracer.shutdown()
     (span,) = exporter.get_finished_spans()
     attrs = span.attributes
@@ -71,7 +71,6 @@ def _assert_traced_native_text(llm, state, *, input_tokens, reasoning_tokens):
     assert attrs["gen_ai.usage.cache_read.input_tokens"] == 5
     assert attrs["gen_ai.usage.cache_creation.input_tokens"] == 2
     assert attrs.get("gen_ai.usage.reasoning.output_tokens") == reasoning_tokens
-    assert (state["total_prompt_tokens"], state["total_completion_tokens"]) == (input_tokens, 7)
 
 
 @pytest.mark.parametrize("encoding", ["sdk", "dict", "json", "sse"])
@@ -125,6 +124,7 @@ def test_invalid_usage_detail_is_warned_without_inventing_a_count(value, caplog)
 
 
 @pytest.mark.parametrize("operation", ["metadata", "structured", "chat", "text"])
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_openai_provider_paths_preserve_token_subsets(operation, monkeypatch):
     from inqtrix.providers.azure import AzureOpenAILLM
 
@@ -138,9 +138,8 @@ def test_openai_provider_paths_preserve_token_subsets(operation, monkeypatch):
         default_model="gpt-4o",
     )
     serve_sdk_calls(llm, client)
-    state = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
     if operation == "text":
-        _assert_traced_native_text(llm, state, input_tokens=20, reasoning_tokens=3)
+        _assert_traced_native_text(llm, input_tokens=20, reasoning_tokens=3)
         assert client.chat.completions.create.call_count == 1
         return
     if operation == "chat":
@@ -150,10 +149,9 @@ def test_openai_provider_paths_preserve_token_subsets(operation, monkeypatch):
             "test",
             schema={"type": "object", "properties": {}},
             schema_name="test",
-            state=state,
         )
     else:
-        result = llm.complete_with_metadata("test", state=state)
+        result = llm.complete_with_metadata("test")
     assert (result.prompt_tokens, result.completion_tokens) == (20, 7)
     assert (
         result.cache_read_tokens,
@@ -161,11 +159,6 @@ def test_openai_provider_paths_preserve_token_subsets(operation, monkeypatch):
         result.reasoning_tokens,
     ) == (5, 2, 3)
     assert result.raw["provider_extension"] == {"nested": ["retained", 42]}
-    if operation != "chat":
-        assert (state["total_prompt_tokens"], state["total_completion_tokens"]) == (
-            20,
-            7,
-        )
 
 
 @pytest.mark.parametrize("provider_name", ["anthropic", "bedrock"])
@@ -204,26 +197,23 @@ def test_native_input_total_includes_both_cache_buckets(
             },
         }
         monkeypatch.setattr(llm, "_aconverse", async_double(lambda **_: raw))
-    state = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
     if operation == "text":
-        _assert_traced_native_text(llm, state, input_tokens=18, reasoning_tokens=None)
+        _assert_traced_native_text(llm, input_tokens=18, reasoning_tokens=None)
         return
     if operation == "structured":
         result = llm.complete_structured(
             "test",
             schema={"type": "object", "properties": {}},
             schema_name="test",
-            state=state,
         )
     else:
-        result = llm.complete_with_metadata("test", state=state)
+        result = llm.complete_with_metadata("test")
     assert (result.prompt_tokens, result.completion_tokens) == (18, 7)
     assert (
         result.cache_read_tokens,
         result.cache_creation_tokens,
         result.reasoning_tokens,
     ) == (5, 2, None)
-    assert (state["total_prompt_tokens"], state["total_completion_tokens"]) == (18, 7)
 
 
 def test_raw_serialization_failure_does_not_break_the_provider_result(caplog):
@@ -256,7 +246,7 @@ def test_raw_serialization_failure_does_not_break_the_provider_result(caplog):
 def test_a_limit_counts_the_input_read_anew(prompt, cached, counted):
     from types import SimpleNamespace
 
-    from inqtrix.providers.base import counted_input_tokens
+    from inqtrix.harness.contracts.model import counted_input_tokens
 
     response = SimpleNamespace(prompt_tokens=prompt, cache_read_tokens=cached)
 

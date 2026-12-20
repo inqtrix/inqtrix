@@ -5,8 +5,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { translations } from '@/i18n/translations'
 import { AgentStatusMenu } from './AgentStatusMenu'
-import type { AgentOverview } from './agentStatusOverview'
-import { DEMO_AGENT_OVERVIEW_SOURCE } from './demo'
+import { buildAgentOverview, type AgentOverview } from './agentStatusOverview'
+import { DEMO_AGENT_OVERVIEW_SOURCE, DEMO_AGENT_TIERS } from './demo'
 import { normalizeAgentExecutionSnapshot } from './executionPolicy'
 
 vi.mock('@/i18n/LocaleProvider', () => ({
@@ -37,13 +37,12 @@ const overview: AgentOverview = {
 
 describe('agent status menu limits', () => {
   const o = translations.de.agent.overview
-  function limits(props: Partial<Parameters<typeof AgentStatusMenu>[0]>) {
+  function statusRows(props: Partial<Parameters<typeof AgentStatusMenu>[0]>) {
     const html = renderToStaticMarkup(
       <TooltipProvider>
         <AgentStatusMenu
-          autonomyHint=""
+          tier="standard" tiers={DEMO_AGENT_TIERS}
           autonomyLabel="Standard"
-          disabled={false}
           memoryEnabled={false}
           overview={overview}
           responseForm="auto"
@@ -59,8 +58,24 @@ describe('agent status menu limits', () => {
       ))
       return match ? { hint: match[2] ?? null, value: match[1] } : null
     }
-    return { steps: row(o.rowSteps), tokens: row(o.rowTokens), toolCalls: row(o.rowToolCalls) }
+    return row
   }
+
+  function limits(props: Partial<Parameters<typeof AgentStatusMenu>[0]>) {
+    const row = statusRows(props)
+    expect(row(o.rowSteps)).toBeNull()
+    return { tokens: row(o.rowTokens), toolCalls: row(o.rowToolCalls) }
+  }
+
+  it('uses the language of the desk for the accepted model depth', () => {
+    const execution = normalizeAgentExecutionSnapshot({
+      execution: {
+        effective_mode: 'agent_kernel', model: 'example-model', reasoning_effort: 'high',
+        source_policy: { web: 'available', knowledge: 'available' },
+      },
+    } as never)
+    expect(statusRows({ execution })(o.rowModel)?.value).toBe('example-model · hoch')
+  })
 
   it('keeps a row readable: the numbers in the pill, the words under the row', () => {
     // The regression: "5 / 30 verwendet · nach Bestätigung bis 60" was cut
@@ -86,17 +101,28 @@ describe('agent status menu limits', () => {
       },
     })
     expect(running).toEqual({
-      steps: { hint: 'verwendet · nach Bestätigung bis 241', value: '33 / 121' },
       tokens: { hint: 'verwendet · Betreibergrenze', value: '113701 / 900000' },
       toolCalls: { hint: 'verwendet · nach Bestätigung bis 60', value: '5 / 30' },
     })
   })
 
+  it('shows a configured cost ceiling in the preview with its scope', () => {
+    const row = statusRows({ overview: { ...overview, budget: { max_cost_micros_per_run: 1234500 } } })
+    expect(row(o.usageCost)?.value).toContain('0,185175')
+    expect(row(o.usageCost)?.hint).toContain('Listenpreis')
+    expect(statusRows({ tiers: [] })(o.usageCost)).toBeNull()
+    const preview = buildAgentOverview({
+      agent: { ...DEMO_AGENT_OVERVIEW_SOURCE, budget: { max_cost_micros_per_run: 50000, unpriced_exclusions: ['search'] } },
+      autonomy: 'balanced', kernelSelectable: true,
+    })
+    const hint = statusRows({ overview: preview })(o.usageCost)?.hint
+    expect(hint).toContain('Suche')
+    expect(hint).not.toContain('Einbettung')
+  })
+
   it('names the kind of a limit before a run has spent anything', () => {
-    // Published limits of the normal depth: 30 calls up to 60, 120 steps up
-    // to 240; the token limit is off in this deployment.
+    // The operator allows up to 60 tool calls and has no token limit.
     expect(limits({})).toEqual({
-      steps: { hint: 'nach Bestätigung bis 240', value: '120' },
       tokens: { hint: null, value: o.limitDisabled },
       toolCalls: { hint: 'nach Bestätigung bis 60', value: '30' },
     })
@@ -115,10 +141,9 @@ describe('agent status menu source use', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>
         <AgentStatusMenu
-          autonomyHint=""
+          tier="standard" tiers={DEMO_AGENT_TIERS}
           autonomyLabel="Standard"
           childRuns={childRuns as never}
-          disabled={false}
           execution={normalizeAgentExecutionSnapshot({
             execution: {
               effective_mode: 'agent_kernel',
@@ -192,7 +217,7 @@ describe('agent status menu after a run of the retired mission engine', () => {
     durable: true,
     approvals: null,
     tools: [],
-    limits: { kernel: published.kernel, tokens: published.tokens },
+    limits: published,
   }
   // The latest run of the session ran on the retired engine: its stored
   // snapshot names that engine, its model, its depth and what it spent.
@@ -214,9 +239,8 @@ describe('agent status menu after a run of the retired mission engine', () => {
     return renderToStaticMarkup(
       <TooltipProvider>
         <AgentStatusMenu
-          autonomyHint=""
+          tier="standard" tiers={DEMO_AGENT_TIERS}
           autonomyLabel="Standard"
-          disabled={false}
           execution={missionRun}
           memoryEnabled={false}
           overview={kernelOverview}
@@ -238,7 +262,7 @@ describe('agent status menu after a run of the retired mission engine', () => {
       html.match(new RegExp(`${label}</span><span[^>]*>([^<]*)</span>`))?.[1] ?? null
     // The composer's selection, not the stored run's model, depth or spend.
     expect(html).not.toContain('mission-model')
-    expect(value(o.rowDepth)).toBe(o.depthNormal)
+    expect(value(translations.de.agent.composer.tierTitle)).toBe('Standard')
     expect(value(o.rowToolCalls)).toBe('30')
     expect(value(o.toolWebUsed)).toBeNull()
     expect(value(o.toolKnowledgeUsed)).toBeNull()
@@ -251,9 +275,8 @@ describe('agent status menu kernel availability', () => {
     return renderToStaticMarkup(
       <TooltipProvider>
         <AgentStatusMenu
-          autonomyHint=""
+          tier="standard" tiers={DEMO_AGENT_TIERS}
           autonomyLabel="Standard"
-          disabled={false}
           memoryEnabled={false}
           overview={{ ...overview, ...over }}
           responseForm="auto"

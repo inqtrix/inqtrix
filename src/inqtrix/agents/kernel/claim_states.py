@@ -66,9 +66,7 @@ MARK_REASONS: tuple[str, ...] = ("finding", "metadata_only", "restates")
 
 STATEMENT_MIN_WORDS = 2
 """Content words from which a sentence states something of its own.
-Measured on recorded answers: author-year groups ("(Anbieter, 2026)") hold
-one or none, while the shortest claims ("Die Förderung beträgt 30 Prozent")
-hold two."""
+An author-year citation such as "(Anbieter, 2026)" alone is insufficient."""
 
 _AUTHOR_YEAR = re.compile(r"\([^()\n]{1,80}?,\s*(?:19|20)\d{2}[a-z]?\)")
 _WEB_ADDRESS = re.compile(r"https?://\S+")

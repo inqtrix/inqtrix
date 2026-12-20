@@ -11,8 +11,7 @@
  * library has no document viewer). Instead the body loads ON USE via the
  * exposed ``ensureAssetBodiesLoaded`` primitive: connected Chat and Editor
  * receive only the operation-fenced ``prepared_text`` while autosave still
- * preserves the separately editable ``extracted_text``. Incognito is the sole
- * local-body exception.
+ * preserves the separately editable ``extracted_text``.
  *
  * It does NOT own the import button: the explicit opt-in push is the
  * project-level useProjectServerImport. This hook only hydrates + autosaves
@@ -91,8 +90,9 @@ export type AssetHistoryApiHandle = {
   bodyLoadStates: Readonly<Record<string, FileAssetBodyLoadState>>
   error: string | null
   /** Resolve canonical server-prepared bodies on demand (deduped), keyed by
-   * asset id. Local-only rows return extractedText solely so the caller's
-   * explicit incognito policy can admit them. */
+   * asset id. Local-only rows return their extractedText; the attachment
+   * gate (`attachmentContextReadiness`) admits a row to a model call only
+   * with a bound, server-prepared upload. */
   ensureAssetBodiesLoaded: (assetIds: readonly string[]) => Promise<Map<string, string>>
   /** Record that the server just created/refreshed this asset OUTSIDE the
    * autosave (a bound upload's 201 carried the asset object). Seeds the
@@ -211,9 +211,7 @@ export function useAssetHistoryApi({
           [assetId]: hasPreparedProvenance && bodies.preparedText.trim()
             ? { error: null, status: 'ready' }
             : {
-                error: hasPreparedProvenance
-                  ? 'Die serverseitig vorbereitete Dokumentquelle ist leer.'
-                  : 'Die serverseitig vorbereitete Dokumentquelle ist nicht verfügbar.',
+                error: null,
                 status: 'failed',
               },
         }))
@@ -242,9 +240,10 @@ export function useAssetHistoryApi({
         [...new Set(assetIds)].map(async (id) => {
           const asset = assetsRef.current[id]
           if (!asset) return
-          // Local-only content is admitted only by the caller's explicit
-          // incognito policy. For a server asset, only a prepared body loaded
-          // under the current canonical hash can satisfy this method.
+          // Local-only content goes back as it is; the attachment gate admits
+          // a row only with a bound, server-prepared upload. For a server
+          // asset, only a prepared body loaded under the current canonical
+          // hash can satisfy this method.
           if (!syncedAssetsRef.current.has(id)) {
             result.set(id, asset.extractedText)
             setBodyLoadStates((current) => ({
@@ -631,9 +630,7 @@ export function useAssetHistoryApi({
               [record.id]: hasPreparedProvenance && preparedText.trim()
                 ? { error: null, status: 'ready' }
                 : {
-                    error: hasPreparedProvenance
-                      ? 'Die serverseitig vorbereitete Dokumentquelle ist leer.'
-                      : 'Die serverseitig vorbereitete Dokumentquelle ist nicht verfügbar.',
+                    error: null,
                     status: 'failed',
                   },
             }))

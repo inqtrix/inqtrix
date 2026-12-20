@@ -13,7 +13,7 @@ vi.mock('@/i18n/LocaleProvider', () => ({
   useLocale: () => ({ locale: localeState.locale, t: translations[localeState.locale] }),
 }))
 
-function overview(error: ResearchRunSummary['error']): string {
+function overview(error: ResearchRunSummary['error'], status: ResearchRunSummary['status'] = 'failed'): string {
   const run = agentRunFromSummary({
     access: { mode: 'owner' },
     agent_overrides: {},
@@ -30,7 +30,7 @@ function overview(error: ResearchRunSummary['error']): string {
     snapshot: {},
     stack: 'default',
     started_at: 1,
-    status: 'failed',
+    status,
   })
   const context = {
     pollingRunIds: [],
@@ -42,6 +42,13 @@ function overview(error: ResearchRunSummary['error']): string {
     </AgentCanvasReactContext.Provider>,
   )
 }
+
+it('keeps the approval visible while the transcript owns the live announcement', () => {
+  const panel = overview(null, 'waiting_for_approval')
+  expect(panel).toContain('Wartet auf deine Freigabe')
+  expect(panel).not.toContain('role="status"')
+  expect(panel).not.toContain('aria-live="polite"')
+})
 
 describe('the failure line of the run overview', () => {
   afterEach(() => {

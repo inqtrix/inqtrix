@@ -10,21 +10,20 @@ from collections.abc import Mapping
 from typing import Any
 
 from inqtrix.agents.context_archive import encode_archive_data
-from inqtrix.agents.context_sources import SOURCE_COVERAGE, SOURCE_RECEIPT, SourceCoverageRecord
-from inqtrix.agents.kernel.deps import kernel_deps, named_tools
+from inqtrix.harness.contracts.sources import SOURCE_COVERAGE, SOURCE_RECEIPT, SourceCoverageRecord
+from inqtrix.agents.kernel.deps import KernelDeps, named_tools
 from inqtrix.agents.kernel.projections.common import _fail_unless_released, _window_coverage
-from inqtrix.untrusted_content import untrusted_fence as _untrusted_fence
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence as _untrusted_fence
 
 
-def read_context_input(tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object]:
+def read_context_input(deps: KernelDeps, tool_call_id: str, args: Mapping[str, Any]) -> Mapping[str, object]:
     """The read of a conversation source, once it is a source this run may re-read; a block fails the call."""
-    _fail_unless_released("conversation_source", str(args.get("source_id") or ""))
+    _fail_unless_released(deps, "conversation_source", str(args.get("source_id") or ""))
     return dict(args)
 
 
-def _context_answer(result: Any, *, window: bool) -> tuple[str, Mapping[str, object]]:
+def _context_answer(deps: KernelDeps, result: Any, *, window: bool) -> tuple[str, Mapping[str, object]]:
     """What the model reads of a conversation source operation (*window*: a read, else a search), with its receipt and coverage."""
-    deps = kernel_deps()
     deps.remember_source_receipt(result._authorization_receipt)
     coverage: list[dict[str, Any]] = []
     if window:
@@ -49,13 +48,14 @@ def _context_answer(result: Any, *, window: bool) -> tuple[str, Mapping[str, obj
             "This search is incomplete. Use {tool:context.search} with the exact next_search "
             "arguments below to continue. A different query without a cursor scans "
             "the beginning again; no matches on this page do not mean the source "
-            "is absent. An empty query lists sources for a targeted source_id read.\n"
+            "is absent. An empty query lists sources for a targeted source_id read.\n",
+            deps,
         )
         if result.unscanned_sources:
             continuation += (
                 f"unscanned_sources names {len(result.unscanned_sources)} of "
                 f"{result.unscanned_total} sources this scan has not reached; to search "
-                + named_tools("one of them directly, call {tool:context.search} with its source_id.\n")
+                + named_tools("one of them directly, call {tool:context.search} with its source_id.\n", deps)
             )
     return (
         continuation
@@ -65,11 +65,11 @@ def _context_answer(result: Any, *, window: bool) -> tuple[str, Mapping[str, obj
     )
 
 
-def search_context_text(output: Any) -> tuple[str, Mapping[str, object]]:
+def search_context_text(deps: KernelDeps, output: Any) -> tuple[str, Mapping[str, object]]:
     """What the model reads of a search over the conversation's sources, with its receipt and scan coverage."""
-    return _context_answer(output, window=False)
+    return _context_answer(deps, output, window=False)
 
 
-def read_context_text(output: Any) -> tuple[str, Mapping[str, object]]:
+def read_context_text(deps: KernelDeps, output: Any) -> tuple[str, Mapping[str, object]]:
     """What the model reads of a window of a conversation source, with its receipt and coverage."""
-    return _context_answer(output, window=True)
+    return _context_answer(deps, output, window=True)

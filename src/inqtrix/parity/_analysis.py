@@ -180,6 +180,12 @@ def generate_llm_analysis_report(
     analysis_timeout: int | None = None,
 ) -> tuple[str, str]:
     """Generate an optional LLM-assisted diagnostic report for parity comparison."""
+    from inqtrix.auth.principal import ANONYMOUS_PRINCIPAL
+    from inqtrix.harness.contracts.budget import BudgetPurpose
+    from inqtrix.providers.gateway import ModelGateway
+    from inqtrix.providers.attempts import call_on_loop
+    from inqtrix.services.provider_budget import standalone_budget
+
     if llm_provider is None:
         from inqtrix.providers import create_providers
         from inqtrix.settings import Settings
@@ -196,10 +202,7 @@ def generate_llm_analysis_report(
         configured_model, default_model or "", analysis_model)
     timeout = analysis_timeout or configured_timeout
     system_prompt, user_prompt = build_llm_analysis_prompts(baseline, current, questions)
-    report = llm_provider.complete(
-        user_prompt,
-        system=system_prompt,
-        model=used_model or None,
-        timeout=float(timeout),
-    )
-    return report, used_model or (default_model or "default")
+    with call_on_loop(standalone_budget(ANONYMOUS_PRINCIPAL, BudgetPurpose.ANSWER)):
+        gateway = ModelGateway(llm_provider, timeout_seconds=float(timeout), requested_model=used_model or "")
+        report = call_on_loop(gateway.complete_text("parity_analysis", user_prompt, system=system_prompt, text_only=True))
+    return report.content, used_model or (default_model or "default")

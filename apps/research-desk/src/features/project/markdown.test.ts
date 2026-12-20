@@ -622,7 +622,6 @@ describe('model selection is not project data', () => {
     state.ui.selectedChatEffort = 'high'
     state.ui.selectedAgentModelTier = 'fast'
     state.ui.selectedAgentModel = 'claude-haiku-4-5'
-    state.ui.selectedAgentEffort = 'low'
 
     const manifest = serializeProjectManifest(state)
 
@@ -636,7 +635,6 @@ describe('model selection is not project data', () => {
     expect(ui?.selectedChatEffort).toBeNull()
     expect(ui?.selectedAgentModelTier).toBeNull()
     expect(ui?.selectedAgentModel).toBeNull()
-    expect(ui?.selectedAgentEffort).toBeNull()
   })
 })
 

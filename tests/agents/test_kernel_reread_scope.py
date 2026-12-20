@@ -16,18 +16,21 @@ import pytest
 
 pytest.importorskip("langchain")
 
-from inqtrix.agents.kernel.compaction import reread_scope  # noqa: E402
+from inqtrix.harness.runtime.compaction import reread_scope  # noqa: E402
 from inqtrix.agents.kernel.deps import KernelDeps  # noqa: E402
 from tests._catalog import kernel_segment  # noqa: E402
 
-OFFERED = SimpleNamespace(
-    tools=[
-        {"name": "read_project_document"},
-        {"name": "search_project_knowledge"},
-        {"name": "read_canvas"},
-        {"name": "read_context"},
-    ]
-)
+OFFERED_TOOLS = [
+    {"name": "read_project_document"},
+    {"name": "search_project_knowledge"},
+    {"name": "read_canvas"},
+    {"name": "read_context"},
+]
+
+
+def _offered(deps: KernelDeps) -> SimpleNamespace:
+    """A model call that offers the four tools, in the segment of *deps*."""
+    return SimpleNamespace(tools=OFFERED_TOOLS, runtime=SimpleNamespace(context=deps.segment_context()))
 
 
 def _deps() -> KernelDeps:
@@ -40,7 +43,7 @@ def _deps() -> KernelDeps:
 
 
 def test_without_a_skill_every_offered_tool_is_a_way_back():
-    scope = reread_scope(OFFERED, _deps())
+    scope = reread_scope(_offered(_deps()))
 
     assert scope.tools == {"read_project_document", "search_project_knowledge", "read_canvas", "read_context"}
 
@@ -49,7 +52,7 @@ def test_a_tool_an_active_skill_refuses_is_no_way_back():
     deps = _deps()
     deps.allowed_tool_union = {"search_project_knowledge"}
 
-    scope = reread_scope(OFFERED, deps)
+    scope = reread_scope(_offered(deps))
 
     # The archive's reader stays free under every restriction; the document reader does not.
     assert "read_project_document" not in scope.tools
@@ -64,7 +67,7 @@ def test_the_check_has_no_side_effect(caplog):
     caplog.clear()
 
     with caplog.at_level("WARNING"):
-        scope = reread_scope(OFFERED, deps)
+        scope = reread_scope(_offered(deps))
 
     assert "read_project_document" not in scope.tools
     assert caplog.records == []

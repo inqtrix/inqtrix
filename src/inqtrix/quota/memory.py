@@ -14,7 +14,7 @@ from __future__ import annotations
 import threading
 import uuid
 from dataclasses import dataclass
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 from inqtrix.quota.models import (
     DEFAULT_USER_ID,
@@ -22,9 +22,14 @@ from inqtrix.quota.models import (
     QuotaAdjustmentConflict,
     QuotaDimension,
     QuotaSubject,
+    RunQuota,
     StockLifecycleState,
     current_period_start,
+    segment_charges,
 )
+
+if TYPE_CHECKING:
+    from inqtrix.harness.contracts.budget import SegmentSettlement
 
 _CounterKey = tuple[str, uuid.UUID, QuotaDimension, float]
 _LimitKey = tuple[str, uuid.UUID | None, QuotaDimension]
@@ -53,6 +58,21 @@ class MemoryQuotaStore:
         self._stock: dict[tuple[str, str], StockLifecycleState] = {}
         self._lock = threading.RLock()
 
+    def admit_run(self, quota: RunQuota, adjustment_id: str | None) -> None:
+        """Check the run limit and debit the run before publishing it under the run lock."""
+        tenant, user = quota.subject.tenant_id, quota.subject.user_id
+        window = current_period_start(quota.now)
+        with self._lock:
+            limits = self._limits_for(tenant, [user, DEFAULT_USER_ID], [QuotaDimension.RUNS])
+            key = (tenant, user, QuotaDimension.RUNS, window)
+            used = self._counters.get(key, 0)
+            quota.check(used, limits)
+            if adjustment_id is not None:
+                if adjustment_id in self._adjustments:
+                    raise QuotaAdjustmentConflict(adjustment_id)
+                self._adjustments[adjustment_id] = _AdjustmentReceipt(tenant, user, QuotaDimension.RUNS, window, 1)
+            self._counters[key] = used + 1
+
     async def add_usage(
         self,
         *,
@@ -80,36 +100,38 @@ class MemoryQuotaStore:
         period_start: float,
         amount: int,
     ) -> int:
-        counter_key: _CounterKey = (
-            tenant_id,
-            subject_user_id,
-            dimension,
-            period_start,
-        )
-        proposed = _AdjustmentReceipt(
-            tenant_id=tenant_id,
-            subject_user_id=subject_user_id,
-            dimension=dimension,
-            period_start=period_start,
-            amount=amount,
+        proposed = _AdjustmentReceipt(tenant_id, subject_user_id, dimension, period_start, amount)
+        with self._lock:
+            self._apply_once(((adjustment_id, proposed),))
+            return self._counters.get((tenant_id, subject_user_id, dimension, period_start), 0)
+
+    def charge_segment(self, subject: QuotaSubject, settlement: SegmentSettlement, now: float) -> None:
+        """Publish both monthly counters together or leave both untouched."""
+        window = current_period_start(now)
+        charges = tuple(
+            (key, _AdjustmentReceipt(subject.tenant_id, subject.user_id, dimension, window, amount))
+            for key, dimension, amount in segment_charges(settlement)
         )
         with self._lock:
-            existing = self._adjustments.get(adjustment_id)
-            if existing is not None:
-                if (
-                    existing.tenant_id != proposed.tenant_id
-                    or existing.subject_user_id != proposed.subject_user_id
-                    or existing.dimension != proposed.dimension
-                    or existing.amount != proposed.amount
-                ):
-                    raise QuotaAdjustmentConflict(adjustment_id)
-                # A replay after calendar rollover remains attached to the
-                # original receipt period and does not charge the new month.
-                return self._counters.get(counter_key, 0)
-            new_used = max(0, self._counters.get(counter_key, 0) + amount)
-            self._counters[counter_key] = new_used
-            self._adjustments[adjustment_id] = proposed
-            return new_used
+            self._apply_once(charges)
+
+    def _apply_once(self, charges: Sequence[tuple[str, _AdjustmentReceipt]]) -> None:
+        # Validate the complete set under the lock before changing the first
+        # counter. Redelivery after a rollover belongs to the original month.
+        for key, proposed in charges:
+            existing = self._adjustments.get(key)
+            if existing is not None and (
+                existing.tenant_id != proposed.tenant_id
+                or existing.subject_user_id != proposed.subject_user_id
+                or existing.dimension != proposed.dimension
+                or existing.amount != proposed.amount
+            ):
+                raise QuotaAdjustmentConflict(key)
+        for key, receipt in charges:
+            if key not in self._adjustments:
+                counter = (receipt.tenant_id, receipt.subject_user_id, receipt.dimension, receipt.period_start)
+                self._counters[counter] = max(0, self._counters.get(counter, 0) + receipt.amount)
+                self._adjustments[key] = receipt
 
     async def reconcile_stock(
         self,
@@ -250,6 +272,11 @@ class MemoryQuotaStore:
         tenant_id: str,
         subject_user_ids: Sequence[uuid.UUID | None],
         dimensions: Sequence[QuotaDimension],
+    ) -> dict[uuid.UUID | None, dict[QuotaDimension, int]]:
+        return self._limits_for(tenant_id, subject_user_ids, dimensions)
+
+    def _limits_for(
+        self, tenant_id: str, subject_user_ids: Sequence[uuid.UUID | None], dimensions: Sequence[QuotaDimension],
     ) -> dict[uuid.UUID | None, dict[QuotaDimension, int]]:
         wanted = set(dimensions)
         result: dict[uuid.UUID | None, dict[QuotaDimension, int]] = {}

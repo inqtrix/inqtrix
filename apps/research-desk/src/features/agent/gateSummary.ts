@@ -34,19 +34,38 @@ export type GateActionRow = {
   note: string
   /** Fan-out items (delegate_batch): one full objective per entry. */
   items: string[]
-  /** What the call reads, as the server wrote it into the approval: a
-   * document under the title the run knows, a field as the model sent it,
-   * every entry whole. [] = the call names none. */
+  /** What the call reads, as the server wrote it into the approval: one
+   * line per target under the word of its kind ("Dokument: …"), a document
+   * under the title the run knows, a field as the model sent it, every
+   * entry whole. [] = the call names none. */
   targets: string[]
 }
 
-/** The targets of an action: the entries the server listed, in its order. */
-function gateTargets(action: Record<string, unknown>): string[] {
+/** The word a target line starts with, by the kind the server named. */
+const TARGET_KIND_WORDS = new Map<string, (t: TranslationDictionary) => string>([
+  ['document', (t) => t.agent.timeline.gateTargetDocument],
+  ['editor_document', (t) => t.agent.timeline.gateTargetEditorDocument],
+  ['canvas_document', (t) => t.agent.timeline.gateTargetCanvasDocument],
+  ['context_source', (t) => t.agent.timeline.gateTargetContextSource],
+  ['field', (t) => t.agent.timeline.gateTargetField],
+  ['report', (t) => t.agent.timeline.gateTargetReport],
+  ['skill', (t) => t.agent.timeline.gateTargetSkill],
+])
+
+/** The targets of an action, in the server's order: one line per target
+ * under the word of its kind; a kind the surface has no word for stands
+ * without one. An entry without a label, or one written as bare text
+ * before targets carried their kind, is no line. */
+function gateTargets(action: Record<string, unknown>, t: TranslationDictionary): string[] {
   const raw = action.targets
   if (!Array.isArray(raw)) return []
-  return raw.filter(
-    (entry): entry is string => typeof entry === 'string' && entry.trim().length > 0,
-  )
+  return raw.flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return []
+    const { kind, label } = entry as { kind?: unknown; label?: unknown }
+    if (typeof label !== 'string' || !label.trim()) return []
+    const word = typeof kind === 'string' ? TARGET_KIND_WORDS.get(kind)?.(t) : undefined
+    return [word ? `${word}: ${label}` : label]
+  })
 }
 
 /** The argument that says what a call is for, in the order the server's
@@ -215,6 +234,18 @@ export function editedToolArgs(
   return args
 }
 
+/** The mode of a fan-out assignment in the words of the surface. A mode the
+ * surface has no word for is left out rather than shown as a wire value. */
+function assignmentModeLabel(mode: unknown, t: TranslationDictionary): string {
+  const value = String(mode ?? '').trim()
+  const label = value === 'research'
+    ? t.agent.timeline.gateAssignmentResearch
+    : value === 'knowledge'
+      ? t.agent.timeline.gateAssignmentKnowledge
+      : ''
+  return label ? ` (${label})` : ''
+}
+
 export function gateActionRow(
   action: Record<string, unknown>,
   t: TranslationDictionary,
@@ -238,7 +269,7 @@ export function gateActionRow(
         : '',
     items: assignments.map((assignment) => {
       const objective = String(assignment.objective ?? '')
-      const mode = assignment.mode ? ` (${String(assignment.mode)})` : ''
+      const mode = assignmentModeLabel(assignment.mode, t)
       const window = recencyNote(
         assignment.recency,
         String(assignment.mode ?? '').trim() === 'research',
@@ -246,7 +277,7 @@ export function gateActionRow(
       )
       return `${objective}${mode}${window ? ` \u00b7 ${window}` : ''}`
     }),
-    targets: gateTargets(action),
+    targets: gateTargets(action, t),
   }
 }
 

@@ -733,15 +733,13 @@ tokens; the run's own token count is on the trace metadata
 `depth`, `tier`, `profile`, `stack` and `usage_scope` — Langfuse drops usage
 on agent root spans, so the total lives there, not on the root as usage.
 
-Read `usage_scope` before the two numbers. `run` means the engine keeps a
-cumulative count and the metadata carries it; `segment` means it does not,
-and the number is the LAST segment's delta. A run that parks has several
-segments — every deep run does, because a role parks its parent — so on a
-`segment` trace the metadata is a part of the spend, not the whole. The
-quota is a third number again: it books the segment delta after every
-segment, which is why it is correct while a cumulative value in the same
-field would be charged twice. The same pair travels on the exported run
-payload (`usage.scope`), so a Markdown export says what it counts too.
+Read `usage_scope` before the two numbers. For managed runs, `run` covers
+measured work across segments and completed children. `segment` covers
+just the corresponding segment. The export names the scope in
+`usage.scope`. The root carries the tree total. Adding the child amounts
+again would count them twice. Each monthly quota receives only the
+measured share of the actor who started that segment. Cache reads and
+unreported amounts held against the budget are excluded.
 
 Every kernel tool call the tool node executes has one tool observation,
 `execute_tool <name>`, per execution segment. To find the observation of a
@@ -917,11 +915,11 @@ All five are configurable via environment variables (see [Settings and env](../c
 |-----------|--------|---------|-----------|
 | `AgentTimeout` | `Exception` | `time.monotonic() > deadline` at a node boundary or inside a provider | Graceful: `answer` is called with accumulated context even when downstream nodes have not completed. |
 | `AgentProviderTimeout` | `AgentTimeout` | One logical provider operation exhausts its own timeout before the outer run deadline | Visible provider-operation failure; retry metadata records the operation, configured/effective budget, and attempt. |
-| `AgentRateLimited` | `Exception` | HTTP 429 remains after the shared three-attempt budget, or the provider reports a hard daily/token cap | Visible terminal provider failure. Partial token counts are preserved on the result. |
+| `AgentRateLimited` | `Exception` | The provider wait allowance is exhausted or the provider reports a hard quota | Visible terminal provider failure. Partial token counts are preserved on the result. |
 | `AgentCancelled` | `Exception` | `_cancel_event` set (explicit cancel or disconnect watcher) | Abort at the next cancellation checkpoint and return a cancelled result state. Residual latency: the remainder of one in-flight provider HTTP attempt. Full checkpoint list: [Runs API](../extending/runs-api.md#event-types). |
 | `AnthropicAPIError`, `AzureOpenAIAPIError`, `AzureFoundryWebSearchAPIError`, `BedrockAPIError` | `RuntimeError` | Per-provider HTTP error (400s, 500s, schema mismatches) | Graceful degradation per node (see below). |
 
-Each provider raises its own dedicated error type. `AzureOpenAIAPIError`, `AzureFoundryWebSearchAPIError`, and `BedrockAPIError` are re-exported from the top-level package; `AnthropicAPIError` and the `Agent*` types (`AgentTimeout`, `AgentProviderTimeout`, `AgentRateLimited`, `AgentCancelled`) are imported from `inqtrix.exceptions`.
+Each provider raises its own dedicated error type. `AzureOpenAIAPIError`, `AzureFoundryWebSearchAPIError`, and `BedrockAPIError` are re-exported from the top-level package; `AnthropicAPIError`, `AgentTimeout`, `AgentProviderTimeout` and `AgentRateLimited` are imported from `inqtrix.exceptions`; `AgentCancelled` and the other errors of an agent run (for example `BudgetExhausted`, `AgentModelCapacityError`, `AgentStructuredOutputError`, `AgentContextArchiveError`) from `inqtrix.harness.contracts.errors`.
 
 ### Graceful-degradation rules per node
 
@@ -937,20 +935,22 @@ The invariant across all of them: a partial result is always returned to the cal
 
 ### Provider retry behaviour
 
-The built-in providers implement one visible retry authority on top of the
-deadline model. A logical operation has at most three attempts in total; a
-mixed sequence of transport, 5xx, and 429 failures cannot reset that counter:
+All built-in adapters use the [shared provider capacity policy](../configuration/providers.md#provider-capacity).
+Temporary throttles share a deployment cooldown and leave the ordinary
+attempt budget intact. Each physical request keeps its receipt. A burst
+of throttles produces an initial warning, periodic summaries under
+continued pressure and a recovery message on success.
 
-- `AnthropicLLM` and `BedrockLLM` retry up to 3 total attempts with exponential backoff and jitter, and Bedrock throttling after the final attempt becomes `AgentRateLimited`; `AzureOpenAILLM` disables the OpenAI SDK retries and retries transient errors itself. Per-provider trigger lists: [Providers overview](../configuration/providers.md).
-- `AzureFoundryWebSearch` — OpenAI SDK retries are disabled and Inqtrix retries transient Responses API 408/409/5xx plus SDK timeout/connection errors itself.
-
-Every retry emits a warning log and a live progress/activity event. Research
-search retries include the parallel query position (for example
-`Websuche 2/6`); Agent Desk instant-search retries carry the task/query,
-attempt `n/3`, delay, error code, and configured/effective timeout in the
-existing `inqtrix.agent.activity` stream. Kernel model calls use that same
-stream with a human-readable phase purpose; no separate model-progress
-channel is created.
+Research search retries also emit a live
+progress message with the parallel query position (for example
+`Websuche 2/6`). In a kernel run a retry counts in the `liveness` of the
+call or the model turn it belongs to: the transient
+`inqtrix.operation.progress` frame of that step carries its provider calls
+and retries so far. A retry outside both (the sufficiency check before a
+model turn, the review and the revision in the prompt transport) reaches
+the warning log and the trace only. The `inqtrix.agent.activity` rows that
+carried retries before are retired since v0.2.0.15 and appear in stored
+runs only.
 
 ### Deadline interaction with retries
 

@@ -1,5 +1,6 @@
+import { BudgetMeter } from '../budget/BudgetMeter'
 import { AgentDisclosure } from '../AgentDisclosure'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { MouseEvent } from 'react'
 import { motion, useReducedMotion } from 'motion/react'
 import {
@@ -12,27 +13,32 @@ import {
   Copy,
   ExternalLink,
   FileText,
-  Globe2,
   Info,
   ListChecks,
   MessageSquareText,
-  PanelRightOpen,
   PenLine,
   RotateCcw,
-  Search,
+  Shield,
+  ShieldCheck,
   X,
+  XCircle,
+  type LucideIcon,
 } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
+import { useOverflowEdges } from '@/components/markdown/overflowEdges'
 import { MarkdownSelectionCopyMenu } from '@/components/markdown/MarkdownSelectionCopyMenu'
-import { effortLevelLabel } from '@/lib/modelCard'
 import { useLocale } from '@/i18n/LocaleProvider'
-import { formatClockTime, formatDuration, formatMessageTimestamp } from '@/lib/time'
-import { withAiDisclosure } from '@/lib/aiDisclosure'
+import { formatDuration, formatMessageTimestamp } from '@/lib/time'
+import { readingSources } from '../sourceList'
 import { cn } from '@/lib/utils'
-import { fetchResearchRun } from '@/api/inqtrixClient'
-import { offersFullQuestion, revealedQuestion } from '../questionReveal'
-import { bindingEndText, offersRestart, type AgentRestartNotice } from '../bindingEnd'
+import { offersFullQuestion } from '../questionReveal'
+import {
+  bindingEndText,
+  offersRestart,
+  questionToAskAgain,
+  type AgentRestartNotice,
+} from '../bindingEnd'
 
 /**
  * The user's own words, in full.
@@ -42,9 +48,16 @@ import { bindingEndText, offersRestart, type AgentRestartNotice } from '../bindi
  * asked. Without this control the cut was visible but the text was
  * unreachable — the reader could see that something was missing and had
  * no way to read it. The server sets `question_clipped`, so nothing here
- * guesses from a trailing ellipsis.
+ * guesses from a trailing ellipsis. The text is read as the restart reads
+ * it, with the desk's key and workspace.
  */
-function ClippedQuestion({ run }: { run: AgentRunRecord }) {
+function ClippedQuestion({
+  readRun,
+  run,
+}: {
+  readRun: AgentTimelineActions['readRun']
+  run: AgentRunRecord
+}) {
   const { t } = useLocale()
   const [full, setFull] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -58,8 +71,7 @@ function ClippedQuestion({ run }: { run: AgentRunRecord }) {
     setLoading(true)
     setFailed(false)
     try {
-      const summary = await fetchResearchRun(run.runId)
-      setFull(revealedQuestion(run.question, summary.question_full))
+      setFull(await questionToAskAgain(run, readRun))
     } catch {
       setFailed(true)
     } finally {
@@ -89,12 +101,19 @@ function ClippedQuestion({ run }: { run: AgentRunRecord }) {
 }
 
 import { appMotion } from '@/motion/transitions'
+import { fill } from '@/i18n/fill'
 import type { CanvasViewDescriptor } from '@/features/canvas/types'
 import type { Locale, TranslationDictionary } from '@/i18n/translations'
 import { countLabel } from '@/i18n/plural'
 import { autonomyModeLabel } from '../runSetupLabels'
 import { AgentActivityLine } from '../AgentPulseTrack'
-import { childDelegationLine, childProgressLine } from '../childProgress'
+import {
+  childDelegationLine,
+  childProgressDetail,
+  childProgressLine,
+  childRunLabel,
+  delegatedChildren,
+} from '../childProgress'
 import { renderInlineMarkdown } from './inlineMarkdown'
 import {
   groupStepEntries,
@@ -103,21 +122,30 @@ import {
   taskResultShownByRow,
   taskStartConcluded,
 } from './stepGroups'
-import { todoStepStats, todoStepText } from '../todoRetrospective'
+import { todosAsAnswered, todoStepStats, todoStepText } from '../todoRetrospective'
 import { diffHunkPlan, type DiffHunkPlan } from './artifactDiffHunks'
 import { reviewChangedLines, reviewKeptDraft } from '../answerDraft'
 import {
+  liveAnswerView,
+  liveTextDegraded,
+  type LiveAnswerView,
+} from '@/features/researchRuns'
+import {
   canEditAgentRun,
   isActiveAgentRun,
-  isGateAgentRun,
+  personWaitStatus,
   type AgentAnswerDraft,
   type AgentApprovalRecord,
   type AgentArtifactRecord,
   type AgentChildProgressRecord,
+  type AgentProgressEntry,
   type AgentRunOutcome,
   type AgentRunRecord,
   type AgentStepEntry,
 } from '../model'
+import { joinStepLog, readHiddenSteps, type RunEventsPage } from '../hiddenSteps'
+import { KeyGlyph, ProgressRow } from '../presentation/progressRow'
+import { invocationProgress, MODEL_TURN_SCOPE_ID, runScopeProgress } from '../progress'
 import type {
   AgentApprovalDecisionRequest,
   AgentClarificationAnswerRequest,
@@ -126,48 +154,51 @@ import { clarificationAnswerSummary } from '../clarificationAnswers'
 import {
   agentArtifactReferences,
   agentCitationLabelFromHref,
-  agentReferenceAsKnowledge,
-  isWebEvidenceReference,
   answerCitationLabels,
   linkifyAgentArtifactCitations,
-  type AgentArtifactReference,
 } from '../artifactCitations'
 import {
   activityDisplayText,
   activityStepDisplayText,
   evidenceReadSummary,
   isEvidenceRead,
+  reviewFindingsTitle,
+  reviewRowText,
+  unappliedFindingText,
+  revisionDiscardedTitle,
 } from '../activityPresentation'
 import {
   STORED_MISSION_RENDERER,
   describeOperation,
+  describeProgressScope,
   operationIcon,
+  translationAt,
 } from '../presentation/operationDescriptors'
+import { narrationText } from '../presentation/eventRenderers'
 import {
   agentRunCompletionRecap,
-  answerStatesOutcome,
+  answerArtifact,
+  answerReviewLocation,
+  isPublishedAnswer,
   artifactClaimMarks,
-  runClockParts,
+  runClockSeconds,
+  runQuietMinutes,
   runSettingsSummary,
   runTierBadge,
-  agentTodoReportAge,
   documentOutcome,
   KERNEL_REVIEW_NARRATION_ID,
-  latestChildActivity,
   shouldAnimateAgentNarration,
 } from '../runPresentation'
 import { ClaimNote, useClaimNote } from '../claimNote'
-import { CitationGroupList } from '@/features/knowledge/CitationRow'
-import {
-  citationViews,
-  groupCitationsByDocument,
-} from '@/features/knowledge/citations'
+import { AgentSources } from '../AgentSources'
 import { runFailureText } from '@/lib/runFailure'
-import { runHeadline } from '../runHeadline'
-import { WebEvidenceSourceRow } from '../WebEvidenceSourceRow'
-import { copyTextToClipboard } from '@/lib/clipboard'
+import { normalizeAgentExecutionSnapshot } from '../executionPolicy'
+import { providerWaitSince, runHeadline } from '../runHeadline'
+import { useReadingCopy } from '../useReadingCopy'
 
 export type AgentTimelineActions = {
+  saveRegistry?: import('../canvas/saveRegistry').CanvasSaveRegistry
+  exportOptions?: import('@/api/inqtrixClient').ClientOptions | null
   answerClarification: (
     runId: string,
     clarificationId: string,
@@ -193,6 +224,16 @@ export type AgentTimelineActions = {
     decision: AgentApprovalDecisionRequest,
   ) => Promise<unknown>
   onCancelRun: (runId: string) => void
+  /** Stops one child of a delegation: the request targets the CHILD run
+   * id, the local echo lands on the parent record. */
+  cancelChildRun: (parentRunId: string, childRunId: string) => void
+  /** Reads one run with the desk's key and workspace: the question a run
+   * row could not hold in full comes back through it. */
+  readRun: (runId: string) => Promise<{ question_full?: string | null }>
+  /** Reads one page of a run's stored events after a sequence, with the
+   * desk's key and workspace: the steps the bound of the log hid come back
+   * through it. */
+  readRunEvents: (runId: string, after: number) => Promise<RunEventsPage>
   /** Puts the question of a run its workflow binding ended back into the
    * composer; sending it starts the new run. */
   onRestartRun: (run: AgentRunRecord) => void
@@ -259,7 +300,11 @@ function requirementLine(
 export function AgentRunTurn({
   actions,
   artifactNames,
+  inputs,
   historical = false,
+  onHistoryOpen,
+  liveTextOff = false,
+  reviewOwed = false,
   ruleTitles = {},
   run,
   transportDegraded = false,
@@ -271,7 +316,15 @@ export function AgentRunTurn({
   artifactNames?: Record<string, string>
   /** Persisted/hydrated turns render in place. Exact events carrying the
    * transport's live provenance may still animate as the run continues. */
+  inputs?: import('react').ReactNode
   historical?: boolean
+  onHistoryOpen?: () => void
+  /** The server says the run's stack writes its answer only as a whole:
+   * while the run is active, the turn says that it shows no live text. */
+  liveTextOff?: boolean
+  /** The run's Stufe owes a review pass: its live text is a draft that is
+   * being reviewed, not an unreviewed one. */
+  reviewOwed?: boolean
   /** Rule titles by template id, from the agent rule catalog — the name
    * the composer pill showed for the same rule. */
   ruleTitles?: Readonly<Record<string, string>>
@@ -287,12 +340,9 @@ export function AgentRunTurn({
   // reads muted, like a stopped step row. A failure, and a cancel with a
   // text of its own (an end the system made), keep the warning.
   const stopped = run.status === 'cancelled' && bindingEndText(run, t) === null
-  // Settled turns collapse their step feed to one summary line
-  // ("✓ n Schritte") so the session history stays scannable; the ACTIVE
-  // run always streams in full.
+  const historyId = useId()
   const [historyExpanded, setHistoryExpanded] = useState(false)
   const [workPlanExpanded, setWorkPlanExpanded] = useState(false)
-  const showSteps = isActive || historyExpanded
   // Inline chip diffs: expansion state lives on the TURN so the
   // file rows keep their open diff when they move between the running
   // fallback slot and the answer block.
@@ -302,14 +352,37 @@ export function AgentRunTurn({
   // The sent-comments line above the question bubble (collapsed by
   // default — quiet, expandable on demand).
   const [contextExpanded, setContextExpanded] = useState(false)
+  // The steps the bound of the log hid, once the reader asked for them.
+  const [older, setOlder] = useState<{ steps: AgentStepEntry[]; count: number } | null>(null)
+  const [olderFailed, setOlderFailed] = useState(false)
+  // Count the covered raw rows, since joined calls can occupy fewer display rows.
+  const hiddenCount = (run.stepLogHidden ?? 0) - (older?.count ?? 0)
+  const steps = useMemo(() => {
+    const log = older ? joinStepLog(older.steps, run.stepLog, hiddenCount ? undefined : run.status) : run.stepLog
+    // Older runs record phase transitions even when there is no heading for the reader.
+    return log.filter((entry) => entry.kind !== 'phase' || stationLabel(entry.phase, t))
+  }, [older, run.stepLog, run.status, hiddenCount, t])
+  const groups = useMemo(() => groupStepEntries(steps, !isActive), [steps, isActive])
+  // The run's model turn while it runs, read from the progress of the turn.
+  const modelTurn = runScopeProgress(run, MODEL_TURN_SCOPE_ID)
+  const turn = modelTurn?.frame.liveness?.capacitySince === undefined ? modelTurn : undefined
+  const showOlderSteps = () => {
+    setOlderFailed(false)
+    void readHiddenSteps(run, (after) => actions.readRunEvents(run.runId, after)).then(
+      (steps) => setOlder({ steps, count: run.stepLogHidden ?? 0 }),
+      (error: unknown) => {
+        console.warn('Inqtrix: the older steps of a run could not be read.', error)
+        setOlderFailed(true)
+      },
+    )
+  }
   const memoId = run.artifactOrder.find(
     (artifactId) => run.artifacts[artifactId]?.kind === 'memo',
   )
-  const answerId = run.artifactOrder.find(
-    (artifactId) => run.artifacts[artifactId]?.kind === 'answer',
-  )
-  const answer = answerId ? run.artifacts[answerId] : undefined
+  const answer = answerArtifact(run)
   const draft = run.answerDraft
+  // The text the model writes, before and while the answer is published.
+  const live = liveAnswerView(run.liveAnswer, { active: isActive, reviewed: reviewOwed })
   // The header names the Stufe in every status: the settings line appears
   // only once the turn has ended.
   const tierBadge = runTierBadge(run, t)
@@ -318,10 +391,35 @@ export function AgentRunTurn({
     memoId ? run.artifacts[memoId] : undefined,
   )
   // The review's sentence stands once: under the answer when it carries it.
-  const completionRecap = answerStatesOutcome(run)
+  const reviewLocation = answerReviewLocation(run)
+  const completionRecap = reviewLocation === 'answer'
     ? { ...recapFacts, outcome: 'none' as const }
     : recapFacts
-  const runSettings = runSettingsSummary(run, t)
+  const presentation = answerPresentation(run, answer, live)
+  const { answerState, draftLabel } = presentation
+  const answerWritten = Boolean(answer || draft || live)
+  const completed = run.status === 'completed'
+  const capacitySince = providerWaitSince(run)
+  const gate = personWaitStatus(run) !== undefined
+  const runSettings = isActive ? [] : runSettingsSummary(run, t)
+  const model = normalizeAgentExecutionSnapshot(run.snapshot)?.model ?? run.modelResolution?.model
+  const facts = completed ? completionFacts(completionRecap, t) : []
+  // An older request and a retained result may be the same step. Until
+  // both parts have been read, only the loaded count is known.
+  const stepCount = steps.length
+  const summary = hiddenCount
+    ? countLabel(stepCount, t.agent.timeline.stepsLoadedOne, t.agent.timeline.stepsLoaded)
+    : stepCount
+      ? countLabel(stepCount, t.agent.timeline.stepsSummaryOne, t.agent.timeline.stepsSummary)
+      : t.agent.timeline.history
+  // Keep the live controls reachable, including a delegated review that
+  // continues beside a draft. The reader's own choice survives publication.
+  const showLiveWork = isActive && (
+    !answerWritten || gate || run.status === 'waiting_for_children'
+    || Object.values(run.children).some((child) => isActiveAgentRun(child.runStatus as AgentRunRecord['status']))
+  )
+  const showSteps = showLiveWork || historyExpanded
+  const hasHistory = Boolean(run.snapshot?.budget) || stepCount > 0 || hiddenCount > 0 || facts.length > 0 || (completed && runSettings.length > 0) || Boolean(turn)
   // File rows are OUTPUT: they render inside the answer block —
   // above its copy bar — once an answer exists, and fall back to the
   // turn's tail while the run is still producing one.
@@ -342,23 +440,17 @@ export function AgentRunTurn({
     />
   ) : null
   // The disclosure belongs to the turn, so loading an answer cannot reset
-  // the work plan when it moves into the answer's supporting details.
+  // the work plan when it moves into the answer's supporting details. Once
+  // the answer is written the plan folds, and a step whose work finished
+  // reads as finished.
   const workPlan = (run.todos?.length ?? 0) > 0 ? (
     <AgentTodoList
-      folded={!isActive}
+      folded={!isActive || answerWritten}
       onToggle={() => setWorkPlanExpanded((current) => !current)}
       open={workPlanExpanded}
-      reportAge={isActive
-        ? {
-          childActivityAt: latestChildActivity(run.children),
-          clockOffset: run.clockOffsetSeconds,
-          stepLog: run.stepLog,
-          todosAt: run.todosAt,
-        }
-        : null}
       stepLog={run.stepLog}
       t={t}
-      todos={run.todos ?? []}
+      todos={answerWritten ? todosAsAnswered(run.todos ?? [], run.stepLog) : run.todos ?? []}
     />
   ) : null
 
@@ -461,7 +553,7 @@ export function AgentRunTurn({
             </div>
           )}
           <div className="inqtrix-user-bubble min-w-0 max-w-[min(72%,44rem)] rounded-lg px-3 py-2.5 text-sm leading-6 shadow-card">
-            <ClippedQuestion run={run} />
+            <ClippedQuestion readRun={actions.readRun} run={run} />
           </div>
           {/* The rules this turn ran under, each with the revision it is
               frozen at — the one thing the question text cannot show. */}
@@ -475,138 +567,188 @@ export function AgentRunTurn({
           )}
       </div>
 
-      {/* ONE run-status slot: while the run is active it holds the live
-          line (activity, elapsed, stop); on completion the same slot holds
-          the recap. Keeping both in one place means the answer below never
-          shifts when the run settles — the status changes state, it does
-          not move (a live row under the answer would vanish while the
-          recap appeared above it). */}
-      {isActive && (
-        <div
-          className="mx-1 flex items-center gap-2 border-l-2 border-border/60 py-1 pl-3"
-          data-testid="agent-run-status"
-        >
-          {/* The headline names the KIND of work running now; the step
-              rows below carry its detail, so the two never repeat a line. */}
-          <AgentActivityLine
-            className="min-w-0 flex-1"
-            gate={isGateAgentRun(run.status)}
-            text={runHeadline(run, t)}
-          />
-          <RunClock
-            clockOffset={run.clockOffsetSeconds}
-            lastProgressAt={run.lastProgressAt}
-            locale={locale}
-            startedAt={run.startedAt}
-            t={t}
-            waiting={isGateAgentRun(run.status)}
-          />
-          {canEditAgentRun(run) && (
+      {inputs}
+      <section
+        aria-label={completed && !run.partialResult ? t.agent.timeline.recapTitle : undefined}
+        className="@container/turn mx-1 min-w-0 mb-1!"
+        data-run-recap={completed ? run.partialResult ? 'partial' : 'complete' : undefined}
+        data-testid={isActive ? 'agent-run-status' : undefined}
+      >
+        <div className={cn(
+          'flex min-h-control-sm flex-wrap items-center gap-y-1 t-meta-sm text-muted-foreground',
+          isActive ? 'gap-x-1 @md/turn:gap-x-1.5' : 'gap-x-2',
+        )}>
+          <span className="t-list text-foreground">{t.chat.assistant}</span>
+          {(draftLabel || answerState === 'stopped') && (
+            <span>
+              {draftLabel === 'draft-reviewing'
+                ? t.agent.timeline.answerDraftReviewing
+                : draftLabel === 'draft-unreviewed'
+                  ? t.agent.timeline.answerDraftUnreviewed
+                  : t.agent.timeline.answerStopped}
+            </span>
+          )}
+          {isActive && (
+            <AgentActivityLine
+              className="min-w-0 flex-1 @max-[21rem]/turn:min-h-[2lh]"
+              gate={gate}
+              text={runHeadline(run, t)}
+            />
+          )}
+          {!isActive && run.finishedAt && (
+            <time className="whitespace-nowrap tabular-nums" dateTime={run.finishedAt}>
+              {formatMessageTimestamp(run.finishedAt, locale)}
+            </time>
+          )}
+          {!isActive && model && (
+            <span className="min-w-0 [overflow-wrap:anywhere]" data-testid="agent-answer-model" title={run.modelResolution?.modelSource}>
+              {model}
+            </span>
+          )}
+          {!showLiveWork && hasHistory && (
+            <button
+              aria-controls={historyId}
+              aria-expanded={historyExpanded}
+              aria-label={stepCount ? `${t.agent.timeline.history} · ${summary}` : summary}
+              className="inline-flex min-h-control-sm items-center gap-1 whitespace-nowrap rounded-sm t-meta text-muted-foreground transition-colors hover:text-foreground inqtrix-focus"
+              onClick={() => {
+                if (!historyExpanded) onHistoryOpen?.()
+                setHistoryExpanded(!historyExpanded)
+              }}
+              type="button"
+            >
+              {isActive ? (
+                <><ListChecks aria-hidden className="icon-sm" />{hiddenCount ? null : stepCount || null}</>
+              ) : summary}
+              <ChevronRight aria-hidden="true" className={cn(
+                'icon-xs shrink-0 motion-safe:transition-transform', historyExpanded && 'rotate-90',
+              )} />
+            </button>
+          )}
+          {isActive && (
+            <RunClock
+              capacitySince={capacitySince}
+              clockOffset={run.clockOffsetSeconds}
+              queuedSince={run.status === 'queued' ? run.queuedSince : undefined}
+              startedAt={run.startedAt}
+              waitedSeconds={run.waitedSeconds}
+              waitingSince={run.waitingSince}
+            />
+          )}
+          {isActive && canEditAgentRun(run) && (
             <Button
               aria-label={t.agent.composer.stop}
-              className="size-5 shrink-0 text-muted-foreground hover:text-destructive"
               onClick={() => actions.onCancelRun(run.runId)}
               size="icon"
               type="button"
               variant="ghost"
             >
-              <X className="icon-xs" />
+              <X className="icon-sm" />
             </Button>
           )}
         </div>
-      )}
-      {run.status === 'completed' && (
-        <RunCompletionRecap
-          modelSource={run.modelResolution?.modelSource}
-          partial={run.partialResult === true}
-          onToggleSteps={() =>
-            setHistoryExpanded((current) => !current)}
-          recap={completionRecap}
-          settings={runSettings}
-          stepCount={run.stepLog.length}
-          stepsExpanded={historyExpanded}
-          t={t}
-        />
-      )}
-
-      {/* Completed runs fold the step toggle into the recap's fact line
-          — the standalone row remains for failed/cancelled runs. */}
-      {!isActive && run.status !== 'completed' && run.stepLog.length > 0 && (
-        <button
-          aria-expanded={historyExpanded}
-          className="flex items-center gap-1.5 rounded-sm px-1 t-meta text-muted-foreground transition-colors hover:text-foreground inqtrix-focus"
-          onClick={() => setHistoryExpanded((current) => !current)}
-          type="button"
-        >
-          <X className="icon-xs shrink-0 text-muted-foreground" />
-          {countLabel(
-            run.stepLog.length,
-            t.agent.timeline.stepsSummaryOne,
-            t.agent.timeline.stepsSummary,
-          )}
-          <ChevronRight
-            className={cn(
-              'size-3 shrink-0 transition-transform',
-              historyExpanded && 'rotate-90',
-            )}
+        {isActive && (
+          <RunQuietLine
+            clockOffset={run.clockOffsetSeconds}
+            lastProgressAt={run.lastProgressAt}
+            t={t}
+            waiting={gate || run.status === 'queued' || capacitySince !== undefined}
           />
-        </button>
-      )}
-      {/* A failed or cancelled turn states its conditions too — the reader
-          judges a broken-off run by what it was allowed to do. */}
-      {!isActive && run.status !== 'completed' && runSettings.length > 0 && (
-        <RunSettingsLine
-          className="px-1"
-          modelSource={run.modelResolution?.modelSource}
-          settings={runSettings}
-          t={t}
-        />
-      )}
-      {run.stepLog.length > 0 && (
-        <motion.div
-          animate={showSteps ? { height: 'auto', opacity: 1 } : { height: 0, opacity: 0 }}
-          aria-hidden={!showSteps}
-          className="space-y-1 overflow-hidden px-1"
-          inert={!showSteps ? true : undefined}
-          initial={false}
-          transition={reduceMotion ? { duration: 0 } : appMotion.list}
-        >
-          {groupStepEntries(run.stepLog).map((item) => item.kind === 'sections' ? (
-            <SectionLines
-              active={isActive && item.entries[item.entries.length - 1] === run.stepLog[run.stepLog.length - 1]}
-              entries={item.entries}
-              key={`sections-${item.seq}`}
-              t={t}
-            />
-          ) : item.kind === 'evidence' ? (
-            <EvidenceReadGroup
-              entries={item.entries}
-              historical={historical}
-              key={`evidence-${item.entries[0].activityKey ?? item.seq}`}
-              runStatus={run.status}
-              t={t}
-            />
-          ) : (
-            <StreamEntry
-              artifactNames={artifactNames}
-              entry={item.entry}
-              historicalRun={historical}
-              isLatest={isActive && item.entry === run.stepLog[run.stepLog.length - 1]}
-              key={item.entry.seq}
-              locale={locale}
-              run={run}
-              t={t}
-            />
-          ))}
-        </motion.div>
-      )}
+        )}
+        {completed && run.partialResult && (
+          <p className="flex items-center gap-1.5 t-list text-warning">
+            <CirclePause className="icon-sm shrink-0" />
+            {t.agent.timeline.recapPartialTitle}
+          </p>
+        )}
+        {completed && completionRecap.outcome === 'missing' && (
+          <p className="t-meta text-muted-foreground">{t.agent.timeline.recapNoOutcome}</p>
+        )}
+        {completed && typeof completionRecap.outcome === 'object' && run.outcome && (
+          <div>
+            <p className="t-meta text-muted-foreground">{completionRecap.outcome.summary}</p>
+            {reviewLocation === 'recap' && <ReviewDetails outcome={run.outcome} t={t} />}
+          </div>
+        )}
+        {!completed && runSettings.length > 0 && (
+          <RunSettingsLine modelSource={run.modelResolution?.modelSource} settings={runSettings} t={t} />
+        )}
+        {hasHistory && (
+          <motion.div
+            animate={showSteps ? { height: 'auto', opacity: 1 } : { height: 0, opacity: 0 }}
+            aria-hidden={!showSteps}
+            className={cn('overflow-hidden', !showSteps && (reduceMotion ? 'hidden' : 'invisible'))}
+            id={historyId}
+            inert={!showSteps ? true : undefined}
+            initial={false}
+            transition={reduceMotion ? { duration: 0 } : appMotion.list}
+          >
+            <div className="my-1 space-y-1 border-l border-border py-1 pl-3">
+              {facts.length > 0 && (
+                <p className="t-meta tabular-nums text-muted-foreground">{facts.join(' · ')}</p>
+              )}
+              {completed && runSettings.length > 0 && (
+                <RunSettingsLine modelSource={run.modelResolution?.modelSource} settings={runSettings} t={t} />
+              )}
+              <BudgetMeter run={run} />
+              {/* The bound of the log hides its oldest steps visibly: their
+                  number, and the way to read them from the run's events. */}
+              {hiddenCount > 0 && (
+                <p
+                  className="flex flex-wrap items-center gap-x-1.5 t-meta text-muted-foreground"
+                  data-testid="agent-hidden-steps"
+                >
+                  <span>
+                    {countLabel(hiddenCount, t.agent.progress.hiddenStepsOne, t.agent.progress.hiddenSteps)}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <Button onClick={showOlderSteps} size="sm" type="button" variant="link">
+                    {t.agent.progress.showAllSteps}
+                  </Button>
+                  {olderFailed && <span role="status">{t.agent.progress.hiddenStepsFailed}</span>}
+                </p>
+              )}
+              {groups.map((item) => item.kind === 'sections' ? (
+                <SectionLines
+                  active={isActive && item.entries[item.entries.length - 1] === run.stepLog[run.stepLog.length - 1]}
+                  entries={item.entries}
+                  key={`sections-${item.seq}`}
+                  t={t}
+                />
+              ) : item.kind === 'evidence' ? (
+                <EvidenceReadGroup
+                  entries={item.entries}
+                  historical={historical}
+                  key={`evidence-${item.seq}`}
+                  runStatus={run.status}
+                  t={t}
+                />
+              ) : (
+                <StreamEntry
+                  actions={actions}
+                  artifactNames={artifactNames}
+                  entry={item.entry}
+                  historicalRun={historical}
+                  isLatest={isActive && item.entry === run.stepLog[run.stepLog.length - 1]}
+                  key={item.entry.seq}
+                  locale={locale}
+                  run={run}
+                  t={t}
+                />
+              ))}
+              {turn && <ModelTurnLine entry={turn} locale={locale} t={t} />}
+            </div>
+          </motion.div>
+        )}
+      </section>
 
-      {answer || draft ? (
+      {answer || draft || live ? (
         <AgentAnswerBlock
           actions={actions}
           answer={answer}
           artifactRows={artifactRows}
           draft={draft}
+          presentation={presentation}
           run={run}
           t={t}
           workPlan={workPlan}
@@ -711,34 +853,39 @@ export function AgentRunTurn({
           {t.agent.timeline.transportDegraded}
         </p>
       )}
+      {/* Neither the stack nor the stream may carry the text while it is
+          written; the answer still comes whole. */}
+      {isActive && (liveTextOff || liveTextDegraded(run.liveAnswer)) && (
+        <p className="flex items-center gap-1.5 px-1 t-hint text-muted-foreground" data-testid="agent-live-text-off">
+          <Info className="icon-xs shrink-0" />
+          {t.agent.timeline.liveTextOff}
+        </p>
+      )}
       {/* The answer block carries the plan as soon as it stands, as a
           draft too. */}
-      {!answer && !draft && workPlan && (
+      {!answer && !draft && !live && workPlan && (
         <div className="px-1">{workPlan}</div>
       )}
     </motion.div>
   )
 }
 
-/** The model-reported work plan; execution activity is shown separately. */
+/** The model-reported work plan; execution activity is shown separately.
+ * The list is a report the model writes when it wants to, with no beat of
+ * its own, so it carries no age. */
 function AgentTodoList({
   folded,
   onToggle,
   open,
-  reportAge,
   stepLog,
   t,
   todos,
 }: {
-  /** After the run ended the list stays as a retrospective, folded to
-   * its headline ("3/3 erledigt") until the reader opens it. */
+  /** Once the answer is written, and after the run ended, the list folds
+   * to its headline ("3/3 erledigt") until the reader opens it. */
   folded: boolean
   onToggle: () => void
   open: boolean
-  /** What dates the model's last report of this list, while the run is
-   * active — the list is a report, not a live readout. Its age ticks in
-   * its own span (`TodoReportAge`); it stood still between events. */
-  reportAge: TodoReportAgeInput | null
   stepLog: AgentStepEntry[]
   t: TranslationDictionary
   todos: { content: string; status: string }[]
@@ -750,7 +897,7 @@ function AgentTodoList({
       className="rounded-lg border border-border/60 bg-muted/30 px-2.5 py-1.5"
       data-testid="agent-todo-list"
     >
-      <p className="t-caption uppercase tracking-wide text-muted-foreground/70">
+      <p className="t-caption text-muted-foreground">
         {folded ? (
           <button
             aria-expanded={open}
@@ -769,7 +916,6 @@ function AgentTodoList({
         ) : (
           t.agent.timeline.todoTitle
         )}
-        {reportAge !== null && <TodoReportAge input={reportAge} t={t} />}
       </p>
       {showItems && (
       <ul className="mt-1 space-y-0.5">
@@ -782,7 +928,7 @@ function AgentTodoList({
               className={cn(
                 'flex items-start gap-1.5 t-meta',
                 done
-                  ? 'text-muted-foreground/70 line-through'
+                  ? 'text-muted-foreground line-through'
                   : active
                     ? 'text-foreground/90'
                     : 'text-muted-foreground',
@@ -805,7 +951,7 @@ function AgentTodoList({
               <span className="min-w-0 break-words">
                 {todo.content}
                 {steps && (
-                  <span className="ml-1.5 t-hint tabular-nums text-muted-foreground/70">
+                  <span className="ml-1.5 t-hint tabular-nums text-muted-foreground">
                     {steps}
                   </span>
                 )}
@@ -835,74 +981,67 @@ function serverNow(clockOffset: number | undefined): number {
 }
 
 /**
- * The run line's clock: elapsed time since the server's run start and,
- * after a quiet stretch, the age of the newest update — its own events and
- * its children's. Server time, so a skewed client clock neither invents nor
- * hides elapsed time. While the run waits for the user, the age is not
- * counted against it.
+ * The run line's clock, in server time, so a skewed client clock neither
+ * invents nor hides time: while the run waits for the person, how long this
+ * wait has lasted; otherwise how long the run has worked, its waits for the
+ * person left out (`runClockSeconds`).
  */
 function RunClock({
+  capacitySince,
+  clockOffset,
+  queuedSince,
+  startedAt,
+  waitedSeconds,
+  waitingSince,
+}: {
+  capacitySince: number | undefined
+  clockOffset: number | undefined
+  queuedSince: number | undefined
+  startedAt: string | undefined
+  waitedSeconds: number | undefined
+  /** Set while the run waits for the person. */
+  waitingSince: number | undefined
+}) {
+  useSecondTick()
+  const seconds = runClockSeconds({
+    now: serverNow(clockOffset), startedAt, waitedSeconds, waitingSince: queuedSince ?? capacitySince ?? waitingSince,
+  })
+  if (seconds === null || (queuedSince !== undefined && seconds < 5)) return null
+  return (
+    <span
+      className="shrink-0 t-meta-sm tabular-nums text-muted-foreground"
+      data-clock={queuedSince !== undefined ? 'queue' : capacitySince !== undefined ? 'capacity' : waitingSince === undefined ? 'work' : 'wait'}
+      data-testid="agent-run-clock"
+    >
+      {formatDuration(seconds)}
+    </span>
+  )
+}
+
+/**
+ * One calm line under the run line once a minute passed without any event
+ * of the run, counted from the newest event's own time (`runQuietMinutes`):
+ * "Keine neuen Zwischenstände seit 1 min". It says a fact, warns of nothing,
+ * and is no live region.
+ */
+function RunQuietLine({
   clockOffset,
   lastProgressAt,
-  locale,
-  startedAt,
   t,
   waiting,
 }: {
   clockOffset: number | undefined
   lastProgressAt: number | undefined
-  locale: Locale
-  startedAt: string | undefined
   t: TranslationDictionary
   waiting: boolean
 }) {
   useSecondTick()
-  const parts = runClockParts(
-    { lastProgressAt, now: serverNow(clockOffset), startedAt, waiting },
-    t,
-  )
-  if (!parts) return null
-  const { elapsed, note } = parts
+  const minutes = runQuietMinutes({ lastProgressAt, now: serverNow(clockOffset), waiting })
+  if (minutes === null) return null
   return (
-    <span
-      className="flex min-w-0 shrink items-center gap-1 t-hint tabular-nums text-muted-foreground"
-      data-testid="agent-run-clock"
-      title={lastProgressAt === undefined ? undefined : formatClockTime(lastProgressAt, locale)}
-    >
-      <span className="shrink-0">{elapsed}</span>
-      {note && <span className="min-w-0 truncate">{`\u00b7 ${note}`}</span>}
-    </span>
-  )
-}
-
-type TodoReportAgeInput = {
-  childActivityAt: number
-  clockOffset: number | undefined
-  stepLog: readonly AgentStepEntry[]
-  todosAt: number | undefined
-}
-
-/** "last reported N ago" for the model's list, ticking in its own span. */
-function TodoReportAge({
-  input,
-  t,
-}: {
-  input: TodoReportAgeInput
-  t: TranslationDictionary
-}) {
-  useSecondTick()
-  const seconds = agentTodoReportAge(
-    input.todosAt,
-    input.stepLog,
-    serverNow(input.clockOffset),
-    input.childActivityAt,
-  )
-  if (seconds === null) return null
-  return (
-    <span data-testid="agent-todo-reported-at">
-      {' \u00b7 '}
-      {t.agent.timeline.todoReportedAgo.replace('{duration}', () => formatDuration(seconds))}
-    </span>
+    <p className="mt-0.5 t-hint text-muted-foreground" data-testid="agent-run-quiet">
+      {fill(t.agent.timeline.noNewProgress, { minutes })}
+    </p>
   )
 }
 
@@ -932,30 +1071,8 @@ function RunSettingsLine({
   )
 }
 
-function RunCompletionRecap({
-  modelSource,
-  onToggleSteps,
-  partial = false,
-  recap,
-  settings,
-  stepCount = 0,
-  stepsExpanded = false,
-  t,
-}: {
-  modelSource?: string
-  /** Step-feed disclosure folded into the fact line. */
-  onToggleSteps?: () => void
-  /** The run completed with the partial state its person took at the
-   * limit: no green "work done" over it. */
-  partial?: boolean
-  recap: ReturnType<typeof agentRunCompletionRecap>
-  /** `runSettingsSummary` parts; empty hides the line. */
-  settings: readonly string[]
-  stepCount?: number
-  stepsExpanded?: boolean
-  t: TranslationDictionary
-}) {
-  const facts = [
+function completionFacts(recap: ReturnType<typeof agentRunCompletionRecap>, t: TranslationDictionary) {
+  return [
     recap.referenceCount > 0
       ? countLabel(
         recap.referenceCount,
@@ -969,82 +1086,16 @@ function RunCompletionRecap({
         () => formatDuration(recap.elapsedSeconds!),
       )
       : '',
+    // The wait for the person stands apart from the run's work.
+    recap.waitedSeconds !== undefined
+      ? t.agent.timeline.recapWaited.replace(
+        '{duration}',
+        () => formatDuration(recap.waitedSeconds!),
+      )
+      : '',
   ].filter(Boolean)
-  const process = [
-    recap.outcome === 'missing'
-      ? t.agent.timeline.recapNoOutcome
-      : recap.outcome === 'none'
-        ? ''
-        : recap.outcome.summary,
-  ].filter(Boolean)
-  return (
-    <section
-      className={cn('mx-1 border-l-2 py-1 pl-3', partial ? 'border-warning/55' : 'border-success/55')}
-      data-run-recap={partial ? 'partial' : 'complete'}
-    >
-      {/* Title and facts share ONE flex-wrap row: a single compact
-          line on normal widths that folds back to two when narrow. */}
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
-        <span className="flex shrink-0 items-center gap-2">
-          {partial
-            ? <CirclePause className="icon-sm shrink-0 text-warning" />
-            : <Check className="icon-sm shrink-0 text-success" />}
-          <p className="t-list text-foreground/90">
-            {partial ? t.agent.timeline.recapPartialTitle : t.agent.timeline.recapTitle}
-          </p>
-        </span>
-        {(facts.length > 0 || stepCount > 0) && (
-          <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 t-meta tabular-nums text-muted-foreground">
-            {facts.length > 0 && <span>{facts.join(' · ')}</span>}
-            {stepCount > 0 && onToggleSteps && (
-              <>
-                {facts.length > 0 && <span aria-hidden="true">·</span>}
-                <button
-                  aria-expanded={stepsExpanded}
-                  className="flex items-center gap-1 rounded-sm transition-colors hover:text-foreground inqtrix-focus"
-                  onClick={onToggleSteps}
-                  type="button"
-                >
-                  {countLabel(
-                    stepCount,
-                    t.agent.timeline.stepsSummaryOne,
-                    t.agent.timeline.stepsSummary,
-                  )}
-                  <ChevronRight
-                    className={cn(
-                      'size-3 shrink-0 transition-transform',
-                      stepsExpanded && 'rotate-90',
-                    )}
-                  />
-                </button>
-              </>
-            )}
-          </div>
-        )}
-      </div>
-      {process.length > 0 && (
-        <p className="mt-0.5 t-meta-sm text-foreground/75">
-          {process.join(' · ')}
-        </p>
-      )}
-      {settings.length > 0 && (
-        <RunSettingsLine
-          className="mt-0.5"
-          modelSource={modelSource}
-          settings={settings}
-          t={t}
-        />
-      )}
-    </section>
-  )
 }
 
-/**
- * The turn's file rows: one row per touched document, the ± badge
- * doubling as a disclosure (chevron right -> down) that expands an
- * inline hunk diff below the rows — the canvas full diff stays
- * reachable from inside the expansion.
- */
 function ArtifactFileRows({
   actions,
   artifactNames,
@@ -1211,7 +1262,7 @@ function ArtifactInlineDiff({
 
   const gap = (count: number, key: string) => (
     <p
-      className="px-2 py-0.5 t-hint text-muted-foreground/80"
+      className="px-2 py-0.5 t-hint text-muted-foreground"
       key={key}
     >
       {countLabel(count, t.agent.timeline.diffSkippedLinesOne, t.agent.timeline.diffSkippedLines)}
@@ -1278,9 +1329,17 @@ function ArtifactInlineDiff({
   )
 }
 
-/** Quiet right-aligned receipt for an answer/approval already captured by the
- * gate. It is intentionally not a second user-message bubble. */
-function DecisionReceipt({ children }: { children: React.ReactNode }) {
+function GateLine({ icon: Icon, children }: { icon: LucideIcon; children: React.ReactNode }) {
+  return (
+    <p className="flex items-start gap-1.5 t-meta text-muted-foreground">
+      <Icon aria-hidden className="mt-0.5 icon-xs shrink-0" />
+      <span className="min-w-0 break-words">{children}</span>
+    </p>
+  )
+}
+
+/** A written reply stays on the reader's side of the conversation. */
+function ClarificationReceipt({ children }: { children: React.ReactNode }) {
   return (
     <div className="my-2 flex min-w-0 justify-end px-1">
       <div className="w-fit max-w-[min(78%,48rem)] space-y-1 border-r border-border/80 py-0.5 pr-2 text-right text-foreground/75">
@@ -1290,24 +1349,101 @@ function DecisionReceipt({ children }: { children: React.ReactNode }) {
   )
 }
 
+/** The dot that says an answer is still being written: after its text, or
+ * alone before the first part arrived. It owns its size, so every such dot
+ * of the answer block looks the same; it pulses unless the person asked for
+ * reduced motion. */
+function WritingDot({
+  reduceMotion,
+  spaced = false,
+  testId,
+}: {
+  reduceMotion: boolean
+  /** Set off from the text it follows. */
+  spaced?: boolean
+  testId?: string
+}) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        'inline-block size-2 rounded-full bg-brand align-middle',
+        spaced && 'ml-1',
+        !reduceMotion && 'animate-pulse',
+      )}
+      data-testid={testId}
+    />
+  )
+}
+
+function answerPresentation(
+  run: AgentRunRecord,
+  answer: AgentArtifactRecord | undefined,
+  live: LiveAnswerView | null,
+) {
+  const draft = run.answerDraft
+  // The published answer, once its text is here; until then the draft and
+  // the live text stand, so the answer never blanks while it is read.
+  const published = isPublishedAnswer(answer)
+  // What the current revision of an answer the run did not publish holds:
+  // the text a stop cut off, or a draft the run never published.
+  const unpublished = answer?.status === 'interrupted'
+    ? answer.revisions?.find((revision) => revision.revision === answer.revision)?.status
+    : undefined
+  const showsDraft = draft !== undefined && !published
+  const liveText = !published && !showsDraft && live?.kind === 'text' ? live : null
+  const liveBrokenOff = !published && !showsDraft && live?.kind === 'broken_off'
+  const body = showsDraft ? draft.markdown : liveText ? liveText.text : answer?.contentMarkdown
+  const writing = !showsDraft && !liveText && answer?.status === 'writing'
+  const ready = !showsDraft && !liveText && published
+  // A completed run published its reviewed answer: while that text is read,
+  // the draft stands as it stood during the review. A run that ended without
+  // it leaves the draft unreviewed.
+  const reviewedAnswerRead = run.status === 'completed' && answer?.status === 'ready'
+  const answerState = showsDraft
+    ? (isActiveAgentRun(run.status) || reviewedAnswerRead ? 'draft-reviewing' : 'draft-unreviewed')
+    : liveText
+      ? 'live'
+      : unpublished === 'interrupted'
+        ? 'stopped'
+        : unpublished === 'draft'
+          ? 'draft-unreviewed'
+          : answer?.status
+  // A text that is no published answer stays in the block: no copy of it.
+  const provisional = showsDraft || liveText !== null || answerState === 'stopped' || unpublished === 'draft'
+  const draftLabel = showsDraft
+    ? answerState
+    : liveText?.label === 'reviewing'
+      ? 'draft-reviewing'
+      : liveText?.label === 'unreviewed' || unpublished === 'draft'
+        ? 'draft-unreviewed'
+        : null
+  return { answerState, body, draftLabel, liveBrokenOff, liveText, provisional, ready, showsDraft, writing }
+}
+
 /**
  * The chat-form deliverable, rendered FLAT like the chat mode's
  * assistant answers (ChatWorkspace pattern — meta header line, body
  * directly on the surface, NO bubble): only the user question keeps a
  * bubble, so Agent Desk and Chat read as one design language.
  *
- * A reviewed kernel run shows its draft here first (`run.answerDraft`), in
- * the same block, so the reviewed answer replaces it in place. The draft
- * stands until the reviewed answer is ready, also while that one streams
- * in; a run that ends without it keeps the draft as unreviewed. The
+ * The text the model writes shows here first, from its first frame and
+ * labelled as a draft (`live`), busy while it grows and announced to no
+ * screen reader part by part. A reviewed kernel run then shows its draft
+ * (`run.answerDraft`) in the same block, so the reviewed answer replaces it
+ * in place, and the block says once, politely, that the draft stands. Draft
+ * and live text stand until the published answer is here, also while that
+ * one is read; a run that ends without it keeps the draft as unreviewed. The
  * reviewed answer then marks what the review changed, and the draft stays
- * one disclosure away. A draft has no copy and no export.
+ * one disclosure away. A draft has no copy and no export, and neither has
+ * the live text, nor the text a stop cut off.
  */
 function AgentAnswerBlock({
   actions,
   answer,
   artifactRows,
   draft,
+  presentation,
   run,
   t,
   workPlan,
@@ -1318,23 +1454,17 @@ function AgentAnswerBlock({
    * its copy bar, not above the run status. */
   artifactRows?: React.ReactNode
   draft: AgentAnswerDraft | undefined
+  /** What the answer area shows of the text the model writes. */
+  presentation: ReturnType<typeof answerPresentation>
   run: AgentRunRecord
   t: TranslationDictionary
   /** Model-reported work, between the answer and its sources/output controls. */
   workPlan?: React.ReactNode
 }) {
-  const { locale } = useLocale()
   const reduceMotion = Boolean(useReducedMotion())
-  const [copied, setCopied] = useState(false)
-  // A streaming reviewed answer would replace the whole text twice within
-  // a second; the draft stands until the reviewed answer is ready.
-  const showsDraft = draft !== undefined && answer?.status !== 'ready'
-  const body = showsDraft ? draft.markdown : answer?.contentMarkdown
-  const writing = !showsDraft && answer?.status === 'writing'
-  const ready = !showsDraft && answer?.status === 'ready'
-  const answerState = showsDraft
-    ? (isActiveAgentRun(run.status) ? 'draft-reviewing' : 'draft-unreviewed')
-    : answer?.status
+  const { locale } = useLocale()
+  const clipboard = useReadingCopy(actions.saveRegistry, answer?.artifactId)
+  const { answerState, body, liveBrokenOff, liveText, provisional, ready, showsDraft, writing } = presentation
   // The record describes the answer the run delivered; once the user
   // edited it, the line would describe text that is gone.
   const outcome = answer ? documentOutcome(run.outcome, answer) : undefined
@@ -1348,31 +1478,27 @@ function AgentAnswerBlock({
   // canvas machinery \u2014 same refs, same linkify, same label semantics.
   // While writing, labels stay plain text (no chips, no sources yet).
   const references = useMemo(
-    () => (showsDraft || writing || !answer ? [] : agentArtifactReferences(answer.refs)),
-    [answer, showsDraft, writing],
+    () => (provisional || writing || !answer ? [] : agentArtifactReferences(answer.refs)),
+    [answer, provisional, writing],
   )
-  // Citations render from the FIRST delta. While writing the real refs
-  // do not exist yet, but the server sends the LABELS the finished
-  // answer will cite (`answer.started`) — and the linkifier needs only
-  // those. Without this the body would be rewritten wholesale the moment
-  // the answer settles: every `[W1]` would become a link in one step,
-  // which reads as the message being re-inserted. Same labels before and
-  // after, so the markdown handed to the renderer does not change at all.
-  // A draft names the labels it cites in its own event.
+  // Drafts and live text have no final source numbering. Keep their
+  // announced labels until the stored answer and its references arrive.
+  const reading = useMemo(() => ready && body !== undefined && references.length
+    ? readingSources(body, references, locale) : null, [body, ready, references, locale])
   const citationLabels = useMemo(
     () => answerCitationLabels(
-      showsDraft || writing,
-      showsDraft ? draft.referenceLabels : answer?.publicationRefLabels,
+      provisional || writing,
+      showsDraft ? draft?.referenceLabels : answer?.publicationRefLabels,
       references,
     ),
-    [answer?.publicationRefLabels, draft, references, showsDraft, writing],
+    [answer?.publicationRefLabels, draft, provisional, references, showsDraft, writing],
   )
   const linkedBody = useMemo(
-    () =>
+    () => reading ? reading.linked :
       body !== undefined && citationLabels.length > 0
         ? linkifyAgentArtifactCitations(body, citationLabels)
         : body,
-    [body, citationLabels],
+    [body, citationLabels, reading],
   )
   // What the review changed against the draft the reader read; a review
   // that published the draft's own text changes only the state.
@@ -1402,62 +1528,36 @@ function AgentAnswerBlock({
     })
   }
   const copy = () => {
-    if (body === undefined) return
-    void copyTextToClipboard(
-      withAiDisclosure(body, t.aiTransparency.exportNotice),
-    ).then((copied) => {
-      if (!copied) return
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1500)
-    })
+    if (body === undefined || !answer) return
+    void clipboard.copy(reading?.markdown ?? body, actions.exportOptions
+      ? { runId: run.runId, artifact: answer, options: actions.exportOptions } : undefined)
   }
   return (
     <div
       className="px-1"
-      aria-live={writing || answerState === 'draft-reviewing' ? 'polite' : undefined}
+      // Busy while the text grows; no live region holds the text, so a
+      // screen reader hears no part of it as it arrives.
+      aria-busy={liveText?.streaming || writing ? true : undefined}
+      data-numbered-sources={reading ? true : undefined}
       data-answer-state={answerState}
       data-testid="agent-answer"
     >
-      <div className="mb-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 t-meta-sm font-semibold text-muted-foreground">
-        <span>{t.chat.assistant}</span>
-        <span className="font-normal">{t.agent.timeline.answerLabel}</span>
-        {showsDraft && (
-          <span className="rounded-full border border-border bg-background px-1.5 py-px t-hint font-medium">
-            {answerState === 'draft-reviewing'
-              ? t.agent.timeline.answerDraftReviewing
-              : t.agent.timeline.answerDraftUnreviewed}
-          </span>
-        )}
-        {run.finishedAt && (
-          <span className="whitespace-nowrap tabular-nums">
-            {formatMessageTimestamp(run.finishedAt, locale)}
-          </span>
-        )}
-        {run.modelResolution?.model && (
-          <span
-            className="rounded-full border border-border bg-background px-1.5 py-px t-hint font-medium"
-            title={run.modelResolution.modelSource}
-          >
-            {run.modelResolution.model}
-            {run.modelResolution.effort
-              ? ` \u00b7 ${effortLevelLabel(run.modelResolution.effort)}`
-              : ''}
-          </span>
-        )}
-      </div>
-      {body !== undefined && showsDraft ? (
-        // No selection copy either: nothing of a draft leaves the block.
-        <div
-          className="max-w-4xl text-sm leading-snug text-foreground"
-          onClickCapture={onCitationClick}
-        >
-          <MarkdownRenderer markdown={linkedBody ?? body} variant="chat" />
-        </div>
+      {/* The one announcement of the block: once, politely, when the draft
+          stands and its review runs. */}
+      <span className="sr-only" data-testid="agent-answer-announcement" role="status">
+        {answerState === 'draft-reviewing' ? t.agent.timeline.answerDraftAnnouncement : ''}
+      </span>
+      {liveBrokenOff ? (
+        <p className="t-meta text-muted-foreground" data-testid="agent-live-text-broken-off">
+          {t.agent.timeline.liveTextInterrupted}
+        </p>
       ) : body !== undefined ? (
         <MarkdownSelectionCopyMenu
           aiGenerated
           className="max-w-4xl text-sm leading-snug text-foreground"
-          markdown={body}
+          data-testid={provisional ? 'agent-answer-text' : undefined}
+          enabled={!provisional}
+          markdown={reading?.selectable ?? body}
           onBlurCapture={claimNote.onBlurCapture}
           onClickCapture={(event: MouseEvent<HTMLDivElement>) => {
             claimNote.onClickCapture(event)
@@ -1468,28 +1568,16 @@ function AgentAnswerBlock({
           <MarkdownRenderer
             changedLines={changedLines}
             claimMarks={claimMarks}
-            isStreaming={writing}
+            isStreaming={liveText?.streaming || writing}
             markdown={linkedBody ?? body}
             variant="chat"
           />
-          {writing && (
-            <span
-              aria-hidden="true"
-              className={cn(
-                'ml-1 inline-block size-2 rounded-full bg-brand align-middle',
-                !reduceMotion && 'animate-pulse',
-              )}
-            />
+          {(liveText?.streaming || writing) && (
+            <WritingDot reduceMotion={reduceMotion} spaced testId={liveText?.streaming ? 'agent-answer-caret' : undefined} />
           )}
         </MarkdownSelectionCopyMenu>
       ) : (
-        <span
-          aria-hidden="true"
-          className={cn(
-            'inline-block size-2 rounded-full bg-brand align-middle',
-            !reduceMotion && 'animate-pulse',
-          )}
-        />
+        <WritingDot reduceMotion={reduceMotion} />
       )}
       {claimMarks.length > 0 && (
         <ClaimNote
@@ -1499,7 +1587,7 @@ function AgentAnswerBlock({
           onClose={claimNote.close}
         />
       )}
-      {!showsDraft && answer?.status === 'interrupted' && (
+      {!provisional && answer?.status === 'interrupted' && (
         <p className="mt-1 t-meta text-destructive" role="status">
           {t.agent.timeline.answerInterrupted}
         </p>
@@ -1526,8 +1614,11 @@ function AgentAnswerBlock({
         </div>
       )}
       {workPlan && <div className="mt-3 max-w-4xl">{workPlan}</div>}
-      {ready && answer && references.length > 0 && (
-        <AgentAnswerSources
+      {reading?.tail && <MarkdownRenderer markdown={reading.tail} variant="chat" />}
+      {ready && answer && reading && (
+        <AgentSources
+          folded
+          reading={reading}
           onOpenEvidence={(label) =>
             actions.onOpenCanvas({
               artifactId: answer.artifactId,
@@ -1535,7 +1626,6 @@ function AgentAnswerBlock({
               runId: run.runId,
               view: 'evidence',
             })}
-          references={references}
         />
       )}
       {artifactRows && <div className="mt-2">{artifactRows}</div>}
@@ -1547,16 +1637,21 @@ function AgentAnswerBlock({
           <Button
             aria-label={t.agent.timeline.answerCopy}
             onClick={copy}
+            disabled={clipboard.blocked || clipboard.state === 'copying'}
+            title={clipboard.blocked ? t.agent.canvas.saveBeforeCopy : undefined}
             size="icon"
             type="button"
             variant="ghost"
           >
-            {copied ? (
+            {clipboard.state === 'copied' ? (
               <Check className="icon-xs text-success" />
             ) : (
               <Copy className="icon-xs" />
             )}
           </Button>
+          <span role="status" className={clipboard.state === 'failed' ? 't-meta text-warning' : 'sr-only'}>
+            {clipboard.message}
+          </span>
           <Button
             aria-label={t.agent.timeline.answerOpenCanvas}
             onClick={() =>
@@ -1595,6 +1690,14 @@ export function RunOutcomeLine({
   return (
     <div className={className} data-testid="agent-run-outcome">
       <p className="t-meta-sm text-muted-foreground">{outcome.summary}</p>
+      <ReviewDetails outcome={outcome} t={t} />
+    </div>
+  )
+}
+
+function ReviewDetails({ outcome, t }: { outcome: AgentRunOutcome; t: TranslationDictionary }) {
+  return (
+    <>
       {outcome.details && (
         <AgentDisclosure
           summary={t.agent.timeline.outcomeDetailsToggle}
@@ -1623,120 +1726,37 @@ export function RunOutcomeLine({
           </ul>
         </AgentDisclosure>
       )}
-    </div>
+    </>
   )
 }
 
-/**
- * Source list under the chat answer, folded behind a disclosure:
- * a long reference list (13 rows in the survey session measured 862px)
- * would otherwise dominate the transcript, so the default is collapsed
- * with a visible count — same chevron convention as every other
- * expander. Web references retain their external URL and expose the
- * same evidence-trail action/status as the Canvas; Knowledge references
- * open the evidence view directly.
- */
-function AgentAnswerSources({
-  onOpenEvidence,
-  references,
+/** The run's model turn while it runs: the word of its kernel row, and under
+ * it where the turn stands and how alive its provider calls are, from the
+ * progress of the turn. No stored row marks a turn. */
+function ModelTurnLine({
+  entry,
+  locale,
+  t,
 }: {
-  onOpenEvidence: (label: string) => void
-  references: AgentArtifactReference[]
+  entry: AgentProgressEntry
+  locale: Locale
+  t: TranslationDictionary
 }) {
-  const { t } = useLocale()
-  const [expanded, setExpanded] = useState(false)
-  const webReferences = references.filter(isWebEvidenceReference)
-  const knowledgeGroups = useMemo(
-    () =>
-      groupCitationsByDocument(
-        citationViews(
-          references
-            .filter((reference) => !isWebEvidenceReference(reference))
-            .map(agentReferenceAsKnowledge),
-          [],
-          t.knowledge.viewerSection,
-        ).map((view) => ({ ...view, canOpen: true })),
-      ),
-    [references, t.knowledge.viewerSection],
-  )
+  const descriptor = describeProgressScope(entry.scopeId)
   return (
-    <section
-      className="mt-3 max-w-4xl border-t border-border/70 pt-2"
-      data-testid="agent-sources"
-    >
-      <button
-        aria-expanded={expanded}
-        className="flex items-center gap-1 t-meta-sm font-semibold text-muted-foreground transition-colors hover:text-foreground"
-        onClick={() => setExpanded((current) => !current)}
-        type="button"
-      >
-        {countLabel(
-          references.length,
-          t.agent.timeline.sourcesSummaryOne,
-          t.agent.timeline.sourcesSummary,
-        )}
-        <ChevronRight
-          className={cn(
-            'size-3 shrink-0 transition-transform',
-            expanded && 'rotate-90',
-          )}
-        />
-      </button>
-      {expanded && (
-        <div className="mt-1.5 space-y-2">
-          {/* Knowledge citations render EXACTLY like the Knowledge Desk's:
-              the cited passage leads, the document name and its section
-              sit in the quiet meta line, and several passages of one PDF
-              collapse into one group. A flat list repeated the same file
-              name for every citation and never said WHERE in it. */}
-          {knowledgeGroups.length > 0 && (
-            <CitationGroupList
-              activeKey={null}
-              groups={knowledgeGroups}
-              onOpen={(view) => onOpenEvidence(view.label)}
-              onOpenDocument={(group) => {
-                const first = group.citations[0]
-                if (first) onOpenEvidence(first.label)
-              }}
-            />
-          )}
-          {webReferences.length > 0 && (
-            <ul className="space-y-1.5">
-              {webReferences.map((reference) => (
-                <li key={reference.label}>
-                  <WebEvidenceSourceRow
-                    onInspect={() => onOpenEvidence(reference.label)}
-                    reference={{
-                      ...reference,
-                      domain: hostFromUrl(reference.url ?? ''),
-                      key: reference.referenceId ?? reference.label,
-                    }}
-                  />
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-    </section>
+    <>
+      <p className="flex items-start gap-1.5 t-meta text-muted-foreground" data-testid="agent-model-turn">
+        <KeyGlyph iconKey={descriptor?.iconKey ?? 'generic'} />
+        <span className="min-w-0 break-words">{translationAt(t, descriptor?.labelKey) ?? ''}</span>
+      </p>
+      <ProgressRow entry={entry} locale={locale} t={t} />
+    </>
   )
-}
-
-// Deliberately NO third-party favicon fetch here: loading
-// icons.duckduckgo.com/ip3/<domain>.ico would leak every cited source
-// hostname to an external service on view — against the product's
-// data-minimization line (log pseudonymization, webUrl()). Globe2 it is.
-
-function hostFromUrl(url: string): string | null {
-  try {
-    return new URL(url).hostname
-  } catch {
-    return null
-  }
 }
 
 /** One transcript line, dispatched by step kind. */
 function StreamEntry({
+  actions,
   artifactNames,
   entry,
   historicalRun = false,
@@ -1745,6 +1765,7 @@ function StreamEntry({
   run,
   t,
 }: {
+  actions: AgentTimelineActions
   /** Session file names by artifact id: tool rows name the document. */
   artifactNames?: Record<string, string>
   entry: AgentStepEntry
@@ -1756,51 +1777,68 @@ function StreamEntry({
   t: TranslationDictionary
 }) {
   switch (entry.kind) {
-    case 'phase': {
-      const station = entry.phase
-        ? (stationLabel(entry.phase, t) ?? null)
-        : null
-      if (!station) return null
-      return (
-        <p className="pt-1.5 t-caption uppercase tracking-wide text-muted-foreground/70">
-          {station}
-        </p>
-      )
-    }
+    case 'phase':
+      return <p className="pt-1.5 t-caption text-muted-foreground">{stationLabel(entry.phase, t)}</p>
     case 'activity': {
-      // A review row is one short line: its label carries the count,
-      // and the passages it objected to fold under it.
-      const text = entry.findings?.length && entry.label
-        ? entry.label
-        : activityStepDisplayText(
-          entry,
-          t,
-          (artifactId) => artifactNames?.[artifactId] ?? run.artifacts[artifactId]?.title,
+      const review = reviewRowText(entry, t)
+      if (review) {
+        return (
+          <AgentDisclosure
+            icon={<Info aria-hidden className="icon-xs shrink-0" />}
+            summary={(
+              <>
+                {review}
+                {entry.findings?.length ? <span className="sr-only"> · {t.agent.timeline.reviewFindingsToggle}</span> : null}
+              </>
+            )}
+            testId="agent-review-findings"
+          >
+            <ul className="ml-1.5 space-y-1.5 border-l border-border/60 py-1 pl-3 t-meta text-muted-foreground">
+              {entry.findings?.map((finding, index) => (
+                <li className="min-w-0 break-words" key={`quote-${index}`}>
+                  <q className="block text-foreground/80">{finding.quote}</q>
+                  {finding.finding}
+                </li>
+              ))}
+              {entry.unapplied?.map((finding, index) => (
+                <li className="min-w-0 break-words" key={`reason-${index}`}>{unappliedFindingText(finding, t)}</li>
+              ))}
+            </ul>
+          </AgentDisclosure>
         )
+      }
+      const delegated = delegatedChildren(run.children, entry.activityKey)
+      const question = delegated.length === 1 ? delegated[0].researchQuestion : undefined
+      const text = activityStepDisplayText(
+        question ? { ...entry, detail: question } : entry,
+        t,
+        (artifactId) => artifactNames?.[artifactId] ?? run.artifacts[artifactId]?.title,
+      )
       if (!text) return null
-      // Append-only protocol: a finished invocation KEEPS its row (the
-      // observed bug was searches vanishing once their task settled) —
-      // the row's own status drives the glyph, never the task status.
+      // Each invocation keeps its row and its own status when the task settles.
       const failed = entry.status === 'failed'
-      const fallback = entry.fallback === true
       const settled = entry.status === 'completed'
+      // The tool can return normally even when a delegated assignment did not finish.
+      const incomplete = delegated.some(child => child.runStatus === 'failed' || child.runStatus === 'cancelled'
+        || (child.runStatus === 'completed' && child.snapshot?.stop_reason))
+      const warning = entry.fallback === true || (settled && incomplete)
       const displayText = failed && entry.error
         ? `${text} · ${entry.error}`
         : text
-      const row = (
+      const line = (
         <p
           className={cn(
             'flex items-start gap-1.5 t-meta',
             entry.taskId && 'pl-5',
             failed
               ? 'text-destructive/90'
-              : fallback
+              : warning
                 ? 'text-warning'
                 : 'text-muted-foreground',
           )}
           data-testid="agent-activity-item"
         >
-          {failed || fallback ? (
+          {failed || warning ? (
             <AlertTriangle className="mt-0.5 icon-xs shrink-0" />
           ) : entry.evidenceLimit ? (
             // A note about the evidence, neither an alarm nor a plain
@@ -1808,8 +1846,11 @@ function StreamEntry({
             <Info className="mt-0.5 icon-xs shrink-0" />
           ) : settled ? (
             <Check className="mt-0.5 icon-xs shrink-0 text-success/80" />
-          ) : entry.status === 'cancelled' ? (
-            // Stopped with its run: neither an alarm nor done.
+          ) : entry.status === 'unknown' ? (
+            // It may already have worked: neither an alarm nor done, a note.
+            <Info className="mt-0.5 icon-xs shrink-0" />
+          ) : entry.status === 'cancelled' || entry.status === 'declined' ? (
+            // Stopped with its run, or declined: neither an alarm nor done.
             <X className="mt-0.5 icon-xs shrink-0" />
           ) : (
             <ActivityGlyph code={entry.activityOperationCode} />
@@ -1817,69 +1858,45 @@ function StreamEntry({
           <ClampedText text={displayText} />
         </p>
       )
-      if (entry.findings?.length) {
-        // The review's own line carries the count; the substance is the
-        // passage it objected to. Without this the reader gets a number
-        // and has to trust it — the text under the finding is the only
-        // part they can check themselves. It is one click away, so the
-        // row stays one line in the transcript.
-        return (
-          <>
-            {row}
-            <AgentDisclosure
-              summary={t.agent.timeline.reviewFindingsToggle}
-              testId="agent-review-findings"
-            >
-              <ul className="ml-1.5 space-y-1.5 border-l border-border/60 py-1 pl-3">
-                {entry.findings.map((finding, index) => (
-                  <li className="min-w-0 t-meta" key={`${entry.seq}-${index}`}>
-                    <q className="block break-words text-foreground/80">
-                      {finding.quote}
-                    </q>
-                    <span className="block break-words text-muted-foreground">
-                      {finding.finding}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </AgentDisclosure>
-          </>
-        )
-      }
-      const child = delegatedChild(run, entry)
-      if (child && (settled || failed)) {
+      // Where the call or the model turn of the row stands, under the row,
+      // while it runs.
+      const progress = stepProgress(run, entry)
+      const row = progress ? (
+        <>
+          {line}
+          <ProgressRow entry={progress} locale={locale} t={t} />
+        </>
+      ) : line
+      if (delegated.length === 0) return row
+      const storedMission = describeOperation(entry.activityOperationCode)?.rendererId === STORED_MISSION_RENDERER
+      if ((settled || failed) && storedMission) {
         // A stored kernel run's delegated MISSION keeps one line of how it
         // ended: its status and its review's summary.
-        const ended = describeOperation(entry.activityOperationCode)?.rendererId === STORED_MISSION_RENDERER
-          ? childDelegationLine(child, t)
-          : null
-        if (!ended) return row
+        const ended = delegated.flatMap((child) => childDelegationLine(child, t) ?? [])
+        if (ended.length === 0) return row
         return (
           <>
             {row}
-            <p
-              className="flex items-start gap-1.5 pl-5 t-meta text-muted-foreground/70"
-              data-testid="agent-child-delegation"
-            >
-              <span className="min-w-0 break-words">{ended}</span>
-            </p>
+            {ended.map((line, index) => (
+              <p
+                className="flex items-start gap-1.5 pl-5 t-meta text-muted-foreground"
+                data-testid="agent-child-delegation"
+                key={index}
+              >
+                <span className="min-w-0 break-words">{line}</span>
+              </p>
+            ))}
           </>
         )
       }
-      const childLine = child ? childProgressLine(child, t, locale) : null
-      if (!childLine) return row
+      if ((settled || failed) && !incomplete) return row
       // A delegation is ONE tool row that can own the run for tens of
-      // minutes. Its child reports phase and task all along; this is
-      // where that reaches the reader.
+      // minutes. Each of its children reports phase and task all along;
+      // this is where that reaches the reader.
       return (
         <>
           {row}
-          <p
-            className="flex items-start gap-1.5 pl-5 t-meta text-muted-foreground/70"
-            data-testid="agent-child-progress"
-          >
-            <span className="min-w-0 break-words">{childLine}</span>
-          </p>
+          <DelegatedChildRows actions={actions} delegated={delegated} locale={locale} run={run} t={t} />
         </>
       )
     }
@@ -1927,7 +1944,7 @@ function StreamEntry({
               {title}
             </p>
             {outcome && (
-              <p className="mt-0.5 line-clamp-2 break-words pr-1 text-muted-foreground">
+              <p className="mt-0.5 break-words pr-1 text-muted-foreground">
                 {outcome.text}
               </p>
             )}
@@ -1943,7 +1960,7 @@ function StreamEntry({
       const lines = clarificationAnswerSummary(clarification)
       if (lines.length === 0) return null
       return (
-        <DecisionReceipt>
+        <ClarificationReceipt>
           {lines.map((line) => (
             <p
               className="break-words t-meta text-foreground/90"
@@ -1953,7 +1970,7 @@ function StreamEntry({
               {` — ${line.answer}`}
             </p>
           ))}
-        </DecisionReceipt>
+        </ClarificationReceipt>
       )
     }
     case 'approval_decided': {
@@ -1962,32 +1979,37 @@ function StreamEntry({
       )
       // The kind from the row, else from the request line of the same
       // gate; a gate whose kind is unknown gets the plain receipt.
-      const label = decisionLabel(
-        approval?.kind ?? requestedApprovalKind(run.stepLog, entry.approvalId),
-        entry.detail ?? approval?.status ?? '',
-        t,
-      )
+      const kind = approval?.kind ?? requestedApprovalKind(run.stepLog, entry.approvalId)
+      const status = entry.detail ?? approval?.status ?? ''
+      const label = kind === 'tool' && status === 'approved' && approval?.decisionPayload?.approval_scope === 'run'
+        ? t.agent.timeline.gateGrantedForRun
+        : decisionLabel(kind, status, t)
       if (!label) return null
-      return (
-        <DecisionReceipt>
-          <p className="flex items-center justify-end gap-1.5 t-meta text-foreground/80">
-            <PenLine className="icon-xs shrink-0 text-muted-foreground" />
-            {label}
-          </p>
-        </DecisionReceipt>
-      )
+      const icon = status === 'approved' ? ShieldCheck
+        : status === 'edited' ? PenLine
+          : status === 'rejected' ? XCircle : Shield
+      return <GateLine icon={icon}>{label}</GateLine>
     }
-    case 'narration':
+    case 'narration': {
+      // The model's prose or a stored line as it came; a runtime line in
+      // its own language, from its template.
+      const text = narrationText(entry, run.outcome)
       // A finished task's narration repeats its row's result line.
-      if (!entry.text || taskResultShownByRow(entry, run)) return null
-      // The review's closing line is the outcome's summary, which the
-      // answer states under itself: one sentence, one place.
-      if (
-        entry.narrationId === KERNEL_REVIEW_NARRATION_ID
-        && !entry.open
-        && answerStatesOutcome(run)
-      ) {
-        return null
+      if (!text || taskResultShownByRow(entry, run)) return null
+      // Keep the counted review step, with its verdict only under the
+      // answer. A missing verdict must never read as a successful review.
+      if (entry.narrationId === KERNEL_REVIEW_NARRATION_ID) {
+        if (entry.open) return <p className="t-meta text-muted-foreground">{t.agent.stations.critic}</p>
+        if (answerReviewLocation(run)) {
+          const checked = run.outcome?.review === 'completed'
+          const Icon = checked ? Check : Info
+          return (
+            <p className="flex items-center gap-1.5 t-meta text-muted-foreground">
+              <Icon aria-hidden className="icon-xs" />
+              {checked ? t.agent.phases.review.done : t.agent.stations.critic}
+            </p>
+          )
+        }
       }
       return (
         <NarrationText
@@ -1996,9 +2018,10 @@ function StreamEntry({
             historicalRun,
             isLatest,
           })}
-          text={entry.text}
+          text={text}
         />
       )
+    }
     case 'notice': {
       const label = noticeDisplayText(entry, t)
       if (!label) return null
@@ -2032,28 +2055,32 @@ function StreamEntry({
         ? t.agent.timeline.gateRequestedClarification
         : gateRequestedLabel(entry.detail ?? approval?.kind ?? '', t)
       const detail = clarification?.question ?? ''
-      // Scope badge: a decision that granted the tool run-wide
-      // stays readable in the history.
-      const grantedForRun =
-        approval?.decisionPayload?.approval_scope === 'run'
       // The result requirement shaped every section of the report. It
       // lived only in the decision payload, so after the gate closed
       // the user had no way to see what was still in force.
       const guidance = approval ? decidedReportGuidance([approval]) : ''
       return (
         <div className="space-y-0.5">
-          <p className="flex items-start gap-1.5 t-meta text-muted-foreground">
-            <PenLine className="mt-0.5 icon-xs shrink-0" />
-            <span className="min-w-0 break-words">
-              {label}
-              {detail ? ` · ${detail}` : ''}
-              {grantedForRun
-                ? ` · ${t.agent.timeline.gateGrantedForRun}`
-                : ''}
-            </span>
-          </p>
+          <GateLine icon={entry.clarificationId ? MessageSquareText : Shield}>
+            {label}
+            {detail ? ` · ${detail}` : ''}
+          </GateLine>
           {guidance && <GateGuidanceLine guidance={guidance} />}
         </div>
+      )
+    }
+    case 'presented': {
+      // A type the desk has no handler for, as the server's catalog
+      // presents it: its words from their key, then the fields it names.
+      const label = translationAt(t, entry.labelKey)
+      if (!label) return null
+      return (
+        <p className="t-meta text-muted-foreground" data-testid="agent-presented-item">
+          <span className="min-w-0 break-words">
+            {label}
+            {entry.detail ? ` · ${entry.detail}` : ''}
+          </span>
+        </p>
       )
     }
     default:
@@ -2108,7 +2135,7 @@ function GateGuidanceLine({ guidance }: { guidance: string }) {
     <div className="pl-[1.125rem]">
       <button
         aria-expanded={expanded}
-        className="flex items-center gap-1 t-hint text-muted-foreground/80 transition-colors hover:text-foreground"
+        className="flex items-center gap-1 t-hint text-muted-foreground transition-colors hover:text-foreground"
         onClick={() => setExpanded((current) => !current)}
         type="button"
       >
@@ -2289,7 +2316,7 @@ function NarrationText({ animate, text }: { animate: boolean; text: string }) {
     return () => window.clearTimeout(id)
   }, [text, typing, visible])
   return (
-    <p className="whitespace-pre-wrap break-words py-0.5 text-sm leading-snug text-foreground/90">
+    <p className="whitespace-pre-wrap break-words py-0.5 t-meta text-muted-foreground">
       {renderInlineMarkdown(text.slice(0, visible))}
       {typing && visible < text.length && (
         <span aria-hidden="true" className="text-brand">
@@ -2409,65 +2436,108 @@ function ActivityGlyph({
 }: {
   code: AgentStepEntry['activityOperationCode']
 }) {
-  switch (operationIcon(code)) {
-    case 'web':
-      return <Globe2 className="mt-0.5 icon-xs shrink-0" />
-    case 'knowledge':
-      return <BookSearch className="mt-0.5 icon-xs shrink-0" />
-    case 'document':
-      return <FileText className="mt-0.5 icon-xs shrink-0" />
-    case 'canvas':
-      return <PanelRightOpen className="mt-0.5 icon-xs shrink-0" />
-    case 'generic':
-      return <Search className="mt-0.5 icon-xs shrink-0" />
-  }
+  return <KeyGlyph iconKey={operationIcon(code)} />
 }
 
-/** The live line of the child a delegation row started, if it has one.
- *
- * The link already exists: a child's `taskId` IS the delegating tool
- * call's id, which is how the gate tray finds the child's assignment. */
-function delegatedChild(
-  run: AgentRunRecord,
-  entry: AgentStepEntry,
-): AgentChildProgressRecord | null {
-  const key = entry.activityKey
-  if (!key?.startsWith('tool:')) return null
-  const toolCallId = key.slice('tool:'.length)
-  return Object.values(run.children).find(
-    (candidate) => candidate.taskId.split(':')[0] === toolCallId,
-  ) ?? null
+/** The open progress a step row shows under itself: of the call it stands for. */
+function stepProgress(run: AgentRunRecord, entry: AgentStepEntry): AgentProgressEntry | undefined {
+  return entry.invocationId ? invocationProgress(run, entry.invocationId) : undefined
 }
 
-/** A tool row reads as ONE line — "Tiefen-Recherche (Unterauftrag) ·
- * <Auftrag>" — and opens to its full text on click; the assignment of a
- * delegation ran to three lines and drowned the rows around it. Nothing
- * is cut: the whole text stays in the row and in the tooltip. */
+/** The rows of the children a running delegation started: one per child, in
+ * the order of their assignments, each with its own stop while the child
+ * works and the reader may change the run, and under its line what the
+ * child's progress frames say while it works (its phase counters and its
+ * liveness, those of the runs below it included). The stop asks for the CHILD's
+ * end; its siblings and the delegating run go on. Free of hooks, so the stop
+ * can be pressed in a test without a DOM. */
+export function DelegatedChildRows({
+  actions,
+  delegated,
+  locale,
+  run,
+  t,
+}: {
+  actions: Pick<AgentTimelineActions, 'cancelChildRun'>
+  delegated: readonly AgentChildProgressRecord[]
+  locale: Locale
+  run: AgentRunRecord
+  t: TranslationDictionary
+}) {
+  const editable = canEditAgentRun(run)
+  return (
+    <>
+      {delegated.map((child) => {
+        const numbered = delegated.length > 1
+        const label = childRunLabel(child, numbered, t)
+        const line = childProgressLine(child, t, locale, numbered ? label : undefined)
+        if (!line) return null
+        const working = isActiveAgentRun(child.runStatus as AgentRunRecord['status'])
+        const stoppable = editable && !child.cancelRequested && working
+        // What the child's frames, and those of the runs below it, say while it works.
+        const progress = working ? childProgressDetail(run, child.childRunId, t, locale) : undefined
+        const activity = !child.cancelRequested && progress?.activity
+        const detail = progress?.detail
+        return (
+          <div
+            className="flex items-center gap-1.5 pl-5 t-meta text-muted-foreground"
+            data-testid="agent-child-progress"
+            key={child.childRunId}
+          >
+            <span className="min-w-0 flex-1 break-words">
+              {activity ? (numbered ? `${label} · ${activity}` : activity) : line}
+              {detail && (
+                <span className="block t-hint" data-testid="agent-child-progress-detail">{detail}</span>
+              )}
+            </span>
+            {stoppable && (
+              <Button
+                aria-label={t.agent.timeline.childStop.replace('{child}', () => label)}
+                className="shrink-0"
+                onClick={() => actions.cancelChildRun(run.runId, child.childRunId)}
+                size="icon"
+                type="button"
+                variant="ghost"
+              >
+                <X />
+              </Button>
+            )}
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
 function ClampedText({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false)
+  const label = useRef<HTMLSpanElement>(null)
+  const edges = useOverflowEdges(label, text)
+  const toggle = expanded || edges.end || edges.start
   return (
     <button
       aria-expanded={expanded}
-      className={cn(
-        'min-w-0 break-words text-left',
-        !expanded && 'line-clamp-1',
-      )}
+      className="flex min-w-0 flex-1 items-start gap-1.5 rounded-sm text-left inqtrix-focus enabled:hover:text-foreground"
       data-testid="agent-activity-text"
+      disabled={!toggle}
       onClick={() => setExpanded((value) => !value)}
-      title={expanded ? undefined : text}
+      title={toggle && !expanded ? text : undefined}
       type="button"
     >
-      {text}
+      <span className={cn('min-w-0 flex-1', expanded ? 'whitespace-pre-wrap break-words' : 'truncate')} ref={label}>{text}</span>
+      <ChevronRight aria-hidden="true" className={cn(
+        'mt-0.5 icon-xs shrink-0 motion-safe:transition-transform', !toggle && 'invisible', expanded && 'rotate-90',
+      )} />
     </button>
   )
 }
 
 function stationLabel(
-  phase: string,
+  phase: string | undefined,
   t: TranslationDictionary,
 ): string | undefined {
   const stations = t.agent.stations as Record<string, string | undefined>
-  return stations[phase]
+  return phase && Object.hasOwn(stations, phase) ? stations[phase] : undefined
 }
 
 /** The live activity readout: explicit activity event > phase default. */
@@ -2476,18 +2546,17 @@ export function activityText(
   t: TranslationDictionary,
   locale: Locale,
 ): string {
-  // A freshly submitted run without a real queue position reads as
-  // "starting", not as waiting in line (honest either way: an actual
-  // position > 0 keeps the queue label).
+  // A queue interval identifies a real wait even when no rank is available.
   if (run.status === 'queued') {
-    return run.queuePosition && run.queuePosition > 0
+    return run.queuedSince !== undefined || (run.queuePosition ?? 0) > 0
       ? t.agent.activity.queued
       : t.agent.activity.starting
   }
-  if (run.status === 'waiting_for_approval') {
+  const wait = personWaitStatus(run)
+  if (wait === 'waiting_for_approval') {
     return t.agent.activity.waitingApproval
   }
-  if (run.status === 'waiting_for_input') return t.agent.activity.waitingInput
+  if (wait === 'waiting_for_input') return t.agent.activity.waitingInput
   // Waiting for children is NOT idling: the delegated run is doing the
   // work, and its progress arrives here as `child.progress`. Without
   // this branch the line fell through to the parent's own last tool
@@ -2527,6 +2596,11 @@ export function activityText(
       ? `${t.agent.activity.searching} · ${run.activity.detail}`
       : t.agent.activity.searching
   }
+  // A review's findings while the revision runs, and how the revision
+  // ended after it: the findings type carries no label, so the line takes
+  // the words of their row.
+  if (run.activity?.findingCount !== undefined) return reviewFindingsTitle(run.activity.findingCount, t)
+  if (run.activity?.revisionState) return revisionDiscardedTitle(run.activity.revisionState, t)
   // The server label follows the run's language, so no event kind is
   // re-worded here. A local re-wording would contradict the transcript for
   // the same moment ("Recherche-Limit erreicht" against "Recherche-Cap

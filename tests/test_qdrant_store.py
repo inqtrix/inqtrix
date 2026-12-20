@@ -93,6 +93,9 @@ async def test_collection_and_document_lifecycle(service, store):
 
     full = await store.get_document(document.id)
     assert "Haftung" in full.text
+    assert await service.citation_documents({document.id, "missing"}, visible_to=None) == {
+        document.id: full.active_revision_id,
+    }
 
     await store.delete_document(document.id)
     assert (await store.get_collection(collection.id)).document_count == 0

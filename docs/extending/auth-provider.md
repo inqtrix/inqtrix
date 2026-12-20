@@ -104,10 +104,9 @@ deprovisioning stay in the core, under the issuer key
 `INQTRIX_GATEWAY_ISSUER_KEY`, the identity source of the deployment (see the
 terms of [Mode `gateway`](../deployment/auth-modes.md#mode-gateway)).
 
-**Not live tested.** A resolver of your own in a real deployment (behind a real
-API gateway, loaded from a mounted folder) has not been tested live. What this
-section describes is pinned by offline tests, among them the web gateway and
-the API server in one process.
+Verify your resolver behind your API gateway with the same mounted folder
+and header configuration you intend to deploy. In-process checks alone
+cannot validate the deployment's proxy chain.
 
 From writing a resolver to running it:
 

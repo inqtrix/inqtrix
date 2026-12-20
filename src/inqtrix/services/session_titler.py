@@ -13,9 +13,9 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
-from inqtrix.providers.gateway import structured_call
+from inqtrix.providers.attempts import call_on_loop, count_attempts
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.constants import SESSION_TITLE_CONCURRENCY
-from inqtrix.model_routing import describe_resolution
 from inqtrix.prompt_language import resolve_answer_language
 from inqtrix.quota.models import QuotaDimension
 
@@ -141,59 +141,34 @@ def generate_title(
             "reason": "timeout",
             "usage": {"prompt_tokens": 0, "completion_tokens": 0},
         }
-    resolution = describe_resolution("session_title", llm.models)
-    state = {"total_prompt_tokens": 0, "total_completion_tokens": 0}
+    gateway = ModelGateway(llm, models=llm.models, platform=None, timeout_seconds=min(remaining, TITLE_TIMEOUT_SECONDS))
+    route = gateway.tier_route("session_title")
     outcome = None
-    try:
-        outcome = structured_call(
-            llm,
-            prompt=title_prompt(question, language),
-            model_cls=SessionTitle,
-            node="session_title",
-            model=resolution["model"],
-            reasoning_effort=resolution["effort"],
-            timeout=min(remaining, TITLE_TIMEOUT_SECONDS),
-            deadline=deadline,
-            state=state,
-            max_output_tokens=TITLE_MAX_OUTPUT_TOKENS,
-        )
-        usage = {
-            "prompt_tokens": max(
-                int(state["total_prompt_tokens"]), outcome.usage["prompt_tokens"]
-            ),
-            "completion_tokens": max(
-                int(state["total_completion_tokens"]),
-                outcome.usage["completion_tokens"],
-            ),
-        }
-        expired = time.monotonic() > deadline
-        return {
-            "title": outcome.value.title if outcome.value and not expired else None,
-            "reason": "timeout"
-            if expired
-            else None
-            if outcome.value
-            else "invalid_title",
-            "model": resolution["model"],
-            "usage": usage,
-        }
-    finally:
-        # Native adapters update state before parsing JSON. A parsing error
-        # must therefore still charge the tokens the provider reported.
-        prompt_tokens = max(
-            int(state["total_prompt_tokens"]),
-            outcome.usage["prompt_tokens"] if outcome else 0,
-        )
-        completion_tokens = max(
-            int(state["total_completion_tokens"]),
-            outcome.usage["completion_tokens"] if outcome else 0,
-        )
-        if quota_service is not None:
-            quota_service.record_blocking(
-                quota_subject,
-                QuotaDimension.LLM_TOKENS,
-                prompt_tokens + completion_tokens,
-            )
+    with count_attempts() as attempts:
+        try:
+            outcome = call_on_loop(gateway.complete_structured(
+                route, title_prompt(question, language), schema=SessionTitle,
+                deadline=deadline, max_output_tokens=TITLE_MAX_OUTPUT_TOKENS,
+            ))
+        finally:
+            # An adapter may report the spend before it fails to parse its native JSON.
+            if attempts.value:
+                totals = attempts.totals
+                usage = {
+                    "prompt_tokens": max(0, totals["input_tokens"] - totals["cache_read_tokens"]),
+                    "completion_tokens": totals["output_tokens"],
+                }
+            else:
+                usage = outcome.usage if outcome else {"prompt_tokens": 0, "completion_tokens": 0}
+            if quota_service is not None:
+                quota_service.record_blocking(quota_subject, QuotaDimension.LLM_TOKENS, sum(usage.values()))
+    expired = time.monotonic() > deadline
+    return {
+        "title": outcome.value.title if outcome.value and not expired else None,
+        "reason": "timeout" if expired else None if outcome.value else "invalid_title",
+        "model": route.model,
+        "usage": usage,
+    }
 
 
 class TitleAdmission:

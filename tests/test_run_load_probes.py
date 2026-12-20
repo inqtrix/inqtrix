@@ -200,36 +200,53 @@ def test_null_pool_connections_are_counted(probes_module, restored_pools):
 
 
 def test_the_saver_probe_times_the_writes_of_the_real_saver(probes_module, monkeypatch):
+    from contextlib import asynccontextmanager
     from unittest.mock import MagicMock
 
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     from psycopg_pool import AsyncConnectionPool
 
-    async def write(self, *args, **kwargs):
-        await asyncio.sleep(0.01)
+    from inqtrix.runs import checkpointing
 
-    # The probe wraps what it finds, so these writes need no database; the
-    # monkeypatch restores the real methods after the probe replaced them.
+    calls = []
+
+    async def write(self, *args, **kwargs):
+        calls.append(self)
+
+    @asynccontextmanager
+    async def wait_for_lock(*args):
+        await asyncio.sleep(0.01)
+        yield MagicMock()
+
+    # Only the claim check takes time. A probe around just the library misses it.
+    monkeypatch.setattr(checkpointing, "_claimed_connection", wait_for_lock)
     monkeypatch.setattr(AsyncPostgresSaver, "aput", write)
     monkeypatch.setattr(AsyncPostgresSaver, "aput_writes", write)
-    monkeypatch.setattr(AsyncPostgresSaver, "__init__", AsyncPostgresSaver.__init__)
+    monkeypatch.setattr(checkpointing.CheckpointerHandle, "aopen", checkpointing.CheckpointerHandle.aopen)
     monkeypatch.setattr(AsyncConnectionPool, "__init__", AsyncConnectionPool.__init__)
     probes = probes_module.Probes("test")
     probes_module.install_saver_probes(probes)
 
     async def build_and_write() -> None:
-        saver = AsyncPostgresSaver(MagicMock())
-        await saver.aput({}, {}, {}, {})
-        await saver.aput_writes({}, [], "task")
-        # A kernel thread's sync write is the same coroutine on this loop.
-        await asyncio.to_thread(saver.put, {}, {}, {}, {})
+        handle = checkpointing.CheckpointerHandle(database_url="postgresql://localhost/unused")
+        try:
+            await handle.aopen(set_up=False)
+            await handle.aopen(set_up=False)
+            saver = handle.saver()
+            await saver.aput({}, {}, {}, {})
+            await saver.aput_writes({}, [], "task")
+            await asyncio.to_thread(saver.put, {}, {}, {}, {})
+        finally:
+            await handle.aclose()
 
     asyncio.run(build_and_write())
     saver = probes.snapshot()["saver"]
+    assert len(calls) == 3
     assert saver["instances"] == 1
     assert saver["put"]["n"] == 2
     assert saver["put_writes"]["n"] == 1
     assert saver["put"]["max_ms"] >= 10
+    assert saver["put_writes"]["max_ms"] >= 10
 
 
 def test_the_statements_of_an_engine_are_counted(probes_module):
@@ -265,6 +282,33 @@ def test_the_snapshot_is_served_as_json(probes_module):
     assert body["saver"]["instances"] == 0
 
 
+def test_the_answer_forwarding_reading_holds_what_a_percentile_needs(probes_module):
+    """Each frame the API hands a viewer shows in the reading: the count, the sum and the count up to each bound."""
+    from prometheus_client import CollectorRegistry
+
+    from inqtrix.observability.metrics_defs import active_metrics, build_call_metrics, set_active_metrics
+
+    previous = active_metrics()
+    metrics = build_call_metrics(CollectorRegistry())
+    set_active_metrics(metrics)
+    try:
+        for seconds in (0.02, 0.03, 0.2):
+            metrics.observe_answer_forwarding(seconds)
+        reading = probes_module.answer_forwarding_reading()
+    finally:
+        set_active_metrics(previous)
+
+    assert reading["count"] == 3
+    assert reading["sum"] == pytest.approx(0.25)
+    assert {bound: reading["buckets"][bound] for bound in ("0.025", "0.05", "0.1", "0.2", "+Inf")} == {
+        "0.025": 1,
+        "0.05": 2,
+        "0.1": 2,
+        "0.2": 3,
+        "+Inf": 3,
+    }
+
+
 def test_a_heartbeat_that_comes_late_shows_how_late(probes_module, monkeypatch):
     from inqtrix.worker.loop import BaseWorkerLoop
 
@@ -281,6 +325,155 @@ def test_a_heartbeat_that_comes_late_shows_how_late(probes_module, monkeypatch):
     summary = probes.snapshot()["heartbeat_late"]
     assert summary["n"] == 1
     assert summary["max_ms"] >= 40
+
+
+def test_the_renewals_of_a_lease_count_statements_rows_and_skipped_rows(probes_module, monkeypatch):
+    from inqtrix.runs.durable_store import DurableJobStoreBase
+
+    async def renew(self, tenant_id, attempts, *, key, running):
+        # A row another transaction holds is skipped, never waited for: the statement leaves it out.
+        await asyncio.sleep(0.01)
+        return {entity_id for entity_id in attempts if entity_id != "run_locked"}
+
+    monkeypatch.setattr(DurableJobStoreBase, "_renew_leases_db", renew)
+    probes = probes_module.Probes("worker")
+    probes_module.install_lease_probe(probes)
+    store = DurableJobStoreBase.__new__(DurableJobStoreBase)
+    beats = [
+        {"run_a": 1, "run_locked": 2},
+        {},  # a loop without a job sends no statement
+        {"run_a": 1, "run_b": 3, "run_locked": 2},
+    ]
+
+    async def three_beats() -> list[set[str]]:
+        return [await store._renew_leases_db("default", attempts, key=None, running=("running",)) for attempts in beats]
+
+    assert asyncio.run(three_beats()) == [{"run_a"}, set(), {"run_a", "run_b"}], "the probe kept what the renewal returned"
+    renewal = probes.snapshot()["lease_renewal"]
+    assert {name: renewal[name] for name in ("statements", "rows", "renewed", "skipped")} == {
+        "statements": 2,
+        "rows": 5,
+        "renewed": 3,
+        "skipped": 2,
+    }
+    assert renewal["duration"]["n"] == 2
+    assert renewal["duration"]["max_ms"] >= 10
+
+
+def test_skipped_renewals_are_counted_per_attempt_and_reset_on_success(probes_module, monkeypatch):
+    from inqtrix.runs.durable_store import DurableJobStoreBase
+
+    results = iter([set(), set(), set(), set(), {"a", "b"}, set(), set(), set()])
+
+    async def renew(*args, **kwargs):
+        return next(results)
+
+    monkeypatch.setattr(DurableJobStoreBase, "_renew_leases_db", renew)
+    probes = probes_module.Probes("worker")
+    probes_module.install_lease_probe(probes)
+    store = DurableJobStoreBase.__new__(DurableJobStoreBase)
+
+    async def beats():
+        for attempt in (1, 1, 1, 2, 2, 2, 2, 2):
+            await store._renew_leases_db("default", {"a": attempt, "b": attempt}, key=None, running=("running",))
+
+    asyncio.run(beats())
+    assert probes.snapshot()["lease_renewal"]["max_consecutive_skips"] == 3
+
+
+def test_the_worker_installs_the_lease_probe_and_the_api_does_not(probes_module, monkeypatch):
+    installed: list[str] = []
+    for name in ("install_pool_probes", "install_statement_probe", "install_saver_probes", "serve_probes",
+                 "install_loop_probe", "install_live_channel_probe", "install_live_read_probe",
+                 "install_worker_loop_probe", "install_heartbeat_probe", "install_lease_probe"):
+        monkeypatch.setattr(probes_module, name, lambda *_, name=name: installed.append(name))
+    from inqtrix import __main__ as api_main
+    from inqtrix.worker import __main__ as worker_main
+
+    monkeypatch.setattr(api_main, "main", lambda: None)
+    monkeypatch.setattr(worker_main, "main", lambda: None)
+    for process in ("worker", "api"):
+        installed.clear()
+        monkeypatch.setattr(sys, "argv", ["with_probes.py", process])
+        probes_module.main()
+        assert ("install_lease_probe" in installed) is (process == "worker"), (process, installed)
+
+
+def test_the_wakes_the_api_hears_over_valkey_are_counted(probes_module, monkeypatch):
+    from inqtrix.runs.live_channel import Wake
+    from inqtrix.runs.live_channel_valkey import ValkeyLiveChannel
+
+    monkeypatch.setattr(ValkeyLiveChannel, "_hand_out", ValkeyLiveChannel._hand_out)
+    probes = probes_module.Probes("api")
+    probes_module.install_live_channel_probe(probes)
+    channel = ValkeyLiveChannel(client=object())  # never used: the reader is not started
+    heard: list[Wake] = []
+    channel.listen(heard.append)
+
+    channel._hand_out(Wake("default", "run_heard", 3))
+    channel._hand_out(Wake("default", "run_heard", 4))
+
+    assert [wake.sequence for wake in heard] == [3, 4], "the probe kept a wake from the tails"
+    assert probes.snapshot()["live_wakes_heard"] == 2
+
+
+@pytest.fixture
+def restored_live_reads(monkeypatch):
+    from inqtrix.auth.permissions import AuthorizationService
+    from inqtrix.runs.event_tail import TailHub
+
+    for name in ("__init__", "join", "_woken"):
+        monkeypatch.setattr(TailHub, name, getattr(TailHub, name))
+    monkeypatch.setattr(
+        AuthorizationService, "authorization_generation", AuthorizationService.authorization_generation
+    )
+
+
+def test_a_tail_reads_once_per_wake_however_many_watch(probes_module, restored_live_reads, monkeypatch):
+    from inqtrix.runs import event_tail
+    from inqtrix.runs.event_tail import TailHub, TailKey
+    from inqtrix.runs.live_channel import Wake
+
+    monkeypatch.setattr(event_tail, "FALLBACK_POLL_SECONDS", 3600.0)
+    probes = probes_module.Probes("api")
+    probes_module.install_live_read_probe(probes)
+
+    async def read(tenant_id, run_id, after, limit):
+        return [{"run_id": run_id, "sequence": after + 1}] if after < 1 else []
+
+    async def scenario() -> list[int]:
+        hub = TailHub(read, job_kind="Native run")
+        viewers = [hub.join(TailKey("default", "run_watched"), head=0) for _ in range(3)]
+        hub.wake(Wake("default", "run_watched", 1))
+        hub.wake(Wake("default", "run_nobody_watches", 1))
+        for _ in range(100):
+            if all(viewer.queue.qsize() for viewer in viewers):
+                break
+            await asyncio.sleep(0.01)
+        sizes = [viewer.queue.qsize() for viewer in viewers]
+        await hub.aclose()
+        return sizes
+
+    assert asyncio.run(scenario()) == [1, 1, 1], "every viewer got the one read's row"
+    assert probes.snapshot()["live_reads"] == {"Native run": {"joins": 3, "reads": 1, "wakes": 1}}
+
+
+def test_the_frame_gates_reads_of_the_generation_are_counted(probes_module, restored_live_reads, monkeypatch):
+    from inqtrix.auth.permissions import AuthorizationService
+
+    async def generation(self, *, tenant_id, user_id):
+        return 7
+
+    monkeypatch.setattr(AuthorizationService, "authorization_generation", generation)
+    probes = probes_module.Probes("api")
+    probes_module.install_live_read_probe(probes)
+    service = AuthorizationService.__new__(AuthorizationService)
+
+    async def three_frames() -> list[int | None]:
+        return [await service.authorization_generation(tenant_id="default", user_id=None) for _ in range(3)]
+
+    assert asyncio.run(three_frames()) == [7, 7, 7]
+    assert probes.snapshot()["gate_reads"] == 3
 
 
 def test_the_worker_probe_samples_the_loop_the_worker_serves_on(probes_module, monkeypatch):
@@ -335,3 +528,38 @@ def test_the_diagnosis_lowers_the_watchdogs_threshold(probes_module, monkeypatch
 
     assert aio._STALL_SECONDS == pytest.approx(0.05)
     assert aio._LAG_PROBE_SECONDS == pytest.approx(0.01)
+
+
+@pytest.mark.asyncio
+async def test_capacity_probe_includes_zero_waits_and_groups_by_root(probes_module, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from inqtrix.harness.contracts import budget
+    from inqtrix.providers import attempts
+
+    probe = probes_module.Probes("worker")
+    monkeypatch.setattr(attempts, "_admission", attempts._admission)
+    monkeypatch.setattr(attempts, "_after_attempt", attempts._after_attempt)
+    report = SimpleNamespace(latest=SimpleNamespace(root_run_id="shared-root"))
+    monkeypatch.setattr(budget, "current_budget_report", lambda: report)
+    probes_module.install_capacity_probe(probe)
+    key = attempts.CapacityKey("test", "test")
+    with attempts._admission(key, attempts.CapacityClass.ANSWER):
+        pass
+    assert probe.capacity is None
+    probe.capacity = {}
+    with attempts._admission(key, attempts.CapacityClass.ANSWER):
+        pass
+    with attempts._admission(key, attempts.CapacityClass.ANSWER) as waiting:
+        waiting("concurrency", 1)
+        await asyncio.sleep(0.002)
+    attempts._after_attempt([], attempts.AttemptOutcome("ok"))
+    attempts._after_attempt([], attempts.AttemptOutcome("failed", sent=False))
+    probe.capacity, readings = None, probe.capacity
+    digest = hashlib.sha256(b"shared-root").hexdigest()
+    assert list(readings) == [digest]
+    # Even a pre-acceptance 429 without usage was a physical attempt.
+    assert readings[digest]["attempts"] == 2
+    immediate, delayed = readings[digest]["waits"]
+    assert immediate == 0 and delayed > 0

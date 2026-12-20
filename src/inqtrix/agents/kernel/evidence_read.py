@@ -436,8 +436,8 @@ READING_RECORD_METHOD = (
     "spans_chunks (verbatim, but across two stored text sections), "
     "chunk_unverified (verbatim, but no stored section with a verified position "
     "holds it), chunk_stale (only a section of an older version holds it). "
-    "windows_possibly_more: sections of the reading that named the most "
-    "passages one section may contribute, or reported more. absence_blocked_by: "
+    "windows_possibly_more: sections that reached the shared passage limit or the threshold "
+    "for one criterion, or reported more passages. absence_blocked_by: "
     "everything that prevents the statement that these documents hold nothing "
     "further on the subtask's criteria; its row documents_not_selected counts "
     "both the documents not selected and the already_read ones. source_bound "
@@ -462,8 +462,8 @@ ANALYSIS_RECORD_METHOD = (
     "a verified position; verified_sources names those sections. "
     "passages_not_taken_over: named passages that did not become evidence, by "
     "status - not_in_window, too_long, too_short, spans_chunks, chunk_unverified, "
-    "chunk_stale. windows_possibly_more: sections of the reading that named the "
-    "most passages one section may contribute, or reported more. "
+    "chunk_stale. windows_possibly_more: sections that reached the shared passage limit "
+    "or the threshold for one field, or reported more passages. "
     "absence_blocked_by: everything that prevents the statement that these "
     "documents hold nothing further on the fields. source_bound marks a limit of "
     "the stored document version that every re-reading returns again."
@@ -498,7 +498,7 @@ def document_analysis_diagnostic(
     earlier round already read is one.
     """
     from inqtrix.agents.kernel.deps import KernelDeps
-    from inqtrix.untrusted_content import neutralize_fence_delimiters
+    from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters
 
     if not has_reading(report):
         return None
@@ -605,7 +605,7 @@ def build_review_evidence(
     """
     from inqtrix.harness.contracts.ports import PlanNotFound
     from inqtrix.agents.kernel.deps import run_coro
-    from inqtrix.untrusted_content import neutralize_fence_delimiters
+    from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters
 
     words = {"language": language}
     loaded, unavailable = run_coro(load_retained_sources(deps, reference_origins(references)))
@@ -703,7 +703,7 @@ def run_reading_diagnostics(
     source is named by its id.
     """
     from inqtrix.agents.work_profiles import RELEASED_SOURCE_KINDS
-    from inqtrix.untrusted_content import neutralize_fence_delimiters
+    from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters
 
     words = {"language": language}
     diagnostics: list[dict[str, Any]] = []
@@ -733,9 +733,10 @@ def run_reading_diagnostics(
     return diagnostics
 
 
-CALL_RECORD_SCOPES = frozenset({"run_approval", "run_tool_use"})
-"""The scopes of the review diagnostics that record what a run did: its calls and the user's
-decisions on them. Such a record is no source a statement could rest on."""
+CALL_RECORD_SCOPES = frozenset({"run_approval", "run_editor_proposal", "run_tool_use"})
+"""The scopes of the review diagnostics that record what a run did: its calls, its proposals to
+editor documents and the user's decisions on them. Such a record is no source a statement could
+rest on."""
 
 
 def run_tool_use_diagnostic(run_id: str, messages: Iterable[Any], *, language: str) -> dict[str, Any]:
@@ -746,7 +747,7 @@ def run_tool_use_diagnostic(run_id: str, messages: Iterable[Any], *, language: s
     called none gets the record too, so a requirement on the procedure, such as an answer
     without web search, is checkable.
     """
-    from inqtrix.agents.kernel.transcript import failed_tool_message
+    from inqtrix.harness.contracts.markers import failed_tool_message
 
     calls = Counter(
         str(getattr(message, "name", "") or "")
@@ -759,6 +760,44 @@ def run_tool_use_diagnostic(run_id: str, messages: Iterable[Any], *, language: s
         "source_run_id": run_id, "scope": "run_tool_use",
         "values": {"tool_calls": dict(sorted(calls.items()))},
     }
+
+
+def run_editor_proposal_diagnostics(run_id: str, messages: Iterable[Any], *, language: str) -> list[dict[str, Any]]:
+    """What this run proposed to editor documents, one review diagnostic per proposal that ran.
+
+    Read from the record a proposal's own result carries
+    (:data:`~inqtrix.agents.kernel.projections.editor.EDITOR_PROPOSAL_RECORD`): the document, the
+    content mode the run's read of it found and the edits of the executed call. The review can check
+    what a proposal adds or replaces and that it changes nothing else. A call that failed or that
+    the user refused carries no such record.
+    """
+    from inqtrix.agents.kernel.projections.editor import EDITOR_PROPOSAL_RECORD
+    from inqtrix.harness.contracts.markers import failed_tool_message
+    from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters
+
+    words = {"language": language}
+    diagnostics: list[dict[str, Any]] = []
+    for message in messages:
+        artifact = getattr(message, "artifact", None)
+        record = artifact.get(EDITOR_PROPOSAL_RECORD) if isinstance(artifact, dict) else None
+        if not isinstance(record, dict) or getattr(message, "type", "") != "tool" or failed_tool_message(message):
+            continue
+        document_id = str(record.get("document_id") or "")
+        call_id = str(getattr(message, "tool_call_id", "") or "")
+        diagnostics.append({
+            "basis_id": f"{DIAGNOSTIC_BASIS_PREFIX}{run_id}:editor_proposal:{call_id}",
+            "title": t(
+                words, "review_diagnostic_run_editor_proposal",
+                title=neutralize_fence_delimiters(str(record.get("title") or "") or document_id),
+            ),
+            "source_run_id": run_id, "scope": "run_editor_proposal",
+            "values": {
+                "document_id": document_id,
+                "content_mode": str(record.get("content_mode") or ""),
+                "edits": list(record.get("edits") or []),
+            },
+        })
+    return diagnostics
 
 
 def run_approval_diagnostics(run_id: str, approvals: Iterable[Any], *, language: str) -> list[dict[str, Any]]:
@@ -804,7 +843,8 @@ def run_analysis_diagnostics(
     evidence ledger: a record's verified sources are the entries its
     findings name. The title is the run's own objective, shortened.
     """
-    from inqtrix.text import LOG_CUT_MARKER, shorten_visibly
+    from inqtrix.harness.contracts.shortening import shorten_visibly
+    from inqtrix.text import LOG_CUT_MARKER
 
     ledger = [dict(ref) for ref in references]
     diagnostics: list[dict[str, Any]] = []

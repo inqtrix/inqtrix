@@ -81,6 +81,25 @@ test('a card names the figures its run reported, and the bar of its statements s
   await expect(dental.locator('.inqtrix-card-text')).not.toContainText('E13')
 })
 
+test('the opened report copies Markdown with one source list and without file metadata', async ({ page }) => {
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { document.documentElement.dataset.testCopy = value } },
+      configurable: true,
+    })
+  })
+  await openDental(page)
+  const menu = await openMenu(page, page.locator('[data-page-head]'))
+  await menu.getByRole('menuitem', { exact: true, name: 'Markdown kopieren' }).click()
+  const value = await page.locator('html').getAttribute('data-test-copy')
+  expect(value).toContain('## Executive Summary')
+  expect(value).not.toContain('ai_producer:')
+  expect(value).not.toContain('#kref-')
+  expect(value?.match(/^## Quellen$/gm)).toHaveLength(1)
+  expect(value?.match(/^- \[\d+\] /gm)).toHaveLength(17)
+  expect(value).toContain('https://www.llv.li/')
+})
+
 test('a report opens as a page: the four figures under the question, the report in the document style without separating lines', async ({ page }) => {
   await openDental(page)
   const path = page.getByRole('navigation', { name: 'Pfad' })
@@ -219,23 +238,23 @@ test('a citation opens its source in the sheet with the straight mark, its marks
   await openDental(page)
   const address = page.url()
   const report = page.locator('[data-research-report]')
-  await report.getByRole('link', { exact: true, name: 'E13' }).first().click()
+  await report.getByRole('link', { exact: true, name: '[1]' }).first().click()
   await expect(sheet(page).getByRole('radio', { name: 'Quellen' })).toHaveAttribute('aria-checked', 'true')
   expect(page.url()).toBe(address)
   const row = sheet(page).locator('[data-research-source="E13"]')
   await expect(row).toHaveAttribute('data-focused', '')
   await expect(row).toContainText('llv.li')
-  await expect(row).toContainText('nicht eingeordnet · 10× zitiert')
+  await expect(row).toContainText('nicht eingeordnet · 9× zitiert')
   expect(await row.evaluate((element) => getComputedStyle(element).backgroundImage)).toContain('linear-gradient')
   await expect(row.getByRole('link', { name: 'Seite öffnen' })).toHaveAttribute('href', /llv\.li/)
   const lit = report.locator('a[data-cited-lit]')
-  await expect(lit).toHaveCount(10)
-  expect(new Set(await lit.allTextContents())).toEqual(new Set(['E13']))
+  await expect(lit).toHaveCount(9)
+  expect(new Set(await lit.allTextContents())).toEqual(new Set(['[1]']))
   // Another source takes the mark and the lights; another view puts them out.
   await sheet(page).locator('[data-research-source="E2"] button').first().click()
   await expect(sheet(page).locator('[data-research-source="E2"]')).toHaveAttribute('data-focused', '')
   await expect(row).not.toHaveAttribute('data-focused', '')
-  await expect.poll(async () => [...new Set(await lit.allTextContents())]).toEqual(['E2'])
+  await expect.poll(async () => [...new Set(await lit.allTextContents())]).toEqual(['[2]'])
   await sheet(page).getByRole('radio', { name: 'Überblick' }).click()
   await expect(lit).toHaveCount(0)
 })
@@ -265,7 +284,7 @@ test('the menu of a report exports it as Markdown with its notice and switches i
   const head = page.locator('[data-page-head]')
   let menu = await openMenu(page, head)
   // "Dazu fragen" has its button in the head; the menu does not say it twice.
-  await expect(menu.getByRole('menuitem')).toHaveText(['Markdown exportieren', 'Word exportieren', 'Freigeben', 'Löschen'])
+  await expect(menu.getByRole('menuitem')).toHaveText(['Markdown kopieren', 'Markdown exportieren', 'Word exportieren', 'Freigeben', 'Löschen'])
   await expect(head.locator('[data-research-ask]')).toBeVisible()
   const offer = menu.getByRole('menuitemcheckbox', { name: 'Im @-Menü anbieten' })
   await expect(offer).toHaveAttribute('aria-checked', 'true')
@@ -513,7 +532,7 @@ test('the report of a research of the Agent Desk opens its sources at a citation
   await expect(mark).toBeInViewport()
 
   // A citation opens its source; a passage of the knowledge says it is one.
-  await report.locator('a', { hasText: /^K2$/ }).first().click()
+  await report.locator('a[href="#kref-K2"]').first().click()
   await expect(sheet).toHaveAttribute('data-research-sheet', 'sources')
   const knowledge = sheet.locator('[data-research-source="K2"]')
   await expect(knowledge).toHaveAttribute('data-focused', '')

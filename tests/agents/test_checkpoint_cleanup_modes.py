@@ -13,8 +13,8 @@ import time
 
 import pytest
 
-from inqtrix.agents.checkpointing import acleanup_run_checkpoint, cleanup_run_checkpoint
-from inqtrix.core.constants import AGENT_MODE_IDS, AGENT_RUN_MODE_IDS
+from inqtrix.runs.checkpointing import acleanup_run_checkpoint, cleanup_run_checkpoint
+from inqtrix.constants import AGENT_MODE_IDS, AGENT_RUN_MODE_IDS
 from inqtrix.exceptions import RunCleanupFailed
 
 

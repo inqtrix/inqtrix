@@ -10,21 +10,19 @@ them, independent of which authorized user originally submitted the job.
 
 from __future__ import annotations
 
-import asyncio
 from functools import partial
-from queue import Empty
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from inqtrix import aio
 from inqtrix.auth.permissions import SharePermission
 from inqtrix.auth.principal import (
     Principal,
     UserContext,
-    resolve_live_principal,
 )
+from inqtrix.auth.principal_generation import PrincipalChangedError
 from inqtrix.knowledge.stores.ports import CollectionNotFound, KnowledgeError
 from inqtrix.quota.models import QuotaDimension
 from inqtrix.runs.indexing_records import (
@@ -35,9 +33,12 @@ from inqtrix.runs.indexing_records import (
     IndexingResumeUnavailable,
 )
 from inqtrix.runs.shared import format_sse_event
+from inqtrix.server.event_stream import event_stream_response, live_frames
 from inqtrix.server.routers import quota_admission
+from inqtrix.server.routers.runs import event_sequence
 from inqtrix.server.stream_authorization import (
-    GenerationGatedFrameAuthorization,
+    live_user_context,
+    viewer_frame_gate,
 )
 from inqtrix.services.indexing_service import ReindexUnsupported
 from inqtrix.services.request_parsing import (
@@ -54,6 +55,39 @@ INDEX_ID_MAX_CHARS = 200
 """The longest ``index_id`` a reindex request may name; it is job metadata that comes back in the job record."""
 
 
+async def authorized_job(
+    job_store: Any,
+    knowledge_service: Any,
+    job_id: str,
+    *,
+    visible_to: UserContext | None,
+    require_edit: bool = False,
+) -> dict[str, Any]:
+    """Resolve one job through its parent collection authority: viewers may read it, editors change it.
+
+    Raises:
+        IndexingJobNotFound: The job is unknown, or *visible_to* may not see (or with *require_edit*,
+            edit) its collection.
+    """
+    try:
+        summary = await job_store.aget(job_id)
+        collection = await knowledge_service.knowledge.store.get_collection(
+            str(summary["collection_id"])
+        )
+        await knowledge_service.collection_access(
+            collection,
+            visible_to,
+            minimum=(
+                SharePermission.EDIT
+                if require_edit
+                else SharePermission.VIEW
+            ),
+        )
+    except (CollectionNotFound, IndexingJobNotFound, KeyError) as exc:
+        raise IndexingJobNotFound(job_id) from exc
+    return summary
+
+
 def build_router(container: "AppContainer") -> APIRouter:
     """Bind the indexing-operation routes against the container.
 
@@ -63,7 +97,6 @@ def build_router(container: "AppContainer") -> APIRouter:
             fallback (mirrors the knowledge router).
     """
     indexing_service = container.indexing_service
-    lanes = container.execution_lanes
     knowledge_service = container.knowledge_service
     if indexing_service is None or knowledge_service is None:
         raise RuntimeError(
@@ -75,31 +108,7 @@ def build_router(container: "AppContainer") -> APIRouter:
     principal_dep = container.principal_dependency
     user_context_dep = container.user_context_dependency
     quota_service = container.quota_service
-
-    async def _authorized_job(
-        job_id: str,
-        *,
-        visible_to: UserContext | None,
-        require_edit: bool = False,
-    ) -> dict[str, Any]:
-        """Resolve one job through its parent collection authority."""
-        try:
-            summary = await job_store.aget(job_id)
-            collection = await knowledge_service.knowledge.store.get_collection(
-                str(summary["collection_id"])
-            )
-            await knowledge_service.collection_access(
-                collection,
-                visible_to,
-                minimum=(
-                    SharePermission.EDIT
-                    if require_edit
-                    else SharePermission.VIEW
-                ),
-            )
-        except (CollectionNotFound, IndexingJobNotFound, KeyError) as exc:
-            raise IndexingJobNotFound(job_id) from exc
-        return summary
+    _authorized_job = partial(authorized_job, job_store, knowledge_service)
 
     @router.post("/v1/knowledge/collections/{collection_id}/reindex")
     async def start_reindex(
@@ -348,17 +357,17 @@ def build_router(container: "AppContainer") -> APIRouter:
         principal: Principal = Depends(principal_dep),
         visible_to: UserContext | None = Depends(user_context_dep),
     ):
-        """Resume after ``Last-Event-ID`` and stream live job events."""
-        raw_cursor = (req.headers.get("last-event-id") or "0").strip()
-        try:
-            after_sequence = int(raw_cursor)
-        except ValueError:
-            return error_response(
-                400,
-                "Invalid event cursor",
-                "invalid_request_error",
-            )
-        if after_sequence < 0:
+        """Resume after ``Last-Event-ID`` and stream live job events.
+
+        The stream ends after its replay when the job had sent its last
+        event. The live frames come from the indexing store's tail, one read
+        per job for every viewer of this process, and pass the frame gate one
+        by one.
+        """
+        # The cursor is read as on the run stream: ASCII digits up to the largest sequence.
+        raw_cursor = req.headers.get("last-event-id")
+        after_sequence = 0 if raw_cursor is None else event_sequence(raw_cursor)
+        if after_sequence is None:
             return error_response(
                 400,
                 "Invalid event cursor",
@@ -366,24 +375,9 @@ def build_router(container: "AppContainer") -> APIRouter:
             )
         try:
             workspace_id_from_request(req)
-            authorized_summary = await _authorized_job(
+            await _authorized_job(
                 job_id,
                 visible_to=visible_to,
-            )
-            terminal_already_seen = (
-                str(authorized_summary.get("status"))
-                in {
-                    "completed",
-                    "failed",
-                    "cancelled",
-                    "paused_dependency",
-                    "paused_validation",
-                    "superseded",
-                    "ready_raw_by_user_choice",
-                    "expired",
-                }
-                and after_sequence
-                >= int(authorized_summary.get("last_event_sequence") or 0)
             )
             subscription = await job_store.asubscribe(
                 job_id,
@@ -397,100 +391,46 @@ def build_router(container: "AppContainer") -> APIRouter:
         async def _event_generator():
             async def _full_frame_check() -> bool:
                 try:
-                    current = await resolve_live_principal(principal_dep, req)
-                    if (
-                        current.user_id != principal.user_id
-                        or current.kind != principal.kind
-                        or current.tenant_id != principal.tenant_id
-                        or current.session_id != principal.session_id
-                        or current.pat_id != principal.pat_id
-                        or current.scopes != principal.scopes
-                    ):
-                        return False
-                    live_visible_to = (
-                        await container.permission_service.resolve_user_context(
-                            current
-                        )
+                    live_visible_to = await live_user_context(
+                        principal_dep, req, principal, container.permission_service
                     )
                     await _authorized_job(
                         job_id,
                         visible_to=live_visible_to,
                     )
-                except (HTTPException, IndexingJobNotFound):
+                except (HTTPException, IndexingJobNotFound, PrincipalChangedError):
+                    # A sign-in as another user ends the stream as quietly as a revocation does.
                     return False
                 return True
 
             # One shared gate with the run-stream twin (the two copies had
             # already drifted: this stream lacked the keepalive below).
-            _frame_gate = GenerationGatedFrameAuthorization(
-                full_check=_full_frame_check,
-                read_generation=(
-                    (
-                        lambda: container.permission_service
-                        .authorization_generation(
-                            tenant_id=principal.tenant_id,
-                            user_id=principal.user_id,
-                        )
-                    )
-                    if principal.user_id is not None
-                    else None
-                ),
+            _frame_gate = viewer_frame_gate(
+                container.permission_service, principal, _full_frame_check
             )
 
             async def _authorized_frame() -> bool:
                 return await _frame_gate.allowed()
 
             try:
-                if terminal_already_seen:
-                    return
-                terminal_replayed = False
                 for event in subscription.replay:
                     if not await _authorized_frame():
                         return
-                    yield format_sse_event(event)
-                    terminal_replayed = event.get("type") in TERMINAL_INDEXING_EVENTS
-                if terminal_replayed:
+                    yield format_sse_event(subscription.link(event))
+                # The job had sent its last event when the replay was read,
+                # also for a reconnect at or past it: nothing follows.
+                if subscription.terminal:
                     return
-                loop = asyncio.get_running_loop()
-                next_heartbeat = loop.time() + 5.0
-                while True:
-                    if await req.is_disconnected():
-                        return
-                    try:
-                        # Reader lane, not the shared default pool: a
-                        # busy AI call must never delay event delivery.
-                        event = await loop.run_in_executor(
-                            lanes.streams,
-                            partial(subscription.queue.get, True, 0.5),
-                        )
-                    except Empty:
-                        # Same keepalive contract as the run stream: a
-                        # quiet indexing stream still rechecks
-                        # authorization and feeds proxy read timeouts, or
-                        # revocation latency is unbounded while idle.
-                        if loop.time() >= next_heartbeat:
-                            if not await _authorized_frame():
-                                return
-                            yield ": keepalive\n\n"
-                            next_heartbeat = loop.time() + 5.0
-                        continue
-                    if not await _authorized_frame():
-                        return
-                    yield format_sse_event(event)
-                    next_heartbeat = loop.time() + 5.0
-                    if event.get("type") in TERMINAL_INDEXING_EVENTS:
-                        return
+                # Same keepalive contract as the run stream: a quiet indexing
+                # stream still rechecks authorization and feeds proxy read
+                # timeouts, or revocation latency is unbounded while idle.
+                async for frame in live_frames(
+                    subscription, req, _authorized_frame, TERMINAL_INDEXING_EVENTS
+                ):
+                    yield frame
             finally:
                 subscription.close()
 
-        return StreamingResponse(
-            _event_generator(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
+        return event_stream_response(_event_generator(), on_end=subscription.close)
 
     return router

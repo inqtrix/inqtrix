@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { judgeCompleteReading, judgeRoleRelease } from './document-reading.mjs'
+import { judgeCompleteReading, judgeRoleRelease, toolSucceeded } from './document-reading.mjs'
 
 const original = { kind: 'knowledge_document', id: 'kd_guide', label: 'knowledge original' }
 
@@ -173,4 +173,14 @@ test('a read that failed for another reason is no refusal of the handover', () =
     result_preview: 'Tool error (context.invalid_read): A continuation requires the source version and content fingerprint.',
   }]
   assert.deepEqual(judgeRoleRelease([guide], [], finished), { status: 'passed', reread: [], refused: [] })
+})
+
+test('an original read cannot stand in for a failed search', () => {
+  const events = [
+    { type: 'inqtrix.agent.tool.started', data: { tool: 'search_context' } },
+    { type: 'inqtrix.agent.tool.finished', data: { tool: 'search_context', outcome: 'error' } },
+    { type: 'inqtrix.agent.tool.finished', data: { tool: 'read_context', outcome: 'ok' } },
+  ]
+  assert.equal(toolSucceeded(events, 'search_context'), false)
+  assert.equal(toolSucceeded(events, 'read_context'), true)
 })

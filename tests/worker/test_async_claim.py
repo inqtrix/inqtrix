@@ -48,7 +48,7 @@ class _ClaimOnly(BaseWorkerLoop):
     def _entity_id(self, job) -> str:
         return job.run_id
 
-    async def _stale_dispatch(self) -> list[tuple[str, str]]:
+    async def _stale_dispatch(self, *, older_than_seconds: float) -> list[tuple[str, str]]:
         return []
 
     async def _cancel_requested(self, watched: dict[str, str]) -> set[str]:
@@ -169,3 +169,26 @@ async def test_a_reclaim_leaves_what_it_cannot_start(stream) -> None:
         await thief.aclose()
 
 
+
+
+@pytest.mark.asyncio
+async def test_any_lane_wakes_an_idle_worker_without_overclaiming(stream):
+    from inqtrix.harness.contracts.capacity import TierLane
+
+    queue = _queue(stream=stream)
+    try:
+        await queue.ensure_group()
+        claim = asyncio.create_task(queue.claim_new(block_ms=5000, count=1))
+        await asyncio.sleep(0.1)
+        async with queue._client.pipeline() as pipe:
+            for lane in TierLane:
+                pipe.xadd(queue.stream_for(lane), {"run_id": lane.value, "tenant_id": "default"})
+            await pipe.execute()
+        (first,) = await asyncio.wait_for(claim, 2)
+        assert first.run_id == TierLane.CONTINUATION.value
+        assert (await queue.group_info())["pending"] == 1
+        await queue.heartbeat([first.message_id])
+        await queue.ack(first.message_id)
+        assert len(await queue.claim_new(block_ms=100, count=9)) == 3
+    finally:
+        await queue.aclose()

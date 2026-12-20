@@ -1,6 +1,6 @@
 import type { TranslationDictionary } from '@/i18n/translations'
+import { operationName } from './presentation/operationDescriptors'
 import { countLabel } from '@/i18n/plural'
-import { formatDuration } from '@/lib/time'
 import { effortLevelLabel } from '@/lib/modelCard'
 
 import type {
@@ -59,47 +59,53 @@ export function artifactClaimMarks(
   return outcome.marks.filter((mark) => mark.outputId === outputId)
 }
 
-/** Seconds of silence before the run line names the age of the newest
- * update: a busy run stays calm, a quiet one says how quiet. */
-export const RUN_CLOCK_QUIET_SECONDS = 20
-/** Without any new update for this long the line says so plainly — a
- * neutral state, never a cancel. */
-export const RUN_CLOCK_STALE_SECONDS = 60
+/** Seconds without any event before the run's status says that nothing new
+ * came — a neutral line, never a cancel. */
+export const RUN_QUIET_SECONDS = 60
 
 /**
- * What the run line's clock shows at *now* (server seconds): the elapsed
- * time since the server's run start and, after a quiet stretch, the age of
- * the newest update — its own events and its children's. While the run
- * waits for the user, the age is not counted against it. `null` when no
- * start is known yet.
+ * The seconds the run line's clock shows at *now* (server seconds): while the
+ * run waits for the person (*waitingSince*, from the row that parked it), how
+ * long this wait has lasted; otherwise how long the run has worked since the
+ * server started it, its ended waits for the person left out. `null` while no
+ * start is known.
  */
-export function runClockParts(
-  {
-    lastProgressAt,
-    now,
-    startedAt,
-    waiting,
-  }: {
-    lastProgressAt: number | undefined
-    now: number
-    startedAt: string | undefined
-    waiting: boolean
-  },
-  t: TranslationDictionary,
-): { elapsed: string; note: string } | null {
+export function runClockSeconds({
+  now,
+  startedAt,
+  waitedSeconds,
+  waitingSince,
+}: {
+  now: number
+  startedAt: string | undefined
+  waitedSeconds: number | undefined
+  waitingSince: number | undefined
+}): number | null {
+  if (waitingSince !== undefined) return Math.max(0, Math.floor(now - waitingSince))
   if (!startedAt) return null
-  const elapsed = Math.floor(now - Date.parse(startedAt) / 1000)
-  if (!Number.isFinite(elapsed)) return null
-  const age = lastProgressAt === undefined
-    ? undefined
-    : Math.max(0, Math.floor(now - lastProgressAt))
-  const note = waiting || age === undefined || age < RUN_CLOCK_QUIET_SECONDS
-    ? ''
-    : (age >= RUN_CLOCK_STALE_SECONDS
-      ? t.agent.timeline.noNewProgress
-      : t.agent.timeline.lastProgressAgo
-    ).replace('{duration}', () => formatDuration(age))
-  return { elapsed: formatDuration(Math.max(0, elapsed)), note }
+  const worked = now - Date.parse(startedAt) / 1000 - (waitedSeconds ?? 0)
+  return Number.isFinite(worked) ? Math.max(0, Math.floor(worked)) : null
+}
+
+/**
+ * The whole minutes the run has gone without any event at *now* (server
+ * seconds), counted from the newest event's own time (`lastProgressAt`):
+ * its own and its children's rows, its live text, its progress. `null`
+ * before {@link RUN_QUIET_SECONDS}, without any event, and while the run
+ * waits for the person — a wait is no silence.
+ */
+export function runQuietMinutes({
+  lastProgressAt,
+  now,
+  waiting,
+}: {
+  lastProgressAt: number | undefined
+  now: number
+  waiting: boolean
+}): number | null {
+  if (waiting || lastProgressAt === undefined) return null
+  const quiet = now - lastProgressAt
+  return quiet >= RUN_QUIET_SECONDS ? Math.floor(quiet / 60) : null
 }
 
 /** The narration slot of the kernel's review pass: one deterministic id per
@@ -107,20 +113,31 @@ export function runClockParts(
  * review or its revision runs; its closing text is the outcome's summary. */
 export const KERNEL_REVIEW_NARRATION_ID = 'kernel_deep_review'
 
-/** Whether the answer block states the run's outcome itself — under a ready
- * answer the run delivered (`RunOutcomeLine`). Then that is the one place
- * the reader finds the review's sentence; the recap and the review's
- * closing narration stay quiet instead of saying it again. */
-export function answerStatesOutcome(
-  run: Pick<AgentRunRecord, 'artifactOrder' | 'artifacts' | 'outcome'>,
-): boolean {
-  const answerId = run.artifactOrder.find(
-    (artifactId) => run.artifacts[artifactId]?.kind === 'answer',
-  )
-  const answer = answerId ? run.artifacts[answerId] : undefined
-  return Boolean(
-    answer && answer.status === 'ready' && documentOutcome(run.outcome, answer),
-  )
+export function answerArtifact(run: Pick<AgentRunRecord, 'artifactOrder' | 'artifacts'>) {
+  const id = run.artifactOrder.find(key => run.artifacts[key]?.kind === 'answer')
+  return id ? run.artifacts[id] : undefined
+}
+
+// The ready event names the published revision before its text has
+// necessarily arrived. The answer and its verdict share that boundary.
+export function isPublishedAnswer(answer: AgentArtifactRecord | undefined): boolean {
+  return answer?.status === 'ready'
+    && answer.publicationNeedsReconcile !== true
+    && answer.contentMarkdown !== undefined
+}
+
+/**
+ * The complete review belongs with the delivered answer. During the
+ * fetch of its text the recap holds it. Without an answer, or after a
+ * user edit, the recap keeps its plain summary and a document stands alone.
+ */
+export function answerReviewLocation(
+  run: Pick<AgentRunRecord, 'artifactOrder' | 'artifacts' | 'outcome' | 'status'>,
+): 'answer' | 'recap' | undefined {
+  const answer = answerArtifact(run)
+  if (!answer || !documentOutcome(run.outcome, answer)) return undefined
+  if (isPublishedAnswer(answer)) return 'answer'
+  return run.status === 'completed' ? 'recap' : undefined
 }
 
 /**
@@ -132,7 +149,11 @@ export function answerStatesOutcome(
 export type AgentRecapOutcome = { summary: string } | 'missing' | 'none'
 
 export type AgentRunCompletionRecap = {
+  /** How long the run worked: its time from start to end, its waits for the
+   * person left out. */
   elapsedSeconds: number | undefined
+  /** How long it waited for the person, where that makes a second or more. */
+  waitedSeconds: number | undefined
   referenceCount: number
   outcome: AgentRecapOutcome
 }
@@ -174,6 +195,7 @@ export function agentRunCompletionRecap(
     | 'lastSequence'
     | 'outcome'
     | 'status'
+    | 'waitedSeconds'
   >,
   memo: AgentArtifactRecord | undefined,
 ): AgentRunCompletionRecap {
@@ -190,27 +212,25 @@ export function agentRunCompletionRecap(
       && run.lastSequence > 0
       ? 'missing'
       : 'none'
+  // The time the run waited for the person is no work of the run; the
+  // stored rows that parked it say how long it waited.
+  const waited = run.waitedSeconds ?? 0
   return {
-    elapsedSeconds: run.elapsedSeconds,
+    elapsedSeconds: run.elapsedSeconds === undefined ? undefined : Math.max(0, run.elapsedSeconds - waited),
+    waitedSeconds: Math.round(waited) >= 1 ? waited : undefined,
     referenceCount: memo?.refsCount ?? 0,
     outcome,
   }
 }
 
-/**
- * What a run calls its Stufe, in the header of its question and in its
- * settings line: the recorded Stufe first. A run without one that ran with
- * the legacy deep depth says "Deep" — that depth had no budgets of a Stufe,
- * so "Tief" would claim budgets the run never had. Otherwise nothing.
- * `deep` marks the deep end of the ladder for the header's accent.
- */
+/** Only a recorded execution tier belongs in the run header and recap. */
 export function runTierBadge(
-  run: Pick<AgentRunRecord, 'agentTier' | 'depth'>,
+  run: Pick<AgentRunRecord, 'agentTier'>,
   t: TranslationDictionary,
 ): { deep: boolean; label: string } | null {
   const tier = agentTierIdOf(run.agentTier)
   if (tier) return { deep: tier === 'tief', label: tierLabel(tier, t) }
-  return run.depth === 'deep' ? { deep: true, label: t.agent.composer.deep } : null
+  return null
 }
 
 /**
@@ -226,7 +246,7 @@ export function runTierBadge(
 export function runSettingsSummary(
   run: Pick<
     AgentRunRecord,
-    'agentTier' | 'autonomy' | 'depth' | 'modelResolution' | 'snapshot'
+    'agentTier' | 'autonomy' | 'modelResolution' | 'snapshot'
   > & Partial<Pick<AgentRunRecord, 'children'>>,
   t: TranslationDictionary,
 ): string[] {
@@ -240,9 +260,9 @@ export function runSettingsSummary(
   if (model) parts.push(model)
   const effort = execution?.reasoningEffort ?? run.modelResolution?.effort
   if (effort) {
-    parts.push(
-      t.agent.timeline.recapEffort.replace('{level}', () => effortLevelLabel(effort)),
-    )
+    const levels = t.agent.timeline.effortLevels
+    const level = Object.hasOwn(levels, effort) ? levels[effort as keyof typeof levels] : effortLevelLabel(effort)
+    parts.push(t.agent.timeline.recapEffort.replace('{level}', () => level))
   }
   if (!execution) return parts
   parts.push(
@@ -260,6 +280,20 @@ export function runSettingsSummary(
     parts.push(scope ? `${searches} (${scope})` : searches)
   } else {
     parts.push(t.agent.timeline.recapKnowledgeOff)
+  }
+  const labels = t.agent.overview
+  const reason = execution.consentReason
+  if (reason?.startsWith('explicit_')) parts.push(labels.stateThisMessage)
+  if (reason === 'autonomous_policy') parts.push(labels.autoConsent)
+  if (reason === 'permission_policy' && !run.autonomy) parts.push(labels.policyConsent)
+  if (execution.toolGrants.length) {
+    parts.push(`${labels.rowRunGrants} ${execution.toolGrants.map((tool) => operationName(tool, t)).join(', ')}`)
+  }
+  for (const [key, label] of [['steps', labels.rowSteps], ['tool_calls', labels.rowToolCalls], ['tokens', labels.rowTokens]]) {
+    if (key === 'tokens' && run.snapshot?.budget?.run_token_ceiling) continue
+    if (key === 'tool_calls' && run.snapshot?.budget?.meters.tool_calls) continue
+    const limit = execution.limits[key]
+    if (limit && limit.used !== null) parts.push(`${label} ${limit.used} / ${limit.limit}`)
   }
   return parts
 }
@@ -431,45 +465,4 @@ function knowledgeScopeLabel(
     )
   }
   return ''
-}
-
-/**
- * How long ago the task list was reported, when the run has moved on
- * since — else `null`.
- *
- * The list only changes when the model calls `write_todos`. A delegation
- * is ONE tool call that can own the run for tens of minutes, so a list
- * written before it kept naming a finished step as the current one: in
- * the run that motivated this, "structuring the assignment" stood as
- * in-progress for fifty minutes while a whole mission ran beneath it.
- *
- * The surface does not guess whether the list is still true. It states
- * the fact — when it was last reported — and lets the reader judge.
- * Nothing newer than the list means nothing to add.
- */
-export function agentTodoReportAge(
-  todosAt: number | undefined,
-  stepLog: readonly Pick<AgentStepEntry, 'at'>[],
-  now: number,
-  childActivityAt = 0,
-): number | null {
-  if (!todosAt) return null
-  const newestStep = stepLog.reduce(
-    (latest, entry) => (entry.at > latest ? entry.at : latest),
-    0,
-  )
-  // A delegation adds no step rows for minutes while its child works;
-  // the child's projections are that work, so the list is stale then too.
-  if (Math.max(newestStep, childActivityAt) <= todosAt) return null
-  return Math.max(0, Math.round(now - todosAt))
-}
-
-/** Newest `child.progress` arrival across a run's delegated children. */
-export function latestChildActivity(
-  children: Readonly<Record<string, { updatedAt?: number }>>,
-): number {
-  return Object.values(children).reduce(
-    (latest, child) => Math.max(latest, child.updatedAt ?? 0),
-    0,
-  )
 }

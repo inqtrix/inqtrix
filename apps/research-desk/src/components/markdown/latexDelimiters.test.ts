@@ -15,8 +15,7 @@ describe('normalizeLatexDelimiters', () => {
   })
 
   it('keeps an escaped bracket inside a sentence as the literal bracket it is', () => {
-    // The kernel escapes brackets in reference titles; a title is not an
-    // equation. This is the regression that motivated the rewrite.
+    // Escaped brackets in reference titles must render as literal text.
     const line = '- [W1] Lagebericht \\[2024\\] der Bundesnetzagentur'
     expect(normalizeLatexDelimiters(line)).toBe(line)
   })

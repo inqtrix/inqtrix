@@ -21,7 +21,7 @@ from inqtrix.storage.db import tenant_session
 from inqtrix.storage.usage_orm import llm_usage
 from inqtrix.usage.grouping import (
     USAGE_GROUP_DEFAULT,
-    normalize_usage_group_by,
+    usage_bucket_keys,
 )
 from inqtrix.usage.models import UsageRow
 
@@ -60,6 +60,9 @@ class PostgresUsageStore:
                             "request_count": row.request_count,
                             "duration_ms": row.duration_ms,
                             "outcome": row.outcome,
+                            "usage_status": row.usage_status,
+                            "search_tool": row.search_tool,
+                            "search_tool_calls": row.search_tool_calls,
                             "created_at": row.created_at,
                         }
                         for row in tenant_rows
@@ -104,24 +107,30 @@ class PostgresUsageStore:
 
         ``group_by`` is a tuple against the whitelist
         ``user_id | model | feature | operation | run_id``. The default pairs
-        model with operation because pricing needs exactly that pair: the
-        price catalogue is chosen by operation, the rate by model.
+        model with operation. Pricing groups retain the measurement status,
+        tariff and the distinction between absent and reported tool counts.
 
         ``run_id``/``user_id`` narrow the set to one run or one person —
         answering "what did this cost" without a second reader.
         """
-        keys = normalize_usage_group_by(group_by)
+        keys = usage_bucket_keys(group_by)
         columns = [llm_usage.c[key] for key in keys]
+        # A sum ignores NULL. Keep missing counts separate so they cannot
+        # disappear into a measured total for the same model and tool.
+        pricing = "search_tool" in keys
+        units = llm_usage.c.search_tool_calls
+        groups = [*columns, units.is_(None)] if pricing else columns
         stmt = (
             sa.select(
                 *columns,
+                sa.func.sum(units).label("search_tool_calls"),
                 sa.func.sum(llm_usage.c.input_tokens).label("input_tokens"),
                 sa.func.sum(llm_usage.c.output_tokens).label("output_tokens"),
                 sa.func.sum(llm_usage.c.request_count).label("request_count"),
             )
             .where(llm_usage.c.tenant_id == tenant_id)
-            .group_by(*columns)
-            .order_by(*columns)
+            .group_by(*groups)
+            .order_by(*groups)
         )
         if since is not None:
             stmt = stmt.where(llm_usage.c.created_at >= since)
@@ -143,6 +152,8 @@ class PostgresUsageStore:
                         key: ("" if row[i] is None else str(row[i]))
                         for i, key in enumerate(keys)
                     },
+                    **({"search_tool_calls": int(row.search_tool_calls) if row.search_tool_calls is not None else None}
+                       if pricing else {}),
                     "input_tokens": int(row.input_tokens or 0),
                     "output_tokens": int(row.output_tokens or 0),
                     "request_count": int(row.request_count or 0),

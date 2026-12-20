@@ -5,7 +5,7 @@ with a freshly built agent over the same checkpointer. The thinking block of the
 turn that asked for the tool must reach the next model call byte for byte, and
 the checkpointer, with the server's strict type list, must load nothing as
 raw data. The answers follow the Claude API documentation and the Bedrock user
-guide; no live call checked them.
+guide.
 """
 
 from __future__ import annotations
@@ -21,14 +21,15 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from inqtrix.agents.checkpointing import blocked_checkpoint_types, checkpoint_serializer
-from inqtrix.agents.harness import build_kernel_agent
-from inqtrix.agents.kernel.chat_bridge import build_tool_chat_model
+from inqtrix.runs.checkpointing import blocked_checkpoint_types, checkpoint_serializer
+from inqtrix.harness.runtime.graph_build import build_kernel_agent
+from inqtrix.harness.runtime.model_bridge import build_tool_chat_model
 from inqtrix.providers.anthropic import AnthropicLLM
 from tests.providers import test_native_tool_calls_anthropic as anthropic_wire
 from tests.providers import test_native_tool_calls_bedrock as bedrock_wire
 from tests.providers import test_openai_responses as responses_wire
-from tests._process_loop import AwaitedRunnable
+from tests._process_loop import AwaitedRunnable, limited
+from inqtrix.agents.prompts import KERNEL_TODO_TEXTS
 
 QUESTION = {"messages": [{"role": "user", "content": "Was gilt für die Haftung?"}]}
 APPROVE = Command(resume={"decisions": [{"type": "approve"}]})
@@ -47,8 +48,9 @@ def _agent(llm: Any, saver: InMemorySaver) -> Any:
         system_prompt="You are the research kernel.",
         interrupt_on={"lookup": True},
         checkpointer=saver,
-        max_tool_calls=2,
-    ))
+        tool_budget=True,
+        todo_texts=KERNEL_TODO_TEXTS,
+    ), context=limited(2))
 
 
 def _park_and_resume(first_llm: Any, second_llm: Any) -> list[tuple[str, str]]:
@@ -85,6 +87,7 @@ def test_a_claude_thinking_block_reaches_the_next_call_unchanged_across_an_appro
 
 
 @pytest.mark.parametrize("block", [bedrock_wire.REASONING, bedrock_wire.REDACTED], ids=["reasoning", "redacted"])
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_a_bedrock_reasoning_block_reaches_the_next_call_unchanged_across_an_approval(
     block: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -105,6 +108,7 @@ def test_a_bedrock_reasoning_block_reaches_the_next_call_unchanged_across_an_app
     assert "Fund zu Haftung" in result["toolResult"]["content"][0]["text"]
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_the_encrypted_reasoning_of_a_responses_model_reaches_the_next_call_across_an_approval() -> None:
     """GPT-6 on Azure: the reasoning item goes back in front of the call it led to, after the resume."""
     first_client = responses_wire._FakeClient(

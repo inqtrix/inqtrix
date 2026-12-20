@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from types import SimpleNamespace
 
 import pytest
 
@@ -12,14 +11,14 @@ pytest.importorskip("langchain")
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from inqtrix.agents.context_sources import SOURCE_RECEIPT
+from inqtrix.harness.contracts.segments import CheckpointView
+from inqtrix.harness.contracts.sources import SOURCE_RECEIPT
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
-from inqtrix.agents.kernel.transcript import archive_checkpoint
-from inqtrix.harness.contracts.errors import OperationError
-from inqtrix.exceptions import AgentContextArchiveError
-from inqtrix.harness.contracts.errors import AuthorizationRevoked
+from inqtrix.agents.kernel.deps import KernelDeps
+from inqtrix.agents.kernel.transcript_archive import archive_checkpoint
+from inqtrix.harness.contracts.errors import AgentContextArchiveError, AuthorizationRevoked, OperationError
 from inqtrix.settings import AgentPlatformSettings
+from tests._catalog import declared_trusted_tools
 from tests._segments import SegmentsHost
 from tests._process_loop import run_on_configured_loop
 
@@ -29,13 +28,15 @@ HOST = SegmentsHost()
 def dependencies():
     return KernelDeps(run_id="transcript_run", control=MemoryAgentControlStore(),
         platform=AgentPlatformSettings(), llm=None, model=None, reasoning_effort=None, timeout=10,
+        trusted_tools=declared_trusted_tools(),
         execution=HOST.open(principal=None, run_id="transcript_run"))
 
 
 def snapshot(messages):
-    return SimpleNamespace(values={"messages": messages, "todos": [{"content": "Keep task", "status": "pending"}],
-                                   "kernel_usage": {"prompt_tokens": 15}},
-                           config={"configurable": {"checkpoint_id": "checkpoint-version"}})
+    """The thread's checkpoint as the kernel reads it: the contract's plain view."""
+    return CheckpointView(values={"messages": messages, "todos": [{"content": "Keep task", "status": "pending"}],
+                                  },
+                          checkpoint_id="checkpoint-version")
 
 
 def test_checkpoint_keeps_structured_calls_invalid_arguments_and_exact_tool_body():
@@ -45,6 +46,12 @@ def test_checkpoint_keeps_structured_calls_invalid_arguments_and_exact_tool_body
                   invalid_tool_calls=[{"id": "invalid", "name": "read_context", "args": "{", "error": "Incomplete arguments"}]),
         ToolMessage(content=" \r\nExact result\t ", tool_call_id="valid", name="search_context",
                     artifact={SOURCE_RECEIPT: {"owner_origin_run_ids": ["earlier"]}})]
+    from types import SimpleNamespace
+    from inqtrix.harness.contracts.budget import BudgetMeter, BudgetLimits, BudgetView, RootBudget
+
+    account = RootBudget(tier="test", limits=BudgetLimits()).account(deps.run_id)
+    account = account.model_copy(update={"committed": {BudgetMeter.INPUT_TOKENS: 17}, "held": {BudgetMeter.INPUT_TOKENS: 2}})
+    deps.budget_report = SimpleNamespace(latest=BudgetView.from_account(account, now=0))
     state = snapshot(messages)
     source_id = run_on_configured_loop(archive_checkpoint(deps, state))
     window = asyncio.run(deps.control.read_context_archive(deps.run_id, source_id, include_private=True))
@@ -52,7 +59,7 @@ def test_checkpoint_keeps_structured_calls_invalid_arguments_and_exact_tool_body
     assert body["messages"] == [message.model_dump(mode="json") for message in messages]
     assert body["coverage"] == "checkpoint_messages"
     assert body["todos"] == [{"content": "Keep task", "status": "pending"}]
-    assert body["usage"] == {"prompt_tokens": 15}
+    assert body["usage"] == {"prompt_tokens": 15, "completion_tokens": 0}
     record, _ = asyncio.run(deps.control.get_artifact(deps.run_id, source_id, include_private=True))
     assert record.payload["kernel_transcript"]["owner_origin_run_ids"] == ["earlier"]
     assert run_on_configured_loop(archive_checkpoint(deps, state)) == source_id
@@ -125,7 +132,6 @@ def test_terminal_archive_failure_leaves_real_kernel_checkpoint(monkeypatch):
         assert handle.saver().get_tuple({"configurable": {"thread_id": run_id}}) is not None
         artifacts = client.get(f"/v1/runs/{run_id}/artifacts").json()["data"]
         assert not any(item["kind"] == "answer" for item in artifacts)
-    set_kernel_deps(None)
 
 
 @pytest.mark.parametrize(("exit_setup", "status"), [
@@ -155,7 +161,6 @@ def test_an_ended_run_keeps_its_transcript_and_loses_its_checkpoint(monkeypatch,
             {"configurable": {"thread_id": run_id}}
         )
     assert (ended, len(archives), checkpoint) == (status, 1, None)
-    set_kernel_deps(None)
 
 
 def test_native_run_delete_keeps_anchor_on_cache_failure_and_purges_on_retry(monkeypatch):
@@ -185,32 +190,45 @@ def test_native_run_delete_keeps_anchor_on_cache_failure_and_purges_on_retry(mon
 
 
 def test_transcript_descriptor_names_materials_from_producing_tools_only():
-    """Documents a run transferred become named dependencies; relayed text never does."""
-    from inqtrix.agents.context_sources import MATERIAL_DEPENDENCIES
+    """Documents a run transferred become named dependencies; relayed text never does.
+
+    The same holds for a source receipt: only the message of a tool whose manifest trusts
+    it for receipts names the runs a later reader must still be allowed to read.
+    """
+    from inqtrix.harness.contracts.sources import MATERIAL_DEPENDENCIES
 
     knowledge = {MATERIAL_DEPENDENCIES: {"knowledge_documents": [{"document_id": "kd1", "collection_id": "coll"}]}}
     editor = {MATERIAL_DEPENDENCIES: {"editor_documents": [{"document_id": "ed1", "comment_ids": ["c2", "c1"]}]}}
-    relayed = {MATERIAL_DEPENDENCIES: {"knowledge_documents": [{"document_id": "kd_relayed", "collection_id": "coll"}]}}
+    relayed = {
+        MATERIAL_DEPENDENCIES: {"knowledge_documents": [{"document_id": "kd_relayed", "collection_id": "coll"}]},
+        SOURCE_RECEIPT: {"owner_origin_run_ids": ["run_relayed"]},
+    }
+    context = {SOURCE_RECEIPT: {"owner_origin_run_ids": ["run_read"]}}
     messages = [
         HumanMessage(content="Frage"),
         AIMessage(content="", tool_calls=[
             {"id": "k", "name": "read_project_document", "args": {}},
             {"id": "e", "name": "read_editor_document", "args": {}},
             {"id": "w", "name": "web_instant", "args": {}},
+            {"id": "c", "name": "read_context", "args": {}},
         ]),
         ToolMessage(content="window", tool_call_id="k", name="read_project_document", artifact=knowledge),
         ToolMessage(content="editor window", tool_call_id="e", name="read_editor_document", artifact=editor),
         ToolMessage(content="web answer", tool_call_id="w", name="web_instant", artifact=relayed),
+        ToolMessage(content="earlier run", tool_call_id="c", name="read_context", artifact=context),
     ]
     deps = dependencies()
     source_id = run_on_configured_loop(archive_checkpoint(deps, snapshot(messages)))
     record, _ = asyncio.run(deps.control.get_artifact(deps.run_id, source_id, include_private=True))
     descriptor = record.payload["kernel_transcript"]
+    # The transcript names the checkpoint it was taken from.
+    assert descriptor["checkpoint_id"] == "checkpoint-version"
     assert descriptor["materials"] == {
         "knowledge_documents": [{"document_id": "kd1", "collection_id": "coll"}],
         "editor_documents": [{"document_id": "ed1", "comment_ids": ["c1", "c2"]}],
     }
     assert "coll" in descriptor["collection_ids"]
+    assert descriptor["owner_origin_run_ids"] == ["run_read"]
     # Reading documents does not lock the transcript; only raw file or
     # image inputs do.
     assert descriptor["restricted_inputs"] is False
@@ -275,4 +293,58 @@ def test_a_kernel_run_binds_its_attached_rule_in_its_transcript():
         ]
         assert descriptors, "the run archived no transcript"
         assert all(item["rule_revisions"] == {record.id: 1} for item in descriptors)
-    set_kernel_deps(None)
+
+
+def test_a_checkpoint_reads_as_its_plain_view():
+    """The kernel reads its thread's checkpoint as plain data: the values, the committed steps, the
+    nodes still to run, the interrupts it is parked at and the checkpoint's id."""
+    from types import SimpleNamespace
+
+    from inqtrix.harness.runtime.interrupts import parked_interrupt
+    from inqtrix.harness.runtime.transcript import checkpoint_view
+
+    framework = SimpleNamespace(
+        values={"messages": ["the turn"]},
+        metadata={"step": 4},
+        next=("tools",),
+        tasks=(SimpleNamespace(interrupts=(SimpleNamespace(id="interrupt_1", value={"kind": "children"}),)),),
+        config={"configurable": {"checkpoint_id": "checkpoint_1"}},
+    )
+
+    assert checkpoint_view(framework) == CheckpointView(
+        values={"messages": ["the turn"]},
+        step=5,
+        pending=("tools",),
+        interrupts=(parked_interrupt("interrupt_1", {"kind": "children"}),),
+        checkpoint_id="checkpoint_1",
+    )
+    # The interrupt reads its kind when asked.
+    assert checkpoint_view(framework).interrupts[0].kind == "children"
+    # A thread nothing ran on: no values, no step, nothing pending, nothing spent.
+    empty = SimpleNamespace(values={}, metadata={}, next=(), tasks=(), config={})
+    assert checkpoint_view(empty) == CheckpointView(values={})
+
+
+def test_an_interrupt_of_unknown_form_fails_where_it_is_read():
+    """A changed interrupt form of the framework fails loudly where the product reads the interrupt,
+    not where the runtime hands it over, so the run still ends on its own path."""
+    from types import SimpleNamespace
+
+    from inqtrix.harness.runtime.transcript import checkpoint_view
+
+    parked = SimpleNamespace(interrupts=(SimpleNamespace(id="interrupt_1", value="a changed form"),))
+    view = checkpoint_view(SimpleNamespace(values={}, metadata={}, next=(), tasks=(parked,), config={}))
+
+    assert view.interrupts[0].interrupt_id == "interrupt_1"
+    with pytest.raises(ValueError, match="Unknown kernel interrupt payload"):
+        view.interrupts[0].kind
+
+
+def test_transcript_recovery_uses_the_messages_even_with_invalid_legacy_totals():
+    from types import SimpleNamespace
+    from inqtrix.harness.runtime.transcript import checkpoint_view
+
+    messages = [HumanMessage(content="Behalte diese Eingabe.")]
+    view = checkpoint_view(SimpleNamespace(values={"messages": messages, "kernel_usage": {"prompt_tokens": -1}}))
+    assert view.values["messages"] == messages
+    assert not hasattr(view, "usage")

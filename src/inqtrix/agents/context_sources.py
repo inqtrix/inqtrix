@@ -11,11 +11,11 @@ import base64
 import json
 import logging
 from collections.abc import Iterable, Mapping
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from inqtrix.text import merge_ranges, unread_ranges
+from inqtrix.harness.contracts.sources import SourceCoverageRecord
 
 log = logging.getLogger(__name__)
 
@@ -28,142 +28,8 @@ SOURCE_UNSCANNED_LISTED = 12
 A limited result states where the remainder lives so the next call can
 address it by ``source_id`` instead of paging blindly; ``unscanned_total``
 carries the full count and an empty query lists every source."""
-SOURCE_RECEIPT = "context_source_authorization"
-MATERIAL_DEPENDENCIES = "material_dependencies"
-"""``ToolMessage.artifact`` key under which a producing reader names the
-knowledge documents (windows and search hits) and editor documents (with the
-comment ids it actually transferred) a run took into its transcript.
-
-These material dependencies travel with the private transcript descriptor
-(``materials``) and are re-authorized against the reader's CURRENT rights and
-the current deletion state whenever a later run of the same conversation
-opens that transcript. A guessed id, a search hit alone or a text inside a
-document never creates a dependency; only the producing tool does."""
-
-
-def merge_materials(items) -> dict[str, list[dict[str, Any]]]:
-    """Union material dependencies: documents by id, comment ids as a set."""
-    knowledge: dict[str, dict[str, Any]] = {}
-    editor: dict[str, dict[str, Any]] = {}
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        for row in item.get("knowledge_documents") or ():
-            if not isinstance(row, dict):
-                continue
-            document_id = str(row.get("document_id") or "")
-            if not document_id:
-                continue
-            collection_id = str(row.get("collection_id") or "")
-            entry = knowledge.setdefault(document_id, {"document_id": document_id, "collection_id": collection_id})
-            if collection_id and not entry["collection_id"]:
-                entry["collection_id"] = collection_id
-        for row in item.get("editor_documents") or ():
-            if not isinstance(row, dict):
-                continue
-            document_id = str(row.get("document_id") or "")
-            if not document_id:
-                continue
-            entry = editor.setdefault(document_id, {"document_id": document_id, "comment_ids": set()})
-            entry["comment_ids"].update(str(comment_id) for comment_id in (row.get("comment_ids") or ()) if comment_id)
-    return {
-        "knowledge_documents": [knowledge[key] for key in sorted(knowledge)],
-        "editor_documents": [
-            {"document_id": key, "comment_ids": sorted(editor[key]["comment_ids"])} for key in sorted(editor)
-        ],
-    }
-
-
-def merge_source_receipts(receipts) -> dict[str, Any]:
-    """Union trusted dependency receipts, retaining owner-only provenance.
-
-    ``rule_revisions`` binds prompt-library rules by revision exactly like
-    ``skill_revisions`` binds skills; it is present only when a receipt
-    named a rule, so receipts of runs without rules keep their shape.
-    """
-    fields = ("collection_ids", "origin_run_ids", "owner_origin_run_ids")
-    sets = {name: set() for name in fields}
-    skills = {}
-    rules = {}
-    restricted = False
-    materials = []
-    for receipt in receipts:
-        for name in fields:
-            sets[name].update(receipt.get(name) or ())
-        for skill_id, revision in (receipt.get("skill_revisions") or {}).items():
-            if skill_id in skills and skills[skill_id] != revision:
-                raise ValueError("Source dependencies contain conflicting skill versions.")
-            skills[skill_id] = revision
-        for template_id, revision in (receipt.get("rule_revisions") or {}).items():
-            if template_id in rules and rules[template_id] != revision:
-                raise ValueError("Source dependencies contain conflicting rule versions.")
-            rules[template_id] = revision
-        restricted |= bool(receipt.get("restricted_inputs"))
-        materials.append(receipt.get("materials"))
-    return {**{name: sorted(values) for name, values in sets.items()},
-            "skill_revisions": skills, **({"rule_revisions": rules} if rules else {}),
-            "restricted_inputs": restricted, "materials": merge_materials(materials)}
-
-
-SOURCE_COVERAGE = "source_coverage"
-"""``ToolMessage.artifact`` key under which every windowed reader attaches
-its coverage records (a list of :class:`SourceCoverageRecord` dumps).
-
-The artifact is checkpointed with the message, like the source receipt,
-so the run-wide ledger is derived from the transcript on every segment
-start and cannot be forged through user or tool text."""
-
 SOURCE_COVERAGE_DIGEST_MAX_SOURCES = 25
 """Sources listed in the judge digest at most; the ledger itself is unbounded."""
-
-
-class SourceCoverageRecord(BaseModel):
-    """What one reader result actually transferred or scanned of one source version.
-
-    ``read_ranges`` are text windows (or catalogue entry ranges when
-    ``unit`` is ``entries``); ``scanned_ranges`` are searched spans.
-    ``continuation_open`` names a PAGED continuation the result offered —
-    a further search page, catalogue page or comment page. An unread text
-    remainder is never flagged here; the ledger derives it from the ranges,
-    so windows read in any order still close the source.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    kind: str = Field(min_length=1)
-    source_id: str = Field(min_length=1)
-    version: str = ""
-    unit: Literal["chars", "entries"] = "chars"
-    total: StrictInt = Field(ge=0)
-    read_ranges: list[list[int]] = Field(default_factory=list)
-    scanned_ranges: list[list[int]] = Field(default_factory=list)
-    continuation_open: bool = False
-
-    @field_validator("read_ranges", "scanned_ranges")
-    @classmethod
-    def ordered_pairs(cls, value: list[list[int]]) -> list[list[int]]:
-        # Pairs stay plain lists: the record round-trips through the
-        # checkpoint serializer and the JSON snapshot unchanged.
-        for pair in value:
-            if len(pair) != 2 or pair[0] < 0 or pair[1] < pair[0]:
-                raise ValueError("A coverage range is a pair with 0 <= start <= end.")
-        return [[int(start), int(end)] for start, end in value]
-
-
-def coverage_records_from_artifact(artifact: Any) -> list[SourceCoverageRecord]:
-    """Validated records of one tool artifact; a malformed record is skipped loudly."""
-    if not isinstance(artifact, dict):
-        return []
-    raw = artifact.get(SOURCE_COVERAGE)
-    if not isinstance(raw, list):
-        return []
-    records: list[SourceCoverageRecord] = []
-    for item in raw:
-        try:
-            records.append(SourceCoverageRecord.model_validate(item))
-        except ValueError:
-            log.warning("A source coverage record in a tool artifact is malformed and is ignored.")
-    return records
 
 
 class SourceCoverageLedger:

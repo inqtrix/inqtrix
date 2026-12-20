@@ -31,6 +31,8 @@ export type AgentCanvasContextValue = {
     runId: string,
     artifactId: string,
     title?: string,
+    expectedRevision?: number,
+    language?: string,
   ) => Promise<unknown>
   fileAssets: Record<string, FileAssetRecord>
   loadArtifact: (
@@ -44,6 +46,8 @@ export type AgentCanvasContextValue = {
   saveRegistry: CanvasSaveRegistry
   /** Parent runs currently using the visible polling fallback. */
   pollingRunIds: readonly string[]
+  /** Turns displayed alongside the document. An overlay stands alone. */
+  adjacentTurns?: readonly AgentRunRecord[]
   runs: Record<string, AgentRunRecord>
   /** Anchor-independent artifact index per session. */
   sessionArtifacts: Record<string, AgentSessionArtifactIndex>

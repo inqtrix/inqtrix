@@ -82,7 +82,8 @@ def test_a_content_filter_rejection_is_a_terminal_content_refusal() -> None:
 
 def test_a_refusal_needs_a_terminal_rejection_and_a_structured_code() -> None:
     """Never from message text, never for an outage, a rate limit or another code."""
-    from inqtrix.exceptions import AgentStructuredOutputError, AzureOpenAIAPIError
+    from inqtrix.exceptions import AzureOpenAIAPIError
+    from inqtrix.harness.contracts.errors import AgentStructuredOutputError
 
     not_refusals = [
         _sdk_error(503, {"code": "content_filter"}),

@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+import inqtrix
 from inqtrix.harness.contracts.binding import RunBindingNewer, WorkflowUnavailable
 from inqtrix.logging_config import InqtrixLogFilter
 from inqtrix.storage.migration_contract import (
@@ -31,16 +35,21 @@ from inqtrix.exceptions import (
 )
 from inqtrix.providers.base import ProviderContext
 from inqtrix.runs.postgres_store import ClaimedRun
+from inqtrix.runs.stream_queue import GroupCommandRefused
 from inqtrix.runs.valkey_queue import QueuedJob
 from inqtrix.server.container import build_container
 from inqtrix.settings import Settings
 from inqtrix.storage.runtime_contract import DatabaseRuntimeUnavailableError
+from inqtrix.worker import loop as worker_loop
+from inqtrix.worker.deletion_loop import DeletionWorkerLoop
+from inqtrix.worker.indexing_loop import IndexingWorkerLoop
 from inqtrix.worker.loop import (
     FencedRunHandle,
     WorkerClaimGuardError,
     WorkerClaimUnavailableError,
     WorkerLoop,
 )
+from inqtrix.worker.upload_loop import UploadWorkerLoop
 from inqtrix.worker.__main__ import (
     _DatabaseClaimGuard,
     _verified_database_claim_contract,
@@ -59,6 +68,9 @@ async def _no_sleep(_seconds: float) -> None:
 class StubStore(BothNames):
     """Recording stand-in for the worker-facing store surface."""
 
+    lease_seconds = 75.0
+    """The lease a worker's store gives its claims; the run loop refuses a store without one."""
+
     def __init__(
         self,
         *,
@@ -72,15 +84,21 @@ class StubStore(BothNames):
         self.dispatch_status_value: str | None = "running"
         self.dispatch_status_error: BaseException | None = None
         self.authority_checks: list[str] = []
+        self.renewals: list[tuple[str, dict[str, int]]] = []
+
+    def renew_leases(self, tenant_id, attempts):
+        self.renewals.append((tenant_id, dict(attempts)))
+        return set(attempts)
 
     def check_execution_authority(self, run_id: str) -> None:
         """The run check every segment runs; this double admits every run."""
         self.authority_checks.append(run_id)
 
     def claim_for_execution(
-        self, run_id, tenant_id, *, allow_takeover, workflow_contracts
+        self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs
     ):
         self.calls.append(("claim", run_id, allow_takeover))
+        self.restart_inputs = restart_inputs
         self.workflow_contracts = workflow_contracts
         return self.claim_result
 
@@ -100,12 +118,12 @@ class StubStore(BothNames):
     """Scripted outcome of terminal writes — ``False`` simulates a
     fenced-out zombie attempt."""
 
-    def complete(self, run_id, result, *, snapshot=None, fence_attempt=None):
+    def complete(self, run_id, result, *, snapshot=None, fence_attempt=None, full_answer=False):
         self.calls.append(("complete", run_id, fence_attempt))
         self.timeline.append("complete")
         return self.terminal_lands
 
-    def fail(self, run_id, message, *, error_type="server_error", fence_attempt=None):
+    def fail(self, run_id, message, *, error_type="server_error", meter=None, detail_code="", fence_attempt=None):
         self.calls.append(("fail", run_id, message, error_type, fence_attempt))
         return self.terminal_lands
 
@@ -116,7 +134,10 @@ class StubStore(BothNames):
     def cancel_requested_runs(self, run_ids):
         return set()
 
-    def stale_queued_runs(self, *, older_than_seconds):
+    def queued_dispatches(self, *, older_than_seconds):
+        return []
+
+    def stale_running(self, *, grace_seconds):
         return []
 
     def dispatch_status(self, run_id, tenant_id):
@@ -132,6 +153,8 @@ class StubStore(BothNames):
 class StubQueue:
     """Recording stand-in for the queue surface the loop touches."""
 
+    stream = "inqtrix:runs:jobs"
+
     def __init__(self, timeline: list[str] | None = None) -> None:
         self.calls: list[tuple[str, Any]] = []
         self.timeline = timeline if timeline is not None else []
@@ -143,7 +166,7 @@ class StubQueue:
     async def dead_letter(self, job, *, reason):
         self.calls.append(("dead_letter", job.run_id, reason))
 
-    async def enqueue(self, *, run_id, tenant_id):
+    async def enqueue(self, *, run_id, tenant_id, lane=None):
         self.calls.append(("enqueue", run_id))
 
     async def heartbeat(self, message_ids):
@@ -182,6 +205,64 @@ def make_loop(
         answer_publisher=answer_publisher,
         claim_guard=claim_guard,
     )
+
+
+def test_the_worker_revisits_only_deferred_dispatches_in_one_batch(monkeypatch):
+    from unittest.mock import AsyncMock
+    from inqtrix.runs.durable_store import ClaimDeferred
+
+    store = StubStore(claim_result=None)
+    store.aclaim_for_execution = AsyncMock(side_effect=ClaimDeferred)
+    from inqtrix.harness.contracts.capacity import TierLane
+    store.aqueued_dispatches = AsyncMock(return_value=[("run_w1", "default", TierLane.CONTINUATION), ("run_w2", "default", None)])
+    queue = StubQueue()
+    loop = make_loop(store, queue, monkeypatch)
+
+    async def scenario():
+        await loop._retry_deferred(1)
+        store.aqueued_dispatches.assert_not_awaited()
+        await loop._start(job(), takeover=False)
+        await loop._start(QueuedJob("2-0", "run_w2", "default", 1), takeover=False)
+        assert not loop._active
+        assert queue.calls == [("ack", "1-0"), ("ack", "2-0")]
+        await loop._retry_deferred(loop._next_deferred - 1)
+        store.aqueued_dispatches.assert_not_awaited()
+        await loop._retry_deferred(loop._next_deferred)
+        assert set(store.aqueued_dispatches.await_args.kwargs["run_ids"]) == {"run_w1", "run_w2"}
+        assert queue.calls[-1] == ("enqueue", "run_w1")
+        assert set(loop._deferred) == {"run_w2"}
+        await loop._retry_deferred(loop._next_deferred - 1)
+        store.aqueued_dispatches.assert_awaited_once()
+
+    drive(scenario())
+
+
+def test_a_busy_worker_can_return_eligible_continuations_to_an_idle_peer(monkeypatch):
+    from unittest.mock import AsyncMock
+    from inqtrix.harness.contracts.capacity import TierLane
+
+    store = StubStore(claim_result=None)
+    store.aqueued_dispatches = AsyncMock(return_value=[("run_w1", "default", TierLane.CONTINUATION)])
+    queue = StubQueue()
+    loop = make_loop(store, queue, monkeypatch)
+    loop._deferred.add("run_w1")
+    loop._active["other"] = object()
+    loop._last_reclaim = loop._last_reconcile = time.monotonic()
+    monkeypatch.setattr(worker_loop.asyncio, "sleep", _no_sleep)
+    drive(loop._tick())
+    assert queue.calls == [("enqueue", "run_w1")]
+    assert not loop._deferred
+    assert set(loop._active) == {"other"}
+
+
+def test_worker_maintenance_recovers_orders_without_a_dispatch_message(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    loop = make_loop(StubStore(claim_result=None), StubQueue(), monkeypatch)
+    recover = AsyncMock()
+    loop._start_followups = recover
+    drive(loop._periodic_maintenance())
+    recover.assert_awaited_once_with(None)
 
 
 def test_claim_guard_fails_before_pending_or_new_queue_claims(monkeypatch):
@@ -594,7 +675,7 @@ def test_schema_fence_after_blocking_read_latches_and_never_acks(monkeypatch, ca
 
     class FencedStore(StubStore):
         def claim_for_execution(
-            self, run_id, tenant_id, *, allow_takeover, workflow_contracts
+            self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs
         ):
             self.calls.append(("claim_blocked", run_id))
             raise SchemaHeadMismatch(installed="0079", expected="0078")
@@ -673,7 +754,7 @@ def test_schema_fence_on_successor_claim_latches_the_shared_guard(monkeypatch, c
 
     class FencedStore(StubStore):
         def claim_for_execution(
-            self, run_id, tenant_id, *, allow_takeover, workflow_contracts
+            self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs
         ):
             self.calls.append(("claim_blocked", run_id))
             raise SchemaHeadMismatch(installed="0079", expected="0078")
@@ -765,6 +846,7 @@ def test_the_run_worker_claims_with_the_contracts_its_registry_carries(monkeypat
 
     drive(loop._start(job(), takeover=False))
 
+    assert store.restart_inputs == loop._registry.restart_inputs()
     assert store.workflow_contracts == loop._registry.workflow_contracts()
     assert store.workflow_contracts["research"] == 1
 
@@ -793,7 +875,7 @@ def test_a_binding_fence_stops_only_the_run_claims_and_never_acks(
 
     class FencedStore(StubStore):
         def claim_for_execution(
-            self, run_id, tenant_id, *, allow_takeover, workflow_contracts
+            self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs
         ):
             raise fence()
 
@@ -856,7 +938,7 @@ def test_the_other_entries_of_a_batch_still_start_after_a_binding_fence(
 
     class FencedStore(StubStore):
         def claim_for_execution(
-            self, run_id, tenant_id, *, allow_takeover, workflow_contracts
+            self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs
         ):
             tried.append(run_id)
             if run_id == "run_w1":
@@ -889,7 +971,7 @@ def test_a_run_this_process_cannot_judge_is_never_failed_on_its_last_delivery(
 
     class FencedStore(StubStore):
         def claim_for_execution(
-            self, run_id, tenant_id, *, allow_takeover, workflow_contracts
+            self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs
         ):
             raise fence()
 
@@ -910,7 +992,7 @@ def test_a_binding_fence_while_draining_own_entries_at_start_stops_the_run_claim
 ):
     class FencedStore(StubStore):
         def claim_for_execution(
-            self, run_id, tenant_id, *, allow_takeover, workflow_contracts
+            self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs
         ):
             raise fence()
 
@@ -970,7 +1052,7 @@ def test_a_binding_fence_on_a_successor_claim_stops_the_run_claims(
 ):
     class FencedStore(StubStore):
         def claim_for_execution(
-            self, run_id, tenant_id, *, allow_takeover, workflow_contracts
+            self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs
         ):
             raise fence()
 
@@ -1166,7 +1248,7 @@ def test_the_claims_come_back_once_the_blocking_run_no_longer_waits_for_a_worker
 
     class FencedStore(StubStore):
         def claim_for_execution(
-            self, run_id, tenant_id, *, allow_takeover, workflow_contracts
+            self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs
         ):
             raise RunBindingNewer(
                 run_id=run_id, mode="agent_kernel", bound_contract=3, worker_contract=2
@@ -1285,6 +1367,57 @@ def run_one(store, queue, monkeypatch, *, the_job=None) -> WorkerLoop:
     loop = make_loop(store, queue, monkeypatch)
     start_and_drain(loop, the_job or job(), takeover=False)
     return loop
+
+
+def test_worker_refuses_to_change_the_saved_followup_model_at_claim(monkeypatch):
+    from tests.agents.test_kernel_walking_skeleton import ScriptedToolLLM, make_kernel_client
+
+    container = make_kernel_client(ScriptedToolLLM([])).container
+    body = {"mode": "agent_kernel", "session_id": "test-session"}
+    chosen = container.resolver.resolve(body).followup_choices()
+    chosen["model"] = "previous-model"
+    store = StubStore(claim_result=claimed({
+        "question": "Auftrag", "history": "", "messages": [], "body": body, "followup_choices": chosen,
+    }, kind="agent"))
+    loop = make_loop(store, StubQueue(), monkeypatch)
+    loop._resolver = container.resolver
+    loop._registry = container.registry
+    calls = []
+
+    async def execute(*args, **kwargs):
+        calls.append(True)
+
+    monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", execute)
+    start_and_drain(loop, job(), takeover=False)
+    assert not calls
+    assert [call[3] for call in store.calls if call[0] == "fail"] == ["provider_unavailable"]
+
+
+@pytest.mark.parametrize("lands", [True, False])
+def test_pending_stop_is_acknowledged_only_after_the_owned_terminal_write(monkeypatch, lands):
+    from inqtrix.harness.contracts.errors import AgentCancelled
+
+    timeline = []
+    store = StubStore(claim_result=claimed(), timeline=timeline)
+    store.terminal_lands = lands
+    queue = StubQueue(timeline=timeline)
+
+    async def refuse_park(run_id, *, status, fence_attempt):
+        timeline.append("stop")
+        return False
+
+    async def execute(handle, **kwargs):
+        with pytest.raises(AgentCancelled):
+            await handle.wait("waiting_for_input")
+        assert not handle.terminal_landed and not handle.parked
+        await handle.cancel("client_requested_cancel")
+        timeline.append("cancelled" if handle.terminal_landed else "fenced")
+
+    monkeypatch.setattr(store, "amark_waiting", refuse_park, raising=False)
+    monkeypatch.setattr("inqtrix.worker.loop.execute_run_request", execute)
+    run_one(store, queue, monkeypatch)
+    assert timeline == (["stop", "cancelled", "ack"] if lands else ["stop", "fenced"])
+    assert store.names().count("cancelled") == 1
 
 
 def test_successful_execution_completes_then_acks(monkeypatch):
@@ -1541,10 +1674,10 @@ def test_worker_passes_the_shared_answer_publisher_to_execution(monkeypatch):
     assert captured == [publisher]
 
 
-def test_worker_ignores_legacy_child_budget_and_emits_stable_notice(
+def test_worker_never_reads_a_child_budget_from_the_request(
     monkeypatch,
 ):
-    """Pre-migration child caps never narrow the operator run limit."""
+    """Only the account allocated by the parent can constrain child work."""
     captured: list[dict[str, Any]] = []
 
     async def fake_execute(handle, **kwargs):
@@ -1573,23 +1706,9 @@ def test_worker_ignores_legacy_child_budget_and_emits_stable_notice(
 
     run_one(store, queue, monkeypatch)
 
-    assert captured[0]["token_budget"] is None
-    notices = [
-        call
-        for call in store.calls
-        if call[0] == "emit" and call[1] == "inqtrix.agent.activity"
-    ]
-    assert len(notices) == 1
-    assert notices[0][2] == {
-        "activity_id": "legacy-child-budget:run_w1",
-        "scope": "task",
-        "phase": "execution",
-        "operation": "task.legacy_budget_ignored",
-        "detail": "Legacy task budget ignored",
-        "status": "completed",
-        "task_id": "task-legacy",
-        "fallback": True,
-    }
+    assert "token_budget" not in captured[0]
+    assert captured[0]["budget_store"] is store
+    assert [call for call in store.calls if call[0] == "emit" and call[1] == "inqtrix.agent.activity"] == []
 
 
 def test_unclaimable_job_is_acked_and_skipped(monkeypatch):
@@ -1684,7 +1803,7 @@ def test_fenced_handle_threads_the_attempt_into_terminal_writes():
 @pytest.mark.parametrize("stale", [[("run_s1", "default")], []])
 def test_reconciler_re_enqueues_stale_queued_rows(monkeypatch, stale):
     store = StubStore(claim_result=None)
-    store.stale_queued_runs = lambda *, older_than_seconds: stale
+    store.queued_dispatches = lambda *, older_than_seconds: stale
     queue = StubQueue()
     loop = make_loop(store, queue, monkeypatch)
 
@@ -1696,7 +1815,7 @@ def test_reconciler_re_enqueues_stale_queued_rows(monkeypatch, stale):
 
 def test_reconciler_cooldown_suppresses_duplicate_floods(monkeypatch):
     store = StubStore(claim_result=None)
-    store.stale_queued_runs = lambda *, older_than_seconds: [("run_s1", "default")]
+    store.queued_dispatches = lambda *, older_than_seconds: [("run_s1", "default")]
     queue = StubQueue()
     loop = make_loop(store, queue, monkeypatch)
 
@@ -1757,7 +1876,7 @@ def test_unsegmented_worker_keeps_historical_duplicate_ack(monkeypatch):
             del queued, claimed_run, cancel_event
             return True
 
-        async def _stale_dispatch(self):
+        async def _stale_dispatch(self, *, older_than_seconds):
             return []
 
         async def _cancel_requested(self, watched):
@@ -2312,12 +2431,12 @@ def test_the_shell_reaches_the_store_through_its_async_names(monkeypatch):
             self.reached: set[str] = set()
 
         async def aclaim_for_execution(
-            self, run_id, tenant_id, *, allow_takeover, workflow_contracts
+            self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs
         ):
             self.reached.add("claim")
             return self.claim_result
 
-        async def afail(self, run_id, message, *, error_type="server_error", fence_attempt=None):
+        async def afail(self, run_id, message, *, error_type="server_error", meter=None, detail_code="", fence_attempt=None):
             self.reached.add("fail")
             return True
 
@@ -2325,7 +2444,7 @@ def test_the_shell_reaches_the_store_through_its_async_names(monkeypatch):
             self.reached.add("dispatch_status")
             return "running"
 
-        async def astale_queued_runs(self, *, older_than_seconds):
+        async def aqueued_dispatches(self, *, older_than_seconds):
             self.reached.add("stale")
             return []
 
@@ -2337,7 +2456,7 @@ def test_the_shell_reaches_the_store_through_its_async_names(monkeypatch):
             raise AssertionError("the sync name was used")
 
         claim_for_execution = fail = dispatch_status = _refused
-        stale_queued_runs = cancel_requested_runs = _refused
+        queued_dispatches = cancel_requested_runs = _refused
 
     store = WatchingStore()
     loop = make_loop(store, StubQueue(), monkeypatch)
@@ -2345,7 +2464,7 @@ def test_the_shell_reaches_the_store_through_its_async_names(monkeypatch):
     async def scenario() -> None:
         await loop._start(job(delivery_count=99), takeover=False)
         await loop._is_successor_dispatch(job())
-        await loop._stale_dispatch()
+        await loop._stale_dispatch(older_than_seconds=120.0)
         await loop._cancel_requested({"run_w1": "default"})
 
     drive(scenario())
@@ -2428,6 +2547,51 @@ def test_the_cancel_poll_reaches_a_running_segment(monkeypatch):
     assert entry.cancel_event.is_set()
 
 
+SCHEDULING_SLACK_SECONDS = 0.15
+"""What the test loop may add to the poll's own wait before it hands the stop on."""
+
+
+def test_the_worker_notices_a_stop_within_half_a_second(monkeypatch):
+    """A stop asked for while segments run reaches them at the next poll, half a second later at most.
+
+    The stop is pending before the poll begins to wait, so the poll's full wait counts. One poll asks the
+    store once for every job the loop watches.
+    """
+    from inqtrix.worker.loop import _ActiveJob
+
+    asked: list[set[str]] = []
+
+    class Stopping(StubStore):
+        def cancel_requested_runs(self, run_ids):
+            asked.append(set(run_ids))
+            return set(run_ids)
+
+    loop = make_loop(Stopping(claim_result=None), StubQueue(), monkeypatch)
+    first = _ActiveJob(job=job(), cancel_event=threading.Event())
+    second = _ActiveJob(
+        job=replace(job(), message_id="2-0", run_id="run_w2"),
+        cancel_event=threading.Event(),
+    )
+    loop._active["run_w1"] = first
+    loop._active["run_w2"] = second
+    noticed_after: list[float] = []
+
+    async def scenario() -> None:
+        asked_at = time.monotonic()
+        poll = asyncio.create_task(loop._cancel_loop())
+        while not first.cancel_event.is_set() and time.monotonic() - asked_at < 3.0:
+            await asyncio.sleep(0.01)
+        noticed_after.append(time.monotonic() - asked_at)
+        loop._terminated.set()
+        await asyncio.wait_for(poll, timeout=3)
+
+    drive(scenario())
+
+    assert first.cancel_event.is_set() and second.cancel_event.is_set()
+    assert noticed_after[0] <= 0.5 + SCHEDULING_SLACK_SECONDS, noticed_after
+    assert asked[0] == {"run_w1", "run_w2"}
+
+
 def test_stopping_needs_no_claim_to_return_early(monkeypatch):
     """A stop waits out a claim's block, so a delivered message is never stranded."""
     closed: list[bool] = []
@@ -2490,3 +2654,624 @@ def test_a_run_whose_stack_the_worker_lacks_ends_without_another_provider(monkey
     assert ran == []
     failure = next(call for call in store.calls if call[0] == "fail")
     assert failure[3] == "provider_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("loop_type", "refuses"),
+    [(WorkerLoop, True), (IndexingWorkerLoop, True), (DeletionWorkerLoop, True), (UploadWorkerLoop, False)],
+    ids=["runs", "indexing", "deletion", "uploads"],
+)
+def test_worker_loops_refuse_a_store_without_lease(loop_type, refuses):
+    """A worker store wired without a lease would claim rows that no renewal keeps alive: the loop refuses it at its
+    start. Uploads keep a lease of their own, their row's update time."""
+    services = {
+        WorkerLoop: {"resolver": None, "registry": None, "runtime": None},
+        IndexingWorkerLoop: {"knowledge_service": None},
+        DeletionWorkerLoop: {"service": None},
+        UploadWorkerLoop: {"service": None},
+    }[loop_type]
+
+    def build(lease_seconds: float | None) -> Any:
+        return loop_type(
+            store=SimpleNamespace(worker_id="worker-test", lease_seconds=lease_seconds),
+            queue=StubQueue(),
+            concurrency=1,
+            max_attempts=3,
+            heartbeat_seconds=15,
+            claim_idle_seconds=90,
+            **services,
+        )
+
+    build(75.0)
+    if refuses:
+        with pytest.raises(ValueError, match="lease"):
+            build(None)
+    else:
+        build(None)
+
+
+class _HangingRenewal(StubStore):
+    """A database that takes the renewal's statement and never answers."""
+
+    def __init__(self) -> None:
+        super().__init__(claim_result=None)
+        self.started = 0
+
+    async def arenew_leases(self, tenant_id, attempts):
+        self.started += 1
+        await asyncio.Event().wait()
+
+
+def _with_one_active_job(loop: WorkerLoop, *, attempt: int = 1) -> None:
+    from inqtrix.worker.loop import _ActiveJob
+
+    loop._heartbeat_seconds = 0.02
+    loop._active["run_w1"] = _ActiveJob(job=job(), cancel_event=threading.Event(), attempt=attempt)
+
+
+def _heartbeats(queue: StubQueue) -> int:
+    return sum(1 for call in queue.calls if call[0] == "heartbeat")
+
+
+def test_valkey_heartbeat_never_waits_for_the_renewal(monkeypatch):
+    """A renewal stuck on the database leaves the stream's heartbeat beating, so the job keeps its stream entry."""
+    store, queue = _HangingRenewal(), StubQueue()
+    loop = make_loop(store, queue, monkeypatch)
+    _with_one_active_job(loop)
+
+    async def scenario() -> None:
+        watchers = [asyncio.create_task(loop._heartbeat_loop()), asyncio.create_task(loop._lease_loop())]
+        await asyncio.sleep(0.25)
+        loop._terminated.set()
+        await asyncio.wait_for(asyncio.gather(*watchers), timeout=2)
+
+    drive(scenario())
+
+    assert store.started >= 1
+    assert _heartbeats(queue) >= 3
+
+
+def test_renewal_is_bounded_by_one_beat(monkeypatch, caplog):
+    """A renewal stuck on the database ends after one beat, and the next beat renews again."""
+    store = _HangingRenewal()
+    loop = make_loop(store, StubQueue(), monkeypatch)
+    _with_one_active_job(loop)
+
+    async def scenario() -> None:
+        renewing = asyncio.create_task(loop._lease_loop())
+        await asyncio.sleep(0.25)
+        loop._terminated.set()
+        await asyncio.wait_for(renewing, timeout=1)
+
+    with caplog.at_level(logging.WARNING, logger="inqtrix"):
+        drive(scenario())
+
+    assert store.started >= 2
+    assert "lease renewal failed" in caplog.text
+
+
+def test_heartbeat_reaches_valkey_when_the_renewal_fails(monkeypatch, caplog):
+    """The running loop renews beside its heartbeat: a database that refuses the renewal leaves the heartbeat beating,
+    and every beat names the job with the attempt of its claim."""
+
+    class RefusingRenewal(StubStore):
+        def renew_leases(self, tenant_id, attempts):
+            super().renew_leases(tenant_id, attempts)
+            raise RuntimeError("database unavailable")
+
+    class IdleQueue(StubQueue):
+        async def ensure_group(self):
+            return None
+
+        async def claim_pending(self):
+            return []
+
+    store, queue = RefusingRenewal(claim_result=None), IdleQueue()
+    loop = make_loop(store, queue, monkeypatch)
+    _with_one_active_job(loop, attempt=7)
+
+    async def scenario() -> None:
+        claiming = asyncio.create_task(loop.run_forever())
+        await asyncio.sleep(0.25)
+        loop.request_stop()
+        await asyncio.wait_for(claiming, timeout=2)
+        loop._terminated.set()
+        await asyncio.wait_for(asyncio.gather(*loop._watchers), timeout=2)
+
+    with caplog.at_level(logging.WARNING, logger="inqtrix"):
+        drive(scenario())
+
+    assert len(store.renewals) >= 2
+    assert {(tenant, tuple(attempts.items())) for tenant, attempts in store.renewals} == {("default", (("run_w1", 7),))}
+    assert _heartbeats(queue) >= 2
+    assert "lease renewal failed" in caplog.text
+
+
+def test_a_claimed_job_is_renewed_with_the_attempt_of_its_claim(monkeypatch):
+    """The renewal fences on the attempt the claim took: for a job the stream handed out and for its held successor."""
+    store = StubStore(claim_result=replace(claimed(), attempt=3))
+    loop = make_loop(store, StubQueue(), monkeypatch)
+    monkeypatch.setattr(loop, "_start_segment", lambda *_args: None)
+
+    async def scenario() -> None:
+        await loop._start(job(), takeover=False)
+        await loop._renew_leases()
+        store.claim_result = replace(claimed(), attempt=4)
+        loop._active["run_w1"].successor = successor_job()
+        await loop._finish_active(job(), allow_successor=True)
+        await loop._renew_leases()
+
+    drive(scenario())
+
+    assert store.renewals == [("default", {"run_w1": 3}), ("default", {"run_w1": 4})]
+
+
+def _fake_clock(monkeypatch, start: float) -> list[float]:
+    """The loop's monotonic clock, moved by the test; asyncio keeps its own."""
+    now = [start]
+    monkeypatch.setattr(worker_loop, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    return now
+
+
+def test_reclaim_runs_before_claim_new_in_the_same_tick(monkeypatch):
+    """The stream's reclaim hands a dead holder's entry on before any fresh message: it counts the delivery, the
+    budget against a job that keeps killing its workers. A tick without a free slot leaves the reclaim due, so the
+    first tick with one runs it, before its fresh claims."""
+    order: list[str] = []
+
+    class OrderedQueue(StubQueue):
+        async def reclaim(self, *, min_idle_ms, count=10):
+            order.append(f"reclaim {count}")
+            return []
+
+        async def claim_new(self, *, block_ms, count=1):
+            order.append(f"claim new {count}")
+            return []
+
+    loop = make_loop(StubStore(claim_result=None), OrderedQueue(), monkeypatch)
+    loop._last_reconcile = float("inf")
+    loop._active["busy"] = object()
+
+    drive(loop._tick())
+    del loop._active["busy"]
+    drive(loop._tick())
+
+    assert order == ["reclaim 1", "claim new 1"]
+
+
+class _Broker:
+    """One job stream with its group, shared by the loops of two workers; the group can be lost and created again."""
+
+    def __init__(self) -> None:
+        self.group = True
+        self.created_by: list[str] = []
+        self.sent: list[tuple[str, str]] = []
+
+
+class _BrokerQueue(StubQueue):
+    """A worker's queue on the shared stream; it refuses a read while the group is lost.
+
+    ``refused_reads`` reads are refused whatever the group: they reached the broker before another worker created it.
+    """
+
+    def __init__(self, broker: _Broker, consumer: str, *, lose_group_at_start: bool = False, refused_reads: int = 0):
+        super().__init__()
+        self.broker = broker
+        self.consumer = consumer
+        self.lose_group_at_start = lose_group_at_start
+        self.refused_reads = refused_reads
+        self.reads = 0
+        self.loop: WorkerLoop | None = None
+
+    async def ensure_group(self):
+        if self.broker.group:
+            return False
+        self.broker.group = True
+        self.broker.created_by.append(self.consumer)
+        return True
+
+    async def claim_pending(self):
+        if self.lose_group_at_start:
+            # The broker restarted empty right after this loop started.
+            self.broker.group = False
+        return []
+
+    async def reclaim(self, *, min_idle_ms, count=10):
+        return []
+
+    async def claim_new(self, *, block_ms, count=1):
+        self.reads += 1
+        if self.reads > 3:
+            assert self.loop is not None
+            self.loop.request_stop()
+            return []
+        if not self.broker.group or self.reads <= self.refused_reads:
+            raise GroupCommandRefused(
+                "XREADGROUP on inqtrix:runs:jobs refused: UNBLOCKED the stream key no longer exists"
+            )
+        return []
+
+    async def enqueue(self, *, run_id, tenant_id, lane=None):
+        self.broker.sent.append((self.consumer, run_id))
+
+
+def test_a_reply_error_leads_to_ensure_group_and_only_the_creator_resends(monkeypatch):
+    """The broker restarted empty: every worker's next group command is refused, whatever the reply says.
+
+    Each loop creates the group again. The one whose call created it resends every waiting job at once, the young one
+    too, and none that runs: a database that restarted with the broker would show every lease as run out. What it
+    sent before is gone with the broker, and so are its cooldowns. A loop that found the group created again resends
+    nothing.
+    """
+    monkeypatch.setattr("inqtrix.worker.loop._ERROR_BACKOFF_SECONDS", 0.01)
+    broker = _Broker()
+
+    def worker(consumer: str, **queue_options: Any) -> WorkerLoop:
+        store = StubStore(claim_result=None)
+        store.worker_id = consumer
+        store.queued_dispatches = lambda *, older_than_seconds: [("run_old", "default")] + (
+            [("run_young", "default")] if older_than_seconds < 5.0 else []
+        )
+        store.stale_running = lambda *, grace_seconds: [("run_dead", "default", 1)]
+        queue = _BrokerQueue(broker, consumer, **queue_options)
+        loop = make_loop(store, queue, monkeypatch)
+        queue.loop = loop
+        # Only the resend after a created group sends here: the reconcile stays off, and its rest is over.
+        loop._last_reclaim = loop._last_reconcile = float("inf")
+        loop._running_rest_until = 0.0
+        return loop
+
+    creator = worker("worker-a", lose_group_at_start=True)
+    latecomer = worker("worker-b", refused_reads=1)
+    # Before the loss the creator resent a waiting and a running job; their cooldowns would hold both back.
+    creator._reenqueued["run_old"] = time.monotonic()
+    creator._running_reenqueued[("run_dead", 1)] = time.monotonic()
+
+    drive(creator.run_forever())
+    drive(latecomer.run_forever())
+
+    assert broker.created_by == ["worker-a"]
+    assert broker.sent == [("worker-a", "run_old"), ("worker-a", "run_young")]
+
+    drive(creator._reconcile())
+
+    assert broker.sent[2:] == [("worker-a", "run_dead")]
+
+
+def test_the_lines_about_a_lost_group_name_the_stream_and_never_the_reply(monkeypatch, caplog):
+    """The lines a refused group command leaves name the job stream as the log filter shows them, never the reply.
+
+    An operator reads which stream lost its group; the load harness holds one creation against each refused stream.
+    """
+    monkeypatch.setattr("inqtrix.worker.loop._ERROR_BACKOFF_SECONDS", 0.01)
+    store = StubStore(claim_result=None)
+    store.worker_id = "worker-a"
+    store.queued_dispatches = lambda *, older_than_seconds: []
+    queue = _BrokerQueue(_Broker(), "worker-a", lose_group_at_start=True)
+    loop = make_loop(store, queue, monkeypatch)
+    queue.loop = loop
+    loop._last_reclaim = loop._last_reconcile = float("inf")
+
+    with caplog.at_level(logging.WARNING, logger="inqtrix.worker.loop"):
+        drive(loop.run_forever())
+
+    # The broker lost the group right after the start; the refusal created it again.
+    assert _lines_as_logged(caplog, logging.WARNING) == [
+        "Worker worker-a: GroupCommandRefused on inqtrix:runs:jobs; creating the consumer group again.",
+        "Worker worker-a created the consumer group of inqtrix:runs:jobs; it resends every waiting job.",
+    ]
+
+
+def test_the_creation_at_start_resends_after_the_claim_contract(monkeypatch):
+    """A loop whose start created its stream's group resends what waits in its first tick, after the claim contract:
+    before it, the database may not be the one this process may claim from."""
+    order: list[str] = []
+
+    class Contract:
+        def __init__(self) -> None:
+            self.probes = 0
+
+        async def verify_now(self) -> None:
+            self.probes += 1
+            order.append("contract")
+            if self.probes == 1:
+                raise WorkerClaimUnavailableError("database temporarily unavailable", retry_after_seconds=0)
+
+        async def __call__(self) -> None:
+            order.append("contract")
+
+    class CreatingQueue(StubQueue):
+        loop: WorkerLoop | None = None
+
+        async def ensure_group(self):
+            order.append("group created")
+            return True
+
+        async def claim_pending(self):
+            order.append("own backlog")
+            return []
+
+        async def claim_new(self, *, block_ms, count=1):
+            order.append("claim")
+            assert self.loop is not None
+            self.loop.request_stop()
+            return []
+
+        async def enqueue(self, *, run_id, tenant_id, lane=None):
+            order.append(f"resend {run_id}")
+
+    def waiting(*, older_than_seconds):
+        order.append(f"waiting rows older than {older_than_seconds:g}s")
+        return [("run_q", "default")]
+
+    store = StubStore(claim_result=None)
+    store.queued_dispatches = waiting
+    queue = CreatingQueue()
+    loop = make_loop(store, queue, monkeypatch, claim_guard=Contract())
+    queue.loop = loop
+    loop._last_reclaim = loop._last_reconcile = float("inf")
+
+    drive(loop.run_forever())
+
+    assert order == [
+        "group created",
+        "contract",
+        "contract",
+        "own backlog",
+        "contract",
+        "waiting rows older than 0s",
+        "resend run_q",
+        "claim",
+    ]
+
+
+def test_running_reconcile_rests_after_start_after_a_database_pause_and_after_a_failed_renewal(monkeypatch):
+    """After a database outage longer than a lease and its grace every lease seems to have run out, the healthy ones
+    too. The reconcile of running jobs rests one reclaim threshold so that their holders renew first: after the loop's
+    start, after a pause of its claims, after a failed renewal and after its own look failed. The contract probe alone
+    would miss a database that answers it while its updates hang."""
+    now = _fake_clock(monkeypatch, 1_000.0)
+    looked: list[float] = []
+    failing = {"claims": False, "look": False}
+
+    class FailingRenewal(StubStore):
+        def renew_leases(self, tenant_id, attempts):
+            super().renew_leases(tenant_id, attempts)
+            raise RuntimeError("database unavailable")
+
+        def stale_running(self, *, grace_seconds):
+            looked.append(now[0])
+            if failing["look"]:
+                raise RuntimeError("database unavailable")
+            return []
+
+    async def contract() -> None:
+        if failing["claims"]:
+            raise WorkerClaimUnavailableError("database temporarily unavailable", retry_after_seconds=5)
+
+    store = FailingRenewal(claim_result=None)
+    loop = make_loop(store, StubQueue(), monkeypatch, claim_guard=contract)
+
+    def looks_at(second: float) -> bool:
+        now[0] = second
+        before = len(looked)
+        drive(loop._reconcile())
+        return len(looked) > before
+
+    assert not looks_at(1_089.0)
+    assert looks_at(1_090.0)
+
+    now[0] = 1_100.0
+    failing["claims"] = True
+    with pytest.raises(WorkerClaimUnavailableError):
+        drive(loop._tick())
+    failing["claims"] = False
+    assert not looks_at(1_189.0)
+    assert looks_at(1_190.0)
+
+    now[0] = 1_200.0
+    _with_one_active_job(loop)
+
+    async def one_failed_renewal() -> None:
+        renewing = asyncio.create_task(loop._lease_loop())
+        while not store.renewals:
+            await asyncio.sleep(0.01)
+        loop._terminated.set()
+        await asyncio.wait_for(renewing, timeout=2)
+
+    drive(one_failed_renewal())
+    assert not looks_at(1_289.0)
+    assert looks_at(1_290.0)
+
+    now[0] = 1_300.0
+    failing["look"] = True
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        drive(loop._reconcile())
+    failing["look"] = False
+    assert not looks_at(1_389.0)
+    assert looks_at(1_390.0)
+
+
+@pytest.mark.parametrize("feed", ["queued", "running"])
+def test_reconcile_cooldown_starts_only_after_a_sent_message(monkeypatch, feed):
+    """A resend that failed leaves the job due at the next reconcile, not a cooldown later."""
+
+    class RefusingOnce(StubQueue):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refused = False
+
+        async def enqueue(self, *, run_id, tenant_id, lane=None):
+            if not self.refused:
+                self.refused = True
+                raise ConnectionError("broker unavailable")
+            await super().enqueue(run_id=run_id, tenant_id=tenant_id)
+
+    store = StubStore(claim_result=None)
+    if feed == "queued":
+        store.queued_dispatches = lambda *, older_than_seconds: [("run_s1", "default")]
+    else:
+        store.stale_running = lambda *, grace_seconds: [("run_s1", "default", 1)]
+    queue = RefusingOnce()
+    loop = make_loop(store, queue, monkeypatch)
+    loop._running_rest_until = 0.0
+
+    with pytest.raises(ConnectionError):
+        drive(loop._reconcile())
+    drive(loop._reconcile())
+
+    assert queue.calls == [("enqueue", "run_s1")]
+
+
+def test_a_running_row_is_resent_although_it_was_resent_as_queued(monkeypatch):
+    """A job this worker resent while it waited, that ran since and lost its holder, is resent at once: a running job
+    is cooled down by its attempt in a list of its own, so the deadline of a dead holder's takeover holds."""
+    feeds: dict[str, list[tuple]] = {"queued": [("run_s1", "default")], "running": []}
+    store = StubStore(claim_result=None)
+    store.queued_dispatches = lambda *, older_than_seconds: feeds["queued"]
+    store.stale_running = lambda *, grace_seconds: feeds["running"]
+    queue = StubQueue()
+    loop = make_loop(store, queue, monkeypatch)
+    loop._running_rest_until = 0.0
+
+    drive(loop._reconcile())
+    feeds.update(queued=[], running=[("run_s1", "default", 1)])
+    drive(loop._reconcile())
+    drive(loop._reconcile())
+    # Its next holder died as well: a new attempt, a new key.
+    feeds["running"] = [("run_s1", "default", 2)]
+    drive(loop._reconcile())
+
+    assert queue.calls == [("enqueue", "run_s1")] * 3
+
+
+class _LeaseBook(StubStore):
+    """Run rows with a lease, judged by a database clock the test moves; it counts each statement it answers."""
+
+    def __init__(self, clock) -> None:
+        super().__init__(claim_result=None)
+        self.clock = clock
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.statements: list[str] = []
+
+    def claim_for_execution(self, run_id, tenant_id, *, allow_takeover, workflow_contracts, restart_inputs):
+        self.statements.append("claim")
+        row = self.rows[run_id]
+        lease = row["lease_until"]
+        if not (
+            row["status"] == "queued"
+            or (lease is not None and lease < self.clock())
+            or (allow_takeover and lease is None)
+        ):
+            return None
+        row.update(
+            status="running",
+            claimed_by=self.worker_id,
+            attempt=row["attempt"] + 1,
+            lease_until=self.clock() + self.lease_seconds,
+        )
+        return replace(claimed(), run_id=run_id, attempt=row["attempt"])
+
+    def renew_leases(self, tenant_id, attempts):
+        self.statements.append("renew")
+        renewed = set()
+        for run_id, attempt in attempts.items():
+            row = self.rows[run_id]
+            if (row["status"], row["claimed_by"], row["attempt"]) == ("running", self.worker_id, attempt):
+                row["lease_until"] = self.clock() + self.lease_seconds
+                renewed.add(run_id)
+        return renewed
+
+    def stale_running(self, *, grace_seconds):
+        self.statements.append("look")
+        return [
+            (run_id, "default", row["attempt"])
+            for run_id, row in self.rows.items()
+            if row["status"] == "running"
+            and row["lease_until"] is not None
+            and row["lease_until"] < self.clock() - grace_seconds
+        ]
+
+
+class _EmptiedStream(StubQueue):
+    """A stream that lost everything: it hands out each message sent to it from now on, once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting: list[QueuedJob] = []
+
+    async def enqueue(self, *, run_id, tenant_id, lane=None):
+        await super().enqueue(run_id=run_id, tenant_id=tenant_id)
+        self.waiting.append(
+            QueuedJob(message_id=f"{len(self.calls)}-0", run_id=run_id, tenant_id=tenant_id, delivery_count=1)
+        )
+
+    async def reclaim(self, *, min_idle_ms, count=10):
+        return []
+
+    async def claim_new(self, *, block_ms, count=1):
+        handed, self.waiting = self.waiting[:count], self.waiting[count:]
+        return handed
+
+
+def test_no_worker_then_one_worker_takes_each_expired_job_over_once(monkeypatch):
+    """Without a worker the leases of a dead holder's jobs run out on the database clock and the jobs wait; no loop
+    renews or looks, so nothing repeats (the callers of both statements are pinned below). A worker that starts takes
+    each job over exactly once, after its rest and the grace, at its next reconcile, and then stays quiet: its own
+    renewals keep the leases alive, and no job is sent twice. A holder that dies after the worker started has its
+    job taken over once its lease ran out longer than the grace ago: within 255 s of its death."""
+    now = _fake_clock(monkeypatch, 10_000.0)
+    book = _LeaseBook(lambda: now[0])
+    jobs = ("run_a", "run_b", "run_c", "run_late")
+    for run_id in jobs:
+        # The holder died an hour ago, and the broker lost its entries.
+        book.rows[run_id] = {
+            "status": "running",
+            "claimed_by": "worker-gone",
+            "attempt": 1,
+            "lease_until": now[0] - 3_600.0 + book.lease_seconds,
+        }
+    # This one's holder renewed last at second 55 and died then.
+    book.rows["run_late"]["lease_until"] = now[0] + 55.0 + book.lease_seconds
+    stream = _EmptiedStream()
+    loop = make_loop(book, stream, monkeypatch, concurrency=10)
+    # A claimed job stays active, as a long run would.
+    monkeypatch.setattr(loop, "_start_segment", lambda *_args: None)
+    taken_over_at: dict[str, int] = {}
+
+    async def ten_minutes() -> None:
+        for second in range(600):
+            now[0] = 10_000.0 + second
+            await loop._tick()
+            if second % 15 == 0:
+                await loop._renew_leases()
+            for run_id, row in book.rows.items():
+                if row["claimed_by"] == book.worker_id:
+                    taken_over_at.setdefault(run_id, second)
+            await asyncio.sleep(0)
+
+    drive(ten_minutes())
+
+    # After the rest of 90 s at the reconcile of second 120; the late one ran out at 130, so after 250, at 300.
+    assert taken_over_at == {"run_a": 120, "run_b": 120, "run_c": 120, "run_late": 300}
+    assert {run_id: (row["claimed_by"], row["attempt"]) for run_id, row in book.rows.items()} == dict.fromkeys(
+        jobs, ("worker-test", 2)
+    )
+    assert sorted(call[1] for call in stream.calls if call[0] == "enqueue") == list(jobs)
+    assert book.statements.count("claim") == len(jobs)
+    # The look comes once per reconcile after the rest, the renewal once per beat while jobs are held.
+    assert book.statements.count("look") == len(range(120, 600, 60))
+    assert book.statements.count("renew") == len(range(120, 600, 15))
+
+
+def test_only_a_worker_loop_renews_leases_or_looks_for_expired_ones():
+    """Without a worker nothing renews a lease and nothing looks for one that ran out: both statements have one
+    caller, the claim loop, which only a worker process runs."""
+    package = Path(inqtrix.__file__).parent
+    callers = sorted(
+        path.relative_to(package).as_posix()
+        for path in package.rglob("*.py")
+        if re.search(r"\.a?(?:renew_leases|stale_running)\(", path.read_text(encoding="utf-8"))
+    )
+
+    assert callers == ["worker/loop.py"]

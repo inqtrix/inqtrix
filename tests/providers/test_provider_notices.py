@@ -127,13 +127,28 @@ def test_a_failing_callback_is_logged_and_the_retry_stays_unreported(caplog) -> 
     assert [(n["attempt"], n.get("progress_emitted", False)) for n in log.notices()] == [(1, False)]
 
 
-def test_a_structured_call_without_a_sink_leaves_the_outer_retry_log_in_place() -> None:
-    from inqtrix.providers.gateway import observe_bound_model_retries
+def test_a_structured_call_leaves_the_outer_retry_log_in_place() -> None:
+    from pydantic import BaseModel
+
+    from inqtrix.providers.base import StructuredLLMResponse
+    from inqtrix.providers.gateway import ModelGateway
+    from tests._process_loop import run_on_configured_loop
+
+    class _Plan(BaseModel):
+        queries: list[str]
+
+    class _RetryingLLM:
+        def supports_structured_output(self, *, model: str | None = None) -> bool:
+            return True
+
+        def complete_structured(self, prompt: str, **_kwargs: object) -> StructuredLLMResponse:
+            report_retry("model", _notice(1))
+            return StructuredLLMResponse(parsed={"queries": []}, content="{}", prompt_tokens=1, completion_tokens=1)
 
     outer: list[dict[str, object]] = []
     with observe_retries("model", outer.append):
-        with observe_bound_model_retries("agent_plan"):
-            report_retry("model", _notice(1))
+        gateway = ModelGateway(_RetryingLLM(), models=None, platform=None, timeout_seconds=30)
+        run_on_configured_loop(gateway.complete_structured(gateway.route("plan"), "Plan.", schema=_Plan))
 
     assert [notice["attempt"] for notice in outer] == [1]
 
@@ -152,7 +167,6 @@ _OLD_NOTICE_SURFACE = (
         "inqtrix.providers.anthropic:AnthropicLLM",
         "inqtrix.providers.azure:AzureOpenAILLM",
         "inqtrix.providers.azure_web_search:AzureFoundryWebSearch",
-        "inqtrix.providers.base:ConfiguredLLMProvider",
         "inqtrix.providers.bedrock:BedrockLLM",
         "inqtrix.providers.perplexity:PerplexitySearch",
         "inqtrix.providers.rerankers:CohereRerank",

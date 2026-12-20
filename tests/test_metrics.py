@@ -90,6 +90,8 @@ def test_metrics_endpoint_exposes_run_gauges():
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
     body = response.text
+    for lane in ("continuation", "interactive", "standard", "heavy"):
+        assert _sample_value(body, "inqtrix_run_queue_waiting", lane=lane) == 0
     assert _sample_value(body, "inqtrix_run_queue_depth") == 0.0
     assert _sample_value(body, "inqtrix_run_active") == 0.0
     # capacity is emitted for the in-process memory backend.
@@ -199,6 +201,7 @@ def test_record_admission_rejected_is_noop_when_disabled(monkeypatch):
     metrics_module.record_admission_rejected("queue_full")
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_call_metrics_feed_from_provider_wrapper(monkeypatch):
     """The provider tracing wrapper feeds llm counters/histograms/tokens —
     independent of tracing state, labeled by canonical model + feature."""
@@ -240,6 +243,7 @@ def test_call_metrics_feed_from_provider_wrapper(monkeypatch):
     assert "hallo" not in text
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_call_metrics_error_outcome(monkeypatch):
     from prometheus_client import CollectorRegistry, generate_latest
 
@@ -619,15 +623,44 @@ def test_metric_model_label_fallback_cap(monkeypatch):
     assert metrics_defs.metric_model_label(names[0]) == labels[0] != "other"
 
 
-def test_queue_wait_observed_only_by_runs_loop():
-    """Run_queue_wait is a RUN metric — the shared base
-    loop and the indexing loop must not feed it."""
+def test_an_event_flush_is_measured_by_its_size_and_its_lock_wait():
+    import prometheus_client
+
+    from inqtrix.observability import metrics_defs
+
+    registry = prometheus_client.CollectorRegistry()
+    metrics = metrics_defs.build_call_metrics(registry)
+
+    metrics.observe_event_flush(events=7, lock_wait_seconds=0.02)
+
+    body = prometheus_client.generate_latest(registry).decode()
+    assert _sample_value(body, "inqtrix_event_flush_events_count") == 1.0
+    assert _sample_value(body, "inqtrix_event_flush_events_sum") == 7.0
+    assert _sample_value(body, "inqtrix_event_flush_lock_wait_seconds_count") == 1.0
+
+
+@pytest.mark.asyncio
+async def test_queue_wait_observed_only_by_runs_loop(monkeypatch):
+    """Observe the durable queue interval once, excluding running takeovers and non-run jobs."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from inqtrix.observability import metrics_defs
     from inqtrix.worker.indexing_loop import IndexingWorkerLoop
     from inqtrix.worker.loop import BaseWorkerLoop, WorkerLoop
 
-    assert BaseWorkerLoop._observes_queue_wait is False
-    assert WorkerLoop._observes_queue_wait is True
-    assert IndexingWorkerLoop._observes_queue_wait is False
+    metrics = Mock()
+    monkeypatch.setattr(metrics_defs, "active_metrics", lambda: metrics)
+    store = SimpleNamespace(aclaim_for_execution=AsyncMock(return_value=SimpleNamespace(queued_at=time.time() - 13)))
+    worker = SimpleNamespace(_store=store, _registry=Mock(), _deferred=set(), _concurrency=2)
+    for cls in (BaseWorkerLoop, IndexingWorkerLoop):
+        await cls._aclaim(worker, "item", "default", allow_takeover=False)
+    metrics.observe_queue_wait.assert_not_called()
+    await WorkerLoop._aclaim(worker, "run", "default", allow_takeover=False)
+    store.aclaim_for_execution.return_value = SimpleNamespace(queued_at=None)
+    await WorkerLoop._aclaim(worker, "run", "default", allow_takeover=True)
+    metrics.observe_queue_wait.assert_called_once()
+    assert metrics.observe_queue_wait.call_args.kwargs["seconds"] >= 13
 
 
 @pytest.mark.asyncio
@@ -639,10 +672,10 @@ async def test_fenced_run_handle_records_terminal_outcome():
     from inqtrix.worker.loop import FencedRunHandle
 
     class _Store:
-        async def acomplete(self, run_id, result, snapshot=None, fence_attempt=None):
+        async def acomplete(self, run_id, result, snapshot=None, fence_attempt=None, full_answer=False):
             return True
 
-        async def afail(self, run_id, message, error_type="server_error", fence_attempt=None):
+        async def afail(self, run_id, message, error_type="server_error", meter=None, detail_code="", fence_attempt=None):
             return True
 
         async def amark_cancelled(self, run_id, reason="cancelled", fence_attempt=None):

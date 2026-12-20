@@ -112,15 +112,15 @@ class _RepairLLM:
 
 
 def _repair(llm: _RepairLLM, markdown: str) -> str:
+    from inqtrix.providers.gateway import ModelGateway
+
+    gateway = ModelGateway(llm, models=None, platform=None, timeout_seconds=5)
     repaired, _usage = validate_and_repair_citations(
-        llm,
+        gateway, gateway.route("agent_kernel"),
         markdown=markdown,
         known_labels=["K2", "W7"],
         usage={},
         system="system",
-        model=None,
-        reasoning_effort=None,
-        timeout=5.0,
     )
     return repaired
 
@@ -263,24 +263,24 @@ from inqtrix.prompt_language import AnswerLanguage
 
 def test_a_canvas_with_an_unreadable_citation_is_handed_back(deps):  # noqa: F811
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.deps import run_coro, set_kernel_deps
+    from inqtrix.agents.kernel.deps import run_coro
     from tests._catalog import bound_kernel_tools, kernel_segment
 
     first, second = run_on_configured_loop(deps.register_references([
         {"url": "https://example.org/a", "title": "A"},
         {"url": "https://example.org/b", "title": "B"},
     ]))
-    set_kernel_deps(kernel_segment(deps))
-    tool = next(t for t in bound_kernel_tools() if t.name == "write_canvas")
+    kernel_segment(deps)
+    tool = next(t for t in bound_kernel_tools(deps) if t.name == "write_canvas")
     ids = [first["reference_id"], second["reference_id"]]
     reply = run_on_configured_loop(tool.coroutine(title="Bericht", content_markdown="Beleg [W1–W2].",
-                      tool_call_id="unreadable", reference_ids=ids)).content
+                      tool_call_id="unreadable", reference_ids=ids, runtime=SimpleNamespace(context=deps.segment_context()))).content
     assert "cannot be read: [W1–W2]" in reply
     assert "not saved" in reply
     artifacts, _ = run_coro(deps.control.list_artifacts(deps.run_id, kind="deliverable"))
     assert artifacts == []
     run_on_configured_loop(tool.coroutine(title="Bericht", content_markdown="Beleg [W1, W2].",
-              tool_call_id="grouped", reference_ids=ids))
+              tool_call_id="grouped", reference_ids=ids, runtime=SimpleNamespace(context=deps.segment_context())))
     artifacts, _ = run_coro(deps.control.list_artifacts(deps.run_id, kind="deliverable"))
     saved, _ = run_coro(deps.control.get_artifact(deps.run_id, artifacts[0].artifact_id))
     assert saved.content_markdown == "Beleg [W1] [W2]."
@@ -299,13 +299,15 @@ def test_the_kernel_answer_exit_writes_groups_singly():
 def test_the_kernel_answer_repairs_an_unreadable_bracket():
     from inqtrix.agents.kernel.algorithm import _validate_kernel_answer_citations
 
+    from inqtrix.providers.gateway import ModelGateway
+
     llm = _RepairLLM("Satz [K2] [W7].")
+    gateway = ModelGateway(llm, models=None, platform=None, timeout_seconds=5)
     events: list[tuple[str, dict]] = []
     stub = SimpleNamespace(
         user_text=lambda: "", question="Frage", answer_language=resolve_answer_language("Frage"),
-        check_abort=lambda: None, llm=llm,
-        model=None, reasoning_effort=None, timeout=5.0,
-        book_usage=lambda *_args: None, emit=lambda name, data: events.append((name, data)),
+        check_abort=lambda: None, model_gateway=gateway, model_route=gateway.route("agent_kernel"),
+        emit=lambda name, data: events.append((name, data)),
     )
     assert _validate_kernel_answer_citations(stub, "Satz [K2–W7].", LEDGER) == "Satz [K2] [W7]."
     assert "[K2–W7]" in llm.prompts[0]
@@ -337,7 +339,7 @@ def test_a_kernel_revision_passes_the_writer_boundary():
         run = client.post(
             "/v1/runs",
             json={"question": "Was kostet es?", "mode": "agent_kernel",
-                  "agent_overrides": {"depth": "deep"}},
+                  "agent_overrides": {"tier": "tief"}},
         ).json()
         summary = wait_status(client, run["run_id"], {"completed", "failed"})
         result = client.get(f"/v1/runs/{run['run_id']}/result").json()
@@ -354,13 +356,18 @@ def test_a_repair_that_drops_an_unreadable_only_citation_keeps_the_ledger_off():
         _validate_kernel_answer_citations,
     )
 
+    from inqtrix.providers.gateway import ModelGateway
+
+    llm = _RepairLLM("Der Markt wächst stark.")
+    gateway = ModelGateway(llm, models=None, platform=None, timeout_seconds=5)
     stub = SimpleNamespace(
         user_text=lambda: "", question="Frage", answer_language=resolve_answer_language("Frage"),
         check_abort=lambda: None,
-        llm=_RepairLLM("Der Markt wächst stark."), model=None, reasoning_effort=None,
-        timeout=5.0, book_usage=lambda *_args: None, emit=lambda *_args: None,
+        model_gateway=gateway, model_route=gateway.route("agent_kernel"),
+        emit=lambda *_args: None,
     )
     answer = _validate_kernel_answer_citations(stub, "Der Markt wächst stark [K1–K2].", LEDGER)
+    assert len(llm.prompts) == 1
     assert "[unbelegt: K1–K2]" in answer or "[unsupported: K1–K2]" in answer
     assert _result_references(answer, LEDGER, basis=EVERY_REFERENCE) == []
 

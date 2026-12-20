@@ -12,17 +12,16 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timezone
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from inqtrix import aio
-from inqtrix.harness.contracts.context import ExecutionContext
 from inqtrix.harness.contracts.errors import OperationError
 from inqtrix.harness.contracts.evidence import WebRecency
 from inqtrix.harness.contracts.operations import HandlerContext, InvocationStatus, OperationHandler, OperationResult
-from inqtrix.harness.contracts.ports import SegmentHost
+from inqtrix.harness.contracts.progress import FactKey, ProgressStage
 from inqtrix.runtime_logging import (
     make_record_id,
     sanitize_grounded_search_result,
@@ -34,7 +33,6 @@ from inqtrix.search_form import (
     DEFAULT_ANSWER_FORM,
 )
 from inqtrix.search_result import GroundedSearchResult
-from inqtrix.providers.attempts import observe_retries
 from inqtrix.providers.base import get_search_provider_capabilities
 from inqtrix.observability.context import bind_purpose
 
@@ -102,19 +100,20 @@ def _provider_label(provider: object) -> str:
     return type(unwrap_provider(provider)).__name__
 
 
+RETRIEVE = ProgressStage(stage_id="retrieve", label_key="agent.progress.webInstant.retrieve")
+
+
 def build_handlers(
     search_provider: "SearchProvider",
-    host: SegmentHost,
-) -> dict[str, Callable[[Any, ExecutionContext], Awaitable[BaseModel]]]:
+) -> dict[str, Callable[[Any, HandlerContext], Awaitable[BaseModel]]]:
     """The plugin's handler over *search_provider*, by operation.
 
-    A run searches with its own guarded provider from *host*; the bound one is
+    A run searches with its own guarded provider from the segment's host; the bound one is
     the composition's default for a segment without one.
     """
 
-    async def _instant(
-        payload: WebInstantInput, ctx: ExecutionContext
-    ) -> WebInstantOutput:
+    async def _instant(payload: WebInstantInput, call: HandlerContext) -> WebInstantOutput:
+        ctx = call.ctx
         if payload.recency not in _RECENCY:
             raise OperationError.domain(
                 "invalid_input",
@@ -131,12 +130,11 @@ def build_handlers(
         # provider that names the parameter, and of no other: the keyword
         # never reaches a provider that does not know it.
         form_requested = payload.answer_form != DEFAULT_ANSWER_FORM
-        active_search = host.search_provider(ctx) or search_provider
-        on_retry = host.provider_retry_observer(ctx)
+        active_search = ctx.host.search_provider(ctx) or search_provider
 
-        # The search runs through its sync face, off the loop: the retry
-        # callback is bound on this thread, and the sync face waits for the
-        # process loop.
+        # The search runs through its sync face, off the loop: the sync face
+        # waits for the process loop. Its retries count in the liveness of
+        # the call.
         def _search_with_notice() -> tuple[GroundedSearchResult, object, bool]:
             form_sent = form_requested and get_search_provider_capabilities(
                 active_search
@@ -148,14 +146,7 @@ def build_handlers(
                     payload.answer_form,
                     _provider_label(active_search),
                 )
-            callback = None
-            if on_retry is not None:
-                callback = lambda notice: on_retry({
-                    **notice,
-                    "operation": "web.search.instant",
-                    "query": payload.query,
-                })
-            with bind_purpose("web_instant"), observe_retries("search", callback):
+            with bind_purpose("web_instant"):
                 result = active_search.search(
                     payload.query,
                     search_context_size="low",
@@ -167,6 +158,7 @@ def build_handlers(
 
         started_at = datetime.now(timezone.utc).isoformat()
         started_monotonic = time.perf_counter()
+        call.progress.update(stage=RETRIEVE.stage_id)
         result, notice, form_sent = await aio.run_provider_blocking(_search_with_notice)
         result = sanitize_grounded_search_result(result)
         finished_at = datetime.now(timezone.utc).isoformat()
@@ -242,10 +234,27 @@ def build_handlers(
     return {"web.search.instant": _instant}
 
 
-def as_operation(handler: Callable[[Any, ExecutionContext], Awaitable[BaseModel]]) -> OperationHandler:
-    """*handler* as an operation: it answers from the segment's context, and the tool renders its output for the model."""
+def search_facts(output: WebInstantOutput) -> dict[FactKey, int]:
+    """What one search found: the results the provider returned, and the distinct sources among them."""
+    return {FactKey.RESULTS: len(output.sources), FactKey.SOURCES: len({source.url for source in output.sources})}
+
+
+def as_operation(
+    handler: Callable[[Any, HandlerContext], Awaitable[BaseModel]],
+    facts: Callable[[Any], Mapping[FactKey, int]] | None = None,
+) -> OperationHandler:
+    """*handler* as an operation: it answers from the segment's context, and the tool renders its output for the model.
+
+    *facts* counts what the output holds: the facts of the call's result, which its finished event carries.
+    """
 
     async def run(payload: BaseModel, call: HandlerContext) -> OperationResult:
-        return OperationResult(status=InvocationStatus.COMPLETED, output=await handler(payload, call.ctx), model_text="")
+        output = await handler(payload, call)
+        return OperationResult(
+            status=InvocationStatus.COMPLETED,
+            output=output,
+            model_text="",
+            facts=facts(output) if facts is not None else {},
+        )
 
     return run

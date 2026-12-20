@@ -16,7 +16,7 @@ from langchain_core.messages import HumanMessage
 
 from inqtrix.harness import PluginRegistry
 from inqtrix.harness.contracts.plugins import TurnHook, TurnView
-from inqtrix.harness.runtime.tool_binding import ToolHost, wait_for_answer
+from inqtrix.harness.runtime.tool_binding import ToolHostFactory, wait_for_answer
 
 
 class TurnHookMiddleware(AgentMiddleware):
@@ -24,14 +24,15 @@ class TurnHookMiddleware(AgentMiddleware):
 
     Args:
         hook: The plugin's hook.
-        host: The host of the segment the graph runs; the hook reads its context.
+        host_for: The host of the segment a turn runs in, built from its context; the hook reads
+            the segment's execution context from it.
         note_prefix: The first words of every note the runtime places in the transcript.
     """
 
-    def __init__(self, hook: TurnHook, *, host: ToolHost, note_prefix: str) -> None:
+    def __init__(self, hook: TurnHook, *, host_for: ToolHostFactory, note_prefix: str) -> None:
         super().__init__()
         self._hook = hook
-        self._host = host
+        self._host_for = host_for
         self._note_prefix = note_prefix
 
     @property
@@ -39,8 +40,8 @@ class TurnHookMiddleware(AgentMiddleware):
         return self._hook.node_name
 
     async def abefore_model(self, state: dict[str, Any], runtime: Any) -> dict[str, Any] | None:
-        del runtime
-        directive = await self._hook.before_model(turn_view(state.get("messages") or ()), self._host.context())
+        context = self._host_for(runtime.context).context()
+        directive = await self._hook.before_model(turn_view(state.get("messages") or ()), context)
         if directive is None:
             return None
         if directive.waiting is not None:
@@ -56,14 +57,16 @@ class TurnHookMiddleware(AgentMiddleware):
         }
 
 
-def build_turn_middleware(catalog: PluginRegistry, host: ToolHost, *, note_prefix: str) -> list[TurnHookMiddleware]:
+def build_turn_middleware(
+    catalog: PluginRegistry, host_for: ToolHostFactory, *, note_prefix: str
+) -> list[TurnHookMiddleware]:
     """The turn hook of every plugin *catalog* declares, as the node before every model turn, in catalog order.
 
     The composition root passes the declarations, so every configuration compiles the same nodes. A plugin the
     start left out keeps its hook over stand-ins for its ports; its hook reaches them only for work of its own
     plugin, which such a run cannot hold.
     """
-    return [TurnHookMiddleware(hook, host=host, note_prefix=note_prefix) for hook in catalog.turn_hooks()]
+    return [TurnHookMiddleware(hook, host_for=host_for, note_prefix=note_prefix) for hook in catalog.turn_hooks()]
 
 
 def turn_view(messages: Sequence[Any]) -> TurnView:

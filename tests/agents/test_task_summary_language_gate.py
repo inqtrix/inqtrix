@@ -125,7 +125,7 @@ def test_the_gate_reads_call_sites_not_the_table():
     )
     # An empty default is not a sentence and stays allowed.
     assert not _summary_literals('TaskOutcome(status="ok", summary="")')
-    # The shape the original code had: a local, handed on later.
+    # A summary passed through a local variable is still user-visible.
     assert _summary_literals('pending_summary = "Wegen Abbruch nicht."')
     # Keys, field names and separators are not prose and must not be flagged.
     assert not _summary_literals(

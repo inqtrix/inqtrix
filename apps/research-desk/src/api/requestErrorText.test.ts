@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { viewerErrorText } from '@/features/knowledge/viewerErrorText'
 import { LocaleProvider } from '@/i18n/LocaleProvider'
 import { translations } from '@/i18n/translations'
-import { fetchServerFileInfo } from './inqtrixClient'
+import { createResearchRun, fetchServerFileInfo } from './inqtrixClient'
 import {
   carriedErrorText,
   messageFromError,
@@ -27,6 +27,25 @@ function jsonResponse(body: unknown, status: number): Response {
 describe('a failed request in the reader\'s words', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  it.each([
+    ['per_user_limit', 'Dein Limit für gleichzeitige Aufträge ist erreicht.'],
+    ['queue_full', 'Die Warteschlange ist voll.'],
+  ])('names the refused admission and reads the server delay for %s', async (reason, explanation) => {
+    setRequestErrorLocale('de')
+    const response = jsonResponse({ error: { type: 'rate_limit_error', reason, message: 'Rejected.' } }, 429)
+    response.headers.set('Retry-After', '17')
+    const fetch = vi.fn(async () => response)
+    vi.stubGlobal('fetch', fetch)
+    try {
+      await expect(createResearchRun({ question: 'test' }, { baseUrl: 'http://api.test' })).rejects.toMatchObject({
+        status: 429, message: explanation + ' Bitte frühestens in 17 s erneut versuchen.',
+      })
+      expect(fetch).toHaveBeenCalledTimes(1)
+    } finally {
+      setRequestErrorLocale('en')
+    }
   })
 
   it('names a missing item by its status, keeping the server sentence for diagnosis', async () => {

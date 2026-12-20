@@ -8,7 +8,13 @@ registered. Registering, freezing and reading are plain data work without I/O.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from types import MappingProxyType
 
+from inqtrix.harness.events import EventCatalog
+
+from inqtrix.harness.contracts.budget import require_budget_purpose
+from inqtrix.harness.contracts.tiers import TierId, WorkPlan
 from inqtrix.harness.contracts.operations import (
     Effect,
     ExecutionKind,
@@ -111,7 +117,7 @@ def _manifest_errors(manifest: PluginManifest) -> list[str]:
             )
         # A target that names no argument of the tool would leave the approval card silent about it.
         tool_args = (spec.model_tool.args_model if spec.model_tool is not None else None) or spec.input_model
-        unknown_targets = [name for name in spec.presentation.target_args if name not in tool_args.model_fields]
+        unknown_targets = [name for name, _kind in spec.presentation.target_args if name not in tool_args.model_fields]
         if unknown_targets:
             errors.append(f"{where}: the targets {unknown_targets} are no arguments of its tool")
     guard_ids = [guard.guard_id for guard in manifest.guards]
@@ -174,12 +180,18 @@ class PluginRegistry:
         """End the registration; from here on the catalog only answers.
 
         Raises:
-            ValueError: A tool is checked under the name of another that the rules
-                do not allow; the catalog stays open and the message names every one.
+            ValueError: An operation lacks a concrete budget purpose, a tool is
+                checked under the name of another that the rules
+                do not allow, or the event catalog breaks its rules (a type declared
+                twice, a plugin's type outside its prefix); the catalog stays open and
+                the message names every one.
         """
+        for spec in self._operations.values():
+            require_budget_purpose(spec.budget_purpose, f"Operation {spec.operation_id}")
         errors = self._skill_check_errors()
         if errors:
             raise ValueError("The catalog breaks the rules of a tool checked under another name: " + "; ".join(errors))
+        self._event_catalog = EventCatalog.build(self._plugins.values())
         self._frozen = True
 
     def _skill_check_errors(self) -> list[str]:
@@ -251,6 +263,18 @@ class PluginRegistry:
         self._require_frozen()
         return self._turn_hooks
 
+    def event_catalog(self) -> EventCatalog:
+        """The run event types of the harness and of every plugin."""
+        self._require_frozen()
+        return self._event_catalog
+
+    def plans_for(self, tier: TierId) -> Mapping[str, WorkPlan]:
+        """Resolve the same declarations for a new segment and for its public description."""
+        return MappingProxyType({
+            plugin.plugin_id: plugin.plan_resolver(tier)
+            for plugin in self.plugins() if plugin.plan_resolver is not None
+        })
+
     def plugins(self) -> tuple[PluginManifest, ...]:
         """Every manifest, in registration order."""
         self._require_frozen()
@@ -288,7 +312,9 @@ def presentation_entry(presentation: Presentation) -> dict[str, object]:
     """How the interface shows an operation, as the server publishes it.
 
     The interface reads its wording, glyph, group and approval card from here and never
-    from an operation's or a tool's name.
+    from an operation's or a tool's name, and the words of a call's progress: the stages its
+    progress declares, each with the translation key of its label, and the unit it counts in
+    (``progress``, ``None`` where it declares none).
 
     Raises:
         ValueError: The icon key is not one of :class:`IconKey`.
@@ -303,4 +329,5 @@ def presentation_entry(presentation: Presentation) -> dict[str, object]:
         "renderer_id": presentation.renderer_id,
         "timeline": presentation.timeline,
         "gate_context": sorted(presentation.gate_context),
+        "progress": None if presentation.progress is None else presentation.progress.model_dump(mode="json"),
     }

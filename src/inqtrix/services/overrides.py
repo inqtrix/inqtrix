@@ -75,6 +75,8 @@ from typing import Any, Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from inqtrix.harness.contracts.budget import BudgetCheckpoint
+from inqtrix.harness.contracts.tiers import TierId
 from inqtrix.report_profiles import ReportProfile
 from inqtrix.model_routing import ModelTier
 from inqtrix.settings import AgentSettings
@@ -101,6 +103,7 @@ class AgentOverridesRequest(BaseModel):
         report_profile: ``"schnell"``, ``"compact"`` or ``"deep"``.
             Triggers the profile preset cascade for non-explicit fields,
             see module docstring for the merge semantics.
+        tier: Agent execution tier.
         max_total_seconds: Wall-clock deadline for the entire run, in
             seconds. ``30``-``3600``.
         first_round_queries: Number of broad queries generated in
@@ -121,18 +124,11 @@ class AgentOverridesRequest(BaseModel):
     report_profile: ReportProfile | None = None
     """Report style preset (``schnell``, ``compact`` or ``deep``)."""
 
-    depth: Literal["normal", "deep"] | None = None
-    """Agent-mode thoroughness: ``deep`` = high kernel effort,
-    raised iteration ceiling, DEEP child research profile and one
-    verification pass. Distinct from ``report_profile``. Legacy knob —
-    new clients send ``agent_tier`` instead; sending BOTH is a 400."""
+    budget_checkpoint: BudgetCheckpoint | None = None
+    """A root-only budget choice, not a model setting."""
 
-    agent_tier: Literal["schnell", "gruendlich", "tief"] | None = None
-    """Agent-Desk speed/depth tier (Stufen). Bridges into ``depth``
-    (``tief`` -> ``deep``) so depth consumers keep working; the budget/
-    gate semantics come from :data:`inqtrix.agents.tier_policy
-    .TIER_POLICIES`. Mutually exclusive with ``depth`` — no silent
-    precedence guessing."""
+    tier: TierId | None = None
+    """Execution budget and quality target, independent of the model and permissions."""
 
     max_total_seconds: int | None = Field(default=None, ge=30, le=3600)
     """Wall-clock deadline for the entire run, in seconds."""
@@ -202,25 +198,6 @@ def parse_overrides_payload(payload: Any) -> AgentOverridesRequest | None:
                 }
             },
         ) from exc
-    if overrides.agent_tier is not None and overrides.depth is not None:
-        # Loud instead of a precedence rule: the two knobs answer the
-        # same question ("how deep"), and a client mixing them
-        # CONTRADICTORILY is a bug. The consistent pair stays valid —
-        # the worker replays the resolved (tier, bridged depth) body.
-        bridged = "deep" if overrides.agent_tier == "tief" else "normal"
-        if overrides.depth != bridged:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": {
-                        "message": (
-                            ("agent_overrides: depth conflicts with agent_tier; set only"
-                            " one of them")
-                        ),
-                        "type": "invalid_request_error",
-                    }
-                },
-            )
     return overrides
 
 
@@ -252,40 +229,8 @@ def apply_overrides(
         the audit trail tracks which slider moved which value.
     """
     update = (
-        {} if overrides is None else overrides.model_dump(exclude_none=True)
+        {} if overrides is None else overrides.model_dump(exclude_none=True, exclude={"budget_checkpoint"})
     )
-    # Tier -> depth bridge: a selected tier drives the SAME depth switch
-    # every existing consumer (kernel ceilings, verify pass, child
-    # profiles) already reads — additive, no consumer changes. The
-    # mutual-exclusion check in parse_overrides_payload guarantees no
-    # caller-supplied depth is overwritten here.
-    if "agent_tier" in update and "depth" not in update:
-        update["depth"] = "deep" if update["agent_tier"] == "tief" else "normal"
-    if "agent_tier" not in update and base.agent_tier:
-        # The bridge must also hold for an ENV-level AGENT_TIER: without
-        # it the resolved pair is contradictory and the durable replay
-        # body 400s at worker claim time. An explicit request depth that
-        # contradicts the env tier wins (request beats env everywhere in
-        # this module) — the run then keeps legacy depth semantics.
-        bridged = "deep" if base.agent_tier == "tief" else "normal"
-        if "depth" in update:
-            if update["depth"] != bridged:
-                log.info(
-                    "Per-request depth=%r overrides env AGENT_TIER=%r; "
-                    "the run uses legacy depth semantics.",
-                    update["depth"],
-                    base.agent_tier,
-                )
-                update["agent_tier"] = ""
-        elif base.depth != bridged:
-            log.info(
-                "Env AGENT_TIER=%r bridges depth to %r (env DEPTH=%r "
-                "is superseded by the tier).",
-                base.agent_tier,
-                bridged,
-                base.depth,
-            )
-            update["depth"] = bridged
     if not update:
         return base
     # Field names only: a value can be a question-specific instruction.

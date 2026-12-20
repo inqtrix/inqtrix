@@ -9,6 +9,7 @@ operation, past the approval and the guards of that operation.
 
 from __future__ import annotations
 
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -27,12 +28,18 @@ def _recording(seen: list[tuple[str, str]]):
 
 
 def _tool_call(call_id: str) -> SimpleNamespace:
-    return SimpleNamespace(tool_call={"id": call_id, "name": "probe", "args": {}}, tool=object())
+    from inqtrix.agents.kernel.tool_spans import KernelToolSpans
+
+    return SimpleNamespace(
+        tool_call={"id": call_id, "name": "probe", "args": {}},
+        tool=object(),
+        runtime=SimpleNamespace(context=SimpleNamespace(spans=KernelToolSpans())),
+    )
 
 
 def test_a_call_without_purpose_is_refused_also_inside_a_tool_call():
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.middleware import KernelToolSpanMiddleware
+    from inqtrix.harness.runtime.middleware.spans import KernelToolSpanMiddleware
 
     seen: list[tuple[str, str]] = []
     deps = SimpleNamespace(plugin_registry=_recording(seen), execution=segment())
@@ -50,7 +57,7 @@ def test_a_call_without_purpose_is_refused_also_inside_a_tool_call():
 
 def test_a_host_call_names_its_purpose_also_inside_a_tool_call():
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.middleware import KernelToolSpanMiddleware
+    from inqtrix.harness.runtime.middleware.spans import KernelToolSpanMiddleware
 
     seen: list[tuple[str, str]] = []
     deps = SimpleNamespace(plugin_registry=_recording(seen), execution=segment())
@@ -67,24 +74,17 @@ def test_a_host_call_names_its_purpose_also_inside_a_tool_call():
 
 
 def test_a_host_call_outside_the_model_loop_reads_the_segment_it_names():
-    """The kernel also calls operations before and after its model loop, where no tool binds
-    the segment: the call itself carries the deps it names, and leaves no binding behind."""
-    from inqtrix.agents.kernel.deps import bound_kernel_deps, set_kernel_deps
-
+    """The kernel also calls operations before and after its model loop: the call carries the
+    context of the segment it names, and its handler meets that segment's host there."""
     seen: list[object] = []
 
     async def handler(payload, call):
-        seen.append(bound_kernel_deps())
+        seen.append(call.ctx.host)
         return completed(ProbeOut(text=payload.text))
 
-    deps = SimpleNamespace(plugin_registry=catalog(spec("probe.read", handler)), execution=segment())
-    outer = bound_kernel_deps()
-    set_kernel_deps(None)  # No model loop runs: nothing binds this segment.
-    try:
-        run_on_configured_loop(acall_operation(deps, "probe.read", {"text": "x"}, purpose="collection_catalog"))
-        left_behind = bound_kernel_deps()
-    finally:
-        set_kernel_deps(outer)
+    host = object()
+    deps = SimpleNamespace(plugin_registry=catalog(spec("probe.read", handler)))
+    deps.execution = dataclasses.replace(segment(), host=host)
+    run_on_configured_loop(acall_operation(deps, "probe.read", {"text": "x"}, purpose="collection_catalog"))
 
-    assert seen == [deps]
-    assert left_behind is None
+    assert seen == [host]

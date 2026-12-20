@@ -11,6 +11,7 @@ import os
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 import asyncio
+import functools
 import gc
 import logging
 import sys
@@ -27,6 +28,7 @@ from inqtrix.observability import context as observability_context
 from inqtrix.runs.deletion_operations import DeletionOperationStore
 from inqtrix.runs.indexing_memory import IndexingJobStore
 from inqtrix.runs.memory_store import RunStore
+from inqtrix.runs.shared import set_event_catalog
 from inqtrix.runs.upload_operations import MemoryUploadOperationStore
 from inqtrix.search_result import GroundedSearchResult
 from inqtrix.settings import Settings
@@ -146,6 +148,66 @@ _refused_bridges: list[str] = []
 _strict_loop_state: list[Any] = []
 
 
+@pytest.fixture
+def standalone_provider_calls():
+    """Give direct adapter tests a real unbounded account on their calling loop.
+
+    A test can drive the same SDK client on several independent event loops.
+    Each reservation keeps its issuing guard until the adapter settles it.
+    """
+    from inqtrix.auth.principal import ANONYMOUS_PRINCIPAL
+    from inqtrix.harness import AccountGuard, InMemoryBudgetLedger
+    from inqtrix.harness.contracts.budget import BudgetLimits, BudgetPurpose, bind_budget_guard, bind_budget_purpose
+
+    pending = {}
+
+    class Calls:
+        receipts = []
+
+        @property
+        def measured(self):
+            from inqtrix.harness.contracts.budget import BudgetMeter
+
+            return [(item.actual.get(BudgetMeter.INPUT_TOKENS, 0), item.actual.get(BudgetMeter.OUTPUT_TOKENS, 0))
+                    for item in self.receipts if item.actual]
+
+        limits_generation = False
+        indexing = False
+
+        def headroom(self, meter):
+            return None
+
+        def finalize_at(self):
+            return None
+
+        def remaining_seconds(self, *, exploring: bool = False):
+            return None
+
+        async def reserve_call(self, **request):
+            ledger = InMemoryBudgetLedger()
+            await ledger.open_root("test", "direct", BudgetLimits())
+            guard = await AccountGuard.start(ledger, "test", "call", 1)
+            ticket = await guard.reserve_call(**request)
+            pending[ticket.reservation_id] = guard
+            return ticket
+
+        def capacity_wait(self, ticket):
+            return pending[ticket.reservation_id].capacity_wait(ticket)
+
+        def settle_call(self, ticket, **usage):
+            receipt = pending.pop(ticket.reservation_id).settle_call(ticket, **usage)
+            self.receipts.append(receipt)
+            return receipt
+
+    from inqtrix.harness import InMemoryCapacityGate
+
+    guard = Calls()
+    guard.capacity = InMemoryCapacityGate({})
+    with bind_budget_guard(guard, subject=ANONYMOUS_PRINCIPAL), bind_budget_purpose(BudgetPurpose.AGENT_TURN):
+        yield guard
+    assert not pending
+
+
 @pytest.fixture(scope="session", autouse=True)
 def process_loop_for_sync_code():
     """The loop that sync code under test reaches through ``aio.call_from_thread``.
@@ -208,6 +270,23 @@ def loops_borrow_nothing(monkeypatch):
     needs a configured loop but runs on a caller's own loop.
     """
     monkeypatch.setattr(aio, "_state_of_running_loop", _strict_loop_state[0])
+
+
+@functools.cache
+def _first_party_event_catalog() -> Any:
+    from tests._catalog import declared_catalog
+
+    return declared_catalog().event_catalog()
+
+
+@pytest.fixture(autouse=True)
+def first_party_event_catalog():
+    """The stores write against the event types of every first-party plugin, as a server's start sets them.
+
+    A container a test builds sets the same; a test that sets its own catalog keeps it to itself. That a
+    server's start sets it before its first store is checked without it (``tests/runs/test_event_catalog_at_start.py``).
+    """
+    set_event_catalog(_first_party_event_catalog())
 
 
 @pytest.fixture(autouse=True)

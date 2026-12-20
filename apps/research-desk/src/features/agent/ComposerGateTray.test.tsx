@@ -10,7 +10,7 @@ import {
   StructuredClarificationForm,
   ToolEditFields,
 } from './ComposerGateTray'
-import { applyAgentRunEvent } from './events'
+import { applyRunEnvelope } from './events'
 import { initialEditDraft } from './gateSummary'
 import { agentRunFromSummary } from './model'
 import type {
@@ -179,6 +179,40 @@ describe('the name of a card that waits for a decision', () => {
   })
 })
 
+describe('the lines of an approval card', () => {
+  // Every line is true for the call it stands on: a reading call searches
+  // nothing, and one subtask does not start several at once.
+  function approvalFor(payload: Record<string, unknown>): AgentApprovalRecord {
+    return { ...researchApproval, payload }
+  }
+
+  it('names the collections of a reading call as its knowledge scope', () => {
+    const html = tray({
+      ...agentRunFromSummary(summary('waiting_for_approval')),
+      approvals: [approvalFor({
+        actions: [{ tool: 'read_project_document', args: { document_id: 'doc_1' } }],
+        knowledge_scope: ['Handbuch'],
+      })],
+    })
+    expect(html).toContain('Wissensbereich:')
+    expect(html).not.toContain('Durchsuchte Sammlungen')
+  })
+
+  it('does not speak of several subtasks where one starts', () => {
+    const html = tray({
+      ...agentRunFromSummary(summary('waiting_for_approval')),
+      approvals: [approvalFor({
+        actions: [{
+          tool: 'delegate_batch',
+          args: { assignments: [{ mode: 'knowledge', objective: 'Interne Richtlinien' }] },
+        }],
+      })],
+    })
+    expect(html).toContain('Interne Richtlinien (Projektwissen)')
+    expect(html).not.toMatch(/mehrere Unteraufträge/)
+  })
+})
+
 describe('the period a research prefers for its sources', () => {
   // Who decides reads the question and, right under it, the period.
   const underTheQuestion =
@@ -193,7 +227,7 @@ describe('the period a research prefers for its sources', () => {
   })
 
   it('stands under the question where a delegated run asks for approval', () => {
-    const parked = applyAgentRunEvent(
+    const parked = applyRunEnvelope(
       agentRunFromSummary(summary('waiting_for_children')),
       {
         type: 'inqtrix.agent.child.progress',
@@ -236,7 +270,10 @@ describe('what a call reads', () => {
           objective: 'Sonderregeln herausziehen',
           fields: [longField],
         },
-        targets: ['Betriebsanweisung Pilot', longField],
+        targets: [
+          { kind: 'document', label: 'Betriebsanweisung Pilot' },
+          { kind: 'field', label: longField },
+        ],
       }],
     },
   }
@@ -244,8 +281,8 @@ describe('what a call reads', () => {
   // Under what the call is for, one point per document or field, each whole.
   function expectListedUnderTheObjective(html: string) {
     const objective = html.indexOf('Sonderregeln herausziehen')
-    const document = html.indexOf('• Betriebsanweisung Pilot')
-    const field = html.indexOf(`• ${longField}`)
+    const document = html.indexOf('• Dokument: Betriebsanweisung Pilot')
+    const field = html.indexOf(`• Feld: ${longField}`)
     expect(objective).toBeGreaterThan(-1)
     expect(document).toBeGreaterThan(objective)
     expect(field).toBeGreaterThan(document)
@@ -261,7 +298,7 @@ describe('what a call reads', () => {
   })
 
   it('lists every target where a delegated run asks for approval', () => {
-    const parked = applyAgentRunEvent(
+    const parked = applyRunEnvelope(
       agentRunFromSummary(summary('waiting_for_children')),
       {
         type: 'inqtrix.agent.child.progress',

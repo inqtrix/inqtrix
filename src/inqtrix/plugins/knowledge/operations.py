@@ -9,7 +9,7 @@ sources than it asked for (No Silent Fallbacks).
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal, TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from inqtrix.harness.contracts.context import ExecutionContext
 from inqtrix.harness.contracts.errors import OperationError
 from inqtrix.harness.contracts.operations import HandlerContext, InvocationStatus, OperationHandler, OperationResult
-from inqtrix.harness.contracts.ports import SegmentHost
+from inqtrix.harness.contracts.progress import FactKey
 from inqtrix.harness.contracts.sources import (
     MaterialReadInput,
     MaterialReadOutput,
@@ -250,15 +250,14 @@ def _extraction_of(
 
 def build_handlers(
     service: "KnowledgeService",
-    host: SegmentHost,
 ) -> dict[str, Callable[[Any, ExecutionContext], Awaitable[BaseModel]]]:
-    """The plugin's read-only handlers over *service*, by operation; *host* names the reader."""
+    """The plugin's read-only handlers over *service*, by operation; the segment's host names the reader."""
 
     async def _list(
         _payload: CollectionsListInput, ctx: ExecutionContext
     ) -> CollectionsListOutput:
         collections = await service.list_collections(
-            visible_to=host.visible_to(ctx),
+            visible_to=ctx.host.visible_to(ctx),
         )
         if ctx.pins.knowledge_collection_ids is not None:
             collections = [
@@ -334,13 +333,13 @@ def build_handlers(
             if collection_ids:
                 await service.assert_collections_visible(
                     collection_ids,
-                    visible_to=host.visible_to(ctx),
+                    visible_to=ctx.host.visible_to(ctx),
                 )
             outcome = await service.search_reported(
                 query=payload.query,
                 collection_ids=collection_ids or None,
                 top_k=payload.top_k,
-                visible_to=host.visible_to(ctx),
+                visible_to=ctx.host.visible_to(ctx),
             )
         except KnowledgeValidationError as exc:
             raise OperationError.domain("invalid_input", str(exc), http_status=400) from exc
@@ -453,7 +452,7 @@ def build_handlers(
         try:
             document = await service.get_document(
                 document_id,
-                visible_to=host.visible_to(ctx),
+                visible_to=ctx.host.visible_to(ctx),
             )
         except DocumentNotFound as exc:
             raise OperationError.domain(
@@ -509,7 +508,7 @@ def build_handlers(
         try:
             chunks = sorted(
                 await service.document_chunks(
-                    document.id, visible_to=host.visible_to(ctx)
+                    document.id, visible_to=ctx.host.visible_to(ctx)
                 ),
                 key=lambda chunk: chunk.chunk_index,
             )
@@ -551,10 +550,27 @@ def build_handlers(
     }
 
 
-def as_operation(handler: Callable[[Any, ExecutionContext], Awaitable[BaseModel]]) -> OperationHandler:
-    """*handler* as an operation: it answers from the segment's context, and the tool renders its output for the model."""
+def search_facts(output: KnowledgeSearchOutput) -> dict[FactKey, int]:
+    """What one search found: its hits, and the distinct documents they come from."""
+    return {FactKey.RESULTS: len(output.hits), FactKey.SOURCES: len({hit.document_id for hit in output.hits})}
+
+
+def as_operation(
+    handler: Callable[[Any, ExecutionContext], Awaitable[BaseModel]],
+    facts: Callable[[Any], Mapping[FactKey, int]] | None = None,
+) -> OperationHandler:
+    """*handler* as an operation: it answers from the segment's context, and the tool renders its output for the model.
+
+    *facts* counts what the output holds: the facts of the call's result, which its finished event carries.
+    """
 
     async def run(payload: BaseModel, call: HandlerContext) -> OperationResult:
-        return OperationResult(status=InvocationStatus.COMPLETED, output=await handler(payload, call.ctx), model_text="")
+        output = await handler(payload, call.ctx)
+        return OperationResult(
+            status=InvocationStatus.COMPLETED,
+            output=output,
+            model_text="",
+            facts=facts(output) if facts is not None else {},
+        )
 
     return run

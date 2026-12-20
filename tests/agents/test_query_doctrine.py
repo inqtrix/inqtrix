@@ -45,9 +45,8 @@ def test_kernel_system_prompt_carries_the_doctrine() -> None:
 
 def test_web_instant_tool_description_carries_the_doctrine() -> None:
     from tests._catalog import StandIn, catalog, kernel_tools
-    from tests.test_capabilities import HOST
 
-    tools = kernel_tools(catalog(host=HOST, search=StandIn("search")))
+    tools = kernel_tools(catalog(search=StandIn("search")))
     web_instant = next(tool for tool in tools if tool.name == "web_instant")
     # The docstring wraps lines; compare the flowed text, not the wrapping.
     description = " ".join(web_instant.description.split())

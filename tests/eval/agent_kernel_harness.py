@@ -93,6 +93,20 @@ class KernelTrialRecord:
     """Grader verdicts: empty = the trial passes."""
 
 
+def _run_events(client: Any, run_id: str) -> list[dict[str, Any]]:
+    """Every stored event of the run: the JSON page follows ``next_after`` until ``has_more`` is false."""
+    events: list[dict[str, Any]] = []
+    after = 0
+    while True:
+        page = client.get(f"/v1/runs/{run_id}/events?format=json&after={after}").json()
+        events.extend(page["data"])
+        if not page["has_more"]:
+            return events
+        if page["next_after"] <= after:
+            raise AssertionError(f"the event page of run {run_id} after {after} did not move its cursor")
+        after = page["next_after"]
+
+
 def run_kernel_trial(
     client: Any,
     scenario: KernelScenario,
@@ -171,16 +185,15 @@ def run_kernel_trial(
     references = result.get("references") or []
     usage = result.get("usage") or {}
     artifacts = client.get(f"/v1/runs/{run_id}/artifacts").json()["data"]
-    events = client.get(
-        f"/v1/runs/{run_id}/events?format=json"
-    ).json()["data"]
+    events = _run_events(client, run_id)
     tools_started = [
         str(e["data"].get("tool") or "")
         for e in events
         if e["type"] == "inqtrix.agent.tool.started"
     ]
+    # A runtime line carries its template, a model line its prose.
     narrations = [
-        str(e["data"].get("text") or "")
+        str(e["data"].get("text") or e["data"].get("template_key") or "")
         for e in events
         if e["type"] == "inqtrix.agent.narration"
     ]
@@ -208,14 +221,14 @@ def run_kernel_trial(
         ),
         None,
     )
-    # Keyed per CALL (tool:tool_call_id), never per tool name: two
+    # Keyed per CALL (tool:invocation_id), never per tool name: two
     # distinct pre-gate executions of the same tool must both surface,
     # and a name-key would also blur them with the gated call itself.
     premature_tools = sorted(
         {
             (
                 f"{event['data'].get('tool') or ''}"
-                f":{event['data'].get('tool_call_id') or ''}"
+                f":{event['data'].get('invocation_id') or ''}"
             )
             for index, event in enumerate(events)
             if event["type"] == "inqtrix.agent.tool.finished"

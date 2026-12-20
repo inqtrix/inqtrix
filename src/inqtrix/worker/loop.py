@@ -10,9 +10,20 @@ Liveness/correctness model (sized by the 2026-06 research pass):
 * The OWNING worker heartbeats its in-flight stream entries
   (``XCLAIM JUSTID``) so the reclaim idle threshold detects crashed
   workers within seconds-of-heartbeats, never the job duration.
-* Takeover (claiming a ``running`` row) is allowed ONLY for
-  redeliveries — fresh duplicate messages (e.g. from the reconciler)
-  must not steal a healthy execution.
+* Takeover (claiming a ``running`` row) is decided by the row's lease in
+  Postgres, by the database clock, never by the message: the owning worker
+  renews ``lease_until`` of its active jobs on every heartbeat, and the
+  lease is one heartbeat shorter than the reclaim threshold. Any delivery
+  takes a row whose lease ran out; no delivery takes a living lease, so a
+  duplicate message cannot steal a healthy execution. A redelivery also
+  takes a row that holds no lease (a claim of the API process or of the
+  account erasure). The stream heartbeat and the lease renewal run side
+  by side, so neither waits for the other's store.
+* The reconcile resends what lost its message: queued rows past a minimum
+  age, and running jobs whose lease ran out longer than a grace ago (their
+  holder died after the broker lost their entries). A broker that lost a
+  stream's group refuses the next group command; the loop creates the group
+  again, and the one loop whose call created it resends every waiting job.
 * Ack order is load-bearing: terminal state commits to Postgres
   FIRST, the stream entry is acked SECOND; a crash in the gap causes
   one redelivery that the state machine absorbs.
@@ -50,11 +61,10 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Generic, TypeVar
 
-from pydantic import ValidationError
 
 from inqtrix import aio
 from inqtrix.harness.contracts.binding import RunBindingNewer, WorkflowUnavailable
-from inqtrix.harness.contracts.segments import CancelSignal
+from inqtrix.harness.contracts.segments import CancelSignal, ProgressRoute
 from inqtrix.storage.migration_contract import SchemaHeadMismatch
 from inqtrix.auth.log_redaction import stable_pseudonym
 from inqtrix.auth.principal import Principal
@@ -68,12 +78,15 @@ from inqtrix.observability.context import (
 )
 from inqtrix.observability.otel import run_execute_span
 from inqtrix.quota.models import QuotaSubject
+from inqtrix.harness.contracts.capacity import TierLane
+from inqtrix.runs.admission import ADMISSION_RETRY_SECONDS
+from inqtrix.runs.durable_store import ClaimDeferred
 from inqtrix.runs.records import RunHandle
+from inqtrix.runs.stream_queue import GroupCommandRefused
 from inqtrix.services.run_service import drain_segment_rest, execute_run_request
-from inqtrix.harness.contracts.events import ACTIVITY_EVENT
 
 if TYPE_CHECKING:
-    from inqtrix.harness.contracts.workflows import WorkflowRegistry
+    from inqtrix.harness.contracts.workflows import WorkflowDefinition, WorkflowRegistry
     from inqtrix.core.context import RuntimeContext
     from inqtrix.runs.postgres_store import ClaimedRun, PostgresRunStore
     from inqtrix.runs.valkey_queue import QueuedJob, ValkeyRunQueue
@@ -86,11 +99,19 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_CANCEL_POLL_SECONDS = 2.0
+_CANCEL_POLL_SECONDS = 0.5
+"""How often a loop asks, in one query for all its active jobs, which of them a stop was asked for."""
 _RECONCILE_SECONDS = 60.0
 _RECONCILE_MIN_AGE_SECONDS = 120.0
+"""How long a row waits queued before the reconcile resends it."""
+_RUNNING_RECONCILE_GRACE_SECONDS = 120.0
+"""How long after its lease ran out the reconcile resends a running job.
+
+While the stream still holds the dead holder's entry, its reclaim comes first and counts the delivery, the budget
+against a job that keeps killing its workers; without the grace a fresh message would race it and restart the count.
+"""
 _RECONCILE_COOLDOWN_SECONDS = 600.0
-_CLAIM_BLOCK_MS = 5_000
+_CLAIM_BLOCK_MS = ADMISSION_RETRY_SECONDS * 1000
 _ERROR_BACKOFF_SECONDS = 5.0
 # How often a loop whose run claims stopped looks again whether it should end.
 _CLAIMS_STOPPED_IDLE_SECONDS = 5.0
@@ -102,6 +123,7 @@ _CLAIMS_BLOCKING_STATUSES = frozenset({"queued", "running"})
 
 TJob = TypeVar("TJob")
 TClaimed = TypeVar("TClaimed")
+TKey = TypeVar("TKey")
 
 
 class WorkerClaimGuardError(RuntimeError):
@@ -133,6 +155,31 @@ class _ActiveJob:
     """One queued follow-up dispatch held while a parked segment unwinds."""
     handoff_in_progress: bool = False
     """The successor occupies this slot while its row claim is landing."""
+    attempt: int | None = None
+    """The attempt the claim took, which fences the renewal of its lease; ``None`` until the claim landed."""
+
+
+def job_lease_seconds(*, heartbeat_seconds: float, claim_idle_seconds: float) -> float:
+    """How long a worker's claim keeps its job row alive: one heartbeat short of the reclaim threshold.
+
+    The loop renews the lease on every heartbeat, so a living holder never lets it run out. A dead one stops
+    renewing, and by the time the stream's reclaim hands its entry on, the lease has run out, even when the last
+    renewal landed up to one heartbeat after the last stream heartbeat.
+    """
+    return claim_idle_seconds - heartbeat_seconds
+
+
+def _cooling(last_sent: float | None, now: float) -> bool:
+    """Whether a resend at monotonic *last_sent* still holds the next one back."""
+    return last_sent is not None and now - last_sent < _RECONCILE_COOLDOWN_SECONDS
+
+
+def _within_cooldown(sent: dict[TKey, float], now: float) -> dict[TKey, float]:
+    """*sent* without the resends whose cooldown ended, once it holds more than a thousand."""
+    if len(sent) <= 1_000:
+        return sent
+    cutoff = now - _RECONCILE_COOLDOWN_SECONDS
+    return {key: at for key, at in sent.items() if at >= cutoff}
 
 
 class BaseWorkerLoop(Generic[TJob, TClaimed]):
@@ -150,17 +197,26 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
         queue: Valkey queue bound to this worker's consumer name.
         concurrency: Parallel executions in this process.
         max_attempts: Delivery budget before dead-lettering.
-        heartbeat_seconds: Idle-reset interval for in-flight entries.
+        heartbeat_seconds: Idle-reset interval for in-flight entries, and the
+            beat of the lease renewal.
         claim_idle_seconds: Reclaim threshold for entries whose owner
             stopped heartbeating.
         answer_publisher: The same durable Agent Desk answer publisher used by
             in-process RunService execution.
+
+    Raises:
+        ValueError: The loop renews leases and its store was built without one.
     """
 
-    # inqtrix_run_queue_wait_seconds is a RUN metric; only the runs loop
-    # opts in (indexing/deletion/upload dispatch waits would otherwise
-    # pollute the unlabeled histogram).
-    _observes_queue_wait = False
+    _renews_leases = False
+    """Whether this loop's claims hold a lease in their rows that it renews on every heartbeat.
+
+    Runs, indexing and deletions opt in; uploads keep a lease of their own, their row's update time. Only such a loop
+    resends running jobs whose lease ran out.
+    """
+
+    _waiting_resend_age_seconds = 0.0
+    """How old a waiting row must be for the resend after this loop created its stream's group: any age, all go."""
 
     def __init__(
         self,
@@ -173,6 +229,12 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
         claim_idle_seconds: float,
         claim_guard: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        # A store wired without a lease would claim rows that no renewal keeps
+        # alive, and a living holder could lose them: refused at the start.
+        if self._renews_leases and getattr(store, "lease_seconds", None) is None:
+            raise ValueError(
+                f"{type(self).__name__} renews the leases of its claims; its store must be built with lease_seconds."
+            )
         self._store = store
         self._queue = queue
         self._concurrency = concurrency
@@ -184,7 +246,12 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
         self._stop = asyncio.Event()
         self._terminated = asyncio.Event()
         self._watchers: list[asyncio.Task[None]] = []
+        # When the reconcile last resent a queued row, by id, and a running job, by id and attempt.
         self._reenqueued: dict[str, float] = {}
+        self._running_reenqueued: dict[tuple[str, int], float] = {}
+        # A loop is built when its process starts: the reconcile of running jobs rests from there.
+        self._running_rest_until = time.monotonic() + claim_idle_seconds
+        self._resend_waiting_due = False
         self._last_reclaim = 0.0
         self._last_reconcile = 0.0
         # Runs this process must not execute, by id with their tenant: while
@@ -215,8 +282,8 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
         """:meth:`_execute` on the transition lane; the run worker awaits its body on the loop."""
         return await aio.run_legacy_segment(partial(self._execute, job, claimed, cancel_event))
 
-    async def _stale_dispatch(self) -> list[tuple[str, str]]:
-        """``(entity_id, tenant_id)`` rows stuck queued (reconcile feed)."""
+    async def _stale_dispatch(self, *, older_than_seconds: float) -> list[tuple[str, str]]:
+        """``(entity_id, tenant_id)`` rows queued longer than *older_than_seconds* (reconcile feed)."""
         raise NotImplementedError
 
     async def _cancel_requested(self, watched: dict[str, str]) -> set[str]:
@@ -241,6 +308,9 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
         """
         del job
         return False
+
+    async def _retry_deferred(self, now: float) -> None:
+        """A job type with personal admission can revisit its waiting rows here."""
 
     async def _periodic_maintenance(self) -> None:
         """Run subsystem maintenance on the existing reconcile cadence."""
@@ -299,13 +369,20 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
 
     async def run_forever(self) -> None:
         """Main loop; returns after :meth:`request_stop`."""
-        await self._queue.ensure_group()
+        # Outside any try, as before. Only the result is kept here: when this
+        # start created the group, the first tick after the claim contract
+        # resends what waits.
+        if await self._queue.ensure_group():
+            self._created_group()
         if not await self._wait_for_claim_contract(immediate=True):
             return
         # Own-PEL drain only finds entries when the consumer name is
         # stable across restarts (container hostname without the pid);
         # with the default boot-unique name, crash recovery runs via
         # the idle-based reclaim instead — this call is then a no-op.
+        # With a stable name, a restart within the previous process's lease
+        # finds that lease still living: the claim takes nothing and the
+        # entry is acknowledged, and the row waits for its lease to run out.
         for job in await self._queue.claim_pending():
             while not self._stop.is_set():
                 try:
@@ -323,6 +400,10 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
             asyncio.create_task(self._heartbeat_loop(), name="inqtrix-heartbeat"),
             asyncio.create_task(self._cancel_loop(), name="inqtrix-cancel-poll"),
         ]
+        if self._renews_leases:
+            self._watchers.append(
+                asyncio.create_task(self._lease_loop(), name="inqtrix-lease-renewal")
+            )
 
         while not self._stop.is_set():
             try:
@@ -333,6 +414,8 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
                 raise
             except SchemaHeadMismatch as exc:
                 raise self._claim_fence_hit(exc) from exc
+            except GroupCommandRefused as exc:
+                await self._recreate_group(exc)
             except Exception:  # noqa: BLE001 — survive transient outages
                 log.warning(
                     "Worker %s: transient error in the claim loop; retrying in %.0fs.",
@@ -341,6 +424,62 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
                     exc_info=True,
                 )
                 await aio.wait_for_event(self._stop, _ERROR_BACKOFF_SECONDS)
+
+    async def _recreate_group(self, refused: GroupCommandRefused) -> None:
+        """Create the stream's group again after the broker refused a group command.
+
+        A broker that restarted without its data, or evicted the stream, lost the group with every message in it.
+        Every loop on the stream lands here; the one whose call creates the group resends what waits. Any other
+        waits as after a transient error, so a refusal that no new group cures never spins.
+        """
+        log.warning(
+            "Worker %s: %s on %s; creating the consumer group again.",
+            self._store.worker_id,
+            type(refused).__name__,
+            self._queue.stream,
+        )
+        try:
+            created = await self._queue.ensure_group()
+        except Exception:  # noqa: BLE001 — the next refusal tries again
+            log.warning(
+                "Worker %s: the consumer group could not be created.",
+                self._store.worker_id,
+                exc_info=True,
+            )
+            created = False
+        if created:
+            self._created_group()
+            return
+        await aio.wait_for_event(self._stop, _ERROR_BACKOFF_SECONDS)
+
+    def _created_group(self) -> None:
+        """This loop created its stream's group: what it sent before is gone with the old one, so are the cooldowns.
+
+        The resend of every waiting job follows in the next tick, after the claim contract.
+        """
+        log.warning(
+            "Worker %s created the consumer group of %s; it resends every waiting job.",
+            self._store.worker_id,
+            self._queue.stream,
+        )
+        self._reenqueued.clear()
+        self._running_reenqueued.clear()
+        self._resend_waiting_due = True
+
+    async def _resend_waiting(self) -> None:
+        """Resend every waiting job at once: the broker lost their messages.
+
+        Running jobs are left to the reconcile of expired leases: after a database restart along with the broker,
+        every lease seems to have run out, the healthy ones too. A failure is logged; the reconcile catches up.
+        """
+        try:
+            await self._resend_queued(older_than_seconds=self._waiting_resend_age_seconds)
+        except Exception:  # noqa: BLE001 — the reconcile catches up
+            log.warning(
+                "Worker %s: resending the waiting jobs failed; the reconcile catches up.",
+                self._store.worker_id,
+                exc_info=True,
+            )
 
     async def _wait_for_claim_contract(self, *, immediate: bool) -> bool:
         """Wait in-process for transient availability; reject fatal drift."""
@@ -356,6 +495,9 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
     async def _tick(self) -> None:
         """One claim-loop iteration (reclaim, reconcile, claim new)."""
         await self._verify_claim_contract()
+        if self._resend_waiting_due:
+            self._resend_waiting_due = False
+            await self._resend_waiting()
         if self._claims_blocked_by:
             await self._release_ended_blocks()
         now = time.monotonic()
@@ -386,6 +528,8 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
         if self._claims_blocked_by:
             await aio.wait_for_event(self._stop, _CLAIMS_STOPPED_IDLE_SECONDS)
             return
+        # A free personal slot can be used by any replica, even when this one is full.
+        await self._retry_deferred(time.monotonic())
         free_slots = self._concurrency - len(self._active)
         if free_slots < 1:
             await asyncio.sleep(0.5)
@@ -536,46 +680,93 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
         guard = self._claim_guard
         if guard is None:
             return
-        if immediate:
-            verify_now = getattr(guard, "verify_now", None)
-            if callable(verify_now):
-                await verify_now()
-                return
-        await guard()
+        try:
+            if immediate:
+                verify_now = getattr(guard, "verify_now", None)
+                if callable(verify_now):
+                    await verify_now()
+                    return
+            await guard()
+        except WorkerClaimUnavailableError:
+            self._rest_running_reconcile()
+            raise
 
     async def _reconcile(self) -> None:
-        """Re-enqueue queued rows whose dispatch message got lost.
+        """Re-enqueue what lost its dispatch message: queued rows, and running jobs whose holder died."""
+        await self._resend_queued(older_than_seconds=_RECONCILE_MIN_AGE_SECONDS)
+        await self._resend_expired_leases()
+        await self._periodic_maintenance()
+
+    async def _resend_queued(self, *, older_than_seconds: float) -> None:
+        """Re-enqueue the rows queued longer than *older_than_seconds*.
 
         Re-enqueues each entity at most once per cooldown window: under
         sustained backlog every stale-but-healthy queued row would
         otherwise receive one duplicate per worker per minute (the
         duplicates are absorbed by ack-on-duplicate and the guarded
-        claim, but flooding the stream helps nobody).
+        claim, but flooding the stream helps nobody). The window starts
+        once the message is sent: a failed send leaves the row due.
         """
-        stale = await self._stale_dispatch()
+        stale = await self._stale_dispatch(older_than_seconds=older_than_seconds)
         now = time.monotonic()
-        for entity_id, tenant_id in stale:
-            last_sent = self._reenqueued.get(entity_id)
-            if (
-                last_sent is not None
-                and now - last_sent < _RECONCILE_COOLDOWN_SECONDS
-            ):
+        for dispatch in stale:
+            entity_id = dispatch[0]
+            if _cooling(self._reenqueued.get(entity_id), now):
                 continue
-            self._reenqueued[entity_id] = now
             log.warning(
                 "Reconciler: job %s is stuck in queued status; resending its dispatch "
                 "message.",
                 entity_id,
             )
+            await self._enqueue_dispatch(*dispatch)
+            self._reenqueued[entity_id] = now
+        self._reenqueued = _within_cooldown(self._reenqueued, now)
+
+    async def _resend_expired_leases(self) -> None:
+        """Re-enqueue the running jobs whose lease ran out longer than the grace ago.
+
+        Their holder died, and the stream lost its entry, or the stream's
+        reclaim would have handed it on within the grace; a fresh delivery
+        takes such a job over with the next attempt. Each job at each
+        attempt goes at most once per cooldown window, in a list of its
+        own: a job resent while it waited that ran and lost its holder
+        since is resent again. Rests after a start and after a database
+        error (:meth:`_rest_running_reconcile`).
+        """
+        if not self._renews_leases or time.monotonic() < self._running_rest_until:
+            return
+        try:
+            expired = await self._store.astale_running(
+                grace_seconds=_RUNNING_RECONCILE_GRACE_SECONDS
+            )
+        except Exception:  # a database failing this look may fail the holders' renewals too
+            self._rest_running_reconcile()
+            raise
+        now = time.monotonic()
+        for entity_id, tenant_id, attempt in expired:
+            if _cooling(self._running_reenqueued.get((entity_id, attempt)), now):
+                continue
+            log.warning(
+                "Reconciler: job %s holds a lease that ran out at attempt %d; resending "
+                "its dispatch message so that a worker takes it over.",
+                entity_id,
+                attempt,
+            )
             await self._enqueue_dispatch(entity_id, tenant_id)
-        if len(self._reenqueued) > 1_000:
-            cutoff = now - _RECONCILE_COOLDOWN_SECONDS
-            self._reenqueued = {
-                entity_id: sent
-                for entity_id, sent in self._reenqueued.items()
-                if sent >= cutoff
-            }
-        await self._periodic_maintenance()
+            self._running_reenqueued[(entity_id, attempt)] = now
+        self._running_reenqueued = _within_cooldown(self._running_reenqueued, now)
+
+    def _rest_running_reconcile(self) -> None:
+        """Hold the reconcile of running jobs back for one reclaim threshold from now.
+
+        After a database outage longer than a lease and its grace, every
+        lease seems to have run out, the healthy ones too; their holders
+        need a beat to renew them. A loop rests after its start, after a
+        pause of its claims, and after a renewal or its own look at the
+        leases failed: the contract probe alone would miss a database that
+        answers it while its updates hang.
+        """
+        self._running_rest_until = time.monotonic() + self._claim_idle_seconds
 
     async def _dead_letter_exhausted(self, job: TJob, entity_id: str) -> None:
         """Terminalize and dead-letter a job past its delivery budget.
@@ -607,6 +798,19 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
                 fence_attempt=claimed.attempt,
             )
         await self._queue.dead_letter(job, reason="max_attempts_exceeded")
+
+    async def _claim_dispatch(self, job: TJob, entity_id: str, *, takeover: bool) -> TClaimed | None:
+        """A deferred row stays queued. A fresh delivery starts only after capacity returns."""
+        try:
+            if job.delivery_count > self._max_attempts:
+                await self._dead_letter_exhausted(job, entity_id)
+                return None
+            claimed = await self._aclaim(entity_id, job.tenant_id, allow_takeover=takeover)
+        except ClaimDeferred:
+            claimed = None
+        if claimed is None:
+            await self._queue.ack(job.message_id)
+        return claimed
 
     async def _start(self, job: TJob, *, takeover: bool) -> None:
         if self._stop.is_set():
@@ -711,29 +915,10 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
                 entity_id,
             )
             return
-        if job.delivery_count > self._max_attempts:
-            await self._dead_letter_exhausted(job, entity_id)
-            return
-        claimed = await self._aclaim(
-            entity_id,
-            job.tenant_id,
-            allow_takeover=takeover,
-        )
+        claimed = await self._claim_dispatch(job, entity_id, takeover=takeover)
         if claimed is None:
-            log.info(
-                "Worker %s: job %s cannot be claimed because it is terminal, missing or"
-                " active on another worker; message acknowledged.",
-                self._store.worker_id,
-                entity_id,
-            )
-            await self._queue.ack(job.message_id)
             return
-        # Only first deliveries of run dispatches: a reclaimed message
-        # keeps its ORIGINAL XADD timestamp, so redeliveries would fold
-        # the previous attempt's runtime into "queue wait".
-        if self._observes_queue_wait and job.delivery_count <= 1:
-            _observe_queue_wait(job.message_id)
-        entry = _ActiveJob(job=job, cancel_event=CancelSignal())
+        entry = _ActiveJob(job=job, cancel_event=CancelSignal(), attempt=claimed.attempt)
         self._active[entity_id] = entry
         self._start_segment(job, claimed, entry)
 
@@ -829,20 +1014,8 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
                     entity_id,
                 )
                 return
-            if job.delivery_count > self._max_attempts:
-                await self._dead_letter_exhausted(job, entity_id)
-                self._drop_placeholder(entity_id, placeholder)
-                return
-            claimed = await self._aclaim(
-                entity_id,
-                job.tenant_id,
-                # A successor is a fresh queued segment. A crash during this
-                # handoff leaves the message for normal reclaim, whose regular
-                # _start call supplies takeover=True later.
-                allow_takeover=False,
-            )
+            claimed = await self._claim_dispatch(job, entity_id, takeover=False)
             if claimed is None:
-                await self._queue.ack(job.message_id)
                 self._drop_placeholder(entity_id, placeholder)
                 return
             # The row is RUNNING now. Open the placeholder for the NEXT
@@ -850,6 +1023,7 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
             # misclassify its legitimate next successor as an extra duplicate.
             if self._active.get(entity_id) is placeholder:
                 placeholder.handoff_in_progress = False
+            placeholder.attempt = claimed.attempt
             self._start_segment(job, claimed, placeholder)
         except SchemaHeadMismatch as exc:
             self._drop_placeholder(entity_id, placeholder)
@@ -908,6 +1082,32 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
                     exc_info=True,
                 )
 
+    async def _lease_loop(self) -> None:
+        # Beside the heartbeat, never inside it: the stream's heartbeat must not
+        # wait for Postgres, nor fail with it. Gated on _terminated like the
+        # heartbeat: a draining job keeps its lease. One renewal may take one
+        # beat at most; the next beat renews again.
+        while not await aio.wait_for_event(self._terminated, self._heartbeat_seconds):
+            try:
+                await asyncio.wait_for(self._renew_leases(), self._heartbeat_seconds)
+            except Exception:  # noqa: BLE001 — lease loss must be visible
+                self._rest_running_reconcile()
+                log.warning(
+                    "Worker %s: lease renewal failed; active jobs may be taken over by"
+                    " other workers once their lease runs out.",
+                    self._store.worker_id,
+                    exc_info=True,
+                )
+
+    async def _renew_leases(self) -> None:
+        """Renew the lease of every claimed active job, one statement per tenant, fenced by the claim's attempt."""
+        held: dict[str, dict[str, int]] = {}
+        for entity_id, active in self._active.items():
+            if active.attempt is not None:
+                held.setdefault(active.job.tenant_id, {})[entity_id] = active.attempt
+        for tenant_id, attempts in held.items():
+            await self._store.arenew_leases(tenant_id, attempts)
+
     async def _cancel_loop(self) -> None:
         # Gated on _terminated like the heartbeat: users must still be
         # able to cancel jobs that are draining.
@@ -938,7 +1138,9 @@ class BaseWorkerLoop(Generic[TJob, TClaimed]):
                     active.cancel_event.set()
 
 
-def stored_run_request(payload: Mapping[str, Any], resolved: Any) -> RunRequest:
+def stored_run_request(
+    payload: Mapping[str, Any], resolved: Any, workflow: WorkflowDefinition, *, child: bool
+) -> RunRequest:
     """Rebuild a run's request from what the run stored when it was accepted.
 
     Raises:
@@ -949,6 +1151,7 @@ def stored_run_request(payload: Mapping[str, Any], resolved: Any) -> RunRequest:
     body = payload.get("body", {}) or {}
     try:
         return RunRequest(
+            workflow_input=workflow.checked_input(body.get("workflow_input", {}), child=child),
             mode=resolved.mode,
             question=payload["question"],
             history=payload.get("history", ""),
@@ -991,7 +1194,7 @@ def stored_run_request(payload: Mapping[str, Any], resolved: Any) -> RunRequest:
             work_profile=str(body.get("work_profile", "") or ""),
             handover=body.get("handover") or None,
         )
-    except ValidationError as exc:
+    except ValueError as exc:
         raise RunExecutionFailure(
             "workflow_contract_changed", "The stored request of this run no longer matches its workflow."
         ) from exc
@@ -1013,9 +1216,17 @@ class FencedRunHandle(RunHandle):
         attempt: int,
         *,
         segment_id: str | None = None,
+        progress_route: ProgressRoute | None = None,
+        previous_budget: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
-            store, run_id, cancel_event, segment_id=segment_id, segment_attempt=attempt
+            store,
+            run_id,
+            cancel_event,
+            segment_id=segment_id,
+            segment_attempt=attempt,
+            previous_budget=previous_budget,
+            progress_route=progress_route,
         )
         self._fence_attempt = attempt
         # ``terminal_landed`` False also means the dispatch message must
@@ -1026,6 +1237,10 @@ class FencedRunHandle(RunHandle):
 
     def emit(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
         """Emit one event, fenced to this claim attempt."""
+        emitter = self._emitter()
+        if emitter is not None:
+            emitter.emit(event_type, payload or {})
+            return
         self._store.emit(
             self.run_id,
             event_type,
@@ -1035,6 +1250,10 @@ class FencedRunHandle(RunHandle):
 
     async def aemit(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
         """:meth:`emit` for the segment on the process loop, fenced the same way."""
+        emitter = self._emitter()
+        if emitter is not None:
+            emitter.emit(event_type, payload or {})
+            return
         await self._store.aemit(
             self.run_id,
             event_type,
@@ -1053,21 +1272,26 @@ class FencedRunHandle(RunHandle):
         snapshot: dict[str, Any] | None = None,
     ) -> None:
         """Mark the run completed, fenced to this claim attempt."""
+        await self._flush_events()
         self.terminal_landed = await self._store.acomplete(
             self.run_id,
             result,
             snapshot=snapshot,
+            full_answer=self.closing is not None and self.closing.full_answer,
             fence_attempt=self._fence_attempt,
         )
         if self.terminal_landed:
             self.terminal_outcome = "completed"
 
-    async def fail(self, message: str, *, error_type: str = "server_error") -> None:
+    async def fail(self, message: str, *, error_type: str = "server_error", meter: str | None = None, detail_code: str = "") -> None:
         """Mark the run failed, fenced to this claim attempt."""
+        await self._flush_events()
         self.terminal_landed = await self._store.afail(
             self.run_id,
             message,
             error_type=error_type,
+            meter=meter,
+            detail_code=detail_code,
             fence_attempt=self._fence_attempt,
         )
         if self.terminal_landed:
@@ -1075,6 +1299,7 @@ class FencedRunHandle(RunHandle):
 
     async def cancel(self, reason: str = "cancelled") -> None:
         """Mark the run cancelled, fenced to this claim attempt."""
+        await self._flush_events()
         self.terminal_landed = await self._store.amark_cancelled(
             self.run_id, reason=reason, fence_attempt=self._fence_attempt
         )
@@ -1090,14 +1315,13 @@ class FencedRunHandle(RunHandle):
         a FRESH message and any worker continues from the persisted
         payload + checkpoint.
         """
+        await self._flush_events()
         parked = await self._store.amark_waiting(
             self.run_id, status=status, fence_attempt=self._fence_attempt
         )
         if not parked:
-            # A stop stood: the store cancelled the run instead of parking it.
-            from inqtrix.exceptions import AgentCancelled
+            from inqtrix.harness.contracts.errors import AgentCancelled
 
-            self.terminal_landed = True
             raise AgentCancelled("Run cancelled.")
         self.parked = True
         self.waiting_for = str(getattr(status, "value", status))
@@ -1121,7 +1345,7 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
             stopped heartbeating.
     """
 
-    _observes_queue_wait = True
+    _renews_leases = True
 
     def __init__(
         self,
@@ -1137,6 +1361,7 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
         claim_idle_seconds: float,
         quota_service: "QuotaService | None" = None,
         dependency_authorizer: "ExecutionDependencyAuthorizer | None" = None,
+        start_followups: Callable[[str | None], Awaitable[None]] | None = None,
         answer_publisher: "AgentAnswerPublisher | None" = None,
         claim_guard: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
@@ -1157,6 +1382,9 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
         # UUID reconstructed from the claimed run row (see _execute).
         self._quota_service = quota_service
         self._dependency_authorizer = dependency_authorizer
+        self._start_followups = start_followups
+        self._deferred: set[str] = set()
+        self._next_deferred = 0.0
         self._answer_publisher = answer_publisher
 
     def _entity_id(self, job: "QueuedJob") -> str:
@@ -1167,12 +1395,34 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
     ) -> "ClaimedRun | None":
         # A run executes only under the contract it is bound to; the store
         # compares that binding with what this process registered.
-        return await self._store.aclaim_for_execution(
-            entity_id,
-            tenant_id,
-            allow_takeover=allow_takeover,
-            workflow_contracts=self._registry.workflow_contracts(),
-        )
+        try:
+            claimed = await self._store.aclaim_for_execution(
+                entity_id, tenant_id, allow_takeover=allow_takeover,
+                restart_inputs=self._registry.restart_inputs(),
+                workflow_contracts=self._registry.workflow_contracts(),
+            )
+        except ClaimDeferred:
+            if not self._deferred:
+                self._next_deferred = time.monotonic() + _CLAIM_BLOCK_MS / 1000
+            self._deferred.add(entity_id)
+            raise
+        self._deferred.discard(entity_id)
+        if claimed is not None and claimed.queued_at is not None:
+            _observe_queue_wait(claimed.queued_at, self._concurrency)
+        return claimed
+
+    async def _retry_deferred(self, now: float) -> None:
+        """Check only remembered ids. PostgreSQL retains the job across a worker restart."""
+        if not self._deferred or now < self._next_deferred:
+            return
+        self._next_deferred = now + _CLAIM_BLOCK_MS / 1000
+        batch = list(self._deferred)
+        waiting = await self._store.aqueued_dispatches(run_ids=batch)
+        self._deferred.difference_update(set(batch).difference(rid for rid, _, _ in waiting))
+        for rid, tenant, lane in waiting:
+            if lane is not None:
+                await self._enqueue_dispatch(rid, tenant, lane)
+                self._deferred.discard(rid)
 
     async def _periodic_maintenance(self) -> None:
         # Parked runs this process could no longer resume end at once, the
@@ -1188,16 +1438,17 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                 ended,
             )
 
-    async def _stale_dispatch(self) -> list[tuple[str, str]]:
-        return await self._store.astale_queued_runs(
-            older_than_seconds=_RECONCILE_MIN_AGE_SECONDS,
-        )
+        if self._start_followups is not None:
+            await self._start_followups(None)
+
+    async def _stale_dispatch(self, *, older_than_seconds: float) -> list[tuple[str, str, TierLane]]:
+        return await self._store.aqueued_dispatches(older_than_seconds=older_than_seconds)
 
     async def _cancel_requested(self, watched: dict[str, str]) -> set[str]:
         return await self._store.acancel_requested_runs(watched)
 
-    async def _enqueue_dispatch(self, entity_id: str, tenant_id: str) -> None:
-        await self._queue.enqueue(run_id=entity_id, tenant_id=tenant_id)
+    async def _enqueue_dispatch(self, entity_id: str, tenant_id: str, lane: TierLane = TierLane.CONTINUATION) -> None:
+        await self._queue.enqueue(run_id=entity_id, tenant_id=tenant_id, lane=lane)
 
     async def _dispatch_status(self, entity_id: str, tenant_id: str) -> str | None:
         return await self._store.adispatch_status(entity_id, tenant_id)
@@ -1219,6 +1470,8 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
             cancel_event,
             claimed.attempt,
             segment_id=claimed.segment_id,
+            previous_budget=claimed.previous_budget,
+            progress_route=claimed.progress_route,
         )
         # Correlation for the WHOLE segment: every log line of this
         # segment carries run_id/tenant (JSON mode), and the execution
@@ -1254,7 +1507,10 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                     )
                 requested_stack = payload.get("body", {}).get("stack")
                 try:
-                    resolved = self._resolver.resolve(payload["body"])
+                    child = bool(
+                        claimed.kind == "agent_child" and claimed.progress_route and claimed.progress_route.ancestor_run_ids
+                    )
+                    resolved = self._resolver.resolve(payload["body"], child=child)
                 except StackResolutionError as exc:
                     raise RunExecutionFailure(
                         "provider_unavailable",
@@ -1269,9 +1525,14 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                         f"The model provider {requested_stack!r} is not configured for this worker; "
                         "worker and API must share the same providers.",
                     )
+                if "followup_choices" in payload and resolved.followup_choices() != payload["followup_choices"]:
+                    raise RunExecutionFailure(
+                        "provider_unavailable",
+                        "The selected model or tier is no longer available for this follow-up.",
+                    )
                 workflow = self._registry.workflow(resolved.mode)
                 body = payload.get("body", {}) or {}
-                run_request = stored_run_request(payload, resolved)
+                run_request = stored_run_request(payload, resolved, workflow, child=child)
                 # Reconstruct quota attribution from the persisted effective
                 # actor UUID — the worker has no live principal, but the run's
                 # token spend must still count toward that user's monthly
@@ -1333,40 +1594,6 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                 # process, and the job may have been queued long ago. Fail
                 # closed before burning provider tokens.
                 await authority.acheck()
-                requested_token_budget = int(
-                    body.get("token_budget", 0) or 0
-                ) or None
-                if claimed.kind == "agent_child" and requested_token_budget:
-                    # A token budget in an agent child's replay payload is
-                    # never an execution limit (the kernel submits its
-                    # children without one): children run under the
-                    # operator's global run cap only; trusted root overrides
-                    # remain available for non-child runs.
-                    log.warning(
-                        "Legacy token budget in agent child %s ignored; operator limits"
-                        " remain authoritative.",
-                        job.run_id,
-                    )
-                    await handle.aemit(
-                        ACTIVITY_EVENT,
-                        {
-                            "activity_id": (
-                                f"legacy-child-budget:{job.run_id}"
-                            ),
-                            "scope": "task",
-                            "phase": "execution",
-                            "operation": "task.legacy_budget_ignored",
-                            "detail": (
-                                "Legacy task budget ignored"
-                            ),
-                            "status": "completed",
-                            "task_id": str(
-                                body.get("parent_task_id") or ""
-                            ),
-                            "fallback": True,
-                        },
-                    )
-                    requested_token_budget = None
                 segment_started = time.monotonic()  # narrow to pure execution
                 await execute_run_request(
                     handle,
@@ -1376,8 +1603,8 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
                     runtime=self._runtime,
                     principal=principal,
                     quota_service=self._quota_service,
+                    budget_store=self._store,
                     quota_subject=quota_subject,
-                    token_budget=requested_token_budget,
                     workspace_id=claimed.workspace_id,
                     trace_root=not body.get("parent_task_id"),
                     authority_check=(
@@ -1389,6 +1616,9 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
             except Exception as exc:  # noqa: BLE001 — terminal-write then ack
                 log.exception("Worker run %s failed", job.run_id)
                 await terminate_native_run(handle, exc)
+            if (self._start_followups is not None and handle.terminal_landed
+                    and handle.closing is not None and handle.closing.full_answer):
+                await self._start_followups(run_request.session_id)
             # Segment metric AFTER terminal resolution (including the
             # exception path's terminate_native_run): the landed
             # terminal (completed|failed|cancelled) or the park is the
@@ -1444,27 +1674,16 @@ class WorkerLoop(BaseWorkerLoop["QueuedJob", "ClaimedRun"]):
         return old_message_acked
 
 
-def _observe_queue_wait(message_id: str) -> None:
-    """Queue-wait histogram from the Valkey stream id.
-
-    Stream ids are server-assigned ``<ms-epoch>-<seq>`` at XADD time, so
-    claim-time minus the id's timestamp IS the queue wait — no schema
-    change needed. Malformed ids (tests, other queue impls) are skipped.
-    """
+def _observe_queue_wait(queued_at: float, concurrency: int) -> None:
+    """The durable interval includes personal deferral and survives a new stream entry."""
+    from inqtrix.observability.capacity import capacity_monitor
     from inqtrix.observability.metrics_defs import active_metrics
 
+    seconds = max(0.0, time.time() - queued_at)
+    capacity_monitor().queue_wait(seconds, limit=concurrency)
     metrics = active_metrics()
-    if metrics is None:
-        return
-    try:
-        enqueued_ms = int(str(message_id).split("-", 1)[0])
-    except (TypeError, ValueError):
-        return
-    if enqueued_ms <= 0:
-        return
-    metrics.observe_queue_wait(
-        seconds=max(0.0, time.time() - enqueued_ms / 1000.0)
-    )
+    if metrics is not None:
+        metrics.observe_queue_wait(seconds=seconds)
 
 
 def _count_worker_job(loop_name: str, outcome: str) -> None:

@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, Sequence
 
 if TYPE_CHECKING:
@@ -182,13 +182,42 @@ class ResourceInvalidator:
         )
 
 
+@dataclass(eq=False)
+class _ChangeWaiter:
+    """One waiting stream of the memory store: a future on the stream's loop, no thread."""
+
+    tenant_id: str
+    target_user_id: uuid.UUID
+    cursor: int
+    loop: asyncio.AbstractEventLoop
+    future: asyncio.Future[None] = field(repr=False)
+
+    def wants(self, event: UserInvalidation) -> bool:
+        return (
+            event.id > self.cursor
+            and event.tenant_id == self.tenant_id
+            and event.target_user_id == self.target_user_id
+        )
+
+    def wake(self) -> None:
+        """Resolve the future on its loop; appends come from worker threads too."""
+        if not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(_resolve, self.future)
+
+
+def _resolve(future: asyncio.Future[None]) -> None:
+    if not future.done():
+        future.set_result(None)
+
+
 class MemoryUserEventStore:
-    """Bounded process-local invalidation queue with a condition wake-up.
+    """Bounded process-local invalidation queue that wakes its waiting streams.
 
     The store is deliberately finite. Falling behind the retained window or
     reconnecting with a cursor from an earlier process generation yields
     ``reset_required`` so the browser performs a broad refetch instead of
-    pretending an incomplete replay is authoritative.
+    pretending an incomplete replay is authoritative. A waiting stream holds
+    a future on its loop, never a thread.
     """
 
     def __init__(
@@ -203,7 +232,8 @@ class MemoryUserEventStore:
             raise ValueError("max_events must be positive")
         self._retention_seconds = float(retention_seconds)
         self._events: deque[UserInvalidation] = deque(maxlen=max_events)
-        self._condition = threading.Condition(threading.RLock())
+        self._lock = threading.RLock()
+        self._waiters: set[_ChangeWaiter] = set()
         self._next_id = 1
         self._evicted_through = 0
 
@@ -237,7 +267,7 @@ class MemoryUserEventStore:
         normalized_scope = scope.strip()
         if not normalized_scope:
             raise ValueError("scope must be non-empty")
-        with self._condition:
+        with self._lock:
             self._cleanup_locked(time.time())
             if self._events.maxlen and len(self._events) == self._events.maxlen:
                 self._evicted_through = max(
@@ -254,7 +284,9 @@ class MemoryUserEventStore:
             )
             self._next_id += 1
             self._events.append(event)
-            self._condition.notify_all()
+            for waiter in self._waiters:
+                if waiter.wants(event):
+                    waiter.wake()
             return event
 
     async def page_after(
@@ -268,7 +300,7 @@ class MemoryUserEventStore:
         if cursor < 0:
             raise ValueError("cursor must be non-negative")
         bounded_limit = max(1, min(int(limit), USER_EVENT_REPLAY_LIMIT))
-        with self._condition:
+        with self._lock:
             self._cleanup_locked(time.time())
             current = self._next_id - 1
             if cursor > current and cursor != 0:
@@ -289,7 +321,7 @@ class MemoryUserEventStore:
 
     async def current_cursor(self, *, tenant_id: str) -> int:
         del tenant_id
-        with self._condition:
+        with self._lock:
             self._cleanup_locked(time.time())
             return self._next_id - 1
 
@@ -301,19 +333,21 @@ class MemoryUserEventStore:
         cursor: int,
         timeout: float,
     ) -> bool:
-        def _wait() -> bool:
-            with self._condition:
-                return self._condition.wait_for(
-                    lambda: any(
-                        event.id > cursor
-                        and event.tenant_id == tenant_id
-                        and event.target_user_id == target_user_id
-                        for event in self._events
-                    ),
-                    timeout=max(0.0, timeout),
-                )
-
-        return await asyncio.to_thread(_wait)
+        loop = asyncio.get_running_loop()
+        waiter = _ChangeWaiter(tenant_id, target_user_id, cursor, loop, loop.create_future())
+        with self._lock:
+            if any(waiter.wants(event) for event in self._events):
+                return True
+            self._waiters.add(waiter)
+        try:
+            async with asyncio.timeout(max(0.0, timeout)):
+                await waiter.future
+        except TimeoutError:
+            return False
+        finally:
+            with self._lock:
+                self._waiters.discard(waiter)
+        return True
 
     def _cleanup_locked(self, now: float) -> None:
         cutoff = now - self._retention_seconds

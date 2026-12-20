@@ -12,6 +12,7 @@ from __future__ import annotations
 import fakeredis
 import pytest
 
+from inqtrix.runs.stream_queue import GroupCommandRefused
 from inqtrix.runs.valkey_queue import DEAD_STREAM, ValkeyRunQueue
 
 STREAM = "inqtrix:runs:jobs"
@@ -50,6 +51,57 @@ async def test_ensure_group_is_idempotent(client):
     queue = make_queue(client)
     await queue.ensure_group()
     await queue.ensure_group()
+
+
+@pytest.mark.asyncio
+async def test_ensure_group_reports_creation_and_reads_from_the_start(client):
+    """After the broker lost the stream, the API may write into the new one before a worker creates its group.
+
+    The group starts at the stream's beginning, so that message is delivered; only the call that created the group
+    says so, since only one worker of many is to resend what waits.
+    """
+    queue = make_queue(client)
+    await queue.enqueue(run_id="run_early", tenant_id="default")
+
+    assert await queue.ensure_group() is True
+    assert await queue.ensure_group() is False
+
+    assert [job.run_id for job in await queue.claim_new(block_ms=1)] == ["run_early"]
+
+
+_GROUP_COMMANDS = {
+    "read": ("xreadgroup", lambda queue: queue.claim_new(block_ms=1)),
+    "own backlog": ("xreadgroup", lambda queue: queue.claim_pending()),
+    "reclaim": ("xautoclaim", lambda queue: queue.reclaim(min_idle_ms=0)),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", list(_GROUP_COMMANDS))
+async def test_a_reply_error_of_a_group_command_is_reported(client, monkeypatch, command):
+    """An error reply to a group command reaches the loop as the queue's own type, whatever the reply says.
+
+    A broker that lost the stream answers with an error reply whose text differs by engine and command (the fake's
+    differs from a real server's), and so does one whose new stream the API wrote into before a worker created its
+    group. The loop creates the group again on any of them without knowing the client. A lost connection is no reply
+    and stays what it is.
+    """
+    method, call = _GROUP_COMMANDS[command]
+    queue = make_queue(client)
+
+    with pytest.raises(GroupCommandRefused):
+        await call(queue)
+
+    await queue.enqueue(run_id="run_1", tenant_id="default")
+    with pytest.raises(GroupCommandRefused):
+        await call(queue)
+
+    async def unreachable(*_args, **_kwargs):
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(client, method, unreachable)
+    with pytest.raises(ConnectionError):
+        await call(queue)
 
 
 @pytest.mark.asyncio
@@ -180,3 +232,51 @@ async def test_group_info_reports_consumers_and_depth(client):
     assert info_after is not None
     assert info_after["consumers"] >= 1
     assert info_after["pending"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_ready_work_has_priority_and_weighted_turns_survive_single_slot_reads(client):
+    from inqtrix.harness.contracts.capacity import TierLane
+
+    queue = make_queue(client)
+    await queue.ensure_group()
+    for lane in (TierLane.HEAVY, TierLane.STANDARD, TierLane.INTERACTIVE):
+        for number in range(10):
+            await queue.enqueue(run_id=f"{lane}:{number}", tenant_id="default", lane=lane)
+    await queue.enqueue(run_id="resume", tenant_id="default", lane=TierLane.CONTINUATION)
+    (first,) = await queue.claim_new(block_ms=10)
+    assert first.run_id == "resume"
+    assert (await queue.group_info())["pending"] == 1
+    await queue.ack(first.message_id)
+    for cycle in range(2):
+        actual = []
+        for _ in range(7):
+            (item,) = await queue.claim_new(block_ms=10)
+            actual.append(item.run_id)
+            await queue.ack(item.message_id)
+        assert actual == [
+            f"{lane}:{cycle * weight + offset}"
+            for lane, weight in [(TierLane.INTERACTIVE, 4), (TierLane.STANDARD, 2), (TierLane.HEAVY, 1)]
+            for offset in range(weight)
+        ]
+    assert await queue.group_info() == {"consumers": 1, "pending": 0, "depth": 16}
+
+
+@pytest.mark.asyncio
+async def test_identical_stream_ids_keep_their_own_ack_heartbeat_and_reclaim(client):
+    from inqtrix.harness.contracts.capacity import TierLane
+
+    owner = make_queue(client)
+    await owner.ensure_group()
+    for lane in (TierLane.STANDARD, TierLane.HEAVY):
+        await client.xadd(owner.stream_for(lane), {"run_id": lane.value, "tenant_id": "default"}, id="1000-1")
+    a, b = await owner.claim_new(block_ms=10, count=2)
+    assert a.message_id != b.message_id
+    await owner.heartbeat([a.message_id, b.message_id])
+    assert len(await owner.claim_pending()) == 2
+    await owner.ack(a.message_id)
+    other = make_queue(client, "other")
+    (taken,) = await other.reclaim(min_idle_ms=0, count=1)
+    assert taken.run_id == b.run_id and taken.delivery_count > 1
+    await other.ack(taken.message_id)
+    assert (await other.group_info())["depth"] == 0

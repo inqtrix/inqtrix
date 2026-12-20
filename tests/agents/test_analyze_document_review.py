@@ -14,9 +14,9 @@ import pytest
 
 pytest.importorskip("langchain")
 
-from inqtrix.agents.context_sources import SourceCoverageRecord
+from inqtrix.harness.contracts.sources import SourceCoverageRecord
 from inqtrix.agents.document_table import RECORD_KEY
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.agents.kernel.evidence_read import (
     ANALYSIS_RECORD_METHOD,
     own_review_diagnostics,
@@ -30,17 +30,11 @@ from tests._catalog import declared_tool_names
 from inqtrix.harness.contracts.operations import render_tool_names
 
 
-@pytest.fixture(autouse=True)
-def _clear_deps():
-    yield
-    set_kernel_deps(None)
-
-
 def _analysed(llm: SweepLLM | None = None, *, title: str = "Betriebsanweisung"):
     service = _service()
     document_id = _document(service, _body(30_000, {12_000: DEADLINE}), title=title)
     deps = _deps(service, llm or SweepLLM())
-    message = _call([document_id], (FIELD, NOTICE), call_id="call_review")
+    message = _call(deps, [document_id], (FIELD, NOTICE), call_id="call_review")
     return deps, document_id, message.artifact[RECORD_KEY]
 
 
@@ -198,6 +192,6 @@ def test_an_analysed_document_alone_is_released_too():
 
 def test_a_document_no_analysis_could_open_is_not_released():
     deps = _deps(_service(), SweepLLM())
-    deps.document_analyses = [_call(["kd_missing"]).artifact[RECORD_KEY]]
+    deps.document_analyses = [_call(deps, ["kd_missing"]).artifact[RECORD_KEY]]
 
     assert review_released_sources(deps, titles={}) == []

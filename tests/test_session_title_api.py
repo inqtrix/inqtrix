@@ -199,7 +199,20 @@ async def test_metadata_api_reports_preserved_titles_and_refuses_legacy_overwrit
 
 
 @pytest.mark.asyncio
-async def test_title_request_commits_to_the_owned_initial_conversation(api):
+async def test_title_request_commits_to_the_owned_initial_conversation(api, monkeypatch):
+    from inqtrix.harness.contracts.budget import (
+        BudgetPurpose, current_budget_guard, current_budget_purpose, current_capacity_subject,
+    )
+
+    original = api.llm._call
+
+    def observe(*args, **kwargs):
+        assert current_capacity_subject().user_id == OWNER
+        assert current_budget_purpose() == BudgetPurpose.ANSWER
+        assert current_budget_guard() is not None
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(api.llm, "_call", observe)
     response = await api.client.post(
         "/v1/session-titles",
         json=body(api),

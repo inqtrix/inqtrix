@@ -12,8 +12,8 @@ The guiding rule, applied everywhere below:
 
 > **Postgres is the relational source of truth. Qdrant holds only vectors +
 > a lean payload. The object store holds original binaries. Valkey is a
-> dispatch/live-event channel, never a system of record. The browser keeps
-> only device-local UI state.**
+> dispatch channel and carries live wakes and the newest progress of each running run, never a system of
+> record. The browser keeps only device-local UI state.**
 
 For an editor document converted to collaboration mode, the Yjs binary update
 journal and verified snapshots inside PostgreSQL are the body source of truth;
@@ -30,7 +30,7 @@ from a server read-cache.
 | **Postgres** (one database, many tables) | Relational source of truth: canonical user UUIDs / workspaces / direct shares / quota, runs + run events, user invalidations, files registry, prompt and skill templates, knowledge collections / documents / chunk text, indexing-job rows, and the project tier (chat, editor text or collaboration binaries, file-asset records, knowledge-session records, vector-index records, account preferences). | One transactional, joinable, backup-able store. Sharing, ownership, audit, invalidation, and cross-entity queries commit together. Row-level security (RLS) enforces tenant isolation in the database itself. |
 | **Qdrant** | Vectors + a lean payload only (document id, chunk id, collection id, tenant, filter metadata — under ~1 KB). | A vector index is a read index, not a record store. Keeping full text or metadata in the payload is an anti-pattern; the canonical text is relational in Postgres, so a re-embed always has an authoritative source. |
 | **Object store** (S3 / SeaweedFS / local volume) | Original binaries (PDF, DOCX, …) via the files registry. | Binaries do not belong in Postgres rows. Postgres keeps a reference (`server_file_id`); the bytes stay external. |
-| **Valkey** | Job dispatch + live SSE buffering for runs and indexing jobs. | Durability lives in the Postgres job rows; Valkey only fans work out to the worker and carries live progress. Losing Valkey loses no committed state. |
+| **Valkey** | Job dispatch, the live wakes of run and indexing streams, the newest progress of each running run (one hash per run, 900 s; an incognito run's titles and references only where Valkey keeps nothing on disk), and the answer stream of each running run (`inqtrix:answer:<tenant>:<run>`, 900 s after its last write and 60 s after the run's end; an incognito run's text only where Valkey keeps nothing on disk). | Durability lives in the Postgres job rows; Valkey only fans work out to the worker and, after each commit that wrote events, wakes the stream readers of every API process with a content-free entry (tenant, run or job id, sequence). The events themselves stream from Postgres. The bundled Valkey keeps nothing on disk (no append-only file, no snapshots, no volume) and needs no backup: losing its content loses no committed state, and after an empty restart the workers create its consumer groups again and send every waiting job anew. |
 | **Browser `localStorage`** | Device-local UI state only: theme/contrast/preset/user bubble tone (when offline), editor panel widths, scroll, drafts (`editorUi` / `ui`). | Per-device, sub-millisecond, never a server round-trip. Note: when a real session is active, theme/locale/contrast/user bubble tone are promoted to the account tier (see below) and `localStorage` becomes a fallback. |
 
 ```mermaid
@@ -42,14 +42,15 @@ flowchart LR
     PG[("Postgres\nsource of truth")]
     QD[("Qdrant\nvectors + lean payload")]
     OS[("Object store\noriginal binaries")]
-    VK[("Valkey\ndispatch + live events")]
+    VK[("Valkey\ndispatch + live wakes")]
   end
   Browser -- "REST: keyset list, load-on-use, debounced autosave" --> API
   API -- "rows + RLS" --> PG
   API -- "vector search" --> QD
   API -- "blob ref" --> OS
-  API -- "enqueue job / SSE" --> VK
+  API -- "enqueue job / live wakes" --> VK
   VK -- "dispatch" --> Worker
+  Worker -- "live wakes" --> VK
   Worker -- "re-embed from canonical text" --> PG
   Worker -- "upsert vectors" --> QD
 ```
@@ -79,7 +80,7 @@ latency note. This is the reference; the prose above explains the *why*.
 | Device UI state (panels, scroll, drafts) | Browser `localStorage` | eager (mount) | localStorage | no server round-trip |
 | Auth sessions | Postgres | eager (init) | memory | cookie session |
 | Job / progress state | Postgres job rows (durable) / in-memory (fallback) | status poll / SSE | — | claimed by id from the dispatch message; `FOR UPDATE` on that row + status CAS |
-| Job event stream | Postgres `*_events` + Valkey | SSE live | Valkey buffer | durability in Postgres |
+| Job event stream | Postgres `*_events`; Valkey for wakes and the newest progress per run | SSE live, read by one tail per API process | — | durability in Postgres; without Valkey the tail reads every 0.3 s |
 | User invalidations | Postgres `user_events` / bounded memory queue | one per-user SSE channel | client refetch | content-free refetch signal, 24-hour retention |
 
 ## Two deployment realities
@@ -229,8 +230,9 @@ hide:
   job. The client never serializes a guessed `indexing` status into the record:
   it projects the authoritative job summary and SSE stream, reconnects by job
   id, and removes that projection only after a terminal event. With Postgres
-  and Valkey the job, checkpoints, cancel request, and worker fencing survive
-  API/browser restarts. A stalled dependency is a visible paused state, not a
+  and the Valkey queue the job, checkpoints, cancel request, and worker fencing
+  survive API/browser restarts, and a Valkey restart too: the job lives in
+  Postgres, Valkey only carries its message. A stalled dependency is a visible paused state, not a
   terminal record repaired locally after reload.
 - **Account preferences follow the user.** Theme, theme preset, locale,
   contrast, user bubble tone, the long-term agent-memory opt-in, the preferred
@@ -339,17 +341,38 @@ and every connection is recycled after 30 minutes. A connection in steady use is
 not checked: the check is three round trips on asyncpg, and a transaction otherwise
 needs about five, so with a database a few milliseconds away checking every checkout
 would take more than a third of what the pool can serve. For the same reason a
-transaction sets its role and tenant in one statement. A finished answer is published in
-byte-bounded deltas of at most 2 KB, not word by word, so even a long answer is a
-few dozen events rather than thousands.
+transaction sets its role and tenant in one statement. A finished answer is published as
+two events, its start and its end, and no row of its text: the run's result holds the
+text, and a viewer gets it as transient frames of the run's live answer stream.
 
 ## Durable jobs and concurrency
 
 Runs and indexing jobs are durable Postgres rows. The dispatch message names
 the id, so a worker never scans a queue: it claims that one addressed row
 under a blocking `FOR UPDATE` lock and a status CAS, with Valkey used only to
-dispatch work to the `inqtrix-worker`. Live SSE reads the durable event rows:
-each open stream polls Postgres for new events every 0.3 seconds. This is the right design while worker
+dispatch work to the `inqtrix-worker`. Live SSE reads the durable event rows.
+For a run, one tail per API process reads the new rows of a watched run once after
+each commit that wrote them and hands them to a queue per viewer, so a viewer costs
+neither a thread nor a query of its own; a viewer that falls 1,024 frames or 256 KiB
+behind gets an `inqtrix.stream.gap` frame of stored events and resumes with `after`.
+The same tail reads the run's answer stream once per answer wake for every viewer, and
+hands each frame on once the viewer has the stored events the frame follows; live text
+a viewer cannot get whole costs it a live gap frame, never its stream. With the Valkey
+queue the wakes travel over the job queue's Valkey: the process that committed, API or
+worker, appends one entry per run to the stream `inqtrix:live:wakes` (tenant, run,
+sequence and the wake's kind, never event content, trimmed to about the newest 10,000), and one task per
+API process reads it with a blocking `XREAD`. With the in-process queue they stay in the
+process. While a run has viewers, its tail also reads it every 2 seconds, in case a
+wake got lost. When the API cannot read the wakes from Valkey, its tails read every
+0.3 seconds until it can again, so a broker outage costs a stream at most that delay
+and ends none. A
+process logs one warning per outage of reading or publishing, and one line when it
+works again. Valkey keeps nothing on disk, so a restart starts it empty: the reader
+goes on with the entries the new stream gets, a run's progress returns with its next
+frame, and the job messages come back from Postgres, as the worker that creates a
+stream's consumer group again sends every waiting job anew and a running job whose
+worker died is taken over once its lease in the job's row ran out. An indexing job's stream reads from a tail of the indexing store in the
+same way, keyed by tenant and job. This is the right design while worker
 concurrency stays modest (order ~100 workers). Beyond that, move the *dispatch*
 onto Valkey / Redis Streams (Postgres still owning the durable rows) before
 reaching for a dedicated broker. The reindex tier is low-concurrency, so this

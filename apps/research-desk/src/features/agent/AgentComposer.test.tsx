@@ -51,7 +51,7 @@ describe('agent composer knowledge switch', () => {
   // The ON state lives in the text, as an inline pill where the command was
   // typed, not in the toolbar. The glyph keeps the states the pill cannot
   // show — off and unavailable — because without it there is no way back on
-  // except typing `/wissen`.
+  // except typing `/knowledge`.
   //
   // Scope: this renders to static markup, so the TipTap document is not
   // mounted and the pill itself cannot appear here. What this pins is that
@@ -109,7 +109,7 @@ describe('agent composer knowledge switch', () => {
 })
 
 describe('a skill has ONE representation', () => {
-  // `/wissen`, `/canvas` and `/skill` are CHOSEN with a slash and therefore
+  // `/knowledge`, `/canvas` and `/skill` are CHOSEN with a slash and therefore
   // live inline in the text, while the chip row above the input belongs to
   // what `@` ATTACHES (reports, patch target, collections). A toolbar chip
   // for a slash-chosen skill would show that skill twice, once inline and
@@ -235,9 +235,10 @@ describe('an answer to a clarification and the rule pills', () => {
     ])
     // What a send leaves: what an answer holds back, and after a task the
     // editing target.
-    expect(callsOf('inputRef.current?.clear')).toEqual([
-      'inputRef.current?.clear(pillKindsKeptAfterSend(answerMode))',
-    ])
+    expect(callsOf('pillKindsKeptAfterSend')).toEqual(['pillKindsKeptAfterSend(answerMode)'])
+    expect(tree.getText()).toContain('const keep = pillKindsKeptAfterSend(answerMode)')
+    expect(callsOf('inputRef.current.clear')).toEqual(['inputRef.current.clear(keep)'])
+    expect(callsOf('docKeepingPills')).toEqual(['docKeepingPills(draftDoc, keep)'])
   })
 })
 

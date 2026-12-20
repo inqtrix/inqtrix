@@ -39,6 +39,7 @@ class _Store(BothNames):
         self.submitted: list[dict] = []
         self.retried: list[tuple[str, bool]] = []
         self.claims: list[tuple[str, bool]] = []
+        self.forced: list[bool] = []
         self.terminal: dict[str, tuple[str, str | None]] = {}
 
     def submit(self, *, dispatch=True, **kwargs):
@@ -52,8 +53,9 @@ class _Store(BothNames):
     def find_for_asset(self, asset_id, **kwargs):
         return self.existing.get(asset_id)
 
-    def claim_for_execution(self, operation_id, tenant_id, *, allow_takeover):
+    def claim_for_execution(self, operation_id, tenant_id, *, allow_takeover, force_takeover=False):
         self.claims.append((operation_id, allow_takeover))
+        self.forced.append(force_takeover)
         return ClaimedDeletionOperation(
             operation_id=operation_id,
             tenant_id=tenant_id,
@@ -169,6 +171,17 @@ def test_an_aggregate_deletion_is_registered_without_a_worker_and_run_inline():
     assert store.claims == [("op-1", True)]
     assert service.executed == ["op-1"]
     assert store.terminal["op-1"] == ("deleted", None)
+
+
+def test_the_erasure_forces_its_inline_claims():
+    """Nothing renews a lease under the erasure's inline claim: it takes its deletion whatever lease the row holds,
+    and writes none."""
+    store, service = _Store(), _Service()
+
+    _delete(_port(store, service), SESSION)
+
+    assert store.claims == [("op-1", True)]
+    assert store.forced == [True]
 
 
 def test_an_aggregate_already_deleted_is_not_run_again():

@@ -143,16 +143,9 @@ def test_v02_terminalization_accepts_only_live_work_as_a_blocker() -> None:
 def test_v02_run_terminalization_uses_normal_terminal_event_order() -> None:
     events = _v02_run_failure_events({"phase": "search"})
 
-    assert [event_type for event_type, _data in events] == [
-        "inqtrix.run.snapshot",
-        "inqtrix.run.failed",
-    ]
-    assert events[0][1] == {
-        "status": "failed",
-        "snapshot": {"phase": "search"},
-    }
-    assert events[1][1]["error"]["type"] == "platform_upgrade"
-    assert events[1][1]["snapshot"] == {"phase": "search"}
+    assert [event_type for event_type, _data in events] == ["inqtrix.run.failed"]
+    assert events[0][1]["error"]["type"] == "platform_upgrade"
+    assert events[0][1]["snapshot"] == {"phase": "search"}
 
 
 def test_v02_index_terminalization_uses_normal_failure_snapshot() -> None:
@@ -393,10 +386,9 @@ def test_v02_terminalization_writes_both_lifecycle_contracts(
         for sql, params in connection.calls
         if sql.startswith("INSERT INTO run_events")
     ]
-    assert [event["sequence"] for event in run_events] == [6, 7]
+    assert [event["sequence"] for event in run_events] == [7]
     assert {event["created_at"] for event in run_events} == {20.0}
     assert [event["event_type"] for event in run_events] == [
-        "inqtrix.run.snapshot",
         "inqtrix.run.failed",
     ]
     assert json.loads(run_events[-1]["data_json"])["error"]["type"] == (

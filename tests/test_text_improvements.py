@@ -120,7 +120,7 @@ def test_text_improvement_route_uses_chat_prompt() -> None:
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     assert response.json()["improved_text"] == "Bitte analysiere den Bericht."
     assert llm.prompt is not None
     assert "AI research chat" in llm.prompt

@@ -40,7 +40,7 @@ class _Dispatch:
     def __init__(self) -> None:
         self.enqueued: list[str] = []
 
-    async def enqueue(self, *, run_id: str, tenant_id: str) -> None:
+    async def enqueue(self, *, run_id: str, tenant_id: str, lane) -> None:
         del tenant_id
         self.enqueued.append(run_id)
 
@@ -180,6 +180,35 @@ def test_a_run_that_never_ran_takes_the_contract_the_worker_carries(store, clean
     row = _row(store, run_id)
     assert (row["status"], row["workflow_contract"]) == ("running", 2)
     assert _cleaned_for(cleaned, run_id) == []
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_restart_only_restamps_a_compatible_input(store, cleaned, valid):
+    from pydantic import BaseModel
+
+    class Input(BaseModel):
+        names: list[str]
+
+    run_id = _submit(store, "reading", 1, attempt=1)
+
+    async def write():
+        async with store._session("default") as session:
+            payload = {"question": "Read", "body": {"mode": "reading", "workflow_input": {"names": ["a"] if valid else 7}}}
+            await session.execute(update(runs).where(runs.c.run_id == run_id).values(request_payload=payload))
+
+    store._call(write())
+    claim = store.claim_for_execution(
+        run_id, "default", allow_takeover=True, workflow_contracts={"reading": 2}, restart_inputs={"reading": Input}
+    )
+    row = _row(store, run_id)
+    if valid:
+        assert claim is not None and claim.attempt == 2
+        assert row["workflow_contract"] == 2 and row["status"] == "running"
+        assert not _cleaned_for(cleaned, run_id)
+        assert store.complete(run_id, {}, fence_attempt=claim.attempt)
+    else:
+        assert claim is None and row["status"] == "cancelled" and row["workflow_contract"] == 1
+        assert _last_event(store, run_id)[1]["reason"] == "workflow_contract_changed"
 
 
 def test_a_run_with_stored_state_from_an_older_contract_ends_and_loses_its_checkpoint(

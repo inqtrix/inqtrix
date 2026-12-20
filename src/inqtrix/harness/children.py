@@ -20,14 +20,6 @@ from inqtrix.harness.contracts.errors import ErrorCode, OperationError
 from inqtrix.harness.contracts.ports import ChildRunPort
 from inqtrix.harness.contracts.workflows import ChildOutcome, ChildRequest, ChildStatus, DeferredChildren
 
-MAX_BATCH_ASSIGNMENTS = 3
-"""How many children one call may start at once: a bounded fan-out, never a swarm.
-
-The children of one call count against their user's cap of concurrent runs; the server warns at
-startup when that cap is below this width.
-"""
-
-
 async def submit_child_once(ctx: ExecutionContext, port: ChildRunPort, request: ChildRequest) -> str:
     """Submit the child of *request* once and return its run id.
 

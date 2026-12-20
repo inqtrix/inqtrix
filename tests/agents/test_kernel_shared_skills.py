@@ -43,7 +43,7 @@ from inqtrix.settings import (
     StorageSettings,
 )
 
-from tests._catalog import kernel_tooling
+from tests._catalog import declared_trusted_tools, kernel_tooling
 from tests.agents.test_kernel_skills import (
     SKILL_PAYLOAD,
     ScriptedToolLLM,
@@ -510,6 +510,7 @@ def test_a_resumed_segment_rearms_a_loaded_skill_only_while_actor_and_owner_see_
             model=None,
             reasoning_effort=None,
             timeout=1,
+            trusted_tools=declared_trusted_tools(),
         )
         deps.principal, deps.visible_to = sight(user_id)
         if owner is not None:

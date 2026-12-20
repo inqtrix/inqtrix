@@ -192,7 +192,12 @@ How to pass a provider of your own is in [Writing a custom auth provider](../ext
   naming it returns 400 with `reason: "workflow_retired"`; its earlier runs
   stay readable, exportable and deletable.
 
-`agent_overrides` is a strict whitelist (`extra="forbid"`, unknown keys → 400): `max_rounds`, `min_rounds`, `confidence_stop`, `report_profile`, `depth`, `agent_tier`, `max_total_seconds`, `first_round_queries`, `skip_search`, `model_tier`, `model`, `effort`. `depth` (`normal`/`deep`) is the legacy thoroughness knob and `agent_tier` (`schnell`/`gruendlich`/`tief`) its successor; a tier bridges into `depth`, and a `depth` that contradicts the tier returns 400. `model_tier` selects among operator-configured tiers; `model`/`effort` pick a concrete model for direct chat and the Agent Desk's scoped thinking nodes. In the kernel this includes the conversation turn, both quick-web LLM calls and final review; its knowledge children and role runs inherit the selected settings before the kernel's automatic Deep effort increase, while research children keep their own model routing. Ordinary research-graph node names remain operator configuration. See [LLM calls, model tiers, and reasoning effort](../architecture/websearch/nodes.md) for tier wiring and the `chat_model_options` of each stack in `/v1/stacks`.
+The accepted `agent_overrides` keys are `max_rounds`, `min_rounds`,
+`confidence_stop`, `report_profile`, `tier`, `budget_checkpoint`,
+`max_total_seconds`, `first_round_queries`, `skip_search`, `model_tier`,
+`model` and `effort`. Unknown keys return HTTP 400. Choose the agent's
+workload from available `agent.tiers` in `/v1/capabilities`. Model
+routing uses the separate [model settings](../architecture/websearch/nodes.md).
 
 ```json
 {
@@ -231,10 +236,10 @@ alias.
 
 ## Native runs and the SSE event stream (the UI contract)
 
-`POST /v1/runs` accepts a run into a FIFO queue and returns immediately; `GET /v1/runs/{run_id}/events` replays the buffered events (up to `RUN_EVENT_BUFFER_SIZE`, default 200) and then streams live named SSE events. This stream is the contract the React Research Desk renders from:
+`POST /v1/runs` accepts a run into a [weighted queue](../extending/runs-api.md#queue-and-lifecycle) and returns immediately. `GET /v1/runs/{run_id}/events` replays the buffered events (up to `RUN_EVENT_BUFFER_SIZE`, default 200) and then streams live named SSE events. This stream is the contract the React Research Desk renders from:
 
 - Lifecycle: `inqtrix.run.queued`, `inqtrix.run.started`, `inqtrix.run.resumed`, `inqtrix.run.snapshot`, `inqtrix.run.cancel_requested`, `inqtrix.run.cancelled`, `inqtrix.run.failed`, `inqtrix.run.completed`.
-- Progress and answer publication: `inqtrix.node.started`, `inqtrix.progress.message`, `inqtrix.answer.started`, `inqtrix.output_text.delta`, `inqtrix.answer.ready`, `inqtrix.answer.interrupted`.
+- Progress and answer publication: `inqtrix.agent.phase.changed`, `inqtrix.progress.message`, `inqtrix.answer.started`, `inqtrix.answer.ready`, `inqtrix.answer.interrupted`, and the transient `inqtrix.operation.progress` and `inqtrix.answer.delta` (an answer's text; the run's log keeps no row of it, the result holds it whole). Retired since v0.2.0.15, in stored runs only: the research nodes' `inqtrix.node.started/finished/failed` (a node runs as its phase) and `inqtrix.agent.activity` (its facts went to the progress of a call or model turn, the phases and the narration).
 - Knowledge steps (`mode=knowledge`): `inqtrix.knowledge.profile.resolved`, `decomposition.completed`, `retrieval.completed`, `evidence.truncated`, `gate.evaluated`, `grounding.checked`.
 - Agent execution facts: every state-bearing agent snapshot exposes the
   canonical `execution` block; kernel tool events report actual usage, and
@@ -254,10 +259,12 @@ Clients discover features here instead of hardcoding them; the manifest is unaut
 | Block | Content |
 |---|---|
 | `algorithms` | The registered workflows (`research`, `direct_llm`, plus `knowledge` and `agent_kernel` when their gates pass), each with `id`, `display_name` and `supports_chat_completions` (whether the chat routes may run it). |
+| `event_contract_version` | The version of the run event contract the server speaks, also on the `inqtrix.stream.live` frame of a run's event stream. The Research Desk compares it with the version it was built against; on a difference it applies no run event frames and reloads itself once, as soon as no unsent agent draft would be lost; a view change does not reload it. |
+| `events` | Every run event type of the server's catalog, of every plugin whether this server built it or not: `type`, `owner`, `durability` (`durable` for a row of a run's log, `transient` for a frame of its live stream only), `schema_version` and `schema_hash` of its payload model, `entity_key` (the payload field a client keeps one row per entity by), `child_visible` with `projected_fields` (whether and with which fields a child run's event of the type reaches the log of its direct parent), and `presentation` (`timeline`, `label_key`, `detail_fields`). The Research Desk applies no event of a type that it neither handles itself nor finds here, and shows a type it has no handler for as its `presentation` says. |
 | `features` | Booleans: `knowledge`, `files`, `openapi`, `embedding_provider`, `document_parser`, `agent_desk` (agent runs are set up: the Agent Desk shows, and while the kernel is missing it names `feature_status.agent_kernel.reason_code` instead of starting runs), `agent_kernel`; plus, when knowledge is on: `hybrid_retrieval`, `reranker`, `contextual_retrieval`. Infrastructure-backed flags are false when the configured object store/vector store is not reachable; `document_parser` reports the server-side file parser and depends neither on knowledge nor on its vector store. |
 | `files` | `max_file_bytes` (when files are enabled). |
 | `knowledge` | `default_embedding_model`, the annotated `embedding_catalog`, `default_top_k`, `evidence_k_max` (the final-evidence ceiling that bounds a `final_k` override), `default_profile`, `reranker_provider`, and `profiles[]` — the effective stage plan per retrieval profile including each profile's `final_k_factor` and its `degraded` stages, derived from the SAME ceiling instance the algorithm runs against. |
-| `agent` | Agent modes, permission/depth presets, tools, and the source surface. `source_controls[]` publishes `web`/`knowledge` entries with `default`, effective `available` and a `reason_code` (`operator_disabled`, `store_unreachable`) when unavailable. Clients must not render a server-disabled source as switchable. |
+| `agent` | Agent modes, permission/depth presets, tools, and the source surface. `source_controls[]` publishes `web`/`knowledge` entries with `default`, effective `available` and a `reason_code` (`operator_disabled`, `store_unreachable`) when unavailable. Clients must not render a server-disabled source as switchable. `live_text` names, for every stack and for `default` (the stack of a run that names none), whether an agent run shows its answer while the model writes it: `false` where the stack's model delivers a turn only as a whole, so its text arrives at the end of the turn; the Research Desk then says that the run shows no live text. |
 
 A capability flag never downgrades silently: a profile stage the operator ceiling forbids appears in `profiles[].degraded`, and unreachable S3/Qdrant backends clear the affected feature flags so the UI renders what would actually run.
 
@@ -287,7 +294,28 @@ finished browser mutation: aggregate deletion uses
 uses `inqtrix:upload:jobs`/`inqtrix:upload:dead`. Their Postgres rows remain the
 source of truth, and the same worker process starts the corresponding
 consumers. Operators should monitor these dead-letter streams alongside
-`inqtrix:index:dead` and `inqtrix:runs:dead`.
+`inqtrix:index:dead` and `inqtrix:runs:dead`. The broker keeps nothing on disk,
+so a restart empties every stream, the dead-letter streams included: the lasting
+trace of a job that used up its attempts is its failed Postgres row
+(`max_retries_exceeded`) and the worker's warning line, and a restart costs no
+job, because the workers create the consumer groups again and send every waiting
+job anew, and a running job whose worker died is taken over once its lease ran
+out.
+
+For durable agent runs, each checkpoint and intermediate write checks the
+current attempt while holding a shared lock on the run row. The check and the
+write use one transaction on the checkpoint pool. After another worker claims
+the run, the previous attempt cannot advance its conversation or recreate
+deleted checkpoints. Stop all previous writers before switching versions.
+A provider request already sent can still incur usage.
+
+Keep worker clocks synchronized. When another process resumes a saved
+agent conversation, its checkpoint timestamps must advance beyond the
+previous timestamp. The worker waits once for the measured difference, up
+to one second, without holding a database connection. If it cannot establish
+the order, the run fails with `checkpoint_order_unsafe` before the next
+graph step. The stored thread remains subject to regular retention.
+Check clock synchronization before starting another run.
 
 The admin System page reads `GET /v1/admin/system/runtime` for the deployment shape
 behind those switches: session-only, instance-admin gated (personal access tokens
@@ -296,8 +324,8 @@ never URLs, paths, bucket names, or credentials — see [Platform components](..
 `runs.execution=worker_dispatch` describes the run path only; it is not a live
 worker-count heartbeat. In queue mode the block also
 carries `runs.queue_consumers` (stream consumers seen alive within the last
-minute) and `runs.queue_depth` (messages in the dispatch stream, in-flight
-ones included), both probed with a bounded timeout. They are `null` when the
+minute) and `runs.queue_depth` (messages across dispatch lanes, including
+work in progress), both probed with a bounded timeout. They are `null` when the
 broker cannot be asked — and also while no worker has EVER attached, because
 the first worker creates the consumer group. A worker fleet that attached
 once and then died shows `0` consumers on the System page.
@@ -350,8 +378,8 @@ tiers are chosen by the storage and queue switches:
 
 **Sizing guidance.** For a small-to-mid deployment (say up to ~100 users with bursty, occasional runs/reindexes), **`postgres` + `memory` on a single API process is the right, simpler choice**: durable records, no broker, no worker. Tune `MAX_CONCURRENT` / `INQTRIX_REINDEX_MAX_CONCURRENT` to your provider's rate limit and the host's CPU/RAM. Two constraints define this mode:
 
-- **Bounded concurrency, then a queue.** Beyond the active caps, jobs wait (FIFO) and then return 429. Sustained simultaneous *long* runs are what saturates it, not raw user count.
-- **Single API process.** In-process durable mode assumes ONE API process, and its recovery is continuous, not restart-only: on restart it marks every open run an earlier process created `failed` (`server_restarted`, visible and not silent), parked agent runs included because their work lived in that process, and likewise queued, running and cancelling indexing jobs; if that pass fails, a later database access retries it. During operation a read-triggered check does the same for active rows this process no longer executes (`execution_lost` — a crashed execution converges within roughly a minute instead of spinning forever). Durable `paused_dependency`/`paused_validation` rows and checkpoints remain paused; explicit resume reconstructs the operation from its canonical document/revision or generation identity before queueing it. Because ownership is decided by this one process's in-memory registry, two replicas sharing one Postgres would continuously terminalize each other's in-flight closures, not just at boot. For the same reason a process without a queue never shares the database of a deployment that runs workers: at its start it would end every open run there, parked ones included. Before switching an existing deployment from workers to this mode, count its open runs (admin System page, run bindings), since the first start ends them. Running more than one replica, or needing actively executing jobs to survive a restart, is the cue to switch on Valkey + the worker (`--profile workers`).
+- **Bounded concurrency, then a queue.** Beyond the active caps, jobs wait for capacity and a full queue returns 429. Sustained simultaneous *long* runs are what saturates it, not raw user count.
+- **Single API process.** In-process durable mode assumes ONE API process, and its recovery is continuous, not restart-only: on restart it marks every open run an earlier process created `failed` (`server_restarted`, visible and not silent), parked agent runs included because their work lived in that process, and likewise queued, running and cancelling indexing jobs; if that pass fails, the periodic sweep retries it. During operation a recovery step the API process runs every 15 seconds does the same for active rows this process no longer executes, with no reader or open stream needed (`execution_lost` — a crashed execution converges within roughly a minute instead of spinning forever). No read deletes or ends anything: retention and the waiting and queue deadlines run in the sweep every minute, and an incognito ask is hidden from every read once its window has passed. Durable `paused_dependency`/`paused_validation` rows and checkpoints remain paused; explicit resume reconstructs the operation from its canonical document/revision or generation identity before queueing it. Because ownership is decided by this one process's in-memory registry, two replicas sharing one Postgres would continuously terminalize each other's in-flight closures, not just at boot. For the same reason a process without a queue never shares the database of a deployment that runs workers: at its start it would end every open run there, parked ones included. Before switching an existing deployment from workers to this mode, count its open runs (admin System page, run bindings), since the first start ends them. Running more than one replica, or needing actively executing jobs to survive a restart, is the cue to switch on Valkey + the worker (`--profile workers`).
 
 **When to add Valkey + worker** is therefore about *operational shape*, not a fixed headcount: (a) more than one API replica (HA / load balancing), (b) isolating long jobs from the request-serving process, or (c) in-flight jobs that must survive a restart. With the worker tier, per-worker parallelism is `INQTRIX_WORKER_CONCURRENCY` (default 100) and you scale by running more worker replicas; the API-side `MAX_CONCURRENT` / `REINDEX_MAX_CONCURRENT` then govern admission. Note that the worker-wide value only sizes the research loop outright: indexing, upload and deletion each run at the lower of it and their own ceiling, because those spend real CPU while a research run waits on its provider.
 

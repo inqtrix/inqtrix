@@ -35,6 +35,8 @@ from perplexity import (
 from inqtrix.constants import SEARCH_TIMEOUT
 from inqtrix.exceptions import AgentRateLimited
 from inqtrix.providers.attempts import (
+    AttemptSettlement,
+    AttemptUsage,
     AsyncNativeSearchProvider,
     call_with_retries,
     estimate_request_tokens,
@@ -238,16 +240,24 @@ class PerplexitySearch(AsyncNativeSearchProvider):
             create_kwargs[param_key] = param_val
 
         client = self._async_client()
+
+        async def send(settlement: AttemptSettlement) -> Any:
+            response = await client.responses.create(
+                **{
+                    **create_kwargs,
+                    "timeout": _bounded_timeout(
+                        self._timeout, settlement.deadline
+                    ),
+                }
+            )
+            settlement.usage = AttemptUsage.from_openai(
+                getattr(response, "usage", None),
+            )
+            return response
+
         try:
             response = await call_with_retries(
-                lambda: client.responses.create(
-                    **{
-                        **create_kwargs,
-                        "timeout": _bounded_timeout(
-                            self._timeout, operation_deadline
-                        ),
-                    }
-                ),
+                send,
                 provider_label=type(self).__name__,
                 model=self.search_model,
                 operation="web_search",
@@ -308,7 +318,8 @@ class PerplexitySearch(AsyncNativeSearchProvider):
         result = self._parse_response(response)
         # The cache keeps the result only: a later hit is no new empty answer.
         with self._cache_lock:
-            self._cache[key] = result
+            # Reuse the evidence, never the bill for the original request.
+            self._cache[key] = dataclasses.replace(result, prompt_tokens=0, completion_tokens=0)
         result = copy.deepcopy(result)
         if not result.answer and not result.sources:
             result = dataclasses.replace(result, notices=(ProviderNotice(

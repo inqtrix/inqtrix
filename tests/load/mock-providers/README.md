@@ -7,6 +7,18 @@ web-search, and embedding calls instead, so a measurement exercises the
 application's own threads, connections, pools, and CPU while provider
 behaviour stays a controlled, reproducible input.
 
+## Controlled pressure
+
+A loopback POST to `/admin/window` between drained windows resets statistics
+and sampling ordinals. Send an empty JSON object for ordinary replay. The
+optional `places`, `rpm` and `tpm` fields limit concurrent requests and
+accepted requests or estimated input tokens over the preceding 60 seconds.
+The estimate uses the JSON request size rounded up at four bytes per token.
+The first request starts the clock for `wave_after` and `wave_seconds`.
+Each limit defaults to zero (disabled). A refusal returns HTTP 429 before
+response headers or stream events and consumes no slot. The stand-in counts
+refusals by cause and reports peak requests in `/admin/stats`.
+
 ## What makes it faithful
 
 Two artifacts, both derived from traces of real runs rather than authored:
@@ -115,6 +127,7 @@ uv run python tests/load/mock-providers/mock_providers.py
 | `INQTRIX_MOCK_SEARCH_RESULTS` | `8` | Synthesised results per search |
 | `INQTRIX_MOCK_SEED` | `1` | Base seed; the same seed reproduces the same delays |
 | `INQTRIX_MOCK_LATENCY_SCALE` | `1.0` | Multiplies every delay |
+| `INQTRIX_MOCK_STREAM_RATE` | `50` | Deltas per second of a streamed answer, each about one token (four characters) |
 
 `INQTRIX_MOCK_LATENCY_SCALE` below `1.0` shortens a harness rehearsal but
 makes the run's wall clock incomparable to production, so a capacity result
@@ -126,7 +139,7 @@ must be produced at `1.0`.
 | --- | --- |
 | `POST /azure/openai/v1/chat/completions` | Azure OpenAI chat completions |
 | `POST /v1/chat/completions` | OpenAI-compatible chat completions |
-| `POST /azure/openai/v1/responses` | Azure OpenAI Responses API, for the models whose card names it (GPT-6, GPT-5.6); answered from the same catalogue as chat completions, with function calls and structured output. The latency profile stays the calibrated one, so a run measures the platform's Responses path, not the latency of those models |
+| `POST /azure/openai/v1/responses` | Azure OpenAI Responses API, for every OpenAI model with a card; chat completions serve only models without a card. Answered from the same catalogue as chat completions, with function calls and structured output. The latency profile stays the calibrated one, so a run measures the platform's Responses path, not the latency of those models |
 | `POST /azure-embeddings/openai/deployments/{deployment}/embeddings` | Azure embeddings |
 | `POST /v1/embeddings` | OpenAI-compatible embeddings |
 | `POST /perplexity/v1/responses` | Perplexity search |
@@ -135,8 +148,15 @@ must be produced at `1.0`.
 | `GET /healthz` | Readiness, loaded artifact counts, and any degraded artifact |
 | `GET /admin/stats` | Per-operation call counts, introduced delay, unmatched instructions |
 
-Every provider call in the paths above is non-streaming, which is what the
-application requests, so no streaming surface is implemented.
+Only the Responses route streams, and only for a request with `stream: true`: it
+sends the answer as the API streams it, from `response.created` to
+`response.completed`, and the deltas of each text and of each call's arguments
+join to the answer the route gives without `stream`. The deltas follow each other
+at `INQTRIX_MOCK_STREAM_RATE`. The first output waits until the rest still arrives
+within the call's sampled latency, so a streamed call lasts as long as the same
+call in one piece unless its deltas need longer at that rate. A client that hangs
+up ends the stream. Every other route, and the Responses route without `stream`,
+answers in one piece. `/healthz` reports the rate as `stream_rate`.
 
 ## Reading the result
 

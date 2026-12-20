@@ -14,8 +14,11 @@ the newest few.
 
 from __future__ import annotations
 
+from functools import partial
 import asyncio
+import dataclasses
 import hashlib
+import json
 import logging
 from copy import deepcopy
 from types import SimpleNamespace
@@ -25,14 +28,20 @@ import pytest
 pytest.importorskip("langchain")
 
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
+from langgraph.runtime import Runtime
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 
-from inqtrix.agents.context_archive import archived_result_id, archived_result_pointer
-from inqtrix.harness.contracts.sources import archive_prefix
-from inqtrix.agents.context_sources import SOURCE_COVERAGE, SourceCoverageRecord
-from inqtrix.agents.kernel.chat_bridge import build_tool_chat_model
-from inqtrix.agents.kernel.compaction import (
+from inqtrix.agents.context_archive import runtime_texts
+from inqtrix.harness.contracts.sources import (
+    SOURCE_COVERAGE,
+    SourceCoverageRecord,
+    archive_prefix,
+    archived_result_id,
+    archived_result_pointer,
+)
+from inqtrix.harness.runtime.model_bridge import build_tool_chat_model
+from inqtrix.harness.runtime.compaction import (
     CLEARED_RESULT_FLAG,
     COMPACTION_STATE,
     InqtrixCompactionMiddleware,
@@ -41,9 +50,9 @@ from inqtrix.agents.kernel.compaction import (
     safe_cutoff,
     visible_view,
 )
-from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
-from inqtrix.agents.telemetry import COMPACTION_PURPOSE, model_retry_activity
-from inqtrix.exceptions import (
+from inqtrix.agents.kernel.deps import KernelDeps
+from inqtrix.agents.telemetry import COMPACTION_PURPOSE
+from inqtrix.harness.contracts.errors import (
     AgentContextArchiveError,
     AgentModelCapacityError,
     AgentStructuredOutputError,
@@ -53,10 +62,26 @@ from inqtrix.observability.context import current_purpose
 from inqtrix.providers.base import ChatTurn
 from inqtrix.providers.gateway import ModelGateway
 from inqtrix.settings import AgentPlatformSettings
-from inqtrix.untrusted_content import untrusted_fence
-from tests.agents.test_harness_kernel_contract import _ScriptedProvider, _text_turn
+from inqtrix.harness.contracts.untrusted_content import untrusted_fence
+from tests.agents.test_harness_kernel_contract import _ScriptedProvider, _text_turn, _tool_call_turn
+from tests._catalog import declared_tool_names, declared_trusted_tools, kernel_segment
 from tests._process_loop import run_on_configured_loop
 from tests.agents._agent_helpers import record_events
+
+def _summary_args(state, **changes):
+    return dict({
+        "state": state,
+        "decisions": [],
+        "failures": [],
+        "open_points": [],
+        "unverified_assumptions": [],
+        "done": [],
+    }, **changes)
+
+
+def _summary_turn(state, **changes):
+    return _tool_call_turn("summary", "CompactionSummary", _summary_args(state, **changes))
+
 
 class _World:
     """One run's deps, its archive and events, and a scripted summary model."""
@@ -81,8 +106,11 @@ class _World:
             reasoning_effort=None,
             timeout=2.0,
             context_trigger_tokens=trigger,
+            tool_names=declared_tool_names(),
+            trusted_tools=declared_trusted_tools(),
         )
         record_events(self.deps, self.events)
+        kernel_segment(self.deps)
         self.deps.context_input_budget = budget
         self.deps.append_context_archive = self._archive
         _serve(self.deps, self.provider)
@@ -105,7 +133,13 @@ def _serve(deps: KernelDeps, provider, *, model=None, purpose: str = "agent_kern
     deps.model_gateway = ModelGateway(
         provider, models=None, platform=deps.platform, timeout_seconds=deps.timeout, requested_model=model or ""
     )
-    deps.model_route = deps.model_gateway.route(purpose)
+    # The route carries the trigger and the input budget, as the kernel's resolved route does;
+    # the world names them for its model.
+    deps.model_route = dataclasses.replace(
+        deps.model_gateway.route(purpose),
+        context_trigger=deps.context_trigger_tokens or None,
+        input_budget=deps.context_input_budget or None,
+    )
 
 
 def _messages(marker: str) -> list:
@@ -122,11 +156,14 @@ def _messages(marker: str) -> list:
     ]
 
 
-def _request(world: _World, messages: list, record=None, todos=None, tools=()) -> ModelRequest:
+def _request(world: _World, messages: list, record=None, todos=None, tools=(), context=None) -> ModelRequest:
     state = {"messages": messages, "todos": todos or [{"content": "TASK-A", "status": "in_progress"}]}
     if record is not None:
         state[COMPACTION_STATE] = record
-    return ModelRequest(model=world.model, messages=messages, state=state, tools=list(tools))
+    return ModelRequest(
+        model=world.model, messages=messages, state=state, tools=list(tools),
+        runtime=Runtime(context=context or world.deps.segment_context()),
+    )
 
 
 def _run(middleware, world: _World, request: ModelRequest, seen: list):
@@ -136,15 +173,11 @@ def _run(middleware, world: _World, request: ModelRequest, seen: list):
         seen.append(projected.messages)
         return ModelResponse(result=[AIMessage(content="Answer.")])
 
-    set_kernel_deps(world.deps)
-    try:
-        return run_on_configured_loop(middleware.awrap_model_call(request, handler))
-    finally:
-        set_kernel_deps(None)
+    return run_on_configured_loop(middleware.awrap_model_call(request, handler))
 
 
 def test_a_compaction_archives_the_evicted_history_and_leaves_the_state_alone():
-    world = _World("runA", [_text_turn("Summary one.")])
+    world = _World("runA", [_summary_turn("Summary one.")])
     messages = _messages("A1")
     request = _request(world, messages)
     original = deepcopy(request.state)
@@ -160,7 +193,7 @@ def test_a_compaction_archives_the_evicted_history_and_leaves_the_state_alone():
     assert "A1RESULT" in fenced.split("</untrusted_content>", 1)[0]
     record = response.command.update[COMPACTION_STATE]
     assert record["cutoff"] == 4 and record["generation"] == 1
-    assert record["summary"] == "Summary one."
+    assert json.loads(record["summary"]) == _summary_args("Summary one.")
     assert record["archive_refs"] == [world.archives and f"runA_{hashlib.sha1(world.archives[0][1].encode()).hexdigest()[:8]}"]
     assert 0 < record["size_after"]
     view = seen[0]
@@ -174,21 +207,33 @@ def test_a_compaction_archives_the_evicted_history_and_leaves_the_state_alone():
         "archive_section_ids": record["archive_refs"],
         "generation": 1,
         "messages_summarized": 4,
-        "summary_chars": len("Summary one."),
+        "summary_chars": len(record["summary"]),
         "trigger_tokens": 1,
     }
     [narration] = world.narrations()
-    assert narration["narration_id"] == narration_id(1, record["archive_refs"])
+    # A change of the run, with how many messages went where: the count and
+    # the archive part, which the run knows because it kept it.
+    assert narration == {
+        "narration_id": narration_id(1, record["archive_refs"]),
+        "kind": "change",
+        "text": None,
+        "template_key": "kernel_context_compacted",
+        "params": {"count": 4},
+        "language": "en",
+        "phase_id": None,
+        "related": [{"kind": "entity", "key": record["archive_refs"][0]}],
+        "final": True,
+    }
 
 
 def test_a_second_compaction_folds_the_prior_summary_and_archives_only_new_messages():
-    first = _World("runB", [_text_turn("Earlier: the reader wants tables (from A1RESULT).")])
+    first = _World("runB", [_summary_turn("Earlier: the reader wants tables (from A1RESULT).")])
     messages = _messages("B1")
     response = _run(InqtrixCompactionMiddleware(keep_messages=1), first, _request(first, messages), [])
     record = response.command.update[COMPACTION_STATE]
 
     grown = [*messages, AIMessage(content="B2 second note " + "words " * 400), HumanMessage(content="Go on.")]
-    second = _World("runB", [_text_turn("Folded summary.")])
+    second = _World("runB", [_summary_turn("Folded summary.")])
     response = _run(
         InqtrixCompactionMiddleware(keep_messages=1), second, _request(second, grown, record), []
     )
@@ -205,8 +250,104 @@ def test_a_second_compaction_folds_the_prior_summary_and_archives_only_new_messa
     assert second.compacted()[0]["messages_summarized"] == 2
 
 
+def test_the_last_plan_cannot_override_a_recorded_success_or_failure():
+    facts = _summary_args(
+        "Both searches ran.", decisions=[{"text": "Use the register.", "reason": "It is current."}],
+        failures=["The second source timed out."], done=["Checked the register."],
+        open_points=["Confirm the version."], unverified_assumptions=["The copy is current."],
+    )
+    world = _World("runPlan", [_summary_turn(**facts)])
+    seen = []
+    request = _request(world, _messages("A"), todos=[{"status": "in_progress", "content": "Check the register"}])
+    response = _run(InqtrixCompactionMiddleware(keep_messages=1), world, request, seen)
+    [call] = world.provider.calls
+    assert [tool["function"]["name"] for tool in call["tools"]] == ["CompactionSummary"]
+    assert json.loads(response.command.update[COMPACTION_STATE]["summary"]) == facts
+    content = seen[0][0].content
+    assert "Last plan" in content and "Current task state" not in content
+    assert "[in_progress] Check the register" in content
+    assert "recorded results" in content
+    assert json.dumps(facts, separators=(",", ":")) in content.split('source="conversation-summary">')[1].split(
+        "</untrusted_content>"
+    )[0]
+
+
+@pytest.mark.parametrize("turn", [
+    _text_turn("A summary in prose"),
+    _tool_call_turn("summary", "CompactionSummary", {"state": "Missing the remaining fields"}),
+    _tool_call_turn("summary", "WrongResult", _summary_args("Finished")),
+    dataclasses.replace(_summary_turn("Partial"), finish_reason="length"),
+])
+def test_an_incomplete_or_invalid_summary_cannot_replace_the_history(turn):
+    world = _World("runInvalid", [turn])
+    seen = []
+    with pytest.raises(AgentModelCapacityError if turn.finish_reason == "length" else AgentStructuredOutputError):
+        _run(InqtrixCompactionMiddleware(keep_messages=1), world, _request(world, _messages("C1")), seen)
+    assert len(world.provider.calls) == 1
+    assert seen == [] and world.events == []
+
+
+def test_compaction_rebuilds_readable_links_for_the_current_segment_only():
+    from inqtrix.harness.contracts.ports import ArtifactRecord
+
+    calls = []
+
+    async def documents():
+        calls.append(True)
+        return tuple(
+            ArtifactRecord(
+                artifact_id=f"art_doc_{i:02}", run_id="runDocs", kind="deliverable", revision=2,
+                updated_by="user", title="UNTRUSTED TITLE", content_markdown="HIDDEN BODY",
+            )
+            for i in range(21)
+        )
+
+    world = _World("runDocs", [_summary_turn("First.")])
+    world.deps.context_sources_available = True
+    world.deps.append_private_context_archive = lambda title, text, *args: world._archive(title, text)
+    world.deps.execution = dataclasses.replace(
+        world.deps.execution, session_id="session", artifacts=SimpleNamespace(list_for_session=documents)
+    )
+    rid = "ref_0000000000000001"
+    world.deps.evidence_refs[rid] = {"label": "W3"}
+    tools = [read_canvas, {"name": "search_context"}]
+    messages = _messages("Links")
+    messages[2].name = "web_instant"
+    messages[2].artifact = {"evidence_ids": [rid]}
+    seen = []
+    middleware = InqtrixCompactionMiddleware(keep_messages=1)
+    response = _run(middleware, world, _request(world, messages, tools=tools), seen)
+    record = response.command.update[COMPACTION_STATE]
+    assert len(calls) == 1
+    rendered = seen[-1][0].content
+    assert "art_doc_00" not in rendered and "1 more" in rendered
+    assert "UNTRUSTED TITLE" not in rendered and "HIDDEN BODY" not in rendered
+    for part in ("art_doc_20", "art_doc_01", "revision 2", "user", "deliverable", "search_context", f"[W3] = {rid}"):
+        assert part in rendered and part not in record["message"]
+    _run(middleware, world, _request(world, messages, record, tools=[read_canvas]), seen)
+    assert len(calls) == 1 and "search_context" not in seen[-1][0].content
+
+    grown = [*messages, AIMessage(content="more " * 1200), HumanMessage(content="Next.")]
+    continued = _World("runDocs", [_summary_turn("Second.")])
+    continued.deps.execution = world.deps.execution
+    continued.deps.evidence_refs = world.deps.evidence_refs
+    reply = _run(middleware, continued, _request(continued, grown, record, tools=tools), seen)
+    next_record = reply.command.update[COMPACTION_STATE]
+    assert next_record["generation"] == 2 and len(calls) == 2
+    folded = continued.provider.calls[-1]["messages"][0]["content"]
+    assert "First." in folded and not any(value in folded for value in ("art_doc_", "search_context", rid))
+
+    resumed = _World("runDocs", [])
+    resumed.deps.owner_visible_to = object()
+    resumed.deps.evidence_refs = world.deps.evidence_refs
+    resumed.deps.execution = world.deps.execution
+    _run(middleware, resumed, _request(resumed, grown, next_record, tools=tools), seen)
+    assert seen[-1][0].content == next_record["message"]
+    assert len(calls) == 2
+
+
 def test_an_archive_failure_stops_before_any_paid_call():
-    world = _World("runC", [_text_turn("never")])
+    world = _World("runC", [_summary_turn("never")])
 
     async def broken(title, text):
         raise RuntimeError("archive down")
@@ -253,7 +394,7 @@ def test_a_failed_summary_call_leaves_no_event_and_no_record():
 
 
 def test_a_summary_request_over_the_budget_is_refused_before_the_archive():
-    world = _World("runF", [_text_turn("never")], budget=50)
+    world = _World("runF", [_summary_turn("never")], budget=50)
     with pytest.raises(AgentModelCapacityError):
         _run(InqtrixCompactionMiddleware(keep_messages=1), world, _request(world, _messages("F1")), [])
 
@@ -262,21 +403,17 @@ def test_a_summary_request_over_the_budget_is_refused_before_the_archive():
 
 def test_a_failing_model_call_leaves_no_event_and_the_retry_meets_the_same_ids():
     messages = _messages("G1")
-    first = _World("runG", [_text_turn("Same summary.")])
+    first = _World("runG", [_summary_turn("Same summary.")])
 
     async def failing(projected):
         raise RuntimeError("model call failed")
 
-    set_kernel_deps(first.deps)
-    try:
-        with pytest.raises(RuntimeError, match="model call failed"):
-            middleware = InqtrixCompactionMiddleware(keep_messages=1)
-            run_on_configured_loop(middleware.awrap_model_call(_request(first, messages), failing))
-    finally:
-        set_kernel_deps(None)
+    with pytest.raises(RuntimeError, match="model call failed"):
+        middleware = InqtrixCompactionMiddleware(keep_messages=1)
+        run_on_configured_loop(middleware.awrap_model_call(_request(first, messages), failing))
     assert first.events == []
 
-    retry = _World("runG", [_text_turn("Another wording of the summary.")])
+    retry = _World("runG", [_summary_turn("Another wording of the summary.")])
     response = _run(InqtrixCompactionMiddleware(keep_messages=1), retry, _request(retry, messages), [])
 
     assert retry.archives == first.archives
@@ -300,7 +437,7 @@ def test_the_assignment_answers_and_skills_stay_outside_the_fence():
     the model's own text and come back as the record, in its fence."""
     from inqtrix.harness.contracts.ports import ClarificationRecord
 
-    world = _World("runH", [_text_turn("First."), _text_turn("Second.")])
+    world = _World("runH", [_summary_turn("First."), _summary_turn("Second.")])
     world.clarifications = [
         ClarificationRecord(
             clarification_id="clr_2", run_id="runH", question="MODEL-ASKED which form?",
@@ -341,7 +478,7 @@ def test_the_assignment_answers_and_skills_stay_outside_the_fence():
 
 def test_a_refused_skill_load_is_not_restated_as_an_instruction():
     """A refused load_skill call loaded nothing; restated, it would contradict the run's state."""
-    world = _World("runR", [_text_turn("First."), _text_turn("Second.")])
+    world = _World("runR", [_summary_turn("First."), _summary_turn("Second.")])
     refusal = "The skill 'audit' may only be activated by the user."
     messages = [
         HumanMessage(content="H1 assignment: compare the offers"),
@@ -377,7 +514,7 @@ def test_tool_calls_and_their_results_stay_together():
 
 
 def test_a_compaction_that_does_not_shrink_the_view_sends_the_old_one_and_holds(caplog):
-    world = _World("runJ", [_text_turn("A summary far longer than what it condenses. " * 200)], trigger=50)
+    world = _World("runJ", [_summary_turn("A summary far longer than what it condenses. " * 32, done=["detail " * 40] * 5)], trigger=50)
     messages = [
         HumanMessage(content="J1 assignment"),
         # Enough to condense that a summary could shrink the view, so it is paid for.
@@ -385,14 +522,14 @@ def test_a_compaction_that_does_not_shrink_the_view_sends_the_old_one_and_holds(
         HumanMessage(content="Continue " + "x " * 10),
     ]
     seen: list = []
-    with caplog.at_level(logging.WARNING, logger="inqtrix.agents.kernel.compaction"):
+    with caplog.at_level(logging.WARNING, logger="inqtrix.harness.runtime.compaction"):
         response = _run(InqtrixCompactionMiddleware(keep_messages=1), world, _request(world, messages), seen)
 
     assert len(world.provider.calls) == 1
     assert not hasattr(response, "command")
     assert seen[0] == messages
     assert world.events == []
-    assert world.deps.compaction_hold_tokens > 0
+    assert world.deps.counters.compaction_hold_tokens > 0
     assert "did not shrink the view" in caplog.text
     calls = len(world.provider.calls)
     _run(InqtrixCompactionMiddleware(keep_messages=1), world, _request(world, messages), [])
@@ -402,7 +539,7 @@ def test_a_compaction_that_does_not_shrink_the_view_sends_the_old_one_and_holds(
 def test_only_the_kept_part_above_the_trigger_compacts_nothing(caplog):
     world = _World("runK", [])
     messages = [HumanMessage(content="K1 " + "long " * 500)]
-    with caplog.at_level(logging.WARNING, logger="inqtrix.agents.kernel.compaction"):
+    with caplog.at_level(logging.WARNING, logger="inqtrix.harness.runtime.compaction"):
         for _ in range(2):
             _run(InqtrixCompactionMiddleware(keep_messages=1), world, _request(world, messages), [])
 
@@ -412,46 +549,38 @@ def test_only_the_kept_part_above_the_trigger_compacts_nothing(caplog):
 
 def test_a_compaction_that_cannot_shrink_even_without_a_summary_asks_for_none(caplog):
     """Evicting only the assignment cannot shrink the view: it travels next to the summary anyway."""
-    world = _World("runL", [_text_turn("never")])
+    world = _World("runL", [_summary_turn("never")])
     messages = [
         HumanMessage(content="L1 assignment: write the report"),
         AIMessage(content="L1 note " + "words " * 50),
         HumanMessage(content="Continue."),
     ]
     seen: list = []
-    with caplog.at_level(logging.WARNING, logger="inqtrix.agents.kernel.compaction"):
+    with caplog.at_level(logging.WARNING, logger="inqtrix.harness.runtime.compaction"):
         response = _run(InqtrixCompactionMiddleware(keep_messages=2), world, _request(world, messages), seen)
 
     assert not hasattr(response, "command")
     assert seen[0] == messages
     assert world.provider.calls == [] and world.archives == [] and world.events == []
-    assert world.deps.compaction_hold_tokens > 0
+    assert world.deps.counters.compaction_hold_tokens > 0
     assert "would not shrink the view even without a summary" in caplog.text
 
 
 def test_a_landed_compaction_ends_the_hold_of_an_earlier_attempt():
-    world = _World("runM", [_text_turn("M " + "far too long " * 400), _text_turn("M summary.")])
+    world = _World("runM", [_summary_turn("M " + "far too long " * 110, done=["detail " * 40] * 5), _summary_turn("M summary.")])
     messages = [
         HumanMessage(content="M1 assignment"),
         AIMessage(content="short " * 300),
         HumanMessage(content="Continue " + "x " * 10),
     ]
     _run(InqtrixCompactionMiddleware(keep_messages=1), world, _request(world, messages), [])
-    assert len(world.provider.calls) == 1 and world.deps.compaction_hold_tokens > 0
+    assert len(world.provider.calls) == 1 and world.deps.counters.compaction_hold_tokens > 0
 
     grown = [*messages, AIMessage(content="M2 note " + "words " * 600), HumanMessage(content="Go on.")]
     response = _run(InqtrixCompactionMiddleware(keep_messages=1), world, _request(world, grown), [])
 
     assert response.command.update[COMPACTION_STATE]["generation"] == 1
-    assert world.deps.compaction_hold_tokens == 0
-
-
-def test_retries_of_the_summary_call_read_as_compaction():
-    notice ={"attempt": 1, "max_attempts": 3, "delay_seconds": 0.5, "error_code": "rate_limited", "operation": "chat"}
-    compaction = model_retry_activity(notice, node=COMPACTION_PURPOSE, language="en")
-    other = model_retry_activity(notice, node="agent_model", language="en")
-
-    assert compaction["purpose"] != other["purpose"]
+    assert world.deps.counters.compaction_hold_tokens == 0
 
 
 def test_the_summary_call_runs_under_the_compaction_purpose():
@@ -464,7 +593,7 @@ def test_the_summary_call_runs_under_the_compaction_purpose():
             return super().chat(messages, **kwargs)
 
     world = _World("runL", [])
-    world.provider = Recording([_text_turn("Summary.")])
+    world.provider = Recording([_summary_turn("Summary.")])
     world.model = build_tool_chat_model(world.provider.achat)
     _run(InqtrixCompactionMiddleware(keep_messages=1), world, _request(world, _messages("L1")), [])
 
@@ -475,7 +604,7 @@ def test_each_model_call_carries_the_count_the_kernel_compacts_on():
     """The trace shows the kernel's own count of a call's input beside the input the
     provider reports. A call below the trigger carries the count of its view, a call
     that compacts the count of its new view, and the summary call none."""
-    from inqtrix.agents.kernel.compaction import view_counter
+    from inqtrix.harness.runtime.compaction import view_counter
     from inqtrix.observability.context import current_counted_input
 
     summary_saw = []
@@ -492,17 +621,13 @@ def test_each_model_call_carries_the_count_the_kernel_compacts_on():
             saw.append((current_counted_input(), view_counter()(projected.messages)))
             return ModelResponse(result=[AIMessage(content="Answer.")])
 
-        set_kernel_deps(world.deps)
-        try:
-            middleware = InqtrixCompactionMiddleware(keep_messages=1)
-            return run_on_configured_loop(middleware.awrap_model_call(request, handler)), saw
-        finally:
-            set_kernel_deps(None)
+        middleware = InqtrixCompactionMiddleware(keep_messages=1)
+        return run_on_configured_loop(middleware.awrap_model_call(request, handler)), saw
 
     below = _World("runQ", [], trigger=10**9)
     _, below_saw = counted_call(below, _request(below, _messages("Q1")))
     compacting = _World("runR", [])
-    compacting.provider = Recording([_text_turn("Summary.")])
+    compacting.provider = Recording([_summary_turn("Summary.")])
     compacting.model = build_tool_chat_model(compacting.provider.achat)
     response, compacting_saw = counted_call(compacting, _request(compacting, _messages("R1")))
 
@@ -513,34 +638,46 @@ def test_each_model_call_carries_the_count_the_kernel_compacts_on():
     assert summary_saw == [None]
 
 
-def test_a_compaction_due_over_the_budget_asks_for_no_summary():
+@pytest.mark.asyncio
+async def test_a_compaction_due_over_the_budget_asks_for_no_summary():
     """The budget stops the run at the model call, so a summary that falls due over budget is never requested."""
-    from inqtrix.agents.kernel.algorithm import _kernel_chat
-    from inqtrix.exceptions import AgentTokenBudgetExceeded
+    from inqtrix.agents.kernel.algorithm import kernel_chat
+    from inqtrix.harness.contracts.budget import BudgetLimits, bind_budget_guard
+    from inqtrix.harness.contracts.errors import BudgetExhausted
+    from tests.contract._app import metered_llm
+    from inqtrix.harness import AccountGuard, InMemoryBudgetLedger
 
-    world = _World("runB", [_text_turn("Summary.")])
-    world.model = build_tool_chat_model(_kernel_chat)
-    world.deps.token_budget = 10
-    world.deps.prior_usage = {"prompt_tokens": 10, "completion_tokens": 0}
-    with pytest.raises(AgentTokenBudgetExceeded):
-        _run(InqtrixCompactionMiddleware(keep_messages=1), world, _request(world, _messages("B1")), [])
+    world = _World("runB", [_summary_turn("Summary.")])
+    _serve(world.deps, metered_llm(world.provider))
+    world.model = build_tool_chat_model(partial(kernel_chat, segment_of=world.deps.segment_context))
+    ledger = InMemoryBudgetLedger()
+    await ledger.open_root("runB", "tief", BudgetLimits(total_tokens=0))
+    guard = await AccountGuard.start(ledger, "runB", "segment", 1)
+
+    async def unreachable(request):
+        raise AssertionError("Neither the summary nor the answer is funded.")
+
+    with bind_budget_guard(guard, subject=None), pytest.raises(BudgetExhausted):
+        await InqtrixCompactionMiddleware(keep_messages=1).awrap_model_call(
+            _request(world, _messages("B1")), unreachable,
+        )
 
     assert world.provider.calls == []
 
 
 def test_one_shared_middleware_keeps_parallel_runs_apart():
     """The compiled graph, and with it the middleware, serves concurrent runs on one loop."""
-    from inqtrix.agents.kernel.deps import kernel_deps
-
     rendezvous = asyncio.Barrier(2)
 
     class PerRun(_ScriptedProvider):
+        run_id = ""
+
         async def achat(self, messages, **kwargs):
-            run_id = kernel_deps().run_id
+            run_id = self.run_id
             # Both summaries are in flight at once before either returns.
             async with asyncio.timeout(5):
                 await rendezvous.wait()
-            return _text_turn(f"Summary for {run_id}.")
+            return _summary_turn(f"Summary for {run_id}.")
 
     middleware = InqtrixCompactionMiddleware(keep_messages=1)
 
@@ -550,8 +687,8 @@ def test_one_shared_middleware_keeps_parallel_runs_apart():
     async def compact(run_id):
         world = _World(run_id, [])
         world.provider = PerRun([])
+        world.provider.run_id = run_id
         world.model = build_tool_chat_model(world.provider.achat)
-        set_kernel_deps(world.deps)
         todos = [{"content": f"{run_id}TASK", "status": "pending"}]
         response = await middleware.awrap_model_call(_request(world, _messages(run_id), todos=todos), handler)
         return response.command.update[COMPACTION_STATE], world
@@ -594,7 +731,7 @@ def test_the_kernel_provider_keeps_the_purpose_of_a_compaction_only(bound, expec
     """A summary inside a kernel turn is billed and traced as compaction, not as a kernel turn."""
     from contextlib import nullcontext
 
-    from inqtrix.agents.kernel.algorithm import _kernel_chat
+    from inqtrix.agents.kernel.algorithm import kernel_chat
     from inqtrix.observability.context import bind_purpose
 
     purposes = []
@@ -607,12 +744,8 @@ def test_the_kernel_provider_keeps_the_purpose_of_a_compaction_only(bound, expec
 
     world = _World("runN", [])
     _serve(world.deps, Recording([_text_turn("ok")]))
-    set_kernel_deps(world.deps)
-    try:
-        with bind_purpose(bound) if bound else nullcontext():
-            run_on_configured_loop(_kernel_chat([{"role": "user", "content": "x"}]))
-    finally:
-        set_kernel_deps(None)
+    with bind_purpose(bound) if bound else nullcontext():
+        run_on_configured_loop(kernel_chat([{"role": "user", "content": "x"}], segment_of=world.deps.segment_context))
 
     assert purposes == [expected]
 
@@ -636,19 +769,15 @@ class _VerbosityRecording(_ScriptedProvider):
 def _kernel_turn_verbosity(*, model, sends=True, bound=None, profile=None):
     from contextlib import nullcontext
 
-    from inqtrix.agents.kernel.algorithm import _kernel_chat
+    from inqtrix.agents.kernel.algorithm import kernel_chat
     from inqtrix.observability.context import bind_purpose
 
     world = _World("runV", [])
     provider = _VerbosityRecording([_text_turn("ok")], sends=sends)
     _serve(world.deps, provider, model=model, purpose=profile.routing_node if profile else "agent_kernel")
     world.deps.work_profile = profile
-    set_kernel_deps(world.deps)
-    try:
-        with bind_purpose(bound) if bound else nullcontext():
-            run_on_configured_loop(_kernel_chat([{"role": "user", "content": "x"}]))
-    finally:
-        set_kernel_deps(None)
+    with bind_purpose(bound) if bound else nullcontext():
+        run_on_configured_loop(kernel_chat([{"role": "user", "content": "x"}], segment_of=world.deps.segment_context))
     (handed,) = provider.handed
     return handed
 
@@ -675,7 +804,11 @@ def test_a_kernel_provider_that_cannot_send_the_verbosity_is_not_handed_it():
 
 
 PREFIX = archive_prefix("runS")
-SCOPE = RereadScope(PREFIX, frozenset({"read_canvas", "read_context"}))
+TEXTS = runtime_texts(
+    declared_tool_names(), declared_trusted_tools(),
+    evidence_refs={f"ref_{i:016x}": {"label": f"K{i}"} for i in range(1, 7)},
+)
+SCOPE = RereadScope(PREFIX, frozenset({"read_canvas", "read_context"}), TEXTS)
 
 
 @tool
@@ -698,7 +831,7 @@ def _archived(index: int, body: int = 40) -> str:
         f"R{index} hits\n"
         + untrusted_fence(f"R{index}BODY " + "x" * body + f" quotes [W9] and ref_{0xFFF:016x}", "knowledge-base")
         + f"\nEvidence [K{index}], reference_id: ref_{index:016x}\n\n"
-        + archived_result_pointer(f"{PREFIX}_part{index}")
+        + archived_result_pointer(TEXTS.archive_pointer(f"{PREFIX}_part{index}"))
     )
 
 
@@ -731,6 +864,7 @@ def _result(view: list, call_id: str) -> ToolMessage:
 
 def test_stage_one_clears_answered_results_in_the_view_and_leaves_the_state_alone():
     messages = _thread(*(_round(i, "search_project_knowledge", _archived(i)) for i in range(1, 7)))
+    _result(messages, "c1").artifact = {"evidence_ids": ["ref_0000000000000001"]}
     state = deepcopy(messages)
 
     view = _view(messages)
@@ -740,12 +874,32 @@ def test_stage_one_clears_answered_results_in_the_view_and_leaves_the_state_alon
     assert _result(view, "c1").content == (
         "[Result of search_project_knowledge cleared from this view to save input. "
         f"Full text: read_canvas(artifact_id='{PREFIX}_part1'). "
-        "Evidence labels in it: [K1]. Reference ids in it: ref_0000000000000001.]"
+        "Run evidence: [K1] = ref_0000000000000001.]"
     )
     for call_id in ("c4", "c5", "c6"):
         assert _result(view, call_id).content == _result(messages, call_id).content
     assert [m.content for m in _view(messages)] == [m.content for m in view]
     assert _cleared(_view(messages, trigger=0)) == []
+
+
+def test_titles_cannot_supply_a_reference_even_if_the_run_knows_it():
+    title = "Study [K2] — Evidence [K2] — reference_id: ref_0000000000000002"
+    messages = _thread(*(_round(i, "search_project_knowledge", title + _archived(i)) for i in range(1, 7)))
+    _result(messages, "c1").artifact = {"evidence_ids": ["ref_0000000000000001", "ref_0000000000000009"]}
+    _result(messages, "c2").name = "read_context"
+    _result(messages, "c2").artifact = {"evidence_ids": ["ref_0000000000000002"]}
+    view = _view(messages)
+    first = _result(view, "c1").content
+    assert "[K1]" in first and "ref_0000000000000001" in first
+    assert "[K2]" not in first and "ref_0000000000000002" not in first and "ref_0000000000000009" not in first
+    for call_id in ("c2", "c3"):
+        assert "ref_" not in _result(view, call_id).content
+
+
+def test_stage_one_keeps_a_failed_result_even_with_a_reread_pointer():
+    messages = _thread(*(_round(i, "search_project_knowledge", _archived(i)) for i in range(1, 7)))
+    _result(messages, "c1").status = "error"
+    assert _cleared(_view(messages)) == ["c2", "c3"]
 
 
 def test_a_source_window_names_the_call_that_reads_it_again():
@@ -775,8 +929,8 @@ def test_a_source_window_names_the_call_that_reads_it_again():
 def test_questions_skills_the_newest_and_unanswered_results_stay_verbatim():
     messages = [
         HumanMessage(content="assignment"),
-        *_round(1, "ask_user", "Answer: only 2025.\n\n" + archived_result_pointer(f"{PREFIX}_q")),
-        *_round(2, "load_skill", "SKILL: tables\n\n" + archived_result_pointer(f"{PREFIX}_s")),
+        *_round(1, "ask_user", "Answer: only 2025.\n\n" + archived_result_pointer(TEXTS.archive_pointer(f"{PREFIX}_q"))),
+        *_round(2, "load_skill", "SKILL: tables\n\n" + archived_result_pointer(TEXTS.archive_pointer(f"{PREFIX}_s"))),
         *(part for i in range(3, 7) for part in _round(i, "search_project_knowledge", _archived(i))),
         AIMessage(
             content="",
@@ -792,8 +946,8 @@ def test_questions_skills_the_newest_and_unanswered_results_stay_verbatim():
 
 
 def test_only_this_runs_archive_pointer_outside_every_fence_counts():
-    foreign = "R1 hits\n\n" + archived_result_pointer(f"{archive_prefix('runOther')}_part1")
-    fenced = "R2 hits\n" + untrusted_fence("text\n\n" + archived_result_pointer(f"{PREFIX}_part2"), "web")
+    foreign = "R1 hits\n\n" + archived_result_pointer(TEXTS.archive_pointer(f"{archive_prefix('runOther')}_part1"))
+    fenced = "R2 hits\n" + untrusted_fence("text\n\n" + archived_result_pointer(TEXTS.archive_pointer(f"{PREFIX}_part2")), "web")
     messages = _thread(
         _round(1, "search_project_knowledge", foreign),
         _round(2, "web_search", fenced),
@@ -814,7 +968,7 @@ def test_a_result_whose_reader_the_call_lacks_stays_verbatim():
     )
 
     def cleared_with(*tools: str) -> list[str]:
-        scope = RereadScope(PREFIX, frozenset(tools))
+        scope = RereadScope(PREFIX, frozenset(tools), TEXTS)
         return _cleared(visible_view(messages, None, trigger=500, count=_per_message, scope=scope))
 
     assert cleared_with("read_canvas", "read_context") == ["c1", "c2"]
@@ -831,13 +985,11 @@ def test_the_offload_writes_the_pointer_stage_one_reads():
         return [f"{PREFIX}_offloaded"]
 
     world.deps.append_context_archive_chunked = chunked
-    set_kernel_deps(world.deps)
-    try:
-        text = run_on_configured_loop(
-            _offload_bulky_result("long " * 40, tool="search_project_knowledge", reference_lines="- Evidence [K1]")
+    text = run_on_configured_loop(
+        _offload_bulky_result(
+            world.deps, "long " * 40, tool="search_project_knowledge", reference_lines="- Evidence [K1]"
         )
-    finally:
-        set_kernel_deps(None)
+    )
 
     assert archived_result_id(text, PREFIX) == f"{PREFIX}_offloaded"
 
@@ -859,7 +1011,7 @@ def test_above_the_threshold_a_turn_changes_the_view_only_where_a_result_leaves_
 
 
 def test_stage_one_alone_keeps_the_view_under_the_trigger_without_a_summary():
-    world = _World("runS", [_text_turn("never")], trigger=3000)
+    world = _World("runS", [_summary_turn("never")], trigger=3000)
     messages = _thread(
         *(_round(i, "search_project_knowledge", _archived(i, body=8000)) for i in range(1, 4)),
         *(_round(i, "web_search", f"R{i} short") for i in range(4, 7)),
@@ -876,11 +1028,14 @@ def test_stage_one_alone_keeps_the_view_under_the_trigger_without_a_summary():
 
 
 def test_stage_two_condenses_the_view_it_saw_and_archives_the_originals():
-    world = _World("runS", [_text_turn("Summary.")], trigger=3000)
+    world = _World("runS", [_summary_turn("Summary.")], trigger=3000)
     messages = _thread(
         *(_round(i, "search_project_knowledge", _archived(i, body=8000)) for i in range(1, 4)),
         *(_round(i, "web_search", f"R{i}PLAIN " + "y" * 8000) for i in range(4, 7)),
     )
+    rid = "ref_0000000000000009"
+    world.deps.evidence_refs[rid] = {"label": "K9"}
+    _result(messages, "c1").artifact = {"evidence_ids": [rid]}
     seen: list = []
 
     response = _run(
@@ -888,10 +1043,26 @@ def test_stage_two_condenses_the_view_it_saw_and_archives_the_originals():
     )
 
     summary_input = world.provider.calls[0]["messages"][0]["content"]
+    assert "Run evidence:" not in summary_input and rid not in summary_input
     assert "R1BODY" not in summary_input and "R4PLAIN" in summary_input
     assert f"Full text: read_canvas(artifact_id='{PREFIX}_part1')" in summary_input
     [(title, archived)] = world.archives
     assert "R1BODY" in archived and "R4PLAIN" in archived and "cleared from this view" not in archived
     record = response.command.update[COMPACTION_STATE]
     assert record["cutoff"] == len(messages) - 1
-    assert [m.content for m in seen[0]] == [record["message"], "Continue."]
+    assert [m.content for m in seen[0]] == [record["message"] + f"\n\nRun evidence: [K9] = {rid}.", "Continue."]
+
+
+def test_a_compaction_is_told_through_the_segments_narrate():
+    """The line goes through the segment's own narrate, the one place its form changes for every reader."""
+    world = _World("runN", [_summary_turn("Summary one.")])
+    told: list[dict] = []
+
+    async def narrate(**line):
+        told.append(line)
+
+    context = dataclasses.replace(world.deps.segment_context(), narrate=narrate)
+    _run(InqtrixCompactionMiddleware(keep_messages=1), world, _request(world, _messages("N1"), context=context), [])
+
+    assert [line["template_key"] for line in told] == ["kernel_context_compacted"]
+    assert world.narrations() == []

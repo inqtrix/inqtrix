@@ -4,10 +4,12 @@ import {
   hasHttpStatus,
   reloadAfterUnauthorized,
   streamUserEvents,
+  userEventFrom,
   type AuthSessionInfo,
   type UserEvent,
 } from '@/api/inqtrixClient'
 import { gatewaySignOutStored, readGatewaySignedOut } from '@/features/auth/useAuthSession'
+import type { BrowserEventStream } from '@/features/researchRuns'
 
 export type UserEventAction = 'consume' | 'ignore' | 'refetch' | 'reload'
 
@@ -40,6 +42,7 @@ export function userEventAction(
  * a reset, focus and coming online refresh everything: a missed or unknown
  * change must not leave a list stale. */
 const SCOPED_REFRESH = new Set([
+  'agent_inputs',
   'collaboration_guest_policy',
   'deletion_operations',
   'editor_documents',
@@ -171,6 +174,9 @@ export type UserIdentityVerifier = {
    * stream confirmed the identity itself. */
   reset: () => void
   stop: () => void
+  /** Asks for a probe shortly: requests arriving within the window share one
+   * probe, started after the last of them. */
+  request: () => void
   /** Probes the session now. A newer call supersedes an older one still in
    * flight. */
   verify: () => Promise<void>
@@ -206,12 +212,19 @@ export function createUserIdentityVerifier({
   let generation = 0
   let retryAttempt = 0
   let retryTimer: ReturnType<typeof setTimeout> | null = null
+  let requestTimer: ReturnType<typeof setTimeout> | null = null
   let stopped = false
 
   const clearRetry = () => {
     if (retryTimer === null) return
     cancelTimer(retryTimer)
     retryTimer = null
+  }
+
+  const clearRequest = () => {
+    if (requestTimer === null) return
+    cancelTimer(requestTimer)
+    requestTimer = null
   }
 
   const verify = async (): Promise<void> => {
@@ -250,15 +263,24 @@ export function createUserIdentityVerifier({
   }
 
   return {
+    request: () => {
+      clearRequest()
+      requestTimer = scheduleTimer(() => {
+        requestTimer = null
+        void verify()
+      }, 75)
+    },
     reset: () => {
       generation += 1
       retryAttempt = 0
       clearRetry()
+      clearRequest()
     },
     stop: () => {
       stopped = true
       generation += 1
       clearRetry()
+      clearRequest()
     },
     verify,
   }
@@ -270,14 +292,18 @@ export function createUserIdentityVerifier({
  * re-read their authoritative list endpoints. No resource content is ever
  * trusted or patched from SSE. In gateway mode a sign-out of this browser,
  * here or in another tab, reloads the page into the signed-out page before
- * any probe can start the next session.
+ * any probe can start the next session. With the browser's one event stream
+ * the invalidations come from there, and every identity change this hook
+ * finds closes that stream before the page reloads.
  */
 export function useUserInvalidationEvents({
   enabled,
+  events = null,
   gateway = false,
   userId,
 }: {
   enabled: boolean
+  events?: BrowserEventStream | null
   gateway?: boolean
   userId: string | null
 }): { error: string | null; refresh: RefreshState } {
@@ -296,6 +322,13 @@ export function useUserInvalidationEvents({
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let wakeTimer: ReturnType<typeof setTimeout> | null = null
     let stopped = false
+    // End the subscription and its transport together before navigation
+    // can look like a network failure to either listener.
+    const leave = () => {
+      stopped = true
+      events?.close()
+      controller.abort()
+    }
     let pendingInvalidation: UserEvent | null = null
     // Scopes of the invalidations waiting for the identity check; empty when
     // the check came from focus or coming online.
@@ -339,8 +372,7 @@ export function useUserInvalidationEvents({
       },
       probe: () => fetchAuthSession({ signal: controller.signal }),
       reload: () => {
-        stopped = true
-        controller.abort()
+        leave()
         window.location.reload()
       },
       scheduleTimer: (callback, delayMs) => setTimeout(callback, delayMs),
@@ -355,62 +387,75 @@ export function useUserInvalidationEvents({
     // Another tab signed out: reload into the signed-out page at once.
     const handleStorage = (event: StorageEvent) => {
       if (stopped || !gatewaySignOutStored(event)) return
-      stopped = true
-      controller.abort()
+      leave()
       window.location.reload()
     }
+    const handlePageHide = (event: PageTransitionEvent) => {
+      // A page kept for going back keeps its subscriptions.
+      if (!event.persisted) leave()
+    }
+    window.addEventListener('pagehide', handlePageHide)
     window.addEventListener('focus', handleFocus)
     window.addEventListener('online', handleOnline)
     if (gateway) window.addEventListener('storage', handleStorage)
 
+    const onEvent = (event: UserEvent) => {
+      if (stopped || controller.signal.aborted) return
+      const action = userEventAction(event, userId)
+      if (action === 'reload') {
+        leave()
+        window.location.reload()
+        return
+      }
+      if (action === 'consume') {
+        // Collaboration comment events are already delivered to the
+        // document room by the sidecar. Consuming the duplicate
+        // user-outbox coordinate here prevents one comment from
+        // reloading runs, skills, knowledge, folders, documents and
+        // auth state in every open participant tab.
+        lastEventId = event.id ?? lastEventId
+        return
+      }
+      if (event.type === 'ready') {
+        identity.reset()
+        pendingInvalidation = null
+        pendingScopes = []
+        lastEventId = event.id ?? event.data.cursor
+      }
+      if (action === 'refetch') {
+        reconnectAttempt = 0
+        if (event.type === 'ready') {
+          setError(null)
+          scheduleWake([null])
+        } else {
+          // The browser cookie may have changed in another tab after
+          // this stream was opened. Re-probe before any list request so
+          // another account can never merge into the rendered stores.
+          pendingInvalidation = event
+          pendingScopes.push(event.type === 'invalidate' ? event.data.scope : null)
+          identity.request()
+        }
+      } else {
+        console.warn('Unknown user invalidation event ignored.', event)
+      }
+    }
+
     const connect = async () => {
       if (stopped || controller.signal.aborted) return
       try {
-        await streamUserEvents({
-          lastEventId,
-          signal: controller.signal,
-          onEvent: (event) => {
-            if (stopped || controller.signal.aborted) return
-            const action = userEventAction(event, userId)
-            if (action === 'reload') {
-              stopped = true
-              controller.abort()
-              window.location.reload()
-              return
-            }
-            if (action === 'consume') {
-              // Collaboration comment events are already delivered to the
-              // document room by the sidecar. Consuming the duplicate
-              // user-outbox coordinate here prevents one comment from
-              // reloading runs, skills, knowledge, folders, documents and
-              // auth state in every open participant tab.
-              lastEventId = event.id ?? lastEventId
-              return
-            }
-            if (event.type === 'ready') {
-              identity.reset()
-              pendingInvalidation = null
-              pendingScopes = []
-              lastEventId = event.id ?? event.data.cursor
-            }
-            if (action === 'refetch') {
-              reconnectAttempt = 0
-              if (event.type === 'ready') {
-                setError(null)
-                scheduleWake([null])
-              } else {
-                // The browser cookie may have changed in another tab after
-                // this stream was opened. Re-probe before any list request so
-                // another account can never merge into the rendered stores.
-                pendingInvalidation = event
-                pendingScopes.push(event.type === 'invalidate' ? event.data.scope : null)
-                void verifyIdentityAndWake()
-              }
-            } else {
-              console.warn('Unknown user invalidation event ignored.', event)
-            }
-          },
-        })
+        if (events) {
+          const cursor = Number(lastEventId)
+          await events.follow(
+            'user',
+            lastEventId !== undefined && Number.isSafeInteger(cursor) ? cursor : null,
+            {
+              onFrame: (frame) => onEvent(userEventFrom(frame.data, frame)),
+              signal: controller.signal,
+            },
+          )
+        } else {
+          await streamUserEvents({ lastEventId, onEvent, signal: controller.signal })
+        }
         if (!stopped && !controller.signal.aborted) {
           setError('User invalidation stream closed; reconnecting.')
           console.warn('User invalidation stream closed; reconnecting.')
@@ -418,8 +463,7 @@ export function useUserInvalidationEvents({
       } catch (error) {
         if (stopped || controller.signal.aborted) return
         if (hasHttpStatus(error, 401) || hasHttpStatus(error, 403)) {
-          stopped = true
-          controller.abort()
+          leave()
           reloadAfterUnauthorized(error)
           return
         }
@@ -440,11 +484,12 @@ export function useUserInvalidationEvents({
       if (reconnectTimer !== null) clearTimeout(reconnectTimer)
       if (wakeTimer !== null) clearTimeout(wakeTimer)
       identity.stop()
+      window.removeEventListener('pagehide', handlePageHide)
       window.removeEventListener('focus', handleFocus)
       window.removeEventListener('online', handleOnline)
       window.removeEventListener('storage', handleStorage)
     }
-  }, [enabled, gateway, userId])
+  }, [enabled, events, gateway, userId])
 
   return { error, refresh }
 }

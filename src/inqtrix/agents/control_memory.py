@@ -24,8 +24,10 @@ from typing import Any, Callable
 
 from inqtrix.agents.artifact_lines import count_line_changes
 from inqtrix.harness.contracts.ports import (
+    AgentInput, InputAction,
     TERMINAL_APPROVAL_SETTLE_NOTE,
     APPROVAL_STATUS_BY_DECISION,
+    COMPLETE_ANSWER_REVISION_STATUSES,
     ApprovalAlreadyDecided,
     ApprovalNotFound,
     ApprovalRecord,
@@ -63,16 +65,22 @@ from inqtrix.agents.context_archive import (
     validate_parts,
     window_from_parts,
 )
-from inqtrix.harness.contracts.sources import window_bounds
-from inqtrix.harness.contracts.sources import ARCHIVE_READ_WINDOW_CHARS, ArchiveCatalogueEntry, ArchiveWindow
+from inqtrix.harness.contracts.sources import (
+    ARCHIVE_READ_WINDOW_CHARS,
+    ArchiveCatalogueEntry,
+    ArchiveWindow,
+    window_bounds,
+)
 
 
 class MemoryAgentControlStore:
-    """Dict-backed :class:`~inqtrix.agents.control_ports.AgentControlStore`."""
+    """Dict-backed :class:`~inqtrix.harness.contracts.control.AgentControlStore`."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._execution_guard: Callable[[str], Any] | None = None
+        self._input_store = None
+        self._flush_inputs = None
         self._plans: dict[str, PlanRecord] = {}
         self._plan_tasks: dict[str, list[PlanTaskRecord]] = {}
         self._approvals: dict[str, ApprovalRecord] = {}
@@ -83,6 +91,18 @@ class MemoryAgentControlStore:
     def bind_authority_coordinator(self, coordinator: Any) -> None:
         """Share the process-local transaction lock with authority stores."""
         self._lock = coordinator.lock
+
+    def bind_session_inputs(self, sessions, flush) -> None:
+        """Share the session's input rows and the run's atomic event path."""
+        self._input_store = sessions
+        self._flush_inputs = flush
+
+    async def read_inputs(self, ctx, *, pending: bool) -> list[AgentInput]:
+        return self._input_store.read_inputs(ctx, pending=pending)
+
+    async def transition_inputs(self, ctx, action: InputAction, input_ids: tuple[str, ...]) -> tuple[set[str], int | None]:
+        with self._runtime_write_guard(ctx.run_id):
+            return self._input_store.transition_inputs(ctx, action, input_ids, self._flush_inputs)
 
     def bind_execution_guard(self, guard: Callable[[str], Any]) -> None:
         """Guard agent-runtime writes with the run's live effective actor."""
@@ -186,9 +206,20 @@ class MemoryAgentControlStore:
     # -- clarifications --------------------------------------------------- #
 
     async def create_clarification(
-        self, clarification: ClarificationRecord
+        self,
+        clarification: ClarificationRecord,
+        *,
+        expected_run_attempt: int | None = None,
     ) -> ClarificationRecord:
+        # In-process execution has no claim another worker could take over: the attempt is
+        # accepted for contract parity and not checked.
+        del expected_run_attempt
         with self._runtime_write_guard(clarification.run_id), self._lock:
+            existing = self._clarifications.get(clarification.clarification_id)
+            if existing is not None:
+                if existing.run_id != clarification.run_id:
+                    raise ClarificationNotFound(clarification.clarification_id)
+                return existing
             stored = replace(
                 clarification,
                 created_at=clarification.created_at or time.time(),
@@ -341,7 +372,11 @@ class MemoryAgentControlStore:
         allowed = set(run_ids)
         with self._lock:
             return [replace(row, content_markdown="", payload=deepcopy(row.payload))
-                    for row in self._artifacts.values() if row.run_id in allowed]
+                    for row in self._artifacts.values()
+                    if row.run_id in allowed and not any(
+                        revision.revision == row.revision and revision.status != "ready"
+                        for revision in self._revisions.get(row.artifact_id, ())
+                    )]
 
     async def list_source_inputs(self, run_ids: list[str]) -> list[dict[str, Any]]:
         allowed = set(run_ids)
@@ -370,6 +405,7 @@ class MemoryAgentControlStore:
         artifact_id: str | None = None,
         expected_revision: int | None = None,
         expected_run_attempt: int | None = None,
+        revision_status: str | None = None,
     ) -> ArtifactRecord:
         # In-process execution has no claim takeover.  Keep the parameter in
         # lockstep with Postgres so the publisher uses one store contract.
@@ -438,7 +474,7 @@ class MemoryAgentControlStore:
                     created_by=updated_by,
                     content_markdown=content_markdown,
                     created_at=now,
-                    status=status,
+                    status=revision_status or status,
                 )
             )
             # Read parity with Postgres: only the RETURNED record
@@ -453,6 +489,65 @@ class MemoryAgentControlStore:
             return replace(
                 stored, lines_added=counted[0], lines_removed=counted[1]
             )
+
+    async def keep_interrupted_answer(
+        self,
+        *,
+        run_id: str,
+        artifact_id: str,
+        title: str,
+        content_markdown: str,
+        expected_run_attempt: int | None = None,
+    ) -> ArtifactRecord | None:
+        # In-process execution has no claim takeover, as in upsert_artifact.
+        del expected_run_attempt
+        with self._runtime_write_guard(run_id), self._lock:
+            existing = self._artifacts.get(artifact_id)
+            if existing is not None and (
+                existing.run_id != run_id or existing.kind != "answer" or existing.session_id is not None
+            ):
+                raise ArtifactNotFound(artifact_id)
+            if any(
+                row.status in COMPLETE_ANSWER_REVISION_STATUSES
+                for row in self._revisions.get(artifact_id, ())
+            ):
+                return None
+            now = time.time()
+            # The write releases the row, as the Postgres store's does.
+            if existing is None:
+                stored = ArtifactRecord(
+                    artifact_id=artifact_id,
+                    run_id=run_id,
+                    kind="answer",
+                    title=title,
+                    status="ready",
+                    updated_by="agent",
+                    content_markdown=content_markdown,
+                    created_at=now,
+                    updated_at=now,
+                )
+            else:
+                stored = replace(
+                    existing,
+                    title=title,
+                    status="ready",
+                    revision=existing.revision + 1,
+                    updated_by="agent",
+                    content_markdown=content_markdown,
+                    updated_at=now,
+                )
+            self._artifacts[artifact_id] = stored
+            self._revisions.setdefault(artifact_id, []).append(
+                ArtifactRevisionRecord(
+                    artifact_id=artifact_id,
+                    revision=stored.revision,
+                    created_by="agent",
+                    content_markdown=content_markdown,
+                    created_at=now,
+                    status="interrupted",
+                )
+            )
+            return stored
 
     def _find_upsert_target_locked(
         self,
@@ -582,13 +677,22 @@ class MemoryAgentControlStore:
             return artifact, metadata
 
     async def get_session_artifact_by_id(
-        self, session_id: str, artifact_id: str
+        self, session_id: str, artifact_id: str, *, require_revision: int | None = None,
     ) -> ArtifactRecord:
+        artifact = self.session_document(session_id, artifact_id, require_revision)
+        if artifact is None:
+            raise ArtifactNotFound(artifact_id)
+        return artifact
+
+    def session_document(
+        self, session_id: str, artifact_id: str, revision: int | None = None,
+    ) -> ArtifactRecord | None:
+        """Look up a document while a local admission holds the run authority lock."""
         with self._lock:
             artifact = self._artifacts.get(artifact_id)
-            if artifact is None or artifact.session_id != session_id:
-                raise ArtifactNotFound(artifact_id)
-            return artifact
+            if revision is not None and not any(r.revision == revision for r in self._revisions.get(artifact_id, ())):
+                return None
+            return artifact if artifact is not None and artifact.session_id == session_id else None
 
     async def revise_session_artifacts_atomically(
         self,
@@ -664,6 +768,14 @@ class MemoryAgentControlStore:
                 ),
             )
 
+    async def runs_with_open_control_rows(self) -> list[str]:
+        """Memory twin of the Postgres read: runs with a pending approval or a writing artifact."""
+        with self._lock:
+            return sorted(
+                {approval.run_id for approval in self._approvals.values() if approval.status == "pending"}
+                | {artifact.run_id for artifact in self._artifacts.values() if artifact.status == "writing"}
+            )
+
     async def settle_terminal_control_rows(
         self, run_id: str
     ) -> tuple[int, int]:
@@ -686,6 +798,11 @@ class MemoryAgentControlStore:
         with self._runtime_write_guard(run_id), self._lock:
             for artifact_id, artifact in list(self._artifacts.items()):
                 if artifact.run_id == run_id and artifact.status == "writing":
+                    # A draft the run never published is the text it left, never its answer.
+                    self._revisions[artifact_id] = [
+                        replace(row, status="interrupted") if row.status == "draft" else row
+                        for row in self._revisions.get(artifact_id, [])
+                    ]
                     self._artifacts[artifact_id] = replace(
                         artifact, status="ready", updated_at=now
                     )

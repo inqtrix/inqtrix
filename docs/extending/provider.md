@@ -128,6 +128,12 @@ def search_model(self) -> str:
     return "custom-web-search-v1"
 ```
 
+If a custom search uses a model with a list price, expose its catalog ID
+through `search_model` before the request. A backend label alone can hide
+the price until the response arrives. Repeated calls can then exceed a
+configured spending limit. Use a provider with a known upper bound when
+you need to enforce that limit.
+
 ### Provider provenance via `GroundedSource`
 
 Each `GroundedSource` row drives the per-source forensic events (`source_record`, `provider_citation_record`, `claim_record`). Fill `url`, `rank`, `title`, `snippet`, `date`, `last_updated`, and `origin` when the backend exposes them; omit fields the backend does not know.
@@ -181,7 +187,6 @@ class MyLLM(LLMProvider):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = 600.0,
-        state: dict | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
     ) -> str:
@@ -194,11 +199,70 @@ class MyLLM(LLMProvider):
 agent = ResearchAgent(AgentConfig(llm=MyLLM()))
 ```
 
+### Updating custom providers for 0.2.0.15
+
+Remove the `state` keyword from completion methods and callers. Return measured
+usage with the response. For example, a provider whose text method returns
+the same content as its metadata method can implement the following methods
+on its `LLMProvider` subclass.
+
+```python
+from inqtrix.providers.base import LLMProvider, LLMResponse
+
+class MeteredLLM(LLMProvider):
+    complete_uses_metadata = True
+
+    def __init__(self, client):
+        self.client = client
+
+    def is_available(self):
+        return self.client.is_available()
+
+    def complete(self, prompt, **options):
+        return self.complete_with_metadata(prompt, **options).content
+
+    def complete_with_metadata(self, prompt, **options):
+        reply = self.client.generate(prompt, **options)
+        return LLMResponse(
+            content=reply.text,
+            prompt_tokens=reply.input_tokens,
+            completion_tokens=reply.output_tokens,
+        )
+```
+
+Here `self.client` is the backend client supplied by the implementation.
+Keep `complete_uses_metadata` false for distinct text operations. A bare
+string has no usage fields. Use the transport attempt contract below to
+report usage for that operation. Unmeasured usage remains unknown and
+cannot be charged as measured tokens.
+
 ### Async methods
 
 Every call method has an async twin with the same arguments, result and errors: `acomplete`, `acomplete_with_metadata`, `acomplete_structured` and `achat` on `LLMProvider`, `asearch` on `SearchProvider`. Async callers use them.
 
 A provider that implements only the sync methods, like `MyLLM` above, keeps working. Its async twins run the sync method on the provider lane of the process loop, a thread held for the whole call, and the first such call names the class once in a `WARNING` (`CONFIG: MyLLM has no async complete; ...`). Keyword arguments left at `None` are not passed to the sync method, so a `complete` that predates a parameter such as `reasoning_effort` still serves its twin. To run on the event loop without a thread, implement the async methods yourself; the sync methods stay what sync callers use.
+
+### Calling a provider
+
+Use `ResearchAgent` or the server for normal work. They bind the budget
+and caller identity before dispatch. Calling a transport directly without
+an account raises `BudgetContextMissing` before a network request.
+When an adapter dispatches work to another thread, carry its existing
+context into that thread. The adapter must keep the caller's account.
+
+### Transport attempts
+
+An injected model or search provider normally sends one transport request per call.
+Inqtrix counts the attempt at the provider boundary. Disable retries in the SDK
+and honor the requested output limit. A method that delegates to another method
+on the same provider still sends just one request.
+
+If your adapter owns the retry loop, set `manages_provider_attempts = True`
+on the adapter and use `inqtrix.providers.attempts.call_with_retries` or
+`stream_with_retries` for every request. Each send receives its own
+`AttemptSettlement`. Record usage on that settlement before parsing the answer.
+A later cumulative measurement replaces the previous one. The caller cannot
+detect additional requests hidden inside an SDK.
 
 ### Optional: verbosity
 
@@ -263,7 +327,6 @@ class MyLLM(LLMProvider):
         model: str | None = None,
         max_output_tokens: int | None = None,
         timeout: float = 600.0,
-        state: dict | None = None,
         deadline: float | None = None,
     ) -> StructuredLLMResponse:
         parsed = {"claims": []}  # Replace with the backend's parsed response.

@@ -12,11 +12,7 @@ uniformly, or one of the concrete subclasses to react per backend.
 
 from __future__ import annotations
 
-from enum import Enum
-from typing import TYPE_CHECKING, Any, Mapping
-
-if TYPE_CHECKING:
-    from inqtrix.providers.base import ChatTurn
+from typing import Any, Mapping
 
 
 class RunNotFound(KeyError):
@@ -71,8 +67,8 @@ class AgentProviderAttemptsExceeded(RuntimeError):
 class AgentRateLimited(Exception):
     """Raised on a 429 rate-limit or daily-token-limit response.
 
-    Raised after the Inqtrix-owned three-attempt operation budget is
-    exhausted, or immediately for a recognized hard daily cap. Hidden SDK
+    Raised when no time remains for admission or a provider retry,
+    or immediately for a recognized hard daily cap. Hidden SDK
     retries are disabled. The
     failing model id and the original SDK exception are preserved as
     instance attributes for diagnostics.
@@ -108,195 +104,6 @@ class AgentRateLimited(Exception):
         self.model = model
         self.original = original
         super().__init__(f"Rate limit reached for model '{model}': {original}")
-
-
-class ModelCapacityReason(str, Enum):
-    """Why a provider rejected the requested token capacity."""
-
-    CONTEXT_WINDOW = "context_window"
-    OUTPUT_LIMIT = "output_limit"
-    UNKNOWN = "unknown"
-
-
-class AgentModelCapacityError(Exception):
-    """Raised when a model cannot satisfy the requested token capacity.
-
-    This exception is intentionally separate from generic provider API
-    errors. Context-window and max-output rejections are algorithmically
-    relevant for Inqtrix because a normal report would otherwise be built
-    from a silently under-powered model configuration.
-
-    Attributes:
-        model: Model or deployment identifier that rejected the request.
-        phase: Agent phase where the capacity problem appeared.
-        original: Original provider exception, when available.
-        reason: Proven context/output classification; UNKNOWN is not recoverable as context pressure.
-    """
-
-    def __init__(
-        self,
-        model: str,
-        phase: str,
-        message: str,
-        *,
-        original: Exception | None = None,
-        reason: ModelCapacityReason = ModelCapacityReason.UNKNOWN,
-    ) -> None:
-        """Construct a capacity error with model and phase metadata.
-
-        Args:
-            model: Provider-specific model or deployment identifier.
-            phase: Agent phase such as ``"answer"`` or
-                ``"claim_extraction"``.
-            message: Human-readable capacity failure detail.
-            original: Optional upstream provider exception.
-            reason: Specific capacity reason, or UNKNOWN when not established.
-        """
-        self.model = model
-        self.phase = phase
-        self.original = original
-        self.reason = ModelCapacityReason(reason)
-        super().__init__(f"Model capacity failure ({phase}, {model}): {message}")
-
-
-class AgentStructuredOutputError(Exception):
-    """Raised when a structured-output response cannot be consumed.
-
-    Native structured-output APIs validate the model's response against
-    a JSON schema before returning it, but provider adapters still have
-    to parse the visible response body into Python objects. This error
-    keeps those parse/shape failures distinct from generic transport
-    failures so callers can surface an algorithmically meaningful
-    ``ALGO-FAIL`` without pretending that the provider itself was down.
-
-    Attributes:
-        model: Model or deployment identifier that produced the response.
-        schema_name: Stable schema name sent to the backend.
-        original: Original parse or validation exception, when available.
-    """
-
-    def __init__(
-        self,
-        model: str,
-        schema_name: str,
-        message: str,
-        *,
-        original: Exception | None = None,
-    ) -> None:
-        """Construct a structured-output parse/shape error.
-
-        Args:
-            model: Provider-specific model or deployment identifier.
-            schema_name: JSON schema name used for the structured call.
-            message: Human-readable failure detail.
-            original: Optional underlying exception that caused the
-                structured response to be rejected locally.
-        """
-        self.model = model
-        self.schema_name = schema_name
-        self.original = original
-        super().__init__(
-            f"Structured output failure ({schema_name}, {model}): {message}"
-        )
-
-
-class AgentToolArgumentsError(AgentStructuredOutputError):
-    """A rejected tool batch with its original response and billed usage.
-
-    No call in this batch may execute. The kernel can present the exact calls
-    and validation failures back to the same model for a bounded correction.
-    Other consumers retain the strict structured-output exception contract.
-    """
-
-    def __init__(
-        self,
-        model: str,
-        *,
-        turn: ChatTurn,
-        raw_tool_calls: tuple[dict[str, Any], ...],
-        validation_errors: tuple[str, ...],
-        original: Exception | None = None,
-    ) -> None:
-        self.turn = turn
-        self.raw_tool_calls = raw_tool_calls
-        self.validation_errors = validation_errors
-        super().__init__(
-            model,
-            "tool_calls",
-            "Provider returned invalid tool-call arguments.",
-            original=original,
-        )
-
-
-class AgentRequiredToolCallMissing(AgentStructuredOutputError):
-    """A turn that had to end with a tool call answered in text instead.
-
-    A model that rejects a forced tool choice gets ``auto`` and an instruction; when
-    it still answers in text, the kernel shows it the obligation again, within the
-    same attempt budget, instead of taking the text as the step's result.
-    """
-
-    def __init__(self, model: str, *, turn: ChatTurn, tool_names: tuple[str, ...]) -> None:
-        self.turn = turn
-        self.tool_names = tool_names
-        super().__init__(model, "tool_calls", "The turn had to call a tool and answered in text.")
-
-
-class AgentContextArchiveError(RuntimeError):
-    """Context cannot be reduced because its original was not archived."""
-
-
-class AgentCancelled(Exception):
-    """Raised when a run observes its per-run cancel event has been set.
-
-    Used by the implicit-cancel-on-disconnect pathway in the HTTP
-    server and by explicit run cancellation: the layer that owns the
-    run flips a :class:`threading.Event` carried inside the agent
-    state, and the next cancellation checkpoint raises this exception.
-    :func:`inqtrix.graph.run` catches it and returns a result marked
-    ``cancelled=True`` instead of propagating.
-
-    Checkpoints are: node entry (:func:`inqtrix.state.check_cancel_event`),
-    every provider retry attempt and backoff sleep, and the wait of a
-    provider call made through a sync face, which ends the waiting request
-    at once (:func:`inqtrix.providers.base.provider_cancel_scope`); the
-    search and claim-extraction fan-out coordinators; and the per-section
-    loop of answer composition. A Bedrock request thread runs on to its
-    read timeout. A request cut off this way reports no usage, so its
-    tokens are not known and not booked.
-    """
-
-    partial_state: Mapping[str, Any] | None = None
-    """Current graph-node state retained when cancellation unwinds a node.
-
-    The graph runner's input is not its evolving node state. Carrying the
-    interrupted state preserves recorded provider usage and progress even
-    when invocation ends without returning a final state. It belongs to this
-    exception instance, never to the cached graph or another run.
-    """
-
-
-class AgentTokenBudgetExceeded(AgentCancelled):
-    """Raised when the server-managed per-run token ceiling is reached.
-
-    This remains an :class:`AgentCancelled` subclass so existing graph
-    unwinding stays graceful, while callers can distinguish a resource
-    failure from an explicit client cancellation without inspecting text.
-    """
-
-    def __init__(
-        self, message: str, *, usage: dict[str, int] | None = None
-    ) -> None:
-        """Create a typed budget stop with the consumed usage snapshot.
-
-        Args:
-            message: User-safe explanation of the operator limit.
-            usage: Cumulative run usage at the boundary that reached the
-                limit. Algorithms use it to preserve quota accounting while
-                unwinding without a normal node return.
-        """
-        super().__init__(message)
-        self.usage = dict(usage or {})
 
 
 class AgentPolicyDenied(PermissionError):

@@ -16,7 +16,7 @@ import pytest
 pytest.importorskip("langchain")
 
 from inqtrix.agents.source_policy import SourcePolicy, execution_payload
-from inqtrix.runs.shared import build_child_progress_payload
+from inqtrix.runs.shared import child_progress_payload, event_catalog
 from inqtrix.state import build_run_snapshot
 
 
@@ -24,7 +24,7 @@ def _payload(**counts):
     return execution_payload(
         effective_mode="agent_kernel",
         response_form="chat",
-        depth="normal",
+        tier="standard",
         model="m",
         reasoning_effort="",
         source_policy=SourcePolicy(),
@@ -62,7 +62,7 @@ def test_a_kernel_run_publishes_the_searches_it_ran(monkeypatch):
     """Through a real run: what the settings line of the desk reads."""
     from pydantic import BaseModel, Field
 
-    from tests._catalog import answering_plugin, install
+    from tests._catalog import answering_plugin, replace_plugin
     from tests.agents.test_kernel_read_tools_policy import (
         RecordingSearch,
         ScriptedToolLLM,
@@ -91,14 +91,14 @@ def test_a_kernel_run_publishes_the_searches_it_ran(monkeypatch):
         _tool_turn("call_k1", "search_project_knowledge", {"query": "Frage eins"}),
         _text_turn("Antwort."),
     ])
-    install(monkeypatch, answering_plugin(
+    replace_plugin(monkeypatch, answering_plugin(
         "knowledge", {"knowledge.search": _handler}, models={"knowledge.search": (_Input, _Output)},
     ))
     client = make_client(llm, RecordingSearch())
     with client:
         response = client.post("/v1/runs", json={
             "question": "Was steht in den Unterlagen?", "mode": "agent_kernel",
-            "autonomy": "balanced", "agent_overrides": {"agent_tier": "schnell"},
+            "autonomy": "balanced", "agent_overrides": {"tier": "schnell"},
         })
         assert response.status_code == 202, response.text
         run_id = response.json()["run_id"]
@@ -118,7 +118,8 @@ def test_a_knowledge_run_names_its_searches_and_its_parent_learns_them():
     snapshot = build_run_snapshot({"queries": ["a"], "knowledge_queries": 2, "done": True}, current_node="knowledge")
     # A run that records no searches of the knowledge base names none.
     agent = build_run_snapshot({"done": True}, current_node="agent_kernel")
-    projected = build_child_progress_payload(
+    projected = child_progress_payload(
+        event_catalog(),
         child_run_id="run_child",
         parent_task_id="call_abc:0",
         run_status="completed",

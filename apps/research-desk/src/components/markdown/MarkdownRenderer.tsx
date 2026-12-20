@@ -25,6 +25,7 @@ import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { REHYPE_KATEX } from './katexPlugin'
 import {
   MarkdownBlockFrame,
+  ScrollEdges,
   useMarkdownBlockAction,
   type MarkdownBlockAction,
 } from '@/components/markdown/MarkdownBlockFrame'
@@ -187,15 +188,14 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
       />
     ),
     img: MarkdownImage,
+    span: MarkdownSpan,
     li: ({ className, ...props }) => (
       <li className={cn('break-words', className)} {...props} />
     ),
     ol: ({ className, ...props }) => (
       <ol className={cn('list-decimal leading-[1.45]', className)} {...props} />
     ),
-    p: ({ className, ...props }) => (
-      <p className={cn('break-words [overflow-wrap:anywhere]', className)} {...props} />
-    ),
+    p: StreamingParagraph,
     pre: (props) => <MarkdownCodePre {...props} variant="chat" />,
     strong: ({ className, ...props }) => (
       <strong className={cn('font-semibold text-foreground', className)} {...props} />
@@ -275,6 +275,7 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
       <h6 className={cn('break-words text-xs font-semibold text-muted-foreground', className)} {...props} />
     ),
     img: MarkdownImage,
+    span: MarkdownSpan,
     hr: ({ className, ...props }) => (
       <hr className={className} {...props} />
     ),
@@ -318,6 +319,34 @@ const MARKDOWN_COMPONENTS_BY_VARIANT: Record<MarkdownRendererVariant, Components
     ),
   },
 }
+
+function ChatParagraph({ className, node, ...props }: ComponentPropsWithoutRef<'p'> & { node?: unknown }) {
+  void node
+  return <p className={cn('break-words [overflow-wrap:anywhere]', className)} {...props} />
+}
+
+/** Reveal the appended prose only. An edit, a new paragraph or a change
+ * to inline markup stands immediately, as does the first word. */
+function StreamingParagraph({ children, ...props }: ComponentPropsWithoutRef<'p'>) {
+  const streaming = useContext(StreamingContext)
+  const parts = streaming ? Children.toArray(children) : []
+  const tail = parts.at(-1)
+  const text = typeof tail === 'string' ? tail : ''
+  const [previous, setPrevious] = useState({ text, start: 0 })
+  if (previous.text !== text) {
+    setPrevious({ text, start: text.startsWith(previous.text) ? previous.text.length : 0 })
+  }
+  if (!previous.start) return <ChatParagraph {...props}>{children}</ChatParagraph>
+  return (
+    <ChatParagraph {...props}>
+      {parts.slice(0, -1)}
+      {text.slice(0, previous.start)}
+      <span className="markdown-new-text" key={text.length}>{text.slice(previous.start)}</span>
+    </ChatParagraph>
+  )
+}
+
+const StreamingContext = createContext(false)
 
 export const MarkdownRenderer = memo(function MarkdownRenderer({
   changedLines,
@@ -379,6 +408,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
             <SynchronousMarkdown
               changedLines={changedLines}
               claimMarks={claimMarks}
+              isStreaming={isStreaming}
               markdown={streamParts.stableMarkdown}
               variant={variant}
             />
@@ -395,6 +425,41 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     </MarkdownImageStateContext.Provider>
   )
 })
+
+function MarkdownSpan({ node, ...props }: ComponentPropsWithoutRef<'span'> & { node?: unknown }) {
+  void node
+  if (props.className !== 'katex-display') return <span {...props} />
+  return <DisplayEquation><span {...props} /></DisplayEquation>
+}
+
+/** The complete KaTeX tree, including MathML, stays in one scrollable
+ * line. Only a formula wider than its column adds a keyboard stop. */
+function DisplayEquation({ children }: { children: ReactNode }) {
+  const { t } = useLocale()
+  const ref = useRef<HTMLSpanElement>(null)
+  const edges = useOverflowEdges(ref)
+  const wide = edges.start || edges.end
+  return (
+    <span className="relative my-3 block min-w-0">
+      <span
+        aria-label={wide ? t.markdown.equation : undefined}
+        className="block overflow-x-auto py-1 inqtrix-focus [scrollbar-width:thin] [&>.katex-display]:my-0 [&>.katex-display]:min-w-max"
+        ref={ref}
+        onKeyDown={(event) => {
+          if (!wide || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+          if (event.key !== 'Home' && event.key !== 'End') return
+          event.preventDefault()
+          event.currentTarget.scrollLeft = event.key === 'Home' ? 0 : event.currentTarget.scrollWidth
+        }}
+        role={wide ? 'region' : undefined}
+        tabIndex={wide ? 0 : undefined}
+      >
+        {children}
+      </span>
+      <ScrollEdges edges={edges} />
+    </span>
+  )
+}
 
 /** The only `div` markdown can produce here is the paired-figure row
  * (raw HTML is skipped): a grid that seats two plots side by side and
@@ -413,7 +478,7 @@ function MarkdownDiv({
     <MermaidLayoutContext.Provider value="half">
       <div
         className={cn(
-          'grid grid-cols-[repeat(auto-fit,minmax(300px,1fr))] items-start gap-x-4',
+          'grid grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))] items-start gap-x-4',
           className,
         )}
         {...props}
@@ -725,23 +790,7 @@ function MarkdownTable({
           ref={tableRef}
         />
       </div>
-      {/* Where the table goes on beyond its column, a quiet shade at that
-          edge says so; it is gone at either end. It stands beside the
-          table, so that a saved picture of the table holds none. */}
-      <span
-        aria-hidden
-        className="inqtrix-scroll-more"
-        data-edge="start"
-        data-shown={edges.start ? '' : undefined}
-        data-variant={variant}
-      />
-      <span
-        aria-hidden
-        className="inqtrix-scroll-more"
-        data-edge="end"
-        data-shown={edges.end ? '' : undefined}
-        data-variant={variant}
-      />
+      <ScrollEdges edges={edges} variant={variant} />
     </MarkdownBlockFrame>
   )
 }
@@ -819,6 +868,7 @@ function MarkdownCodePre({
     <div
       className={cn(
         'group/code overflow-hidden border border-border bg-muted/70 text-xs shadow-card',
+        variant === 'chat' && 'my-3',
         variant === 'report' ? 'rounded-lg' : 'rounded-md',
       )}
     >
@@ -916,6 +966,7 @@ function HighlightedCode({
 }
 
 function SynchronousMarkdown({
+  isStreaming,
   changedLines,
   claimMarks,
   markdown,
@@ -923,6 +974,7 @@ function SynchronousMarkdown({
 }: {
   changedLines?: ReadonlySet<number>
   claimMarks?: readonly ClaimMarkView[]
+  isStreaming: boolean
   markdown: string
   variant: MarkdownRendererVariant
 }) {
@@ -940,14 +992,16 @@ function SynchronousMarkdown({
   )
   return (
     <MarkdownSourceContext.Provider value={markdown}>
-      <Markdown
-        components={MARKDOWN_COMPONENTS_BY_VARIANT[variant]}
-        rehypePlugins={rehypePlugins}
-        remarkPlugins={MARKDOWN_REMARK_PLUGINS}
-        skipHtml
-      >
-        {markdown}
-      </Markdown>
+      <StreamingContext.Provider value={isStreaming}>
+        <Markdown
+          components={MARKDOWN_COMPONENTS_BY_VARIANT[variant]}
+          rehypePlugins={rehypePlugins}
+          remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+          skipHtml
+        >
+          {markdown}
+        </Markdown>
+      </StreamingContext.Provider>
     </MarkdownSourceContext.Provider>
   )
 }

@@ -622,6 +622,30 @@ def test_newer_attempt_fences_an_older_concurrent_request(tmp_path: Path) -> Non
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("heartbeat", "age"), [(10, 30), (15, 30), (30, 60), (45, 90)])
+def test_reconciliation_gives_a_running_upload_two_heartbeats(tmp_path, monkeypatch, heartbeat, age):
+    from types import SimpleNamespace
+
+    async def scenario() -> None:
+        harness = await _build_harness(tmp_path, heartbeat_seconds=heartbeat)
+        spooled = await harness.spool()
+        try:
+            attempt = await harness.start(spooled)
+            now = attempt.record.updated_at + age - 1
+            monkeypatch.setattr("inqtrix.runs.upload_operations.time", SimpleNamespace(time=lambda: now))
+            await harness.upload.reconcile()
+            assert attempt.record.status == UploadOperationStatus.RUNNING
+            assert attempt.record.attempt == attempt.attempt
+
+            now += 1
+            await harness.upload.reconcile()
+            assert attempt.record.attempt == attempt.attempt + 1
+        finally:
+            spooled.path.unlink(missing_ok=True)
+
+    run_on_configured_loop(scenario())
+
+
 def test_slow_active_write_is_heartbeated_not_reclaimed(tmp_path: Path) -> None:
     async def scenario() -> None:
         harness = await _build_harness(tmp_path, heartbeat_seconds=0.01)

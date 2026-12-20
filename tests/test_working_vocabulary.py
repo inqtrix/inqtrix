@@ -488,7 +488,6 @@ GERMAN_STEP_TEXTS = (
     "answer_fallback_model_failed",
     "answer_fallback_outcome_material",
     "answer_fallback_outcome_no_material",
-    "telemetry_retry_text",
 )
 ENGLISH_PIPELINE_TERMS = (
     "cross-checked",

@@ -15,6 +15,11 @@ endpoint.
 
 from __future__ import annotations
 
+from inqtrix.harness.contracts.budget import BudgetContextMissing
+from inqtrix.harness.contracts.errors import AgentCancelled, BudgetExhausted
+from inqtrix.providers.attempts import AttemptSettlement, AttemptUsage, call_on_loop, call_with_retries
+from inqtrix.providers.base import _operation_deadline, optional_usage_count
+from inqtrix.text import estimate_tokens
 from inqtrix.providers.headers import check_extra_headers
 
 import logging
@@ -99,12 +104,14 @@ class _OpenAISDKEmbeddings(EmbeddingProvider):
         client,
         default_model: str,
         selectable_models: list[str] | None,
+        timeout: float = REASONING_TIMEOUT,
     ) -> None:
         if not (default_model or "").strip():
             raise ValueError(
                 f"{type(self).__name__} requires a non-empty default_model"
             )
         self._client = client
+        self._timeout = float(timeout)
         self._default_model = default_model
         self._selectable_models = list(selectable_models or [])
 
@@ -118,15 +125,35 @@ class _OpenAISDKEmbeddings(EmbeddingProvider):
         """Model used when a collection names none explicitly."""
         return self._default_model
 
-    def _embed(self, texts: list[str], model: str | None, client: Any = None) -> list[list[float]]:
+    async def aclose(self) -> None:
+        await self._client.close()
+
+    async def _request(self, texts: list[str], model: str, *, query: bool) -> Any:
+        timeout = QUERY_EMBEDDING_TIMEOUT if query else self._timeout
+        attempts = 2 if query else 1
+
+        async def send(settlement: AttemptSettlement) -> Any:
+            response = await self._client.embeddings.create(model=model, input=texts, timeout=timeout)
+            settlement.usage = AttemptUsage(
+                input_tokens=optional_usage_count(getattr(response, "usage", None), "prompt_tokens"),
+            )
+            return response
+
+        return await call_with_retries(
+            send, provider_label=type(self).__name__, model=model, operation="embeddings",
+            deadline=_operation_deadline(timeout * attempts), outer_deadline=None, attempt_limit=attempts,
+            timeout_label="Embedding call", configured_timeout_seconds=timeout,
+            estimated_input_tokens=sum(estimate_tokens(text) for text in texts), kind="embedding",
+        )
+
+    def _embed(self, texts: list[str], model: str | None, *, query: bool) -> list[list[float]]:
         active_model = (model or "").strip() or self._default_model
         if not texts:
             return []
         try:
-            response = (client or self._client).embeddings.create(
-                model=active_model,
-                input=texts,
-            )
+            response = call_on_loop(self._request(texts, active_model, query=query))
+        except (AgentCancelled, BudgetContextMissing, BudgetExhausted):
+            raise
         except Exception as exc:  # noqa: BLE001 — normalized below, visibly
             log.warning(
                 "Embedding call failed (model=%s, batch=%d, error_type=%s)",
@@ -151,7 +178,7 @@ class _OpenAISDKEmbeddings(EmbeddingProvider):
         self, texts: list[str], *, model: str | None = None
     ) -> list[list[float]]:
         """Embed document chunks in input order (whole batch or nothing)."""
-        return self._embed(texts, model)
+        return self._embed(texts, model, query=False)
 
     def embed_query(self, text: str, *, model: str | None = None) -> list[float]:
         """Embed one retrieval query.
@@ -160,9 +187,7 @@ class _OpenAISDKEmbeddings(EmbeddingProvider):
         retry (:data:`~inqtrix.constants.QUERY_EMBEDDING_TIMEOUT`) instead of the
         client's reasoning timeout; document batches keep the client's options.
         """
-        client = self._client.with_options(timeout=QUERY_EMBEDDING_TIMEOUT, max_retries=1)
-        vectors = self._embed([text], model, client)
-        return vectors[0]
+        return self._embed([text], model, query=True)[0]
 
 
 class OpenAICompatibleEmbeddings(_OpenAISDKEmbeddings):
@@ -191,13 +216,13 @@ class OpenAICompatibleEmbeddings(_OpenAISDKEmbeddings):
         timeout: float = REASONING_TIMEOUT,
         default_headers: Mapping[str, str] | None = None,
     ) -> None:
-        from openai import OpenAI
+        from openai import AsyncOpenAI
 
         if not (api_key or "").strip():
             raise ValueError("OpenAICompatibleEmbeddings requires a non-empty api_key")
-        self._timeout = float(timeout)
         super().__init__(
-            client=OpenAI(
+            timeout=timeout,
+            client=AsyncOpenAI(
                 api_key=api_key,
                 base_url=base_url,
                 timeout=timeout,
@@ -246,7 +271,7 @@ class AzureOpenAIEmbeddings(_OpenAISDKEmbeddings):
         timeout: float = REASONING_TIMEOUT,
         default_headers: Mapping[str, str] | None = None,
     ) -> None:
-        from openai import AzureOpenAI
+        from openai import AsyncAzureOpenAI
 
         if not (api_key or "").strip():
             raise ValueError(
@@ -259,9 +284,9 @@ class AzureOpenAIEmbeddings(_OpenAISDKEmbeddings):
         resource_root = re.sub(
             r"/api/projects/.*$", "", azure_endpoint.strip().rstrip("/")
         )
-        self._timeout = float(timeout)
         super().__init__(
-            client=AzureOpenAI(
+            timeout=timeout,
+            client=AsyncAzureOpenAI(
                 azure_endpoint=resource_root,
                 api_key=api_key,
                 api_version=api_version,

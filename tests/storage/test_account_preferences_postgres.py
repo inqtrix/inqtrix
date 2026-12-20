@@ -192,7 +192,7 @@ async def test_second_save_overwrites_the_last_choices(store) -> None:
         ("last_research_profile", "turbo"),
         ("last_research_profile", "tief"),
         ("last_agent_tier", "deep"),
-        ("last_agent_tier", "standard"),
+        ("last_agent_tier", "turbo"),
     ],
 )
 async def test_last_choice_check_constraints_reject_values_outside_their_domain(
@@ -229,7 +229,7 @@ async def test_the_installed_rules_accept_exactly_the_python_domains(store) -> N
     """
     import re
 
-    from inqtrix.agents.tier_policy import AGENT_TIERS
+    from inqtrix.harness.contracts.tiers import TierId
     from inqtrix.report_profiles import ReportProfile
 
     async with store._session() as session:
@@ -246,7 +246,7 @@ async def test_the_installed_rules_accept_exactly_the_python_domains(store) -> N
         "ck_account_preferences_last_research_profile": (
             {profile.value for profile in ReportProfile} | {""}
         ),
-        "ck_account_preferences_last_agent_tier": set(AGENT_TIERS) | {""},
+        "ck_account_preferences_last_agent_tier": set(TierId) | {""},
     }
 
 

@@ -22,7 +22,7 @@ def test_the_desk_reads_every_tool_with_its_presentation_and_whether_this_server
     with client:
         published = client.get("/v1/capabilities").json()["agent"]["tools"]
 
-    snapshot = {_key(entry): entry for entry in json.loads(SNAPSHOT.read_text(encoding="utf-8"))}
+    snapshot = {_key(entry): entry for entry in json.loads(SNAPSHOT.read_text(encoding="utf-8"))["tools"]}
     assert {_key(entry): {k: v for k, v in entry.items() if k != "available"} for entry in published} == snapshot
     available = {entry["tool"] or entry["id"]: entry["available"] for entry in published}
     # This server builds neither the search nor the knowledge plugin, nor the documents plugin that reads

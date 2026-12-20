@@ -48,21 +48,26 @@ class InvalidCursor(ValueError):
     """
 
 
-def clamp_limit(raw: str | int | None) -> int:
-    """Resolve and clamp a ``?limit=`` value to ``[1, MAX_PAGE_LIMIT]``.
+def clamp_limit(
+    raw: str | int | None,
+    *,
+    default: int = DEFAULT_PAGE_LIMIT,
+    maximum: int = MAX_PAGE_LIMIT,
+) -> int:
+    """Resolve and clamp a ``?limit=`` value to ``[1, maximum]``.
 
-    Absent/blank/unparseable falls back to :data:`DEFAULT_PAGE_LIMIT` (a
-    missing limit is not a client error — it just means "use the default
-    page size"); a parseable but out-of-range value is clamped, not
-    rejected.
+    Absent/blank/unparseable falls back to *default* (a missing limit is
+    not a client error — it just means "use the default page size"); a
+    parseable but out-of-range value is clamped, not rejected. The list
+    endpoints use the list bounds; a page of another kind passes its own.
     """
     if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return DEFAULT_PAGE_LIMIT
+        return default
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        return DEFAULT_PAGE_LIMIT
-    return max(1, min(MAX_PAGE_LIMIT, value))
+        return default
+    return max(1, min(maximum, value))
 
 
 def encode_cursor(created_at: float, item_id: str) -> str:

@@ -1040,6 +1040,10 @@
     margin: 0.75rem 0;
   }
 
+  :where(.chat-markdown) p {
+    margin-block: 0.5rem;
+  }
+
   :where(.editor-prose, .report-markdown) p {
     line-height: 1.6;
   }
@@ -1070,6 +1074,10 @@
     margin: 0.15rem 0;
     padding-left: 0.15rem;
     line-height: 1.6;
+  }
+
+  :where(.chat-markdown) li {
+    line-height: 1.45;
   }
 
   :where(.editor-prose, .report-markdown, .chat-markdown) li p {
@@ -1125,6 +1133,10 @@
   :where(.editor-prose, .report-markdown, .chat-markdown) :where(th, td) {
     padding: 0.45rem 0.75rem;
     vertical-align: top;
+  }
+
+  :where(.editor-prose, .report-markdown, .chat-markdown) th {
+    padding-block: 0.3125rem;
   }
 
   :where(.editor-prose, .report-markdown, .chat-markdown) :where(th, td) p {

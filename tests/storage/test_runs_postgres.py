@@ -3,7 +3,7 @@
 Same gating and conventions as the identity/content suites: a
 disposable database via ``INQTRIX_TEST_DATABASE_URL``, operations under
 the restricted app role, RLS as the second defense layer. The parity
-assertions mirror the in-memory contract: the 16-key summary shape,
+assertions mirror the in-memory contract: the 17-key summary shape,
 gap-free 1-based event sequences, the snapshot companion BEFORE its
 carrier, terminal-state absorption, and claim fencing.
 """
@@ -28,6 +28,8 @@ from inqtrix import aio
 from inqtrix.auth.permissions import SharePermission
 from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.exceptions import AgentProviderTimeout, AgentRateLimited
+from inqtrix.harness.contracts.segments import ProgressRoute
+from inqtrix.harness.contracts.workflows import ChildOutcome, ChildStatus
 from inqtrix.project.agent_sessions_ports import AgentSessionNotFound
 from inqtrix.project.agent_sessions_postgres import PostgresAgentSessionStore
 from inqtrix.project.knowledge_sessions_ports import KnowledgeSessionNotFound
@@ -105,6 +107,7 @@ RUN_SUMMARY_KEYS = {
     "error",
     "events_url",
     "result_url",
+    "last_event_sequence",
 }
 
 
@@ -306,7 +309,7 @@ class _RecordingDispatchQueue:
     def __init__(self) -> None:
         self.enqueued: list[tuple[str, str]] = []
 
-    async def enqueue(self, *, run_id: str, tenant_id: str) -> None:
+    async def enqueue(self, *, run_id: str, tenant_id: str, lane) -> None:
         self.enqueued.append((run_id, tenant_id))
 
 
@@ -336,6 +339,65 @@ def test_a_local_run_names_the_segment_and_the_attempt_of_its_claim(store) -> No
     )
     wait_for_status(store, summary["run_id"], {"completed"})
     assert seen["segment"] == (run_segment_id(summary["run_id"], 1), 1, None)
+
+
+def test_a_claim_names_where_a_runs_progress_goes_from_its_locked_path(store) -> None:
+    """The handle names the ancestors the claim read from the locked lineage, the parent first, the tenant that keys the
+    run's viewers, and whether the run is incognito."""
+    del store  # the fixture provides the migrated database; three runs need three slots at once
+    local = PostgresRunStore(
+        engine=build_engine(TEST_DATABASE_URL),
+        app_role=APP_ROLE,
+        queue=None,
+        max_concurrent=3,
+        max_queue_size=10,
+        completed_ttl_seconds=300,
+        worker_id="pytest-progress-route",
+    )
+    routes: dict[str, object] = {}
+    release = threading.Event()
+
+    def capture(handle) -> None:
+        routes[handle.run_id] = handle.progress_route
+        release.wait(timeout=10)
+        handle.complete({"answer": "done"})
+
+    def submit(question: str, **extra):
+        return local.submit(
+            mode="research", workflow_contract=1, question=question, stack_name="default", work=on_lane(capture), **extra
+        )
+
+    try:
+        root = submit("root", kind="agent", request_payload={"body": {"mode": "workspace_agent"}})
+        child = submit(
+            "child",
+            kind="agent_child",
+            parent_run_id=root["run_id"],
+            root_run_id=root["run_id"],
+            request_payload={"body": {"mode": "research"}},
+        )
+        grandchild = submit(
+            "grandchild",
+            kind="agent_child",
+            parent_run_id=child["run_id"],
+            root_run_id=root["run_id"],
+            request_payload={"body": {"mode": "research", "incognito": True}},
+        )
+        deadline = time.monotonic() + 10.0
+        while len(routes) < 3 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        release.set()
+        for run in (root, child, grandchild):
+            wait_for_status(local, run["run_id"], {"completed"})
+    finally:
+        release.set()
+        local.close()
+
+    assert routes == {
+        root["run_id"]: ProgressRoute("default", (), False),
+        child["run_id"]: ProgressRoute("default", (root["run_id"],), False),
+        grandchild["run_id"]: ProgressRoute("default", (child["run_id"], root["run_id"]), True),
+    }
 
 
 def test_worker_claim_store_dispatches_children_and_parent_wakes(
@@ -421,8 +483,8 @@ def test_worker_claim_store_dispatches_children_and_parent_wakes(
         assert queued_count == 1
         dispatching.emit(
             child["run_id"],
-            "inqtrix.output_text.delta",
-            {"delta": "not copied to parent"},
+            "inqtrix.answer.started",
+            {"artifact_id": "art_child", "publication_id": "pub_child", "status": "writing"},
         )
         assert len(child_progress()) == queued_count
 
@@ -885,12 +947,13 @@ def test_cancelled_child_park_miss_projects_and_wakes_parent(store) -> None:
 
         cancelled = dispatching.cancel(child["run_id"])
         assert cancelled["status"] == "running"
-        dispatching.mark_waiting(
+        assert not dispatching.mark_waiting(
             child["run_id"],
             status="waiting_for_input",
             fence_attempt=child_claim.attempt,
         )
-
+        assert dispatching.get(parent["run_id"])["status"] == "waiting_for_children"
+        assert dispatching.mark_cancelled(child["run_id"], reason="cancelled", fence_attempt=child_claim.attempt)
         assert dispatching.get(child["run_id"])["status"] == "cancelled"
         assert dispatching.get(parent["run_id"])["status"] == "queued"
         child_events = dispatching.subscribe(child["run_id"])
@@ -912,6 +975,17 @@ def test_cancelled_child_park_miss_projects_and_wakes_parent(store) -> None:
         assert queue.enqueued[-1] == (parent["run_id"], "default")
     finally:
         dispatching.close()
+
+
+def test_a_budget_refusal_preserves_its_reason_when_loaded(store):
+    def refuse(handle):
+        handle.fail("Price unavailable", error_type="budget_exhausted", meter="cost_micros", detail_code="price_unknown")
+
+    summary = submit_noop(store, work=on_lane(refuse))
+    final = wait_for_status(store, summary["run_id"], {"failed"})
+    assert final["error"] == {
+        "type": "budget_exhausted", "code": "price_unknown", "meter": "cost_micros", "message": "Price unavailable",
+    }
 
 
 def test_submit_executes_and_keeps_the_wire_shape(store):
@@ -1244,8 +1318,7 @@ def test_session_history_lists_only_the_owners_runs(store) -> None:
         created_by_tenant_id="default",
     )["run_id"]
     wait_for_status(store, own_run, {"completed"}, visible_to=owner)
-    # What the knowledge claim did before the fix: a registry row for the
-    # stranger under the owner's agent session id.
+    # A different user's knowledge session shares the owner's agent session id.
     seed_knowledge_session(store, session_id, created_by_user_id=OWNER_1)
     foreign_run = submit_noop(
         store,
@@ -1968,7 +2041,7 @@ def test_delete_removes_terminal_run_owner_scoped(store):
         store.get(run_id, workspace_id="ws_owner")
 
 
-def test_event_stream_is_gap_free_with_companions_first(store):
+def test_event_stream_is_gap_free_and_each_snapshot_rides_its_carrier(store):
     summary = submit_noop(store)
     wait_for_status(store, summary["run_id"], {"completed"})
 
@@ -1982,10 +2055,9 @@ def test_event_stream_is_gap_free_with_companions_first(store):
     assert sequences == list(range(1, len(sequences) + 1))
     types = [event["type"] for event in events]
     assert types[0] == "inqtrix.run.queued"
-    # Snapshot companions precede their carrier events.
-    for index, event_type in enumerate(types):
-        if event_type in {"inqtrix.run.started", "inqtrix.run.completed"}:
-            assert types[index - 1] == "inqtrix.run.snapshot"
+    # A snapshot rides the event that carries it: no companion row is written.
+    assert "inqtrix.run.snapshot" not in types
+    assert [event["data"]["snapshot"] is not None for event in events if event["type"] == "inqtrix.run.completed"] == [True]
     assert types[-1] == "inqtrix.run.completed"
     for event in events:
         assert set(event.keys()) == {
@@ -1993,6 +2065,10 @@ def test_event_stream_is_gap_free_with_companions_first(store):
             "run_id",
             "sequence",
             "created_at",
+            "schema_version",
+            "segment_id",
+            "attempt",
+            "invocation_id",
             "data",
         }
 
@@ -2092,6 +2168,92 @@ def test_cancel_pending_summary_exposes_cancel_requested(store):
     assert "cancel_requested" not in final
 
 
+def _cancelled_audit_outcomes(store, run_id: str) -> list[str]:
+    """The ``outcome`` of every ``run.cancelled`` audit row of one run, in order."""
+
+    async def read() -> list[str]:
+        async with store._session("default") as session:
+            rows = (
+                await session.execute(
+                    select(audit_log.c.outcome)
+                    .where(
+                        audit_log.c.resource_id == run_id,
+                        audit_log.c.action == "run.cancelled",
+                    )
+                    .order_by(audit_log.c.id)
+                )
+            ).scalars()
+            return [str(outcome) for outcome in rows]
+
+    return store._call(read())
+
+
+def test_a_stop_the_user_asked_for_audits_success(store):
+    """The stop a user asks for did what was asked, whether the run worked, waited or still queued.
+
+    The action ``run.cancelled`` keeps the stop apart from a completion.
+    """
+    started = threading.Event()
+    release = threading.Event()
+
+    def until_cancelled(handle):
+        started.set()
+        if handle.cancel_event.wait(10):
+            handle.cancel("client_requested_cancel")
+
+    def slow(handle):
+        release.wait(10)
+        handle.complete({"answer": "spaet"})
+
+    running = submit_noop(store, work=on_lane(until_cancelled))["run_id"]
+    assert started.wait(10)
+    filler = submit_noop(store, work=on_lane(slow))["run_id"]
+    queued = submit_noop(store, work=on_lane(slow))["run_id"]
+    try:
+        assert store.cancel(queued)["status"] == "cancelled"
+        store.cancel(running)
+        wait_for_status(store, running, {"cancelled"})
+    finally:
+        release.set()
+    wait_for_status(store, filler, {"completed"})
+    waiting = submit_noop(
+        store, work=on_lane(lambda handle: handle.wait("waiting_for_input"))
+    )["run_id"]
+    wait_for_status(store, waiting, {"waiting_for_input"})
+    store.cancel(waiting)
+
+    for run_id in (running, queued, waiting):
+        assert _cancelled_audit_outcomes(store, run_id) == ["success"]
+
+
+def test_an_end_the_system_made_audits_failure(store):
+    """A cascade is no stop the user asked for: the reason of the request decides.
+
+    The child's engine reports the generic ``client_requested_cancel`` for any stop it observes; the run
+    ends with the reason of the request (``parent_failed``), and that is what the row reads.
+    """
+    parent = submit_noop(
+        store, work=on_lane(lambda handle: handle.wait("waiting_for_input")), kind="agent"
+    )["run_id"]
+    wait_for_status(store, parent, {"waiting_for_input"})
+    started = threading.Event()
+    child = submit_noop(
+        store,
+        question="Teilaufgabe",
+        work=on_lane(_cancel_watching_child(started)),
+        kind="agent_child",
+        parent_run_id=parent,
+        root_run_id=parent,
+    )["run_id"]
+    assert started.wait(5)
+
+    assert store.fail(parent, "Simulierter Elternfehler") is True
+
+    wait_for_status(store, child, {"cancelled"})
+    assert _reasons(store, child, "inqtrix.run.cancelled") == ["parent_failed"]
+    assert _cancelled_audit_outcomes(store, child) == ["failure"]
+
+
 def test_scoped_visibility_denies_with_404_semantics(store):
     summary = submit_noop(
         store,
@@ -2159,9 +2321,10 @@ def test_claim_fencing_discards_zombie_terminal_writes(store):
         release.set()
 
 
-def test_orphan_sweep_fails_stale_rows_on_first_touch(store):
+def test_orphan_sweep_fails_stale_rows_when_the_restarted_store_starts(store):
     """Queued/running rows from a dead process must not stay
-    eternally running: a fresh no-queue store sweeps them visibly."""
+    eternally running: a fresh no-queue store sweeps them visibly when it
+    starts, before its first read."""
     import threading
 
     release = threading.Event()
@@ -2187,6 +2350,7 @@ def test_orphan_sweep_fails_stale_rows_on_first_touch(store):
             worker_id="pytest-orphan",
         )
         try:
+            restarted.start()
             swept = restarted.get(third["run_id"])
             assert swept["status"] == "failed"
             assert swept["error"]["type"] == "server_restarted"
@@ -2231,8 +2395,10 @@ def test_worker_shape_store_never_sweeps_foreign_rows(store):
             worker_id="pytest-worker-shape",
         )
         try:
-            # get() runs the lazy cleanup — the foreign RUNNING row
-            # must survive it untouched.
+            # The recovery step and the sweep, each on its clock: the foreign
+            # RUNNING row must survive both untouched.
+            worker_shaped._call(worker_shaped.arecover())
+            worker_shaped.sweep()
             assert worker_shaped.get(running["run_id"])["status"] == "running"
         finally:
             worker_shaped.close()
@@ -2261,8 +2427,9 @@ def test_stuck_row_cap_spares_terminal_rows(store):
             )
 
     store._call(backdate())
-    # Any read runs the lazy cleanup; the terminal row must survive
-    # the stuck-row cap (its finished_at is fresh, the TTL governs).
+    # The sweep runs the stuck-row cap; the terminal row must survive
+    # it (its finished_at is fresh, the TTL governs).
+    store.sweep()
     assert store.get(summary["run_id"])["status"] == "completed"
 
 
@@ -2351,7 +2518,7 @@ def test_enqueue_failure_keeps_the_accepted_run(engine):
     run into a 500 — the reconciler re-dispatches it later."""
 
     class BrokenQueue:
-        async def enqueue(self, *, run_id, tenant_id):
+        async def enqueue(self, *, run_id, tenant_id, lane):
             raise ConnectionError("broker weg")
 
     broken = PostgresRunStore(
@@ -2374,7 +2541,7 @@ def test_enqueue_failure_keeps_the_accepted_run(engine):
         )
         assert summary["status"] == "queued"
         assert broken.get(summary["run_id"])["status"] == "queued"
-        assert broken.stale_queued_runs(older_than_seconds=0) != []
+        assert broken.queued_dispatches(older_than_seconds=0) != []
     finally:
         broken.close()
 
@@ -2391,11 +2558,12 @@ def test_ttl_cleanup_removes_old_terminal_runs(store):
     )
     try:
         summary = submit_noop(store)
-        # The run completes, ages past the 1s retention, and the lazy
-        # cleanup on a later read evicts it — eviction shows up as the
-        # canonical RunNotFound, indistinguishable from never-existed.
+        # The run completes, ages past the 1s retention, and a later sweep
+        # evicts it — eviction shows up as the canonical RunNotFound,
+        # indistinguishable from never-existed.
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
+            store.sweep()
             try:
                 store.get(summary["run_id"])
             except RunNotFound:
@@ -2409,7 +2577,7 @@ def test_ttl_cleanup_removes_old_terminal_runs(store):
 
 
 def test_an_incognito_run_ages_out_after_its_own_window(store):
-    """An incognito ask leaves the database once its short window has
+    """An incognito ask leaves every read once its short window has
     passed, while an ordinary run of the same age stays for the ordinary
     retention."""
     store = PostgresRunStore(
@@ -2691,6 +2859,82 @@ def test_live_direct_share_admits_reads_and_gates_cancel(store):
         store.get(shared["run_id"], visible_to=_scoped(INTRUDER))
 
 
+def test_a_child_stops_under_the_edit_grant_on_its_root(store):
+    """A child's stop checks the edit grant on the tree's root, as the run's own stop does.
+
+    No grant names the child: a view grantee of the root cannot stop it, an edit grantee of the root can, and
+    the stop takes the child alone.
+    """
+    release = threading.Event()
+
+    def blocking_work(handle):
+        release.wait(10)
+        if handle.cancel_event.is_set():
+            handle.cancel("client_requested_cancel")
+        else:
+            handle.complete({"answer": "fertig"})
+
+    owned = {"created_by_user_id": SHARE_OWNER, "created_by_tenant_id": "default"}
+    root = submit_noop(store, work=on_lane(blocking_work), kind="agent", **owned)["run_id"]
+    child = submit_noop(
+        store,
+        work=on_lane(blocking_work),
+        kind="agent_child",
+        parent_run_id=root,
+        root_run_id=root,
+        **owned,
+    )["run_id"]
+    owner = _scoped(SHARE_OWNER)
+    recipient = _scoped(SHARE_RECIPIENT)
+    identity = PostgresIdentityBackend(
+        session_factory=store._session_factory,
+        app_role=APP_ROLE,
+    )
+    try:
+        wait_for_status(store, child, {"running"}, visible_to=owner)
+        (share,) = store._call(
+            identity.create_shares(
+                tenant_id="default",
+                resource_type="run",
+                resource_id=root,
+                owner_user_id=SHARE_OWNER,
+                granted_by_user_id=SHARE_OWNER,
+                invitees=((SHARE_RECIPIENT, SharePermission.VIEW),),
+            )
+        )
+        accepted = store._call(
+            identity.accept_share_by_id(
+                tenant_id="default",
+                share_id=share.id,
+                recipient_user_id=SHARE_RECIPIENT,
+                owner_user_id=SHARE_OWNER,
+            )
+        )
+        assert accepted is not None
+
+        with pytest.raises(RunNotFound):
+            store.cancel(child, visible_to=recipient)
+        assert "cancel_requested" not in store.get(child, visible_to=owner)
+
+        assert store._call(
+            identity.update_share_permission(
+                tenant_id="default",
+                share_id=share.id,
+                permission=SharePermission.EDIT,
+                expected_revision=accepted.revision,
+                actor_user_id=SHARE_OWNER,
+            )
+        ) is not None
+        stopped = store.cancel(child, visible_to=recipient)
+        assert stopped["run_id"] == child
+        assert store.get(child, visible_to=owner)["cancel_requested"] is True
+        assert "cancel_requested" not in store.get(root, visible_to=owner)
+    finally:
+        release.set()
+    wait_for_status(store, child, {"cancelled"}, visible_to=owner)
+    wait_for_status(store, root, {"completed"}, visible_to=owner)
+
+
 # ---------------------------------------------------------------------------
 # agent run tree + waiting statuses (lockstep with the memory store)
 # ---------------------------------------------------------------------------
@@ -2744,10 +2988,58 @@ def test_agent_tree_keys_and_children_listing(store):
     ]
     store.resume_run(parent["run_id"])
     wait_for_status(store, parent["run_id"], {"completed"})
-    # Standard runs stay byte-identical: no agent-tree keys.
+    # A standard run carries no agent-tree keys.
     standard = submit_noop(store, question="normaler Lauf")
     assert set(standard.keys()) == RUN_SUMMARY_KEYS
     wait_for_status(store, standard["run_id"], {"completed"})
+
+
+def test_parked_intervals_follow_the_original_trace_only_after_commit(store, monkeypatch):
+    from inqtrix.observability import otel
+    from tests._tracing_helpers import ProxyTrace, in_memory_provider
+
+    provider, exporter = in_memory_provider()
+    monkeypatch.setattr(otel, "_otel_trace", ProxyTrace(provider))
+    queue = _RecordingDispatchQueue()
+    dispatching = PostgresRunStore(
+        engine=build_engine(TEST_DATABASE_URL), app_role=APP_ROLE, queue=None,
+        dispatch_queue=queue, recover_orphans=False, max_concurrent=3, max_queue_size=10,
+        completed_ttl_seconds=300, worker_id="waiting",
+    )
+
+    def claim(rid):
+        return dispatching.claim_for_execution(rid, "default", allow_takeover=False, workflow_contracts=WORKER_CONTRACTS)
+
+    def spans():
+        return [s for s in exporter.get_finished_spans() if s.name == "inqtrix.run.wait"]
+
+    async def fail_decision(_session):
+        raise RuntimeError("Decision could not commit.")
+
+    try:
+        with otel.operation_span("submission", tracer_provider=provider) as parent:
+            rid = submit_noop(dispatching, kind="agent", question="private text")["run_id"]
+        dispatching.mark_waiting(rid, status="waiting_for_approval", fence_attempt=claim(rid).attempt)
+        with pytest.raises(RuntimeError, match="could not commit"):
+            dispatching.resume_run(rid, control_write=fail_decision)
+        assert not spans()
+        dispatching.resume_run(rid)
+        active = claim(rid)
+        child = submit_noop(dispatching, kind="agent_child", parent_run_id=rid, root_run_id=rid)["run_id"]
+        dispatching.mark_waiting(rid, status="waiting_for_children", fence_attempt=active.attempt)
+        dispatching.complete(child, {"answer": "private text"}, fence_attempt=claim(child).attempt)
+        dispatching.mark_waiting(rid, status="waiting_for_input", fence_attempt=claim(rid).attempt)
+        dispatching.cancel(rid)
+        assert [s.attributes["inqtrix.waiting_for"] for s in spans()] == [
+            "waiting_for_approval", "waiting_for_children", "waiting_for_input",
+        ]
+        for span in spans():
+            assert span.parent.span_id == parent.get_span_context().span_id
+            assert span.end_time > span.start_time
+            assert "private text" not in repr(dict(span.attributes))
+    finally:
+        dispatching.close()
+        provider.shutdown()
 
 
 def test_waiting_lifecycle_parks_resumes_and_completes(store):
@@ -3058,6 +3350,7 @@ def test_a_timed_out_wait_cancels_the_running_children_of_the_run(engine):
 
         _set_run_columns(parent, waiting_since=time.time() - 120)
 
+        impatient.sweep()
         wait_for_status(impatient, parent, {"cancelled"})
         assert _reasons(impatient, parent, "inqtrix.run.cancelled") == ["approval_timeout"]
         wait_for_status(impatient, child, {"cancelled"})
@@ -3187,7 +3480,7 @@ def test_waiting_ttl_auto_cancels_with_approval_timeout(engine):
         wait_for_status(impatient, run_id, {"waiting_for_approval"})
         time.sleep(0.5)
 
-        # Any store touch runs the sweep.
+        impatient.sweep()
         final = wait_for_status(impatient, run_id, {"cancelled"})
         assert final["status"] == "cancelled"
         events = impatient.subscribe(run_id)
@@ -3201,9 +3494,9 @@ def test_waiting_ttl_auto_cancels_with_approval_timeout(engine):
 
 
 def test_a_sweep_releases_the_closure_of_a_wait_it_timed_out(engine):
-    """A sweep is the whole cleanup an access runs, post-commit handoffs
-    included: the parked run it times out gives back its retained
-    in-process closure at once, not at some later access."""
+    """A sweep includes its post-commit handoffs: the parked run it times
+    out gives back its retained in-process closure at once, not at some
+    later access."""
     impatient = PostgresRunStore(
         engine=build_engine(TEST_DATABASE_URL),
         app_role=APP_ROLE,
@@ -3309,6 +3602,7 @@ def test_waiting_child_ttl_projects_terminal_and_wakes_parent(store):
                 await aging_engine.dispose()
 
         asyncio.run(_age_child_wait())
+        impatient.sweep()
         assert impatient.get(child_id["value"])["status"] == "cancelled"
         wait_for_status(impatient, parent_id, {"completed"})
 
@@ -3410,6 +3704,9 @@ def test_stuck_row_failsafe_spares_waiting_rows(store, engine):
     summary = submit_noop(store, work=on_lane(segmented))
     run_id = summary["run_id"]
     wait_for_status(store, run_id, {"waiting_for_approval"})
+    # A real process runs the pending restart sweep at start, before any row
+    # it created could look old; the recovery step does that pass now.
+    store._call(store.arecover())
 
     # Age the row past the stuck threshold; keep the wait fresh. A
     # dedicated engine: the fixture engine is bound to another loop.
@@ -3430,7 +3727,8 @@ def test_stuck_row_failsafe_spares_waiting_rows(store, engine):
 
     asyncio.run(_age())
 
-    # Any store touch runs the cleanup, including the stuck failsafe.
+    # The sweep runs the stuck failsafe.
+    store.sweep()
     assert store.get(run_id)["status"] == "waiting_for_approval"
     resumed = store.resume_run(run_id)
     assert resumed["status"] in {"queued", "running"}
@@ -3463,8 +3761,8 @@ def test_waiting_ttl_sweep_does_not_deadlock_concurrent_dispatch(engine):
         time.sleep(0.5)
 
         # Concurrent submitters (dispatch holds the store lock while
-        # blocking on the process loop) and readers (their cleanup sweep
-        # runs ON that loop and records the timed-out parked run).
+        # blocking on the process loop) and sweeps (they run ON that loop
+        # and record the timed-out parked run).
         # With the regression this interleaving wedges the whole store.
         import threading
 
@@ -3477,16 +3775,16 @@ def test_waiting_ttl_sweep_does_not_deadlock_concurrent_dispatch(engine):
             except BaseException as exc:  # noqa: BLE001 — surfaced below
                 errors.append(exc)
 
-        def _read_loop() -> None:
+        def _sweep_loop() -> None:
             try:
                 for _ in range(20):
-                    impatient.list()
+                    impatient.sweep()
                     time.sleep(0.01)
             except BaseException as exc:  # noqa: BLE001 — surfaced below
                 errors.append(exc)
 
         threads = [threading.Thread(target=_submit_and_wait) for _ in range(4)]
-        threads += [threading.Thread(target=_read_loop) for _ in range(2)]
+        threads += [threading.Thread(target=_sweep_loop) for _ in range(2)]
         for thread in threads:
             thread.start()
         deadline = time.monotonic() + 15
@@ -3538,7 +3836,9 @@ def test_fenced_park_with_pending_cancel_resolves_as_cancel(store):
         store.cancel(own)
         # ...then the worker parks: the pending cancel wins, the run
         # ends CANCELLED — not RunActive -> worker fail() -> FAILED.
-        store.mark_waiting(own, status="waiting_for_approval", fence_attempt=1)
+        assert not store.mark_waiting(own, status="waiting_for_approval", fence_attempt=1)
+        assert store.get(own)["status"] == "running"
+        assert store.mark_cancelled(own, reason="cancelled", fence_attempt=1)
         assert store.get(own)["status"] == "cancelled"
         events = store.subscribe(own)
         try:
@@ -3586,10 +3886,10 @@ def test_emit_after_terminal_is_dropped_loudly(store):
         events.close()
 
 
-def test_child_projection_cannot_follow_parent_terminal_event(store):
+def test_child_projection_cannot_follow_parent_terminal_event(store, monkeypatch):
     """Parent lock orders a racing child projection before terminalization."""
     del store
-    from types import MethodType
+    from inqtrix.runs import event_sink
 
     queue = _RecordingDispatchQueue()
     projector = PostgresRunStore(
@@ -3640,27 +3940,18 @@ def test_child_projection_cannot_follow_parent_terminal_event(store):
             root_run_id=parent["run_id"],
             request_payload={"body": {"parent_task_id": "task-projection-order"}},
         )
-        original_append = projector._append_events_db
+        original_write = event_sink._write_event_rows
 
-        async def _gated_append(
-            self,
-            session,
-            run_id,
-            tenant_id,
-            events,
-        ):
-            del self
+        async def _gated_write(session, run_id, rows):
             if run_id == parent["run_id"] and any(
                 event_type == "inqtrix.agent.child.progress"
-                for event_type, _payload in events
+                for event_type, _payload, _source in rows
             ):
                 projection_selected.set()
                 assert await asyncio.to_thread(release_projection.wait, 10.0)
-            await original_append(session, run_id, tenant_id, events)
+            return await original_write(session, run_id, rows)
 
-        projector._append_events_db = MethodType(  # type: ignore[method-assign]
-            _gated_append, projector
-        )
+        monkeypatch.setattr(event_sink, "_write_event_rows", _gated_write)
 
         def _emit_child() -> None:
             try:
@@ -3713,7 +4004,8 @@ class _SegmentedParent:
 
     Mirrors the checkpointed agent algorithm: the first dispatch
     submits the children and parks ``waiting_for_children``; the
-    re-dispatch (after the store woke the run) completes.
+    re-dispatch (after the store woke the run) reads where each child
+    stands, as the parent's child port does, and completes.
     """
 
     def __init__(self, store, child_works, *, park_gate=None):
@@ -3721,6 +4013,7 @@ class _SegmentedParent:
         self.child_works = child_works
         self.park_gate = park_gate
         self.child_ids = []
+        self.outcomes = []
         self.segments = 0
         self.run_id = ""
 
@@ -3728,14 +4021,20 @@ class _SegmentedParent:
         self.run_id = handle.run_id
         self.segments += 1
         if self.segments == 1:
-            for work in self.child_works:
+            for index, work in enumerate(self.child_works):
                 summary = self.store.submit(
                     mode="research",
                     workflow_contract=1,
                     question="Kind-Recherche",
                     stack_name="default",
                     work=on_lane(work),
-                    request_payload={"question": "kind"},
+                    # The delegating call's task, as a batch names it: the
+                    # link that projects the child's events into its
+                    # parent's log.
+                    request_payload={
+                        "question": "kind",
+                        "body": {"parent_task_id": f"call_batch:{index}"},
+                    },
                     kind="agent_child",
                     parent_run_id=self.run_id,
                     root_run_id=self.run_id,
@@ -3745,7 +4044,145 @@ class _SegmentedParent:
                 assert self.park_gate.wait(timeout=10.0)
             handle.wait("waiting_for_children")
             return
+        rows = {row["run_id"]: row for row in self.store.children(self.run_id)}
+        self.outcomes = [
+            ChildOutcome.from_row(child_id, rows[child_id]).status
+            for child_id in self.child_ids
+        ]
         handle.complete({"answer": "fertig", "metrics": {}})
+
+
+def _stopped_child(handle):
+    """A child that works until it is asked to stop."""
+    assert handle.cancel_event.wait(timeout=10.0)
+    handle.cancel("client_requested_cancel")
+
+
+def test_a_stopped_child_leaves_its_sibling_and_its_parent_running(store):
+    """The stop of one child ends that child alone: its sibling works on and the parent goes on waiting."""
+    release_sibling = threading.Event()
+
+    def sibling(handle):
+        assert release_sibling.wait(timeout=10.0)
+        handle.complete({"answer": "zwei", "metrics": {}})
+
+    parent = _SegmentedParent(store, [_stopped_child, sibling])
+    run_id = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="Agent-Auftrag",
+        stack_name="default",
+        work=on_lane(parent),
+        request_payload={"question": "agent"},
+        kind="agent",
+    )["run_id"]
+    try:
+        wait_for_status(store, run_id, {"waiting_for_children"})
+        for child_id in parent.child_ids:
+            wait_for_status(store, child_id, {"running"})
+        store.cancel(parent.child_ids[0])
+        wait_for_status(store, parent.child_ids[0], {"cancelled"})
+        assert store.get(parent.child_ids[1])["status"] == "running"
+        assert store.get(run_id)["status"] == "waiting_for_children"
+    finally:
+        release_sibling.set()
+    wait_for_status(store, run_id, {"completed"})
+    assert parent.outcomes == [ChildStatus.CANCELLED, ChildStatus.COMPLETED]
+
+
+def test_the_parent_wakes_when_its_last_child_was_stopped_and_reads_it_cancelled(store):
+    """A stop that ends the last running child wakes the parent, which reads that child as cancelled."""
+
+    def sibling(handle):
+        handle.complete({"answer": "zwei", "metrics": {}})
+
+    parent = _SegmentedParent(store, [_stopped_child, sibling])
+    run_id = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="Agent-Auftrag",
+        stack_name="default",
+        work=on_lane(parent),
+        request_payload={"question": "agent"},
+        kind="agent",
+    )["run_id"]
+    wait_for_status(store, run_id, {"waiting_for_children"})
+    wait_for_status(store, parent.child_ids[1], {"completed"})
+    wait_for_status(store, parent.child_ids[0], {"running"})
+    # The sibling ended first: only the child about to be stopped keeps the parent waiting.
+    assert store.get(run_id)["status"] == "waiting_for_children"
+
+    store.cancel(parent.child_ids[0])
+
+    wait_for_status(store, run_id, {"completed"})
+    assert parent.segments == 2
+    assert parent.outcomes == [ChildStatus.CANCELLED, ChildStatus.COMPLETED]
+
+
+def _stop_rows(store, parent_id: str, child_id: str) -> list[str]:
+    """The stop rows of one child in its parent's log: the request and the end, in order."""
+    events = store.subscribe(parent_id)
+    try:
+        return [
+            event["data"]["event_type"]
+            for event in events.replay
+            if event["type"] == "inqtrix.agent.child.progress"
+            and event["data"]["child_run_id"] == child_id
+            and event["data"]["event_type"]
+            in {"inqtrix.run.cancel_requested", "inqtrix.run.cancelled"}
+        ]
+    finally:
+        events.close()
+
+
+def test_the_stop_of_a_running_child_reaches_the_parent_log_before_its_end(store):
+    """The parent's log says that a child was asked to stop while the child still runs.
+
+    One row for the request, written with the request; the end adds the row it always did, nothing else.
+    """
+    may_end = threading.Event()
+    release_sibling = threading.Event()
+
+    def stopped(handle):
+        assert handle.cancel_event.wait(timeout=10.0)
+        assert may_end.wait(timeout=10.0)
+        handle.cancel("client_requested_cancel")
+
+    def sibling(handle):
+        assert release_sibling.wait(timeout=10.0)
+        handle.complete({"answer": "zwei", "metrics": {}})
+
+    parent = _SegmentedParent(store, [stopped, sibling])
+    run_id = store.submit(
+        mode="research",
+        workflow_contract=1,
+        question="Agent-Auftrag",
+        stack_name="default",
+        work=on_lane(parent),
+        request_payload={"question": "agent"},
+        kind="agent",
+    )["run_id"]
+    try:
+        wait_for_status(store, run_id, {"waiting_for_children"})
+        for child_id in parent.child_ids:
+            wait_for_status(store, child_id, {"running"})
+        stopped_id = parent.child_ids[0]
+
+        store.cancel(stopped_id)
+
+        assert store.get(stopped_id)["status"] == "running"
+        assert _stop_rows(store, run_id, stopped_id) == ["inqtrix.run.cancel_requested"]
+        may_end.set()
+        wait_for_status(store, stopped_id, {"cancelled"})
+        assert _stop_rows(store, run_id, stopped_id) == [
+            "inqtrix.run.cancel_requested",
+            "inqtrix.run.cancelled",
+        ]
+        assert _stop_rows(store, run_id, parent.child_ids[1]) == []
+    finally:
+        may_end.set()
+        release_sibling.set()
+    wait_for_status(store, run_id, {"completed"})
 
 
 def test_children_wake_resumes_parent_after_last_child(store):
@@ -3886,6 +4323,194 @@ def test_cancel_of_children_parked_parent_cascades(store):
         hold_child.set()
 
 
+def test_dispatch_and_recovery_use_the_same_budget_tier_and_resume_priority(engine):
+    from inqtrix.harness.contracts.budget import BudgetLimits, RootBudget
+    from inqtrix.harness.contracts.capacity import TierLane
+
+    class Deliveries:
+        def __init__(self):
+            self.lanes = []
+
+        async def enqueue(self, *, run_id, tenant_id, lane):
+            self.lanes.append((run_id, tenant_id, lane))
+
+    messages = Deliveries()
+    store = PostgresRunStore(
+        engine=build_engine(TEST_DATABASE_URL), app_role=APP_ROLE,
+        queue=None, dispatch_queue=messages, recover_orphans=False,
+        max_concurrent=10, max_queue_size=20, completed_ttl_seconds=300, worker_id="dispatch",
+    )
+    try:
+        run = submit_noop(store, root_budget=RootBudget(tier="tief", limits=BudgetLimits()))["run_id"]
+        assert messages.lanes == [(run, "default", TierLane.HEAVY)]
+        assert store.metrics_snapshot().by_lane == {TierLane.HEAVY: 1}
+        assert store.queued_dispatches(older_than_seconds=0) == messages.lanes
+        claim = store.claim_for_execution(run, "default", allow_takeover=False, workflow_contracts=WORKER_CONTRACTS)
+        assert store.mark_waiting(run, status="waiting_for_input", fence_attempt=claim.attempt)
+        store.resume_run(run)
+        assert messages.lanes[-1] == (run, "default", TierLane.CONTINUATION)
+        assert store.metrics_snapshot().by_lane == {TierLane.CONTINUATION: 1}
+        assert store.queued_dispatches(older_than_seconds=0) == messages.lanes[-1:]
+    finally:
+        store.close()
+
+
+def test_revoking_an_edit_during_personal_deferral_reaches_the_locked_claim(engine):
+    from inqtrix.runs.durable_store import ClaimDeferred
+
+    store = PostgresRunStore(
+        engine=build_engine(TEST_DATABASE_URL), app_role=APP_ROLE,
+        queue=None, dispatch_queue=_RecordingDispatchQueue(), recover_orphans=False,
+        max_concurrent=10, max_queue_size=20, completed_ttl_seconds=300,
+        worker_id="dispatch", max_concurrent_per_user=1,
+    )
+
+    def claim(rid):
+        return store.claim_for_execution(rid, "default", allow_takeover=False, workflow_contracts=WORKER_CONTRACTS)
+
+    try:
+        run = submit_noop(store, kind="agent", created_by_user_id=SHARE_OWNER, created_by_tenant_id="default")["run_id"]
+        assert store.mark_waiting(run, status="waiting_for_input", fence_attempt=claim(run).attempt)
+        identity = PostgresIdentityBackend(session_factory=store._session_factory, app_role=APP_ROLE)
+        (share,) = store._call(identity.create_shares(
+            tenant_id="default", resource_type="run", resource_id=run,
+            owner_user_id=SHARE_OWNER, granted_by_user_id=SHARE_OWNER,
+            invitees=((SHARE_RECIPIENT, SharePermission.EDIT),),
+        ))
+        assert store._call(identity.accept_share_by_id(
+            tenant_id="default", share_id=share.id, recipient_user_id=SHARE_RECIPIENT, owner_user_id=SHARE_OWNER,
+        ))
+        assert claim(submit_noop(store, created_by_user_id=SHARE_RECIPIENT)["run_id"])
+        store.resume_run(run, actor_user_id=SHARE_RECIPIENT)
+        with pytest.raises(ClaimDeferred):
+            claim(run)
+        assert store.queued_dispatches(run_ids=[run]) == [(run, "default", None)]
+        assert store._call(identity.revoke_share_by_id(
+            tenant_id="default", share_id=share.id, revoked_by_user_id=SHARE_OWNER, owner_user_id=SHARE_OWNER,
+        ))
+        assert store.queued_dispatches(run_ids=[run])[0][2] is not None
+        assert claim(run) is None
+        assert store.dispatch_status(run, "default") == "failed"
+    finally:
+        store.close()
+
+
+@pytest.mark.valkey
+def test_a_deferred_answer_can_be_claimed_by_another_worker(engine, monkeypatch):
+    from inqtrix.runs.valkey_queue import ValkeyRunQueue
+    from tests.test_worker_loop import make_loop
+
+    stream = f"inqtrix:test:{uuid.uuid4().hex}"
+
+    def replica(name):
+        queue = ValkeyRunQueue(url=os.environ["INQTRIX_TEST_VALKEY_URL"], consumer=name, stream=stream)
+        store = PostgresRunStore(
+            engine=build_engine(TEST_DATABASE_URL), app_role=APP_ROLE,
+            queue=None, dispatch_queue=queue, recover_orphans=False, lease_seconds=75,
+            max_concurrent=10, max_queue_size=20, completed_ttl_seconds=300,
+            worker_id=name, max_concurrent_per_user=1,
+        )
+        return store, queue
+
+    one, owner = replica("one")
+    two, peer = replica("two")
+    loop = make_loop(one, owner, monkeypatch)
+    run = aio.call_from_thread
+
+    def take(queue, store):
+        (job,) = run(queue.claim_new(count=1, block_ms=500))
+        claim = store.claim_for_execution(job.run_id, "default", allow_takeover=False, workflow_contracts=WORKER_CONTRACTS)
+        run(queue.ack(job.message_id))
+        return claim
+
+    try:
+        run(owner.ensure_group())
+        waiting = submit_noop(one, kind="agent", created_by_user_id=USER_A)["run_id"]
+        initial = take(owner, one)
+        assert one.mark_waiting(waiting, status="waiting_for_input", fence_attempt=initial.attempt)
+        busy = submit_noop(one, created_by_user_id=USER_A)["run_id"]
+        active = take(owner, one)
+        one.resume_run(waiting, actor_user_id=USER_A)
+        (message,) = run(owner.claim_new(count=1, block_ms=500))
+        run(loop._start(message, takeover=False))
+        assert not loop._active and waiting in loop._deferred
+        assert run(peer.group_info())["depth"] == 0
+        assert one.complete(busy, {"answer": "done"}, fence_attempt=active.attempt)
+        run(loop._retry_deferred(loop._next_deferred))
+        resumed = take(peer, two)
+        assert resumed.run_id == waiting and resumed.attempt == initial.attempt + 1
+        assert two.complete(waiting, {"answer": "finished"}, fence_attempt=resumed.attempt)
+        assert not loop._deferred and run(peer.group_info())["depth"] == 0
+    finally:
+        run(owner._client.delete(*owner._streams))
+        one.close()
+        two.close()
+
+
+def test_queued_continuations_get_only_free_personal_slots(engine):
+    from inqtrix.harness.contracts.capacity import TierLane
+    from inqtrix.runs.durable_store import ClaimDeferred
+
+    store = PostgresRunStore(
+        engine=build_engine(TEST_DATABASE_URL), app_role=APP_ROLE,
+        queue=None, dispatch_queue=_RecordingDispatchQueue(), recover_orphans=False,
+        max_concurrent=10, max_queue_size=20, completed_ttl_seconds=300,
+        worker_id="dispatch", max_concurrent_per_user=1,
+    )
+
+    def submit(actor):
+        return submit_noop(store, kind="agent", created_by_user_id=actor, created_by_tenant_id="default")["run_id"]
+
+    def claim(rid):
+        return store.claim_for_execution(rid, "default", allow_takeover=False, workflow_contracts=WORKER_CONTRACTS)
+
+    try:
+        parked = []
+        for _ in range(2):
+            rid = submit(USER_A)
+            parked.append(rid)
+            assert store.mark_waiting(rid, status="waiting_for_input", fence_attempt=claim(rid).attempt)
+        busy = submit(USER_A)
+        active = claim(busy)
+        child = submit_noop(store, kind="agent_child", parent_run_id=busy, root_run_id=busy,
+                            created_by_user_id=USER_A)["run_id"]
+        assert claim(child) is not None
+        assert claim(submit(USER_B)) is not None
+        for rid in parked:
+            store.resume_run(rid, actor_user_id=USER_A)
+            with pytest.raises(ClaimDeferred):
+                claim(rid)
+        assert not store.queued_dispatches(older_than_seconds=0.001)
+        assert store.queued_dispatches(run_ids=parked) == [(rid, "default", None) for rid in parked]
+        assert store.complete(busy, {"answer": "done"}, fence_attempt=active.attempt)
+        assert store.queued_dispatches(run_ids=parked) == [
+            (parked[0], "default", TierLane.CONTINUATION), (parked[1], "default", None),
+        ]
+        before = store.get(parked[0], visible_to=_scoped(USER_A))
+        first = claim(parked[0])
+        assert first.attempt == 2
+        assert first.queued_at == before["timing"]["queued_since"]
+        with pytest.raises(ClaimDeferred):
+            claim(parked[1])
+        assert store.queued_dispatches(run_ids=parked) == [(parked[1], "default", None)]
+    finally:
+        store.close()
+
+
+def test_local_postgres_resumes_a_stored_answer_after_a_slot_opens(engine):
+    from tests.runs.test_admission_lanes import check_resume_at_capacity
+
+    store = PostgresRunStore(
+        engine=build_engine(TEST_DATABASE_URL), app_role=APP_ROLE, queue=None,
+        max_concurrent=10, max_queue_size=20, completed_ttl_seconds=300,
+        worker_id="local-queue", max_concurrent_per_user=8,
+    )
+    try:
+        check_resume_at_capacity(store, USER_A, USER_B)
+    finally:
+        store.close()
+
+
 def test_per_user_cap_admission_counts_queued_and_running(engine):
     """1.3: durable per-user fairness bound; parked runs excluded."""
     import threading
@@ -3986,8 +4611,8 @@ def test_close_drains_active_local_worker_before_disposing_the_engine(engine):
     assert store._closed
 
 
-def test_close_drains_unclosed_event_subscription_before_disposing_engine(engine):
-    """Store shutdown owns every poller even if an SSE consumer disappears."""
+def test_close_stops_the_tail_of_an_unclosed_event_stream_before_disposing_engine(engine):
+    """Store shutdown stops its tail even if an SSE consumer disappears."""
     del engine  # fixture performs isolated database cleanup before the test
     queue = _RecordingDispatchQueue()
     store = PostgresRunStore(
@@ -4008,20 +4633,19 @@ def test_close_drains_unclosed_event_subscription_before_disposing_engine(engine
         work=on_lane(lambda handle: None),
         request_payload={"question": "Open stream"},
     )
-    subscription = store.subscribe(summary["run_id"])
-    poller = subscription._thread
-    assert poller is not None and poller.is_alive()
-    assert subscription in store._subscriptions
+    store.subscribe(summary["run_id"])
+    assert store.tail.viewers(summary["run_id"]) == 1
 
     store.close()
 
-    assert not poller.is_alive()
-    assert store._subscriptions == set()
+    assert store.tail.viewers(summary["run_id"]) == 0
     assert store._closed
+    tasks = store.tail._tasks  # noqa: SLF001 - the poll and reads of the tail
+    assert all(task.done() for task in tasks), "a read of the tail outlived the store"
 
 
-def test_subscription_start_is_atomic_with_store_close(engine, monkeypatch):
-    """Shutdown cannot join a registered poller before Thread.start()."""
+def test_a_stream_that_comes_after_the_tail_stopped_joins_nothing(engine):
+    """A subscribe during shutdown is refused by the stopped tail and leaves no viewer behind."""
     del engine  # fixture performs isolated database cleanup before the test
     queue = _RecordingDispatchQueue()
     store = PostgresRunStore(
@@ -4032,71 +4656,29 @@ def test_subscription_start_is_atomic_with_store_close(engine, monkeypatch):
         max_concurrent=1,
         max_queue_size=2,
         completed_ttl_seconds=300,
-        worker_id="pytest-subscription-start-race",
+        worker_id="pytest-subscription-after-stop",
     )
     summary = store.submit(
         mode="research",
         workflow_contract=1,
-        question="Race stream startup",
+        question="Stream during shutdown",
         stack_name="default",
         work=on_lane(lambda handle: None),
-        request_payload={"question": "Race stream startup"},
+        request_payload={"question": "Stream during shutdown"},
     )
-    entered_start = threading.Event()
-    release_start = threading.Event()
-    original_start = threading.Thread.start
-
-    def controlled_start(thread):
-        if thread.name.startswith("inqtrix-run-events-"):
-            entered_start.set()
-            assert release_start.wait(timeout=10.0)
-        return original_start(thread)
-
-    monkeypatch.setattr(threading.Thread, "start", controlled_start)
-    subscriptions = []
-    subscribe_errors = []
-    close_errors = []
-
-    def subscribe():
-        try:
-            subscriptions.append(store.subscribe(summary["run_id"]))
-        except BaseException as exc:  # pragma: no cover - assertion reports it
-            subscribe_errors.append(exc)
-
-    def close_store():
-        try:
-            store.close()
-        except BaseException as exc:  # pragma: no cover - assertion reports it
-            close_errors.append(exc)
-
-    subscriber = threading.Thread(target=subscribe, name="pytest-subscribe")
-    subscriber.start()
-    assert entered_start.wait(timeout=5.0)
-    closer = threading.Thread(target=close_store, name="pytest-close")
-    closer.start()
     try:
-        time.sleep(0.1)
-        assert closer.is_alive()
-    finally:
-        release_start.set()
-    subscriber.join(timeout=10.0)
-    closer.join(timeout=10.0)
+        store._call(store.tail.aclose())
 
-    assert not subscriber.is_alive()
-    assert not closer.is_alive()
-    assert subscribe_errors == []
-    assert close_errors == []
-    assert len(subscriptions) == 1
-    poller = subscriptions[0]._thread
-    assert poller is not None and not poller.is_alive()
-    assert store._subscriptions == set()
+        with pytest.raises(RuntimeError, match="stopped"):
+            store.subscribe(summary["run_id"])
+        assert store.tail.viewers(summary["run_id"]) == 0
+    finally:
+        store.close()
     assert store._closed
 
 
-def test_consumer_close_does_not_block_on_inflight_subscription_read(
-    engine, monkeypatch
-):
-    """An SSE disconnect must not join a database poller on the API loop."""
+def test_consumer_close_does_not_wait_for_a_read_of_the_tail(engine, monkeypatch):
+    """An SSE disconnect leaves the tail at once, even while the tail reads its run."""
     del engine  # fixture performs isolated database cleanup before the test
     queue = _RecordingDispatchQueue()
     store = PostgresRunStore(
@@ -4120,15 +4702,15 @@ def test_consumer_close_does_not_block_on_inflight_subscription_read(
     read_started = threading.Event()
     release_read = threading.Event()
 
-    def blocked_read(_run_id, _tenant_id, _after_sequence):
+    async def blocked_read(_session, _run_id, _after, _limit=None):
         read_started.set()
-        assert release_read.wait(timeout=10.0)
+        while not release_read.is_set():
+            await asyncio.sleep(0.01)
         return []
 
-    monkeypatch.setattr(store, "_events_after", blocked_read)
     subscription = store.subscribe(summary["run_id"])
-    poller = subscription._thread
-    assert poller is not None
+    # The replay is read; from here the fallback poll of the tail reads and waits.
+    monkeypatch.setattr(store, "_fetch_events", blocked_read)
     assert read_started.wait(timeout=5.0)
     try:
         started = time.monotonic()
@@ -4136,14 +4718,13 @@ def test_consumer_close_does_not_block_on_inflight_subscription_read(
         elapsed = time.monotonic() - started
 
         assert elapsed < 0.5
-        assert poller.is_alive()
-        assert subscription in store._subscriptions
     finally:
         release_read.set()
-    poller.join(timeout=10.0)
+    deadline = time.monotonic() + 5.0
+    while store.tail.viewers(summary["run_id"]) and time.monotonic() < deadline:
+        time.sleep(0.01)
 
-    assert not poller.is_alive()
-    assert subscription not in store._subscriptions
+    assert store.tail.viewers(summary["run_id"]) == 0
     store.close()
     assert store._closed
 
@@ -4313,10 +4894,28 @@ def test_list_page_reports_true_global_queue_position_across_pages(store):
         release.set()
 
 
+def test_list_page_leaves_out_the_execution_part_of_the_snapshot(store):
+    execution = {"effective_mode": "agent_kernel", "model": "listed-model"}
+
+    def reports_execution(handle):
+        handle.complete(
+            {"answer": "fertig", "metrics": {}},
+            snapshot={"phase": "research", "execution": dict(execution)},
+        )
+
+    run_id = submit_noop(store, work=on_lane(reports_execution))["run_id"]
+    wait_for_status(store, run_id, {"completed"})
+
+    page, _cursor = store.list_page(limit=50)
+    [listed] = [summary for summary in page if summary["run_id"] == run_id]
+    assert listed["snapshot"] == {"phase": "research"}
+    assert store.get(run_id)["snapshot"]["execution"] == execution
+
+
 def test_checkpoint_cleanup_is_fenced_and_keeps_terminal_run_on_failure(store):
     from functools import partial
     from sqlalchemy import update
-    from inqtrix.agents.checkpointing import acleanup_run_checkpoint
+    from inqtrix.runs.checkpointing import acleanup_run_checkpoint
     from inqtrix.exceptions import RunCleanupFailed
 
     owner = _scoped(OWNER_1)
@@ -4361,7 +4960,7 @@ def test_checkpoint_cleanup_is_fenced_and_keeps_terminal_run_on_failure(store):
 def test_retention_retries_checkpoint_cleanup_before_removing_terminal_anchor(store):
     from functools import partial
     from sqlalchemy import update
-    from inqtrix.agents.checkpointing import acleanup_run_checkpoint
+    from inqtrix.runs.checkpointing import acleanup_run_checkpoint
 
     summary = submit_noop(store, mode="agent_kernel")
     run_id = summary["run_id"]
@@ -4380,8 +4979,10 @@ def test_retention_retries_checkpoint_cleanup_before_removing_terminal_anchor(st
         async with store._session("default") as session:
             await session.execute(update(runs).where(runs.c.run_id == run_id).values(finished_at=time.time()-400))
     store._call(backdate())
+    store.sweep()
     assert store.get(run_id)["status"] == "completed"
     checkpoints.unavailable = False
+    store.sweep()
     with pytest.raises(RunNotFound):
         store.get(run_id)
     assert checkpoints.calls == 2

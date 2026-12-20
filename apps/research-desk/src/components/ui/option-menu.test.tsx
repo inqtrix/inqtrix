@@ -27,7 +27,7 @@ function item(disabled: boolean): string {
 }
 
 const classOf = (html: string, text: string) =>
-  html.match(new RegExp(`<span class="([^"]*)">${text}</span>`))?.[1] ?? ''
+  html.match(new RegExp(`<span[^>]*class="([^"]*)"[^>]*>${text}</span>`))?.[1] ?? ''
 
 describe('an option that cannot be picked', () => {
   // The same rows as the "@" menu: a reason cut with an ellipsis is a
@@ -37,6 +37,21 @@ describe('an option that cannot be picked', () => {
     expect(classOf(html, reason)).toMatch(/\bwhitespace-normal\b/)
     expect(classOf(html, reason)).not.toMatch(/\btruncate\b/)
     expect(classOf(html, 'Kontextpaket Vertrieb')).not.toMatch(/\btruncate\b/)
+  })
+
+  it('reads a decision hint in full instead of cutting it', () => {
+    const html = renderToStaticMarkup(
+      <OptionMenuItem
+        active={false}
+        description={reason}
+        icon={BookOpen}
+        label="Kontextpaket Vertrieb"
+        onSelect={() => undefined}
+        wrapDescription
+      />,
+    )
+    expect(classOf(html, reason)).toMatch(/\bwhitespace-normal\b/)
+    expect(classOf(html, reason)).not.toMatch(/\b(truncate|line-clamp-\d)\b/)
   })
 
   it('keeps a pickable option on one line', () => {

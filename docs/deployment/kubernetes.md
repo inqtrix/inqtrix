@@ -86,7 +86,8 @@ provider-specific names such as `AZURE_OPENAI_ENDPOINT`.
   For a local kind/minikube cluster you can load images directly instead of
   pushing.
 - A default StorageClass (dynamic provisioning) when you bundle Postgres,
-  Qdrant, Valkey or MinIO: each keeps its data on a PersistentVolumeClaim.
+  Qdrant or MinIO: each keeps its data on a PersistentVolumeClaim. The bundled
+  Valkey keeps nothing on disk and needs none.
 - The chart ships no NetworkPolicies. In a namespace with a default-deny
   policy, allow DNS, traffic between the release's own pods, egress from the
   API and worker pods to the database, Valkey, the object store and your model
@@ -240,9 +241,9 @@ the bundled services. There are no fallback credentials: the render fails
 until every bundled service has its credential. The Postgres and Valkey
 passwords must use URL-unreserved characters `[A-Za-z0-9._~-]`, because they
 are embedded in the connection URLs, and the MinIO secret key needs at least
-eight characters. The four services keep their data on PersistentVolumeClaims
-(8, 10, 5 and 20 GiB by default, 43 GiB in total), so the cluster needs a
-default StorageClass. Prefer a private values file instead of command line
+eight characters. Postgres, Qdrant and MinIO keep their data on
+PersistentVolumeClaims (8, 10 and 20 GiB by default, 38 GiB in total), so the
+cluster needs a default StorageClass; Valkey keeps nothing on disk. Prefer a private values file instead of command line
 values outside this disposable demo.
 
 For the bundled-Postgres demo, run the install command as shown (no `--wait`).
@@ -584,8 +585,8 @@ replicas).
   # Secrets and boot preconditions: see Auth modes (auth-modes.md).
   ```
 
-- **gateway**: sign-in by an API gateway in front of the web Service (not
-  live tested on Kubernetes).
+- **gateway**: sign-in by an API gateway in front of the web Service.
+  Verify the proxy chain and sign-in on your cluster before enabling access.
 
   ```bash
   --set config.INQTRIX_AUTH_MODE=gateway \
@@ -773,15 +774,23 @@ values (`web.maxUpstreamConnections`) or `web.extraEnv`.
 
 Durable run dispatch (`worker.enabled=true`, the default, from which the chart
 derives `INQTRIX_QUEUE_BACKEND=valkey`) needs a broker that speaks the Redis
-protocol. Inqtrix uses Streams, `EVAL` and key expiry only, so **any RESP
+protocol. Inqtrix uses Streams, hashes, `EVAL` and key expiry only, so **any RESP
 server from Redis 6.2 onwards satisfies the contract** (`XAUTOCLAIM` is the
 newest command used). Two options:
 
-- **Bundled** (`--set valkey.enabled=true`): a single-replica Valkey StatefulSet
+- **Bundled** (`--set valkey.enabled=true`): a single-replica Valkey Deployment
   that auto-wires `INQTRIX_VALKEY_URL`. Demo/dev only — one replica, no
   failover. `valkey.password` is required (no `change-me` fallback) and must use
   only URL-unreserved characters `[A-Za-z0-9._~-]`, because it is embedded
-  verbatim into the derived URL.
+  verbatim into the derived URL. It keeps nothing on disk: no append-only
+  file, no snapshots, and `/data` is an in-memory `emptyDir` (64 MiB at most,
+  counted against the container's memory limit), so there is no claim and
+  nothing to back up. A restart starts it empty; the workers create its
+  consumer groups again and send every waiting job anew, and a running job
+  whose worker died is taken over once its lease in Postgres ran out. The pod
+  is recreated, never rolled, so two brokers never stand behind the Service.
+  Upgrading from a chart version that ran Valkey as a StatefulSet leaves its
+  claim `data-<release>-valkey-0` behind; delete it once the new broker runs.
 - **External** (managed or self-operated): leave `valkey.enabled=false` and put
   your own `INQTRIX_VALKEY_URL` in `secret.data`, or in `secret.existingSecret`
   together with `config.INQTRIX_QUEUE_BACKEND=valkey`. The chart cannot read a
@@ -791,11 +800,62 @@ newest command used). Two options:
 
 For production prefer external. Managed Valkey and managed Redis both work
 (AWS ElastiCache, Azure Cache, Google Memorystore), as does any self-operated
-server meeting the version floor.
+server meeting the version floor. An external broker may run without
+persistence too: Postgres is the one durable store. Whether it writes to disk
+matters for incognito runs only: their progress carries the titles and
+references of what they read, and their answer reaches the broker while the
+model writes it, only where the broker keeps nothing on disk. The service asks
+the broker (`CONFIG GET appendonly`, `CONFIG GET save`) where each segment of an
+incognito run starts, and counts one that refuses the command, as a managed
+broker may, or does not answer in time as one that writes to disk. A log line
+tells each change of that answer.
 
 The broker also backs the guest-link rate limit
 (`INQTRIX_EDITOR_GUEST_LINKS_ENABLED`). The optional Langfuse trace backend runs
 its **own** separate broker and is deliberately not coupled to this one.
+
+Live event streams use the broker as well. After each commit that wrote run or
+indexing events, the writing process (API or worker) appends a content-free entry to
+the stream `inqtrix:live:wakes`: tenant, run or job id, sequence and the wake's kind,
+trimmed to about the newest 10,000 entries. Each API process reads that stream with
+one blocking `XREAD` and wakes its open streams, which then read the new events from
+Postgres. The wakes carry no event content.
+
+The progress of a running run (`inqtrix.operation.progress`) does carry content. The
+worker writes the newest frame of each running step into the hash
+`inqtrix:progress:<tenant>:<run>` of the run and of each run above it, and appends a
+wake of kind `progress` to the same stream; each API process then reads the hash for
+its open streams, and every stream that connects reads it once. A frame holds counts,
+stages, codes and the titles of the documents or sources it references. Each write
+gives the hash 900 seconds to live, and the end of the run deletes it. A broker that
+writes to disk would keep a title in its files after the hash is gone, until its
+append-only file is rewritten. Incognito runs therefore send titles and references
+only to a broker that keeps nothing on disk, as the bundled one does: each segment of
+an incognito run asks the broker where it starts, and to one that writes to disk,
+refuses the question or does not answer in time it sends counts, stages and codes
+only.
+
+The answer a run writes (`inqtrix.answer.delta`) carries content as well. The worker
+appends each bundle of its text to the stream `inqtrix:answer:<tenant>:<run>` and a
+wake of kind `answer` to `inqtrix:live:wakes`, in one round trip; the first bundle of
+each attempt of a message removes what the stream held before. Each API process
+reads the stream once per wake for its open streams, and a stream that connects gets
+the newest attempt from its start. Each write gives the stream 900 seconds to live,
+and the end of the run cuts that to 60 seconds: the API still reads the frames written
+just before the end, and the stream runs out a minute later. An incognito run sends its answer text only to a
+broker that keeps nothing on disk; to any other it sends none, and the answer shows
+once it is published.
+
+While an API process cannot read the wakes, its open streams read new events every 0.3
+seconds instead of waiting for a wake (otherwise every 2 seconds, as a safety net), no
+stream ends, and progress and the live answer text pause until it reads again; an open
+stream whose answer stream cannot be read gets one `inqtrix.stream.degraded` frame.
+Each process logs one warning per outage, `Reading the live wakes from Valkey failed`,
+`Publishing live wakes, progress and answer text to Valkey failed` (also when the
+broker refuses writes, full or read-only after a failover), `Reading the progress of
+<run> for its viewers failed` or `Reading the answer stream of <run> for its viewers
+failed`, and one line when it works again. The counter
+`inqtrix_live_publish_failures_total` counts every write an outage cost.
 
 ### Choosing an engine
 
@@ -828,19 +888,17 @@ helm upgrade --install inqtrix deploy/helm/inqtrix -n inqtrix \
 
 `valkey.engine` accepts `valkey` (default) and `redis`; it selects
 `valkey-server`/`valkey-cli` or `redis-server`/`redis-cli`. Every server flag the
-chart passes (`--requirepass`, `--appendonly`, `--appendfsync`, `--dir`) and the
+chart passes (`--requirepass`, `--appendonly`, `--save`, `--dir`) and the
 `REDISCLI_AUTH` variable used by the probes are identical on both. Any other
 engine value fails the render.
 
 **Only `valkey/valkey` is digest-pinned and updated by this project.** Selecting
 another engine makes the image yours to pin and to patch.
 
-> **Switching engines discards the queue.** Valkey and Redis write incompatible
-> RDB/AOF files, so a swap needs a fresh volume. Drain first — let running runs
-> reach a terminal state, then delete the StatefulSet's PVC before the upgrade.
-> Nothing durable is lost, because the stream carries only dispatch messages and
-> the Postgres run row stays the source of truth, but in-flight messages are, and
-> their runs would only come back through the worker reconciler.
+> **Switching engines needs no fresh volume.** The broker keeps nothing on disk,
+> so the new engine starts empty like any restart: the workers create the
+> consumer groups again and send every waiting job anew, and Postgres stays the
+> source of truth for every run.
 
 On Docker Compose the same choice is made with `INQTRIX_BROKER_ENGINE` and
 `INQTRIX_BROKER_IMAGE` in `deploy/.env.stack`; see
@@ -944,6 +1002,13 @@ volume accumulates.
 
 ## Scaling
 
+Configure [provider capacity](../configuration/providers.md#provider-capacity)
+consistently on all API and worker replicas. The Valkey queue shares the
+configured concurrency and request-rate limits by deployment. Check
+[capacity warnings](../observability/logging.md#capacity-warnings) before
+adding replicas. A throttled upstream deployment may need more provider
+quota even when workers have spare capacity.
+
 The default topology scales horizontally wherever the components allow it:
 API, worker and web gateway take replicas, the collaboration service is one
 process that you size vertically, and the backing services are scaled by
@@ -951,23 +1016,25 @@ whoever runs them. This section says what each component carries, how
 connections reach the API pods, which value relieves which bottleneck, and
 how to size from measurements.
 
-Figures carry their origin. **Measured** means read on a local reference
-stack; **derived** means computed from measured differences, assuming a
-constant cost per unit; **offline** means replayed outside the service with
-the same libraries and a controlled garbage collector; **extrapolated** means
-calculated beyond what was measured. The reference setup is described in
-[Where the numbers come from](#where-the-numbers-come-from). Measure your own
-installation before you rely on any of them.
+Use the same `RUN_MAX_CONCURRENT_PER_USER` and `RUN_LANE_WEIGHTS`
+on all replicas. A per-user rejection does not imply a lack of worker
+capacity. Check the [admission rules](../extending/runs-api.md#queue-and-lifecycle)
+before adding workers. Upgrade API and worker processes together so that
+all workers can consume the same dispatch lanes.
+
+Size from concurrent work and the connections it holds. Measure a typical
+busy period, then check bursts such as sign-ins, reconnects and simultaneous
+report generation. Compare per-pod usage with queue time and database waits.
 
 ### What each component carries
 
 | Component | Replicas | Carries |
 |---|---|---|
-| API | `api.replicaCount` (default 1) or `api.autoscaling`; more than one requires the worker | One process with one event loop per pod. Every browser request that the web gateway forwards; every server-sent event (SSE) stream: one per open tab for user events, one per open run view, and the chat answer stream while it is written; chat answers themselves, which are computed in the API process; editor AI calls; uploads; the relay of every collaboration WebSocket (one upstream connection to the collaboration service per browser socket); and the collaboration service's internal persistence calls, about one per persisted update, which reach the API through its Service. |
+| API | `api.replicaCount` (default 1) or `api.autoscaling`; more than one requires the worker | One process with one event loop per pod. Every browser request that the web gateway forwards; server-sent events (SSE) for runs, indexing and user notifications, plus the separate chat API stream during generation; editor AI calls; uploads; the relay of every collaboration WebSocket (one upstream connection to the collaboration service per browser socket); and the collaboration service's internal persistence calls, about one per persisted update, which reach the API through its Service. |
 | Worker | `worker.replicaCount` (default 1) | Research and agent runs with their child runs, knowledge indexing, upload recovery, bulk deletions, the retention jobs for audit, usage and traces, and the sweep of orphaned objects. Each pod executes up to `INQTRIX_WORKER_CONCURRENCY` (default 100) jobs at once. |
 | Collaboration service | exactly 1, `Recreate` | The live state of every open document, the validation of every update, and snapshots. One Node process with one JavaScript thread. |
 | Web gateway | `web.replicaCount` (default 1) or `web.autoscaling` | The static interface and the proxy for HTTP, SSE and WebSocket traffic. One process per pod by default, each with its own pool of upstream connections to the API (`web.maxUpstreamConnections`, default 4096). |
-| PostgreSQL, Valkey, object store | bundled: 1 each | All durable state; dispatch messages only (the run row in PostgreSQL stays the source of truth); files. |
+| PostgreSQL, Valkey, object store | bundled: 1 each | PostgreSQL holds durable run state. Valkey coordinates dispatch, capacity and live delivery. The object store holds files. |
 
 ### How connections reach the API pods
 
@@ -979,16 +1046,17 @@ installation before you rely on any of them.
   gateway pod and closes those that stay idle for 5 seconds. Short requests
   therefore spread over the API pods as connections are renewed. Under
   continuous traffic a connection can stay on one pod for longer, so expect
-  the spread to even out over time rather than per request (not measured with
-  several API replicas).
+  the load to spread as new connections open.
+- Tabs for one user and workspace share `GET /v1/events/stream` when the
+  browser provides Web Locks and BroadcastChannel. Without either API, each
+  tab opens its own streams. Count active streams when sizing the gateway.
 - An SSE stream or a WebSocket is one long-lived connection and stays on its
   pod until it closes. After you add replicas, only new connections reach the
   new pods; existing streams move when the browser reconnects. Scaling down
   and rollouts close the streams of the pods that go away, and the browsers
   reconnect.
 - The collaboration service's internal calls also go through the API Service
-  over keep-alive connections, so they spread per connection, not per call
-  (not measured).
+  over keep-alive connections. Calls on the same connection reach the same pod.
 
 ### Which value relieves what
 
@@ -1000,7 +1068,7 @@ installation before you rely on any of them.
 | Collaboration memory, or long pauses while typing in long documents | `collaboration.resources` | See [Collaboration service](#collaboration-service). There is no horizontal knob. |
 | Collaboration CPU | none horizontal | The cost per update grows with the document size. |
 | Web gateway CPU | `web.replicaCount`, `web.autoscaling` | |
-| PostgreSQL connections | `INQTRIX_DATABASE_POOL_SIZE`, `pgbouncer.enabled` (bundled database), `postgres.maxConnections`, or an external pooler | Each process keeps one pool for all its stores, 15 connections by default, plus up to 4 for the agent checkpointer: 19 per process, and pods run one process. Connections stay open once used, so the number you see at rest is the peak so far. Every API and worker process logs its budget at startup. No pooler is required for this limit. |
+| PostgreSQL connections | `INQTRIX_DATABASE_POOL_SIZE`, `pgbouncer.enabled` (bundled database), `postgres.maxConnections`, or an external pooler | Each API or worker process logs its connection budget at startup. The default pool holds up to 15 connections, with up to 4 more for the agent checkpointer. Idle pooled connections can be reused. |
 | A full pool: `inqtrix_database_pool_in_use` at `inqtrix_database_pool_size` | Event-loop lag rising: `api.replicaCount`. Loop healthy: the database first, then `INQTRIX_DATABASE_POOL_SIZE` | See [Database pool](../observability/metrics.md#database-pool-api-and-worker) and the [PostgreSQL](#postgresql) rules below. |
 | Requests fail with `QueuePool limit` in the log, or jobs fail with it | `INQTRIX_DATABASE_POOL_SIZE`, more replicas | A process ran out of connections for `INQTRIX_DATABASE_POOL_TIMEOUT_SECONDS`. The error names the limit. |
 
@@ -1015,184 +1083,82 @@ across replicas.
 
 #### API
 
-- At most about one core per pod: one process with one event loop serves
-  every request, and its other threads stayed below 0.02 cores in a profile
-  (measured).
-- Idle, about 0.05 cores (measured).
-- Each open browser tab, about 3.5 to 4 ms of CPU per second (measured in
-  total for 25 tabs, per tab derived).
-- Each persisted collaboration update, about 6 ms of API CPU at light load and
-  about 13 ms under sustained typing, for documents of two to three pages
-  (derived).
-- A sign-in wave of 22 people within 28 seconds ran the API at 0.88 cores
-  (measured).
-- A load test with 600 open tabs and 100 runs in flight brought one API
-  process to the end of its core, with an event-loop lag p99 of about 90 ms,
-  while its database pool was full only during bursts. Four replicas carried
-  the same load with a lag below 4 ms (measured).
-- Chat answers are computed in the API process; their cost depends on the
-  provider and the answer and was not isolated.
-- Starting point: the default request of 250m without collaboration, and
-  `api.resources.requests.cpu: 1` per replica with `collaboration.enabled`, so
-  that the scheduler reserves what one process can use and the HPA reacts to
-  real load. Watch the observed usage and adjust.
+Each API process serves requests on one event loop. Compare event-loop lag,
+CPU use and database pool occupancy per pod. If CPU and lag rise together
+while connections remain available, add replicas. A full pool with low
+event-loop lag calls for a database check first.
+
+The default CPU request is `250m`. With collaboration enabled, the API also
+relays editor traffic and persists updates. Start with
+`api.resources.requests.cpu: 1` for sustained editing and adjust to the
+workload. An HPA CPU target is a percentage of the request.
 
 #### Worker
 
-- One process with one event loop per pod, like the API. Claims, heartbeats and
-  the cancel poll are tasks on that loop; a job's body runs on a thread of its own
-  until its engine is async, one thread per claim slot. A pod that stops gets up to
-  90 s to finish its jobs and then exits without cancelling them; another worker
-  takes them over through heartbeat silence.
-- A compact research run used about 0.05 cores on average and about 0.3 cores
-  while writing its report; two runs writing reports at once used 0.53 to 0.67
-  cores (measured in total, per run derived).
-- Memory follows the run cap; the rationale is in
-  [`values.yaml`](../../deploy/helm/inqtrix/values.yaml).
+Measure queue time separately from the time jobs spend waiting for a provider.
+A worker can have all its slots occupied while CPU usage stays low. Compare
+the number of concurrent jobs with `INQTRIX_WORKER_CONCURRENCY` and check for
+provider throttling before increasing it. Size CPU for jobs that generate
+reports at the same time and memory for the largest concurrent working set.
 
 #### Collaboration service
 
-- Memory: about 126 to 135 MiB when idle, and 210 to 315 MiB after work,
-  because the heap keeps its grown size (measured).
-- Node caps its heap at about half the container memory limit: 512Mi allows
-  about 259 MiB of heap, 1Gi about 524 MiB, 2Gi about 1048 MiB (offline).
-  Neither the chart nor Compose sets `NODE_OPTIONS`.
-- An open document costs little: about 0.075 MiB of heap per page (offline);
-  twenty open 85-page documents added 73 MiB (measured).
-- Typing in long documents dominates, because every update validates the whole
-  document. Four people typing, each in an 85-page document of their own at
-  about 4.5 characters per second, took the container from about 95 MiB to about
-  255 MiB, in 20-page documents to about 134 MiB, in 2-page documents to about
-  120 MiB, and it stayed there afterwards (measured).
-- A room in which someone has written keeps one more copy of its document, about
-  0.03 MiB of heap per page (offline).
-- A tight limit does not slow typing in documents of this size: replaying the
-  85-page case reached about 100 updates per second without a limit, under
-  1Gi and under 512Mi alike, and the 300-page case about 26 under both (offline).
-- Default `requests.memory: 512Mi`, `limits.memory: 1Gi` holds the measured
-  85-page case. Beyond it, use the rule of thumb.
-- Rule of thumb (extrapolated from three document sizes; the typing term
-  rests on one data point): B ≈ 300 MiB + 0.1 MiB per page of every loaded
-  document + 0.5 MiB per page of every document of about 50 pages or more in
-  which someone is typing. Request at least B, limit at least 2 × B. The rule
-  is conservative: for the measured case (four 85-page documents, four people
-  typing) it gives about 500 MiB against 255 MiB measured.
-- A loaded document is the active document of every open tab plus up to three
-  recently viewed ones, which stay loaded for three minutes.
-- CPU per keystroke: about 5 ms for 2 pages, about 8 ms for 20 pages, about
-  20 ms for 85 pages and about 63 ms for 300 pages (measured). The four people
-  of the 85-page case used 0.32 cores together (measured). The service runs on
-  one thread, so a room with long documents reaches its end at about one core:
-  at 300 pages, writers then wait for each other and their keystrokes travel in
-  small groups instead of one by one.
-- The default CPU request of 100m reserves less than sustained typing uses: at
-  5 to 8 ms per update, 20 updates per second already take 0.1 to 0.16 cores
-  (extrapolated). Raise `collaboration.resources.requests.cpu` to the
-  observed usage.
-- Every change to `collaboration.resources` restarts the single replica
-  (`Recreate`) and briefly disconnects all editors.
+The service validates each update against the document. Measure update latency
+and peak memory with the longest documents people edit concurrently. Include
+rooms kept open by readers and watch heap usage after a burst of edits.
+Use the default memory request of `512Mi` and limit of `1Gi` as a starting
+point. For sustained work on long documents, compare with a request of
+`1Gi` and a limit of `2Gi` under the same workload.
+
+The default CPU request is `100m`. To estimate average CPU demand in cores,
+multiply updates per second by CPU seconds per update. For example, 20
+updates per second at 8 ms of CPU per update require 0.16 cores for update
+processing alone. Allow for other work and bursts. Changing
+`collaboration.resources` restarts the single replica (`Recreate`) and briefly
+disconnects editors.
 
 #### Web gateway
 
-- About 0.24 ms of CPU per forwarded WebSocket frame (derived). A reader of
-  an active document receives about 25 frames per second (measured).
+Monitor open SSE streams, WebSocket connections and short HTTP requests
+together. An active editor can receive many updates while the person using
+it is only reading. Leave enough upstream connections for page loads and
+reconnects during rollouts.
 
 #### PostgreSQL
 
-- Each API and worker replica brings its own pool, and the database needs
-  room for all of them: under the load test above, one API and two worker
-  replicas peaked at 47 connections, four API and two worker replicas at 91
-  (measured). Keep `postgres.maxConnections` above the sum of all pools plus
-  room for migrations and administration.
-- Connections stay open in the pool and are replaced after 30 minutes or
-  after a failure, so the connection rate does not grow with requests.
-- A database checkout holds its connection for about 4 ms with the database
-  on the same host and about 17 ms at 3 ms round trip (measured); each
-  further millisecond of round trip adds about 5 ms (derived). Connections
-  in use are checkouts per second times that time. A fully loaded API process
-  makes about 850 to 1,000 checkouts per second (measured), so the default
-  pool of 15 covers a round trip of up to about 3 ms. Further away, a process
-  needs about 23 connections at 5 ms and about 40 at 10 ms (derived): raise
-  `INQTRIX_DATABASE_POOL_SIZE`, or add API replicas so that each carries
-  less, and read the pool together with the event loop as described in
-  [Database pool](../observability/metrics.md#database-pool-api-and-worker).
-- The writes to one collaboration document wait for each other: a persisted
-  update holds the document for about five round trips to the database. At
-  3 ms round trip, one document took about 65 to 75 updates per second, with
-  the database on the same host about 240 to 340 (measured with 100
-  connections that each sent the next update as soon as the last one was
-  saved, one to four API replicas). A person typing steadily sends about
-  three to four updates per second, so at 3 ms about 20 people can type into
-  one document at the same moment; beyond that, their text reaches the others
-  later. Reading along costs no writes.
-- Each persisted collaboration update writes about 2 to 2.4 kB of WAL and
-  grows the tables by about 1.2 kB (measured). Update payloads that a
-  snapshot covers may be pruned after 24 hours
-  (`INQTRIX_COLLABORATION_UPDATE_PAYLOAD_RETENTION_SECONDS`), while their
-  attribution metadata stays 90 days
-  (`INQTRIX_COLLABORATION_ACTIVITY_RETENTION_SECONDS`); the size of that
-  metadata was not measured.
+For direct connections, add the following limits for each API and worker
+process, then sum across the maximum number of simultaneous replicas,
+including rolling-update overlap.
+
+- `INQTRIX_DATABASE_POOL_SIZE` for the shared engine.
+- `INQTRIX_DATABASE_POOL_MAX_OVERFLOW` for burst connections.
+- `INQTRIX_AGENT_CHECKPOINTER_POOL_SIZE` when using the PostgreSQL checkpointer.
+
+For example, two API replicas and two workers with one process each and
+default pool limits can use up to `4 × (15 + 0 + 4) = 76` connections.
+One extra API pod during a rollout raises this to 95. Reserve additional
+connections for migrations, administration and other clients. With a
+transaction pooler, budget client and database connections separately.
+
+Estimate average connections in use by multiplying checkouts per second by
+the average time in seconds from checkout to return. For example, 500
+checkouts per second held for 20 ms use 10 connections on average. Peaks
+can be higher. A longer database round trip increases the time each
+connection stays occupied. Check [pool metrics](../observability/metrics.md#database-pool-api-and-worker)
+and database waits before raising a limit.
+
+Writes to the same collaboration document serialize. Compare one busy
+document with the same number of writers spread over several documents.
+Measure WAL and table growth with the intended retention settings.
+`INQTRIX_COLLABORATION_UPDATE_PAYLOAD_RETENTION_SECONDS` governs update
+payloads covered by a snapshot. Attribution metadata follows
+`INQTRIX_COLLABORATION_ACTIVITY_RETENTION_SECONDS`.
 
 #### Valkey
 
-- About 2 operations per second for the workers' idle polling (measured).
-  Dispatch and guest-link rate limiting grow with use (not measured).
-
-#### Cost per user
-
-"Typing continuously" means a synthetic typist at about 425 keystrokes per
-minute without pauses, roughly four times a person. The connection counts and
-request rates in this table are measured.
-
-| User | Long-lived connections | HTTP requests per minute | Server cost |
-|---|---|---|---|
-| Editor, typing continuously | 1 WebSocket + 1 SSE | about 4 | one persisted update per keystroke, at most about 9.6 per second as the browser paces them, each about 13 ms of API CPU (derived) and 5 to 8 ms of collaboration CPU in documents of up to 20 pages (measured) |
-| Editor tab open, not typing | 1 WebSocket + 1 SSE | about 4 | about 3.5 ms of API CPU per second (derived); about 25 incoming frames per second while others type in the document (measured) |
-| Navigating the interface | 1 SSE | about 7.4, 16.6 with static files | |
-| Chat, one turn about every 30 seconds | 1 SSE + the answer stream | about 11, about 5 per turn | answer computed in the API |
-| Compact research run | 2 SSE | 2 to 3 | worker about 0.3 cores while it writes the report |
-
-#### Worked example (extrapolated)
-
-100 users, 50 of them active at once, with an assumed mix: 15 editor users in
-6 documents who type a quarter of the time, 10 readers in those documents, 8
-chat users with one turn every two minutes, 6 research users and 6 agent users
-with 2 runs each in flight at a time, and 5 people navigating; another 25 tabs
-stay open without activity.
-
-- API, with the worker: about 0.65 to 0.7 cores on average on one replica,
-  peaks about 0.9 (report phases, many people typing, sign-in waves). Two to
-  three replicas keep each near 0.25 to 0.35 cores and leave room for peaks:
-  `api.replicaCount: 2` or `api.autoscaling` with `minReplicas: 2`, and
-  `api.resources.requests.cpu: 1`, since collaboration is on.
-- Worker: one replica; raise its CPU request toward about 0.3 cores per run
-  that writes its report at the same time.
-- Collaboration service: size the memory with the rule above from your
-  document lengths, not from the number of users.
-- PostgreSQL: up to 19 connections per API and per worker replica (15 in
-  the shared pool, 4 in the agent checkpointer's), so about 60 to 80 for this setup; WAL about 130 kB per second
-  during working hours.
-
-This guide gives no throughput ceiling for the editor path. Size from the
-per-unit costs above and confirm with a load test on your installation.
-
-#### Where the numbers come from
-
-One host with 14 cores, containers in a VM with 7 virtual CPUs, browsers and
-servers on the same host, localhost without TLS or network shaping, one
-tenant, one API replica and one worker. The API and collaboration CPU per
-update under continuous typing was measured with documents of two to three
-pages; the collaboration service's memory, and its CPU per update for 20- and
-85-page documents, with up to 85 pages and four people typing at a human pace.
-Each figure comes from a single run. Because browsers and servers shared the
-host, latencies from this setup are upper bounds.
-
-The load test with 600 open tabs, and the PostgreSQL connection, checkout and
-per-document figures, come from a second setup: one VM with 12 virtual CPUs,
-a provider stand-in instead of real models, 100 runs in flight, a reload of
-every open tab in the middle of the run and collaboration on one document in
-the same run, one to four API replicas and two workers, the database on the
-same host and, in a second series, with 3 ms added to every round trip to it.
+Monitor command rate and latency as worker count, active runs and live
+subscriptions change. Include dispatch, provider capacity coordination,
+live answer delivery and guest-link rate limiting in the workload.
 
 ### The single-pod variant
 

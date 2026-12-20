@@ -1,16 +1,19 @@
-"""The published manifest of every first-party operation, as a snapshot the interface reads too.
+"""The published manifest of the catalog, as a snapshot the interface reads too.
 
-The snapshot is what ``/v1/capabilities`` publishes as ``agent.tools``
-(``inqtrix.harness.tool_manifest``) over the declarations of every first-party
-plugin, without the ``available`` flag of one server, so it does not depend on which
-services a server has. Beside it stands what the server keeps to itself: each
-operation's approval rule, source, skill fields, interrupts and the shape of its
-arguments, so a change of a rule shows in review as a change of a file. Regenerate
-both with::
+The snapshot is what ``/v1/capabilities`` publishes of the catalog over the declarations
+of every first-party plugin: the version of the run event contract
+(``event_contract_version``), every run event type (``events``, ``EventCatalog.manifest``),
+every operation (``agent.tools``, ``inqtrix.harness.tool_manifest``), without the
+``available`` flag of one server, and every first-party workflow with the phases its runs go
+through (``algorithms``), all of them, so it does not depend on which services a server has.
+Beside it stands what the server keeps to itself: each operation's approval rule, source,
+skill fields, interrupts and the shape of its arguments, so a change of a rule shows in
+review as a change of a file. Regenerate both with::
 
     uv run python -m tests.architecture.registry_snapshot
 
-which rewrites ``tests/fixtures/registry_manifest.json`` and
+or ``INQTRIX_RECORD_GOLDEN=1`` over ``tests/architecture/test_registry_snapshot.py``,
+which rewrite ``tests/fixtures/registry_manifest.json`` and
 ``tests/fixtures/registry_declarations.json``.
 """
 
@@ -32,11 +35,24 @@ def _declared() -> Any:
     return declared_catalog()
 
 
-def current_manifest() -> list[dict[str, Any]]:
-    """The manifest of every first-party operation, in the catalog's order."""
+def current_manifest() -> dict[str, Any]:
+    """The event contract's version, every run event type, every first-party operation, each in the catalog's
+    order, and every first-party workflow with its phases (``algorithms``), in the order a server registers them."""
+    from inqtrix.agents.kernel.algorithm import kernel_workflow
     from inqtrix.harness import tool_manifest
+    from inqtrix.harness.contracts.events import EVENT_CONTRACT_VERSION
+    from inqtrix.knowledge.algorithm import knowledge_workflow
+    from inqtrix.research.web_research import direct_llm_workflow, research_workflow
 
-    return tool_manifest(_declared())
+    declared = _declared()
+    # What a workflow publishes does not depend on its runner.
+    workflows = (research_workflow(), direct_llm_workflow(), knowledge_workflow(None), kernel_workflow(None))
+    return {
+        "event_contract_version": EVENT_CONTRACT_VERSION,
+        "events": declared.event_catalog().manifest(),
+        "tools": tool_manifest(declared),
+        "algorithms": [workflow.manifest_entry() for workflow in workflows],
+    }
 
 
 def _named(function: Any) -> str | None:
@@ -89,7 +105,7 @@ def current_declarations() -> list[dict[str, Any]]:
     return entries
 
 
-def render(manifest: list[dict[str, Any]]) -> str:
+def render(manifest: Any) -> str:
     return json.dumps(manifest, indent=1, ensure_ascii=False) + "\n"
 
 

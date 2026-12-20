@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter
+from inqtrix.services.provider_budget import initial_wall_seconds
 from inqtrix.services.session_titler import title_capability
 
 from inqtrix.services.attached_report_resolver import (
@@ -23,17 +24,15 @@ from inqtrix.agents.report_requirement import (
     REPORT_RULE_IDS_MAX,
 )
 from inqtrix.auth.principal import COOKIE_SESSION_MODES
-from inqtrix.agents.kernel.algorithm import configured_kernel_limits
-from inqtrix.agents.tier_policy import (
-    DEFAULT_AGENT_TIER,
-    tier_capabilities_payload,
-)
+from inqtrix.agents.presets import tiers_manifest
 from inqtrix.embedding_cards import build_embedding_catalog
+from inqtrix.harness.contracts.events import EVENT_CONTRACT_VERSION
 from inqtrix.knowledge.profiles import (
     EVIDENCE_K_MAX,
     KnowledgeProfile,
     build_profile_manifest,
 )
+from inqtrix.project.agent_inputs import MAX_INPUTS, MAX_INPUT_BYTES, MAX_INPUT_SOURCES, MAX_TOTAL_INPUT_BYTES
 from inqtrix.providers.base import MAX_PROVIDER_ATTEMPTS
 from inqtrix.services.request_parsing import (
     editor_wait_seconds,
@@ -77,6 +76,36 @@ def _tool_manifest(catalog: object) -> list[dict[str, object]]:
     if catalog is None:
         raise RuntimeError("The published tools need the catalog that declares the model's tools.")
     return tool_manifest(catalog)
+
+
+def _event_manifest(catalog: object) -> list[dict[str, object]]:
+    """Every run event type of the harness and of every plugin, built here or not, as the interface reads them.
+
+    Raises:
+        RuntimeError: There is no catalog; without it a client would know no plugin's types.
+    """
+    if catalog is None:
+        raise RuntimeError("The published event types need the catalog that declares every plugin.")
+    return catalog.event_catalog().manifest()
+
+
+def _streams(llm: object) -> bool:
+    """Whether *llm* delivers a turn of its default model while the model writes; a provider without a stream does not."""
+    supports_streaming = getattr(llm, "supports_streaming", None)
+    return bool(supports_streaming()) if callable(supports_streaming) else False
+
+
+def live_text_by_stack(container: object) -> dict[str, bool]:
+    """Whether each stack shows an agent run's answer while its model writes it, by stack name.
+
+    A run that names no stack runs on ``default``, the providers the server serves without a stack. A stack whose
+    model delivers a turn only as a whole sends its text at the end of the turn: a client says so instead of waiting
+    for live text that cannot come.
+    """
+    stacks = getattr(container, "stacks", None) or {}
+    live = {name: _streams(bundle.providers.llm) for name, bundle in stacks.items()}
+    live.setdefault("default", _streams(container.providers.llm))
+    return live
 
 
 def source_control(
@@ -132,8 +161,10 @@ def build_router(container: "AppContainer") -> APIRouter:
             if container.plugin_registry is not None
             else set()
         )
-        web_source_available = "web.search.instant" in capability_ids
-        knowledge_source_available = "knowledge.search" in capability_ids
+        instant_search = "web.search.instant"
+        knowledge_search = "knowledge.search"
+        web_source_available = instant_search in capability_ids
+        knowledge_source_available = knowledge_search in capability_ids
         collaboration_service = container.editor_collaboration_service
         offered_autonomy_modes = (
             ("strict", "balanced", "autonomous")
@@ -229,28 +260,6 @@ def build_router(container: "AppContainer") -> APIRouter:
             )
             else "service_unreachable"
         )
-        kernel_limit_values = {
-            "schnell": configured_kernel_limits(
-                settings.agent_platform, depth="normal", tier="schnell"
-            ),
-            "normal": configured_kernel_limits(
-                settings.agent_platform, depth="normal", tier="gruendlich"
-            ),
-            "deep": configured_kernel_limits(
-                settings.agent_platform, depth="deep", tier="tief"
-            ),
-        }
-
-        def kernel_limit_payload(
-            values: tuple[int, int, int, int],
-        ) -> dict[str, int]:
-            tool_calls, tool_ceiling, steps, step_ceiling = values
-            return {
-                "tool_calls": tool_calls,
-                "tool_calls_ceiling": tool_ceiling,
-                "steps": steps,
-                "steps_ceiling": step_ceiling,
-            }
         payload = {
             "session_titles": {
                 "enabled": settings.server.session_titles_enabled,
@@ -259,6 +268,14 @@ def build_router(container: "AppContainer") -> APIRouter:
                 ),
             },
             "algorithms": registry.manifest(),
+            # The run event contract this server speaks. A client compares
+            # it before it replays a run: the stream's live marker carries it
+            # too, but only after the replay and never for a finished run.
+            "event_contract_version": EVENT_CONTRACT_VERSION,
+            # Every run event type, from the catalog the stores write against:
+            # a client applies none it does not find here, and shows a type
+            # it has no handler for as its entry presents it.
+            "events": _event_manifest(container.tool_catalog),
             "features": {
                 "knowledge": knowledge_enabled,
                 "embedding_provider": feature_overrides.get(
@@ -355,9 +372,7 @@ def build_router(container: "AppContainer") -> APIRouter:
                     available=guest_links_available,
                     unavailable_reason=guest_links_reason,
                 ),
-                # The operator asked for the kernel and the registration
-                # gate decided; "unavailable" without its reason would be
-                # exactly the silent fallback the gate exists to prevent.
+                # Report the registration decision even when configuration enables the kernel.
                 "agent_kernel": feature_status(
                     configured=bool(settings.agent_platform.kernel_enabled),
                     available="agent_kernel" in container.registry.ids(),
@@ -389,6 +404,13 @@ def build_router(container: "AppContainer") -> APIRouter:
             # The desk reads agent limits and vocabulary from this
             # contract instead of hardcoding them.
             "agent": {
+                "budget": {
+                    "max_cost_micros_per_run": settings.agent_platform.max_cost_micros_per_run,
+                    "unpriced_exclusions": ["search", "embedding", "rerank"],
+                    "initial_wall_seconds": initial_wall_seconds(settings.agent_platform.max_wall_seconds_per_run),
+                    "max_wall_seconds_per_run": settings.agent_platform.max_wall_seconds_per_run,
+                    "excludes_human_wait": True,
+                },
                 "autonomy_modes": list(offered_autonomy_modes),
                 "default_autonomy": settings.agent_platform.default_autonomy,
                 # The kernel once it actually registered, otherwise none: a
@@ -400,47 +422,23 @@ def build_router(container: "AppContainer") -> APIRouter:
                     if "agent_kernel" in container.registry.ids()
                     else None
                 ),
-                # The composer renders the two-mode Standard/Auto presets
+                # The composer renders the two-mode Ask/Auto presets
                 # and maps them onto the
                 # UNCHANGED wire vocabulary above. advanced_autonomy=True
                 # republishes the legacy three-way control instead.
                 "mode_presets": [
                     preset
                     for preset in (
-                        {"id": "standard", "autonomy": "balanced"},
+                        {"id": "ask", "autonomy": "balanced"},
                         {"id": "auto", "autonomy": "autonomous"},
                     )
                     if preset["autonomy"] in offered_autonomy_modes
                 ],
-                # Thoroughness is orthogonal to the permission mode; the
-                # composer renders the toggle only when the
-                # server publishes it (feature detection, no hardcoded
-                # claim).
-                "depth_modes": [
-                    {"id": "normal"},
-                    {"id": "deep"},
-                ],
-                # Mirrors the apply_overrides env-tier bridge: with an
-                # env AGENT_TIER set, every no-override run gets the
-                # bridged depth — publish THAT, not the raw env value.
-                "default_depth": (
-                    ("deep" if settings.agent.agent_tier == "tief" else "normal")
-                    if settings.agent.agent_tier
-                    else settings.agent.depth
+                "tiers": tiers_manifest(
+                    container.tool_catalog, maximum=container.resolver.max_tier,
+                    token_cap=settings.quota.max_tokens_per_run, cost_cap=settings.agent_platform.max_cost_micros_per_run,
                 ),
-                # Stufen, generated from THE policy table every consumer
-                # reads (``tier_policy`` names the one field the kernel
-                # does not enforce as published). `depth_modes` stays
-                # published for older clients; a tiers-aware composer
-                # renders the Stufe control instead.
-                "tiers": tier_capabilities_payload(),
-                # The composer's default SELECTION (env AGENT_TIER wins
-                # over the vocabulary default). A request that OMITS
-                # agent_tier keeps legacy depth semantics — tiers-aware
-                # clients therefore always send their selection.
-                "default_tier": (
-                    settings.agent.agent_tier or DEFAULT_AGENT_TIER
-                ),
+                "default_tier": container.resolver.default_tier,
                 "advanced_autonomy": (
                     settings.agent_platform.advanced_autonomy
                 ),
@@ -460,6 +458,13 @@ def build_router(container: "AppContainer") -> APIRouter:
                 # Attached research reports: published == enforced,
                 # so the composer disables the fourth chip instead of the
                 # server refusing the submission afterwards.
+                "inputs": {
+                    "max_messages": MAX_INPUTS,
+                    "max_message_bytes": MAX_INPUT_BYTES,
+                    "max_total_bytes": MAX_TOTAL_INPUT_BYTES,
+                    "max_sources": MAX_INPUT_SOURCES,
+                    "max_followup_characters": settings.agent.max_question_length,
+                },
                 "attached_reports": {"max_reports": MAX_ATTACHED_REPORTS},
                 "limits": {
                     "tokens": {
@@ -469,10 +474,6 @@ def build_router(container: "AppContainer") -> APIRouter:
                         "recoverable": False,
                         "extendable": False,
                         "reason": "operator_ceiling_exactly_once_required",
-                    },
-                    "kernel": {
-                        key: kernel_limit_payload(values)
-                        for key, values in kernel_limit_values.items()
                     },
                     # The bounds of every document analysis, whoever runs
                     # it; the same settings the executor applies.
@@ -520,6 +521,9 @@ def build_router(container: "AppContainer") -> APIRouter:
                 # caller may see (an unscoped principal keeps its tenant-wide
                 # view). Older servers omit the flag.
                 "knowledge_scope_all": True,
+                # Whether a run on each stack shows its answer while the model
+                # writes it; the desk says "without live text" where not.
+                "live_text": live_text_by_stack(container),
                 # Composer source controls.
                 # Availability is derived from the SAME registries runtime
                 # dispatch uses, so the desk never advertises a dead control.

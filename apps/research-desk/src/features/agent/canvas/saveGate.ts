@@ -1,3 +1,5 @@
+import type { ArtifactSaveResult } from '../useAgentControlApi'
+
 /** How long the canvas waits after the last change before it saves. */
 export const CANVAS_SAVE_DEBOUNCE_MS = 900
 
@@ -38,6 +40,103 @@ export function createCanvasSaveGate(): CanvasSaveGate {
     submit(markdown) {
       held = markdown
       inFlight += 1
+    },
+  }
+}
+
+export type CanvasWriter = (markdown: string, revision: number) => Promise<ArtifactSaveResult>
+type Draft = {
+  markdown: string
+  issue?: 'locked' | 'conflict' | 'failed'
+  conflictRevision?: number | null
+}
+
+/** One editable document across view changes. The draft stays authoritative
+ * until its own write lands, including while the host reloads a foreign body. */
+export function createCanvasDraft(changed: (confirmed?: number) => void) {
+  const saveGate = createCanvasSaveGate()
+  let draft: Draft | null = null
+  let baseRevision = 0
+  let observed: { markdown: string; revision: number } | undefined
+  let saving: Promise<void> | null = null
+  const listeners = new Set<() => void>()
+
+  function publish(value: Draft | null) {
+    draft = value
+    if (!draft && observed && observed.revision > baseRevision) {
+      baseRevision = observed.revision
+      saveGate.observeServerBody(observed.markdown, false)
+    }
+    changed(draft ? undefined : baseRevision)
+    for (const listener of listeners) listener()
+  }
+
+  async function save(write: CanvasWriter, markdown: string) {
+    saveGate.submit(markdown)
+    let result: ArtifactSaveResult
+    try {
+      result = await write(markdown, baseRevision)
+    } catch {
+      saveGate.settle(markdown, false)
+      if (draft) publish({ ...draft, issue: 'failed' })
+      return
+    }
+    saveGate.settle(markdown, result.kind === 'saved')
+    if (!draft) return
+    if (result.kind !== 'saved') {
+      publish({ ...draft, issue: result.kind, conflictRevision: result.kind === 'conflict' ? result.currentRevision : null })
+      return
+    }
+    baseRevision = result.revision
+    if (draft.markdown === markdown) publish(null)
+  }
+
+  async function flush(write: CanvasWriter, drain = true) {
+    const due = draft
+    // A debounce timer owns just its edit. Later typing has its own
+    // deadline. A deliberate submit or navigation drains the whole queue.
+    while (draft && !draft.issue && (drain || due === draft)) {
+      saving ??= save(write, draft.markdown).finally(() => { saving = null })
+      await saving
+    }
+    return draft ? undefined : baseRevision
+  }
+
+  return {
+    snapshot: () => draft,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    observe(markdown: string, revision: number) {
+      if (revision < baseRevision || (observed && revision < observed.revision)) return
+      observed = { markdown, revision }
+      if (draft) return
+      baseRevision = revision
+      saveGate.observeServerBody(markdown, false)
+    },
+    edit(markdown: string) {
+      if (!saving && !draft?.issue && saveGate.holds(markdown)) {
+        publish(null)
+        return
+      }
+      publish({ ...draft, markdown })
+    },
+    flush,
+    async resolve(write: CanvasWriter, comparedRevision?: number) {
+      if (!draft?.issue || saving) return
+      if (draft.issue === 'conflict') {
+        if (comparedRevision === undefined) return
+        baseRevision = comparedRevision
+      }
+      publish({ markdown: draft.markdown })
+      await flush(write)
+    },
+    discard(markdown: string, revision: number) {
+      if (saving) return
+      baseRevision = revision
+      saveGate.observeServerBody(markdown, false)
+      publish(null)
     },
   }
 }

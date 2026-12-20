@@ -23,7 +23,7 @@ import pytest
 pytest.importorskip("langchain")
 
 from inqtrix.agents.control_memory import MemoryAgentControlStore
-from inqtrix.agents.kernel.deps import KernelDeps, run_coro, set_kernel_deps
+from inqtrix.agents.kernel.deps import KernelDeps, run_coro
 from tests._catalog import bound_kernel_tools, kernel_segment
 from inqtrix.agents.run_access import OWNER_UNRESOLVED, SAME_AS_ACTOR
 from inqtrix.agents.session_context import build_session_context
@@ -31,6 +31,7 @@ from inqtrix.harness.contracts.segments import SegmentBinding
 from inqtrix.auth.permissions import SharePermission
 from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.runs.memory_store import RunStore
+from inqtrix.harness.events import EventCatalog
 from inqtrix.services.execution_context import SegmentOpener
 from inqtrix.settings import AgentPlatformSettings
 from tests._process_loop import run_on_configured_loop
@@ -140,31 +141,25 @@ class _World:
 
 
 def _read(deps: KernelDeps, artifact_id: str) -> str:
-    set_kernel_deps(kernel_segment(deps))
-    try:
-        reader = next(tool for tool in bound_kernel_tools() if tool.name == "read_canvas")
-        message = reader.invoke({
-            "type": "tool_call", "name": "read_canvas", "id": f"call_read_{artifact_id}",
-            "args": {"artifact_id": artifact_id},
-        })
-    finally:
-        set_kernel_deps(None)
+    kernel_segment(deps)
+    reader = next(tool for tool in bound_kernel_tools(deps) if tool.name == "read_canvas")
+    message = reader.invoke({
+        "type": "tool_call", "name": "read_canvas", "id": f"call_read_{artifact_id}",
+        "args": {"artifact_id": artifact_id},
+    })
     return str(message.content)
 
 
 def _revise(deps: KernelDeps, artifact_id: str, body: str) -> str:
-    set_kernel_deps(kernel_segment(deps))
-    try:
-        canvas = next(tool for tool in bound_kernel_tools() if tool.name == "write_canvas")
-        message = canvas.invoke({
-            "type": "tool_call", "name": "write_canvas", "id": f"call_{artifact_id}",
-            "args": {
-                "title": artifact_id, "content_markdown": body,
-                "artifact_id": artifact_id, "expected_revision": 1,
-            },
-        })
-    finally:
-        set_kernel_deps(None)
+    kernel_segment(deps)
+    canvas = next(tool for tool in bound_kernel_tools(deps) if tool.name == "write_canvas")
+    message = canvas.invoke({
+        "type": "tool_call", "name": "write_canvas", "id": f"call_{artifact_id}",
+        "args": {
+            "title": artifact_id, "content_markdown": body,
+            "artifact_id": artifact_id, "expected_revision": 1,
+        },
+    })
     return str(message.content)
 
 
@@ -255,7 +250,9 @@ async def _admitted() -> None:
 
 def _opened_segment(world: _World, *, actor: Principal | None, permissions: _Permissions):
     """Open a segment of the shared run as the host does when the kernel starts one."""
-    opener = SegmentOpener(control_store=world.control, run_store=world.runs, permissions=permissions)
+    opener = SegmentOpener(
+        control_store=world.control, run_store=world.runs, permissions=permissions, event_catalog=EventCatalog.build([])
+    )
     context = SimpleNamespace(
         principal=actor, run_id=world.shared_run, workspace_id=None, stack_name="default",
         cancel_token=threading.Event(),
@@ -265,7 +262,15 @@ def _opened_segment(world: _World, *, actor: Principal | None, permissions: _Per
         ),
     )
     request = SimpleNamespace(session_id="", knowledge_filters={}, skill_revisions={}, document_id="")
-    return run_coro(opener.aopen(context, request))
+
+    async def inspect_segment():
+        try:
+            return await opener.aopen(context, request)
+        finally:
+            if context.segment.closing.events is not None:
+                await context.segment.closing.events.aclose()
+
+    return run_coro(inspect_segment())
 
 
 def test_the_segment_resolves_the_owner_when_another_editor_continues():
@@ -274,6 +279,7 @@ def test_the_segment_resolves_the_owner_when_another_editor_continues():
 
     opened = _opened_segment(world, actor=_principal(EDITOR), permissions=permissions)
 
+    assert opened.context.events.closed
     assert opened.visible_to.principal.user_id == EDITOR
     owner = opened.owner_visible_to.principal
     assert (owner.user_id, owner.tenant_id, owner.scopes) == (OWNER, "default", frozenset())

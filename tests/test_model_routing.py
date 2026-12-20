@@ -21,8 +21,6 @@ from inqtrix.model_routing import (
     describe_resolution,
     describe_unresolved_resolution,
     normalize_tier,
-    resolve_effort,
-    resolve_model,
     resolve_tier,
     validate_model_tier,
 )
@@ -129,82 +127,82 @@ def test_resolve_tier_invalid_requested_falls_back_to_default() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# resolve_model
+# Model selection
 # --------------------------------------------------------------------------- #
 
 
 def test_layer1_all_nodes_use_reasoning_model_when_nothing_else_set() -> None:
     models = _models(reasoning_model="only-model")
     for node in ALL_NODES:
-        assert resolve_model(node, models) == "only-model"
+        assert describe_resolution(node, models)["model"] == "only-model"
 
 
 def test_layer2_tiers_map_to_nodes() -> None:
     models = _models(tier_high_model="H", tier_mid_model="M", tier_fast_model="F")
-    assert resolve_model("answer", models) == "H"
-    assert resolve_model("plan", models) == "M"
-    assert resolve_model("evaluate", models) == "M"
-    assert resolve_model("direct_chat", models) == "M"
-    assert resolve_model("classify", models) == "F"
-    assert resolve_model("claim_extract", models) == "F"
+    assert describe_resolution("answer", models)["model"] == "H"
+    assert describe_resolution("plan", models)["model"] == "M"
+    assert describe_resolution("evaluate", models)["model"] == "M"
+    assert describe_resolution("direct_chat", models)["model"] == "M"
+    assert describe_resolution("classify", models)["model"] == "F"
+    assert describe_resolution("claim_extract", models)["model"] == "F"
 
 
 def test_layer3_per_node_override_beats_tier() -> None:
     models = _models(tier_high_model="H", answer_model="A")
-    assert resolve_model("answer", models) == "A"
+    assert describe_resolution("answer", models)["model"] == "A"
 
 
 def test_empty_tier_falls_through_to_reasoning_model() -> None:
     models = _models(reasoning_model="R", tier_high_model="")
-    assert resolve_model("answer", models) == "R"
+    assert describe_resolution("answer", models)["model"] == "R"
 
 
 def test_requested_tier_replaces_reasoning_default_tier() -> None:
     models = _models(tier_high_model="H", tier_fast_model="F")
-    assert resolve_model("plan", models, requested_tier="high") == "H"
+    assert describe_resolution("plan", models, requested_tier="high")["model"] == "H"
 
 
 def test_per_node_override_beats_requested_tier() -> None:
     models = _models(tier_high_model="H", classify_model="C")
-    assert resolve_model("classify", models, requested_tier="high") == "C"
+    assert describe_resolution("classify", models, requested_tier="high")["model"] == "C"
 
 
 def test_invalid_requested_tier_keeps_default_tier() -> None:
     models = _models(tier_fast_model="F", tier_high_model="H")
-    assert resolve_model("classify", models, requested_tier="nope") == "F"
+    assert describe_resolution("classify", models, requested_tier="nope")["model"] == "F"
 
 
 # --------------------------------------------------------------------------- #
-# resolve_effort
+# Reasoning effort
 # --------------------------------------------------------------------------- #
 
 
 def test_effort_unset_returns_empty_string() -> None:
     models = _models()
     for node in ALL_NODES:
-        assert resolve_effort(node, models) == ""
+        assert describe_resolution(node, models)["effort"] == ""
 
 
 def test_effort_from_tier() -> None:
     models = _models(tier_high_effort="high")
-    assert resolve_effort("answer", models) == "high"
+    assert describe_resolution("answer", models)["effort"] == "high"
     # fast tier effort unset -> empty (inherit provider default).
-    assert resolve_effort("classify", models) == ""
+    assert describe_resolution("classify", models)["effort"] == ""
 
 
 def test_effort_requested_tier_selects_tier_effort() -> None:
     models = _models(tier_fast_effort="none", tier_high_effort="high")
-    assert resolve_effort("plan", models, requested_tier="high") == "high"
+    assert describe_resolution("plan", models, requested_tier="high")["effort"] == "high"
 
 
 def test_effort_none_sentinel_is_distinct_from_unset() -> None:
     # Explicit "none" forces reasoning off; it must not collapse to "".
     models = _models(tier_high_effort="none")
-    assert resolve_effort("answer", models) == "none"
+    assert describe_resolution("answer", models)["effort"] == "none"
 
 
 # --------------------------------------------------------------------------- #
-# describe_resolution (single source; the wrappers delegate to it)
+# Resolution metadata
 # --------------------------------------------------------------------------- #
 
 
@@ -246,12 +244,12 @@ def test_describe_resolution_records_requested_tier() -> None:
     assert desc["model_source"] == "tier:high"
 
 
-def test_wrappers_delegate_to_describe_resolution() -> None:
-    models = _models(tier_high_model="H", tier_high_effort="high", answer_model="A")
-    for node in ALL_NODES:
-        desc = describe_resolution(node, models)
-        assert resolve_model(node, models) == desc["model"]
-        assert resolve_effort(node, models) == desc["effort"]
+def test_editor_calls_keep_the_direct_chat_pin_with_their_own_purpose() -> None:
+    models = _models(tier_mid_model="M", tier_mid_effort="low", direct_chat_model="pinned")
+    assert NODE_TIER_ASSIGNMENT["editor_assist"] == "mid"
+    decision = describe_resolution("editor_assist", models)
+    assert (decision["node"], decision["model"], decision["effort"]) == ("editor_assist", "pinned", "low")
+    assert decision["model_source"] == "per_node_override"
 
 
 def test_describe_node_resolutions_respects_requested_tier() -> None:
@@ -343,9 +341,9 @@ def test_modelsettings_exposes_all_new_fields() -> None:
 
 def test_effective_properties_delegate_to_resolver() -> None:
     ms = ModelSettings(reasoning_model="R", classify_model="C", evaluate_model="E")
-    assert ms.effective_classify_model == resolve_model("classify", ms) == "C"
-    assert ms.effective_evaluate_model == resolve_model("evaluate", ms) == "E"
-    assert ms.effective_claim_extract_model == resolve_model("claim_extract", ms)
+    assert ms.effective_classify_model == describe_resolution("classify", ms)["model"] == "C"
+    assert ms.effective_evaluate_model == describe_resolution("evaluate", ms)["model"] == "E"
+    assert ms.effective_claim_extract_model == describe_resolution("claim_extract", ms)["model"]
 
 
 def test_agent_settings_drops_escalation_and_adds_model_tier() -> None:

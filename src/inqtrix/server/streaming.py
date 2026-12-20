@@ -8,18 +8,19 @@ import logging
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from functools import partial
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from fastapi import Request
 
-from inqtrix.core.constants import MODEL_NAME
+from inqtrix.constants import MODEL_NAME
 from inqtrix.core.context import RunContext
 from inqtrix.i18n import detect_ui_language, t
 from inqtrix.providers.base import ProviderContext
-from inqtrix.quota.models import QuotaDimension, consumed_tokens
+from inqtrix.harness.contracts.errors import BudgetExhausted
+from inqtrix.services.chat_service import start_chat_work
 from inqtrix.services.request_parsing import request_timeout_seconds
 from inqtrix.settings import AgentSettings
 from inqtrix.state import is_reader_step
@@ -98,11 +99,8 @@ async def watch_disconnect(
             loop here and the agent ThreadPoolExecutor that reads it).
 
     Notes:
-        * The task exits as soon as the disconnect is observed. The
-          caller — normally :func:`disconnect_watch`, or the streaming
-          generator's own shutdown — is responsible for cancelling this
-          task on normal completion (``task.cancel()`` + ``await task``
-          with ``CancelledError`` swallowed) so it does not leak.
+        * The task exits as soon as the disconnect is observed.
+          :func:`disconnect_watch` cancels and awaits it on every other exit.
         * Any exception inside ``request.receive()`` (e.g. underlying
           transport torn down by uvicorn) also signals the cancel — we
           treat unexpected receive errors as "client gone" rather than
@@ -127,21 +125,27 @@ async def watch_disconnect(
 
 
 @asynccontextmanager
-async def disconnect_watch(request: Any) -> "AsyncIterator[threading.Event]":
+async def disconnect_watch(
+    request: Any, cancel_event: threading.Event | None = None,
+) -> "AsyncIterator[threading.Event]":
     """Run :func:`watch_disconnect` for the enclosed block.
 
     Yields the cancel event the watcher flips on client disconnect. The
     watcher task is cancelled and awaited on EVERY exit path — routes may
     return from inside the block without leaking the task. A request
     object without a ``receive`` channel (library smoke tests) yields an
-    event nobody ever sets.
+    signal that can still be set by cancellation of the surrounding task.
     """
-    cancel_event = threading.Event()
+    if cancel_event is None:
+        cancel_event = threading.Event()
     watcher: "asyncio.Task | None" = None
     if request is not None and hasattr(request, "receive"):
         watcher = asyncio.create_task(watch_disconnect(request, cancel_event))
     try:
         yield cancel_event
+    except (asyncio.CancelledError, GeneratorExit):
+        cancel_event.set()
+        raise
     finally:
         if watcher is not None and not watcher.done():
             watcher.cancel()
@@ -226,7 +230,7 @@ async def stream_response(
     # The per-request execution bundle, identical in spirit to the native-run
     # RunContext (run_service.py). event_sink stays None: the chat SSE surface
     # renders coarse progress from the queue only. run_id/park are None (chat
-    # cannot park — a parking algorithm fails loudly), token_budget 0 (no cap).
+    # cannot park). The worker binds the budget of the resolved mode.
     run_context = RunContext(
         providers=providers,
         strategies=strategies,
@@ -236,175 +240,122 @@ async def stream_response(
         cancel_token=cancel_event,
         event_sink=None,
         progress_queue=progress_queue,
-        token_budget=0,
         park=None,
     )
 
-    # Start the algorithm in a separate thread, dispatched through the
-    # registry. The root span opens INSIDE the thread (run_in_executor
-    # copies no contextvars) — this closes the historical tracing
-    # blind spot of the OpenAI-compatible streaming path.
-    from inqtrix.observability.otel import chat_thread_call
-
-    agent_future = loop.run_in_executor(
-        lanes.ai,
-        chat_thread_call(
-            partial(
-                workflow.runner.run_sync,
-                run_request,
-                runtime=runtime,
-                context=run_context,
-            ),
-            mode=run_request.mode,
-            principal=principal,
-            streamed=True,
-            incognito=incognito,
-        ),
+    work = await start_chat_work(
+        workflow, run_request, runtime=runtime, context=run_context, lanes=lanes,
+        quota_service=quota_service, streamed=True, incognito=incognito,
     )
 
-    # Spawn the disconnect watcher when we have a real request. Tests
-    # that pass request=None (library smoke tests) bypass this path.
-    disconnect_watcher: asyncio.Task | None = None
-    if request is not None and hasattr(request, "receive"):
-        disconnect_watcher = asyncio.create_task(
-            watch_disconnect(request, cancel_event),
-        )
-
-    async def _shutdown_watcher() -> None:
-        """Cancel and await the watcher task, swallowing the expected CancelledError."""
-        if disconnect_watcher is None or disconnect_watcher.done():
-            return
-        disconnect_watcher.cancel()
-        try:
-            await disconnect_watcher
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001 — cleanup-only
-            pass
-
-    async def _audit_terminal(reason: str) -> None:
+    async def _audit_terminal(reason: str, usage: dict[str, int] | None = None) -> None:
         """Index row for an exit that never reaches the normal path.
 
         Timeouts and agent errors return before the completion row is
         written; without this the admin index would show no trace of a
-        request that definitely ran. Usage is unknown on these paths
-        (the agent thread may still be running), so the row carries the
-        reason instead of token counts.
+        request that definitely ran. Only a settled call can report usage.
+        The agent thread may still be running after a timeout.
         """
         from inqtrix.services.audit_service import audit_chat_completed
 
         await audit_chat_completed(
             audit_sink,
             principal,
-            usage=None,
+            usage=usage,
             streamed=True,
             failed=True,
             enabled=audit_service_starts,
             reason=reason,
         )
 
-    # Read progress updates and stream them as SSE chunks. Track whether ANY
-    # progress chunk actually streamed, so the answer/progress separator is
-    # emitted only when there was a progress section to separate from (event-only
-    # modes emit no queue progress -> their stream stays answer-only).
-    progress_emitted = False
-    while include_progress and progress_queue is not None and not agent_future.done():
-        if time.monotonic() >= request_deadline:
-            log.warning(
-                "Streamed chat reached its request deadline (mode=%s); the stream ends "
-                "with a timeout notice.",
-                run_request.mode,
-            )
-            await _shutdown_watcher()
-            await _audit_terminal("request_deadline")
+    async with disconnect_watch(request, cancel_event):
+        # Read progress updates and stream them as SSE chunks. Track whether ANY
+        # progress chunk actually streamed, so the answer/progress separator is
+        # emitted only when there was a progress section to separate from (event-only
+        # modes emit no queue progress -> their stream stays answer-only).
+        progress_emitted = False
+        while include_progress and progress_queue is not None and not work.execution.done():
+            remaining = request_deadline - time.monotonic()
+            if remaining <= 0:
+                log.warning(
+                    "Streamed chat reached its request deadline (mode=%s); the stream ends "
+                    "with a timeout notice.",
+                    run_request.mode,
+                )
+                cancel_event.set()
+                await _audit_terminal("request_deadline")
+                yield make_chunk(chat_id, t(ui_state, "sse_request_timeout"))
+                yield make_chunk(chat_id, "", finish_reason="stop")
+                yield "data: [DONE]\n\n"
+                return
+            if cancel_event.is_set():
+                return
+            try:
+                msg_type, msg_content = await loop.run_in_executor(
+                    lanes.streams, partial(progress_queue.get, True, min(0.3, remaining)),
+                )
+                if msg_type == "progress" and is_reader_step(msg_content):
+                    progress_emitted = True
+                    yield make_chunk(chat_id, f"> `{msg_content}`\n>\n")
+            except Empty:
+                continue
+            except Exception as exc:
+                log.warning(
+                    "Progress streaming disabled after an unexpected error (error_type=%s)",
+                    type(exc).__name__,
+                )
+                break
+
+        # Agent finished -- drain remaining queue messages
+        while include_progress and progress_queue is not None and not progress_queue.empty():
+            try:
+                msg_type, msg_content = progress_queue.get_nowait()
+                if msg_type == "progress" and is_reader_step(msg_content):
+                    progress_emitted = True
+                    yield make_chunk(chat_id, f"> `{msg_content}`\n>\n")
+            except Empty:
+                break
+            except Exception as exc:
+                log.warning(
+                    "Remaining progress messages could not be serialized (error_type=%s).",
+                    type(exc).__name__,
+                )
+                break
+
+        # Get the result
+        try:
+            remaining = max(0.0, request_deadline - time.monotonic())
+            agent_result = await work.result(remaining)
+            result = agent_result.raw
+            answer_text = agent_result.answer
+        except asyncio.TimeoutError:
+            cancel_event.set()
+            log.warning("Streamed chat timed out waiting for the result (mode=%s).", run_request.mode)
+            await _audit_terminal("timeout")
             yield make_chunk(chat_id, t(ui_state, "sse_request_timeout"))
             yield make_chunk(chat_id, "", finish_reason="stop")
             yield "data: [DONE]\n\n"
             return
-        if cancel_event.is_set():
-            await _shutdown_watcher()
+        except BudgetExhausted as exc:
+            error = exc.public_error()
+            await _audit_terminal(error["type"], work.settled.result().measured_usage)
+            key = "sse_price_unknown" if exc.detail_code == "price_unknown" else "sse_budget_exhausted"
+            yield make_chunk(chat_id, t(ui_state, key), inqtrix={"error": error})
+            yield make_chunk(chat_id, "", finish_reason="error")
+            yield "data: [DONE]\n\n"
             return
-        try:
-            msg_type, msg_content = await loop.run_in_executor(
-                lanes.streams, partial(progress_queue.get, True, 0.3),
+        except Exception as e:
+            log.error("Agent error (error_type=%s)", type(e).__name__)
+            await _audit_terminal(f"agent_error:{type(e).__name__}")
+            yield make_chunk(
+                chat_id,
+                t(ui_state, "sse_agent_error", err=sanitize_error(e)),
             )
-            if msg_type == "progress" and is_reader_step(msg_content):
-                progress_emitted = True
-                yield make_chunk(chat_id, f"> `{msg_content}`\n>\n")
-        except Empty:
-            continue
-        except Exception as exc:
-            log.warning(
-                "Progress streaming disabled after an unexpected error (error_type=%s)",
-                type(exc).__name__,
-            )
-            break
+            yield make_chunk(chat_id, "", finish_reason="stop")
+            yield "data: [DONE]\n\n"
+            return
 
-    # Agent finished -- drain remaining queue messages
-    while include_progress and progress_queue is not None and not progress_queue.empty():
-        try:
-            msg_type, msg_content = progress_queue.get_nowait()
-            if msg_type == "progress" and is_reader_step(msg_content):
-                progress_emitted = True
-                yield make_chunk(chat_id, f"> `{msg_content}`\n>\n")
-        except Empty:
-            break
-        except Exception as exc:
-            log.warning(
-                "Remaining progress messages could not be serialized (error_type=%s).",
-                type(exc).__name__,
-            )
-            break
-
-    # Get the result
-    try:
-        remaining = max(0.0, request_deadline - time.monotonic())
-        if remaining <= 0.0:
-            raise asyncio.TimeoutError
-        agent_result = await asyncio.wait_for(agent_future, timeout=remaining)
-        result = agent_result.raw
-        answer_text = agent_result.answer
-    except asyncio.TimeoutError:
-        await _shutdown_watcher()
-        # The agent thread keeps running to completion (it cannot be
-        # cancelled mid-call), but its usage is never read here, so the
-        # spend goes unbilled. Make that visible rather than silent.
-        log.warning(
-            "Streamed chat timed out waiting for the result (mode=%s)%s.",
-            run_request.mode,
-            "; its token spend is not booked toward the quota"
-            if quota_service is not None
-            else "",
-        )
-        await _audit_terminal("timeout")
-        yield make_chunk(chat_id, t(ui_state, "sse_request_timeout"))
-        yield make_chunk(chat_id, "", finish_reason="stop")
-        yield "data: [DONE]\n\n"
-        return
-    except Exception as e:
-        await _shutdown_watcher()
-        log.error("Agent error (error_type=%s)", type(e).__name__)
-        await _audit_terminal(f"agent_error:{type(e).__name__}")
-        yield make_chunk(
-            chat_id,
-            t(ui_state, "sse_agent_error", err=sanitize_error(e)),
-        )
-        yield make_chunk(chat_id, "", finish_reason="stop")
-        yield "data: [DONE]\n\n"
-        return
-
-    # Book the real token spend now that the agent has finished —
-    # before the cancel short-circuit below, so a run the client
-    # abandoned still counts what it consumed toward the monthly quota.
-    # Recording is non-fatal (the service swallows store errors), so it
-    # never breaks the stream.
-    if quota_service is not None:
-        await quota_service.record(
-            principal,
-            QuotaDimension.LLM_TOKENS,
-            consumed_tokens(result.get("usage")),
-        )
-
-    # Service-start index row — right beside the quota booking so an
-    # abandoned stream that consumed tokens still leaves its entry.
+    # The worker owns usage recording independently of this stream.
     from inqtrix.services.audit_service import audit_chat_completed
 
     await audit_chat_completed(
@@ -421,7 +372,6 @@ async def stream_response(
         # is not an answer.  Stream only its safe explanation and close with an
         # explicit error reason; never emit the rejected model completion as a
         # normal word stream followed by ``finish_reason=stop``.
-        await _shutdown_watcher()
         yield make_chunk(
             chat_id,
             agent_result.failure_message,
@@ -448,7 +398,6 @@ async def stream_response(
         result.get("result_state", {}).get("cancelled")
         or cancel_event.is_set()
     ):
-        await _shutdown_watcher()
         log.info("Run finished in cancelled state; stopping stream.")
         return
 
@@ -475,9 +424,6 @@ async def stream_response(
 
     yield make_chunk(chat_id, "", finish_reason="stop")
     yield "data: [DONE]\n\n"
-    # Normal completion: tear down the disconnect watcher so the
-    # background task does not leak past the request lifecycle.
-    await _shutdown_watcher()
 
 
 async def guarded_stream(
@@ -506,14 +452,13 @@ async def guarded_stream(
     The semaphore is held INSIDE the generator so it is only released
     after the streaming is complete. ``request`` and ``cancel_event``
     are forwarded to :func:`stream_response` so the disconnect probe
-    and the implicit cancel pathway take effect; ``quota_service`` and
-    ``principal`` let the inner generator book the streamed run's token
-    spend once it knows the usage. ``history`` stays a leading positional
+    and the implicit cancel pathway take effect. The shared chat worker
+    records usage for ``principal`` even after a timeout. ``history`` stays a leading positional
     for the historical call shape; the algorithm reads it from
     ``run_request.history``.
     """
     async with sem:
-        async for chunk in stream_response(
+        async with aclosing(stream_response(
             question,
             workflow=workflow,
             runtime=runtime,
@@ -530,5 +475,6 @@ async def guarded_stream(
             audit_sink=audit_sink,
             audit_service_starts=audit_service_starts,
             incognito=incognito,
-        ):
-            yield chunk
+        )) as stream:
+            async for chunk in stream:
+                yield chunk

@@ -14,24 +14,20 @@ from openai import OpenAIError
 from inqtrix.constants import CLAIM_EXTRACT_TIMEOUT
 from inqtrix.domains import SOURCE_ROLES
 from inqtrix.exceptions import (
-    AgentModelCapacityError,
     AgentRateLimited,
-    AgentStructuredOutputError,
     AgentTimeout,
     AnthropicAPIError,
     AzureFoundryWebSearchAPIError,
     AzureOpenAIAPIError,
     BedrockAPIError,
 )
+from inqtrix.harness.contracts.errors import AgentModelCapacityError, AgentStructuredOutputError
 from inqtrix.json_helpers import parse_json_object
 from inqtrix.prompts import build_claim_extraction_prompt
-from inqtrix.providers.base import (
-    INCOMPLETE_FINISH_REASONS,
-    LLMProvider,
-    _NonFatalNoticeMixin,
-    _bounded_timeout,
-    _check_deadline,
-)
+from inqtrix.providers.attempts import call_on_loop
+from inqtrix.providers.gateway import ModelGateway
+from inqtrix.providers.base import LLMProvider, _NonFatalNoticeMixin, _bounded_timeout, _check_deadline
+from inqtrix.harness.contracts.model import INCOMPLETE_FINISH_REASONS
 from inqtrix.urls import normalize_url
 
 log = logging.getLogger(__name__)
@@ -722,27 +718,16 @@ class LLMClaimExtractor(_NonFatalNoticeMixin, ClaimExtractionStrategy):
         try:
             call_timeout = _bounded_timeout(self._claim_extract_timeout, deadline)
 
-            if structured_supported:
-                response = self._llm.complete_structured(
-                    prompt,
-                    schema=_CLAIM_EXTRACTION_SCHEMA,
-                    schema_name=_CLAIM_EXTRACTION_SCHEMA_NAME,
-                    schema_description=(
-                        "Extract question-relevant factual claims from one search result."
-                    ),
-                    model=use_model,
-                    reasoning_effort=reasoning_effort,
-                    timeout=call_timeout,
-                    deadline=deadline,
-                )
-            else:
-                response = self._llm.complete_with_metadata(
-                    prompt,
-                    model=use_model,
-                    reasoning_effort=reasoning_effort,
-                    timeout=call_timeout,
-                    deadline=deadline,
-                )
+            gateway = ModelGateway(
+                self._llm, timeout_seconds=call_timeout, requested_model=use_model or "",
+                requested_effort=reasoning_effort or "",
+            )
+            response = call_on_loop(gateway.complete_text(
+                "claim_extract", prompt, deadline=deadline,
+                schema=_CLAIM_EXTRACTION_SCHEMA if structured_supported else None,
+                schema_name=_CLAIM_EXTRACTION_SCHEMA_NAME,
+                schema_description="Extract question-relevant factual claims from one search result.",
+            ))
 
             raw = response.content or ""
             finish_reason = str(getattr(response, "finish_reason", "") or "").strip().lower()

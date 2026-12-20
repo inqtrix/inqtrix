@@ -1326,6 +1326,14 @@ reason alone: those reasons form an open set, and a field name such as
 
 ## Known limitations
 
+**Undo takes back one keystroke at a time while someone else edits.** With no one
+else in the document, one press of Undo takes back a whole sentence. While another
+person types or moves their cursor in the same document, each of your own
+keystrokes becomes its own undo step, so taking back a sentence needs about one
+press per character. Nothing is lost. The cause is how the collaboration library
+groups local changes: every update from another writer, a cursor move included,
+closes the current group.
+
 **Concurrent restructuring of the same block duplicates content.** y-tiptap
 writes a change of block type (a paragraph becoming a heading, a quote or a
 code block, a list wrap, a switch between list types), a split, and a join as

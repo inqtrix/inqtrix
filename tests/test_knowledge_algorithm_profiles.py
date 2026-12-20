@@ -22,7 +22,7 @@ import pytest
 from inqtrix.auth.principal import Principal
 from inqtrix.core.context import RunContext, RuntimeContext
 from inqtrix.harness.contracts.results import RunRequest
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.execution_failures import RunExecutionFailure
 from inqtrix.knowledge.algorithm import KnowledgeAlgorithm
 from inqtrix.knowledge.profiles import EVIDENCE_K_MAX
@@ -587,14 +587,12 @@ class TestProfileEvent:
         llm = ScriptedLLM()
         algorithm, _store, context, runtime = make_algorithm(llm)
         run_with_profile(
-            algorithm, runtime, context, "auto", events=events
+            algorithm, runtime, context, "schnell", events=events
         )
         payloads = dict(events)
         resolved = payloads["inqtrix.knowledge.profile.resolved"]
-        assert resolved["requested_profile"] == "auto"
-        assert resolved["auto_selected"] is True
-        assert resolved["profile"] in ("schnell", "standard", "gruendlich")
-        assert resolved["auto_reason"]
+        assert resolved["requested_profile"] == resolved["profile"] == "schnell"
+        assert not {"auto_selected", "auto_reason"} & resolved.keys()
 
     def test_gate_events_carry_the_round_index(self):
         events: list[tuple[str, dict]] = []

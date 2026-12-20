@@ -10,36 +10,43 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable
 from typing import Any, NoReturn
 
-from inqtrix.agents.context_archive import archived_result_pointer
-from inqtrix.agents.context_sources import MATERIAL_DEPENDENCIES, SOURCE_COVERAGE, SourceCoverageRecord
-from inqtrix.agents.kernel.deps import kernel_deps
+from inqtrix.agents.context_archive import runtime_texts
+from inqtrix.harness.contracts.sources import (
+    MATERIAL_DEPENDENCIES,
+    SOURCE_COVERAGE,
+    SourceCoverageRecord,
+    archived_result_pointer,
+)
+from inqtrix.agents.kernel.deps import KernelDeps
 from inqtrix.harness.contracts.errors import ErrorCode, OperationError
-from inqtrix.untrusted_content import neutralize_fence_delimiters as _neutralize
+from inqtrix.harness.contracts.untrusted_content import neutralize_fence_delimiters as _neutralize
+from inqtrix.harness.contracts.errors import ToolCallFailed
 
 log = logging.getLogger(__name__)
 
 
-async def _require_allowed(tool_name: str) -> str | None:
+async def _require_allowed(deps: KernelDeps, tool_name: str) -> str | None:
     """The allowed_tools chokepoint; a block returns the VISIBLE text."""
     try:
-        await kernel_deps().require_tool_allowed(tool_name)
+        await deps.require_tool_allowed(tool_name)
     except PermissionError as exc:
         return OperationError(ErrorCode.POLICY_DENIED, str(exc)).model_text()
     return None
 
 
-async def _require_call_allowed(tool_name: str) -> str | None:
+async def _require_call_allowed(deps: KernelDeps, tool_name: str) -> str | None:
     """What a generated tool's call meets before the call path, whose guards check the rest; a block is VISIBLE text."""
     try:
-        await kernel_deps().require_call_allowed(tool_name)
+        await deps.require_call_allowed(tool_name)
     except PermissionError as exc:
         return OperationError(ErrorCode.POLICY_DENIED, str(exc)).model_text()
     return None
 
 
-def _require_released(kind: str, source_id: str) -> str | None:
+def _require_released(deps: KernelDeps, kind: str, source_id: str) -> str | None:
     """The handover chokepoint of a role run; a block returns the VISIBLE text.
 
     A role re-reads what its parent run reached. The check names the target,
@@ -48,24 +55,22 @@ def _require_released(kind: str, source_id: str) -> str | None:
     kernel.
     """
     try:
-        kernel_deps().require_released(kind, source_id)
+        deps.require_released(kind, source_id)
     except PermissionError as exc:
         return f"Tool blocked: {exc}"
     return None
 
 
-def _fail_unless_released(kind: str, source_id: str) -> None:
+def _fail_unless_released(deps: KernelDeps, kind: str, source_id: str) -> None:
     """Fail the call of a role run that names a source outside its handover, in the words of the block."""
-    blocked = _require_released(kind, source_id)
+    blocked = _require_released(deps, kind, source_id)
     if blocked:
         _fail_call(blocked)
 
 
 def _fail_call(text: str) -> NoReturn:
     """Fail the call in *text*: the model reads it as the tool's answer."""
-    from langchain_core.tools import ToolException
-
-    raise ToolException(text)
+    raise ToolCallFailed(text)
 
 
 def _window_coverage(
@@ -149,6 +154,7 @@ def _extraction_note(facts: dict[str, Any] | None, status: str = "none") -> str:
 
 
 async def _offload_bulky_result(
+    deps: KernelDeps,
     text: str,
     *,
     tool: str,
@@ -160,7 +166,6 @@ async def _offload_bulky_result(
     The archival threshold never selects a prefix. The full result reaches
     model-input planning, including its reference and completeness fields.
     """
-    deps = kernel_deps()
     limit = int(deps.context_offload_chars or 0)
     if limit <= 0 or len(text) <= limit:
         return text
@@ -188,7 +193,7 @@ async def _offload_bulky_result(
         parts.append(f"Evidence (complete):\n{reference_lines}")
     if status_lines and status_lines not in text:
         parts.append(f"Status notes (complete):\n{status_lines}")
-    parts.append(archived_result_pointer(archive_ids[0]))
+    parts.append(archived_result_pointer(runtime_texts(deps.tool_names, deps.trusted_tools).archive_pointer(archive_ids[0])))
     return "\n\n".join(parts)
 
 
@@ -211,6 +216,14 @@ def _source_name(ref: dict[str, Any]) -> str:
     if is_internal_reference(ref):
         return _neutralize(internal_reference_name(ref))
     return _neutralize(str(ref.get("title") or ref.get("url") or "").strip())
+
+
+def _evidence_ids(registered: Iterable[str]) -> dict[str, list[str]]:
+    """The registered references behind one result, in order, without titles or model text."""
+    from inqtrix.harness.contracts.operations import TrustedArtifact
+
+    ids = list(dict.fromkeys(rid for rid in registered if rid))
+    return {TrustedArtifact.EVIDENCE_IDS.value: ids} if ids else {}
 
 
 def _ref_note(ref: dict[str, Any], *, document_label: str = "") -> str:
@@ -236,13 +249,3 @@ def _ref_note(ref: dict[str, Any], *, document_label: str = "") -> str:
     if document_label and index_label and index_label != document_label:
         note += f" (listed as [{index_label}] in this run's evidence index)"
     return note
-
-
-# The kernel's tools are LangChain tools: without the extra, the builder
-# refuses loudly with the one install hint.
-try:
-    import langchain_core.tools  # noqa: F401
-
-    _AGENT_EXTRA_ERROR: ImportError | None = None
-except ImportError as _exc:  # pragma: no cover - env-dependent
-    _AGENT_EXTRA_ERROR = _exc

@@ -1,49 +1,40 @@
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { useLocale } from '@/i18n/LocaleProvider'
+import { motion, useReducedMotion } from 'motion/react'
 import { cn } from '@/lib/utils'
 import { appMotion } from '@/motion/transitions'
 import {
-  AGENT_KERNEL_STATIONS,
-  agentPulseActiveIndex,
   isActiveAgentRun,
-  isGateAgentRun,
+  personWaitStatus,
   type AgentRunRecord,
 } from './model'
+import { phaseRows, workflowPhases } from './presentation/phaseChecklist'
 
 /**
  * The Agent Desk signature progress element ("Agenten-Puls"): a compact
- * metro line of phase stations. Completed stations are filled brand dots,
- * the active one carries the expanding halo pulse (`inqtrix-active-node-*`
- * — the agent's exclusive motion), the connector into it drifts a light
- * packet while working (`inqtrix-agent-flow`). A PARKED run (waiting for
- * approval/input) switches the active node to a calm warning breathe —
- * ambient -> attention without a blink. One row, ~16px tall.
+ * metro line whose stations are the phases of the run's workflow, as its
+ * phase list shows them (`presentation/phaseChecklist.tsx`), which names
+ * them. Done phases are filled brand dots, a running one carries the
+ * expanding halo pulse (`inqtrix-active-node-*` — the agent's exclusive
+ * motion), the connector into it drifts a light packet while working
+ * (`inqtrix-agent-flow`); several phases may run at once. A PARKED run
+ * (waiting for approval/input) switches a running node to a calm warning
+ * breathe — ambient -> attention without a blink. One row, ~16px tall;
+ * nothing for a workflow that declares no phases.
  */
 export function AgentPulseTrack({
   className,
   compact = false,
   run,
-  withLabels = false,
 }: {
   className?: string
   /** Micro variant for rail rows: dots only, tighter gaps. */
   compact?: boolean
-  run: AgentRunRecord
-  withLabels?: boolean
+  run: Pick<AgentRunRecord, 'mode' | 'phases' | 'status' | 'children'>
 }) {
-  const { t } = useLocale()
   const reduceMotion = Boolean(useReducedMotion())
-  // Working = active minus gates: a children-wait keeps the pulse
-  // flowing (the child runs ARE the work); human gates breathe warning.
-  const isGate = isGateAgentRun(run.status)
+  const isGate = personWaitStatus(run) !== undefined
   const isWorking = isActiveAgentRun(run.status) && !isGate
-  const isDone = run.status === 'completed'
-  const isStopped = run.status === 'failed' || run.status === 'cancelled'
-  // The furthest station this run ACTUALLY reached: a completed run holds
-  // its result, one that stopped stays where it stopped and leaves the
-  // rest pale.
-  const stations = AGENT_KERNEL_STATIONS
-  const activeIndex = agentPulseActiveIndex(run.station, isDone)
+  const rows = phaseRows(workflowPhases(run.mode), run.phases, run.status)
+  if (rows.length === 0) return null
 
   return (
     <div aria-hidden="true" className={cn('min-w-0', className)}>
@@ -53,49 +44,24 @@ export function AgentPulseTrack({
           compact ? 'gap-0.5' : 'gap-1',
         )}
       >
-        {stations.map((station, index) => {
-          const stationDone = index < activeIndex
-          const stationActive = index === activeIndex && !isDone
+        {rows.map((row, index) => {
+          const running = row.tense === 'running'
           return (
             <StationNode
-              connectorFlowing={
-                index > 0 && index === activeIndex && isWorking && !reduceMotion
-              }
-              connectorDone={index > 0 && index <= activeIndex - 1}
-              done={stationDone}
+              connectorFlowing={index > 0 && running && isWorking && !reduceMotion}
+              connectorDone={index > 0 && rows[index - 1].tense === 'done'}
+              done={row.tense === 'done'}
               first={index === 0}
-              gate={stationActive && isGate}
-              key={station}
-              active={stationActive && (isWorking || isGate)}
-              pulse={stationActive && isWorking && !reduceMotion}
-              stopped={stationActive && isStopped}
+              gate={running && isGate}
+              key={row.phaseId}
+              active={running && (isWorking || isGate)}
+              pulse={running && isWorking && !reduceMotion}
+              stopped={row.tense === 'stopped' || row.tense === 'failed'}
               compact={compact}
             />
           )
         })}
       </div>
-      {withLabels && (
-        <div className="mt-1 flex items-center">
-          {stations.map((station, index) => (
-            <span
-              className={cn(
-                'min-w-0 flex-1 truncate t-caption font-semibold',
-                index === 0 ? 'text-left' : 'text-center',
-                index === activeIndex && !isDone
-                  ? isGate
-                    ? 'text-warning'
-                    : 'text-brand'
-                  : index < activeIndex || isDone
-                    ? 'text-muted-foreground'
-                    : 'text-muted-foreground/45',
-              )}
-              key={station}
-            >
-              {stationLabel(station, t)}
-            </span>
-          ))}
-        </div>
-      )}
     </div>
   )
 }
@@ -162,26 +128,21 @@ function StationNode({
   )
 }
 
-function stationLabel(
-  station: string,
-  t: ReturnType<typeof useLocale>['t'],
-): string {
-  const labels = t.agent.stations as Record<string, string | undefined>
-  return labels[station] ?? station
-}
-
 /**
- * The one-line live activity readout under the pulse track: crossfades
- * (never blinks) between what the agent is doing right now. Prefers the
+ * The live activity readout under the pulse track replaces the old label
+ * immediately, then settles the new one. Prefers the
  * explicit activity event, falls back to a phase/task summary the caller
  * derives. Companion piece of the pulse track — same recurring gestalt.
  */
 export function AgentActivityLine({
   className,
+  announce = true,
   gate = false,
   text,
 }: {
   className?: string
+  /** The transcript announces changes. A second visible view stays quiet. */
+  announce?: boolean
   /** Waiting state: warning tone instead of brand. */
   gate?: boolean
   text: string
@@ -189,14 +150,13 @@ export function AgentActivityLine({
   const reduceMotion = Boolean(useReducedMotion())
   return (
     <div
-      aria-atomic="true"
-      aria-live="polite"
+      aria-atomic={announce || undefined}
       className={cn(
-        'flex min-w-0 items-center gap-1.5 t-meta',
+        'flex min-w-0 items-center gap-1.5 t-list',
         gate ? 'text-warning' : 'text-muted-foreground',
         className,
       )}
-      role="status"
+      role={announce ? 'status' : undefined}
     >
       <span
         aria-hidden="true"
@@ -206,18 +166,15 @@ export function AgentActivityLine({
           !reduceMotion && 'inqtrix-running-dot',
         )}
       />
-      <AnimatePresence initial={false} mode="wait">
-        <motion.span
-          animate={{ opacity: 1, y: 0 }}
-          className="truncate"
-          exit={reduceMotion ? undefined : { opacity: 0, y: -5 }}
-          initial={reduceMotion ? false : { opacity: 0, y: 5 }}
-          key={text}
-          transition={appMotion.list}
-        >
-          {text}
-        </motion.span>
-      </AnimatePresence>
+      <motion.span
+        animate={{ opacity: 1 }}
+        className="break-words"
+        initial={reduceMotion ? false : { opacity: 0.6 }}
+        key={text}
+        transition={appMotion.list}
+      >
+        {text}
+      </motion.span>
     </div>
   )
 }

@@ -21,7 +21,7 @@ export function OptionMenuHeader({ count, title, value }: { count: number; title
   return (
     <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
       <span className="t-caption text-muted-foreground">{title}</span>
-      <span className="ml-auto shrink-0 t-hint tabular-nums text-muted-foreground/50">{value ?? count}</span>
+      <span className="ml-auto shrink-0 t-hint tabular-nums text-muted-foreground">{value ?? count}</span>
     </div>
   )
 }
@@ -37,7 +37,7 @@ export function OptionMenuItem({
   label,
   onSelect,
   keepOpen = false,
-  descriptionLines = 1,
+  wrapDescription = false,
 }: {
   active: boolean
   description?: string
@@ -49,8 +49,9 @@ export function OptionMenuItem({
   onSelect: () => void
   /** Multi-setting popovers can keep the surface open between choices. */
   keepOpen?: boolean
-  /** Long decision hints may use two lines; all other menu rows stay dense. */
-  descriptionLines?: 1 | 2
+  /** A decision hint is read in full: it wraps instead of being cut, like the
+   * reason of an option that cannot be picked; all other rows stay on one line. */
+  wrapDescription?: boolean
 }) {
   return (
     <DropdownMenuItem
@@ -91,11 +92,10 @@ export function OptionMenuItem({
         </span>
         {description ? (
           <span
+            data-option-description
             className={cn(
               'block t-meta-sm text-muted-foreground',
-              disabled
-                ? 'whitespace-normal break-words'
-                : descriptionLines === 2 ? 'line-clamp-2' : 'truncate',
+              disabled || wrapDescription ? 'whitespace-normal break-words' : 'truncate',
             )}
           >
             {description}

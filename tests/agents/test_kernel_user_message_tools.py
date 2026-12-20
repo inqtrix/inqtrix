@@ -35,7 +35,7 @@ PLACEHOLDER = re.compile(r"\{tool:[a-z0-9_.]+\}")
 def _cases(tool_names) -> dict[str, dict]:
     canvas = build_canvas_context_section(CanvasContext(artifact_id="art_1", revision=2), tool_names=tool_names)
     return {
-        "deep": dict(depth="deep", tier="tief", prior_evidence_count=2, collection_catalog=CATALOG),
+        "deep": dict(tier="tief", prior_evidence_count=2, collection_catalog=CATALOG),
         "schnell": dict(tier="schnell"),
         "schnell_released": dict(tier="schnell", collection_catalog=CATALOG, knowledge_scope_picked=True),
         "gruendlich": dict(tier="gruendlich"),
@@ -166,7 +166,7 @@ def test_the_kernel_hands_the_users_pick_to_the_quick_tier_line(picked):
     )
     deps = SimpleNamespace(
         question="Was gilt?", answer_language=LANG, session_history="", artifact_registry=(),
-        last_response_form="", prior_evidence_count=0, memory_briefing="", autonomy="", depth="",
+        last_response_form="", prior_evidence_count=0, memory_briefing="", autonomy="",
         tier="schnell", collection_catalog=CATALOG, knowledge_scope_explicit=picked,
         context_sources_available=False, skills=[], attached_skills=(), time_zone="",
     )

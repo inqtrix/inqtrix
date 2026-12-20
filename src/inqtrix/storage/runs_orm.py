@@ -40,6 +40,7 @@ from sqlalchemy import (
     Index,
     Integer,
     MetaData,
+    SmallInteger,
     Table,
     Text,
     text,
@@ -102,6 +103,10 @@ runs = Table(
     ),
     Column("claimed_by", Text, nullable=True),
     Column("attempt", Integer, nullable=False, server_default=text("0")),
+    # Until when the claim's holder counts as alive, by the database clock
+    # (0109): the worker renews it with each heartbeat; NULL for a claim of a
+    # process that renews nothing. No index, so a renewal changes no index.
+    Column("lease_until", Float, nullable=True),
     Column("event_seq", Integer, nullable=False, server_default=text("0")),
     Column("created_at", Float, nullable=False),
     Column("started_at", Float, nullable=True),
@@ -130,6 +135,12 @@ runs = Table(
         "ix_runs_incognito_finished",
         "finished_at",
         postgresql_where=text("incognito"),
+    ),
+    # The run sweep's retention batches look up terminal runs by end time.
+    Index(
+        "ix_runs_terminal_finished",
+        "finished_at",
+        postgresql_where=text("status IN ('cancelled', 'completed', 'failed')"),
     ),
     Index(
         "uq_runs_import_owner_source",
@@ -191,6 +202,13 @@ run_events = Table(
     Column("type", Text, nullable=False),
     Column("created_at", Float, nullable=False),
     Column("data", JSON, nullable=False, server_default=text("'{}'")),
+    # The envelope of a row (0107): the version of its payload model, and the
+    # segment, the claim attempt and the call that wrote it. The last three
+    # stay NULL where no segment wrote the row, and on rows older than them.
+    Column("schema_version", SmallInteger, nullable=False, server_default=text("1")),
+    Column("segment_id", Text, nullable=True),
+    Column("attempt", Integer, nullable=True),
+    Column("invocation_id", Text, nullable=True),
 )
 """Per-run event log in emission order; ``(run_id, sequence)`` is the
 primary key and ``sequence`` is allocated from ``runs.event_seq`` so

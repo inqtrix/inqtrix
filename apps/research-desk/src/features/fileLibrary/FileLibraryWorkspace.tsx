@@ -79,6 +79,8 @@ import {
   type ClientOptions,
 } from '@/api/inqtrixClient'
 import { FilesPane, type FilesPaneAsks, type LevelEntry } from './FilesPane'
+import { UploadRefusal } from './UploadRefusal'
+import { splitByUploadLimit, type RefusedUpload } from './uploadLimit'
 import {
   indexBackedCollectionIds,
   indexVectorCount,
@@ -162,6 +164,7 @@ export function FileLibraryWorkspace({
   serverFileUpload,
   serverParserAvailable = false,
   retryServerUpload,
+  uploadLimitBytes,
   uploadRegistry,
   state,
 }: {
@@ -224,6 +227,10 @@ export function FileLibraryWorkspace({
   /** Uploads the ORIGINAL file to the server file store when the
    * backend advertises `features.files`; absent = local-only mode. */
   serverFileUpload?: ServerFileUpload
+  /** The size the server takes at most for one file
+   * (`capabilities.files.max_file_bytes`); a larger file never starts on
+   * its way. Absent: no limit is known. */
+  uploadLimitBytes?: number
   /** Whether a background server (MarkItDown) parse will deliver text for
    * uploaded files — decides who clears the per-row "Parsing…" badge (the
    * server-parse lifecycle, or the client parse itself). */
@@ -277,6 +284,7 @@ export function FileLibraryWorkspace({
   // answer where they should go. The count outlives the question, for the
   // title of the dialog while it fades.
   const [placing, setPlacing] = useState<File[] | null>(null)
+  const [refusedUpload, setRefusedUpload] = useState<RefusedUpload | null>(null)
   const placingCount = useRef(0)
   if (placing) placingCount.current = placing.length
   const [serverJobs, setServerJobs] = useState<Record<string, ServerCollectionJobState>>({})
@@ -989,8 +997,11 @@ export function FileLibraryWorkspace({
    * question where they should go. */
   const takeFiles = (files: File[], target: UploadTarget | null = hereTarget) => {
     if (files.length === 0) return
-    if (target) void ingestInto(files, target)
-    else setPlacing(files)
+    const { fitting, refused } = splitByUploadLimit(files, uploadLimitBytes)
+    setRefusedUpload(refused)
+    if (fitting.length === 0) return
+    if (target) void ingestInto(fitting, target)
+    else setPlacing(fitting)
   }
 
   const moveFile = useCallback(
@@ -1087,6 +1098,7 @@ export function FileLibraryWorkspace({
   } = useIndexingJobApi({
     apiKey: knowledgeSync?.apiKey,
     enabled: knowledgeSync !== null,
+    events: knowledgeSync?.events,
     onCancelled: (collectionId) => {
       clearServerJob(collectionId)
       const indexId = localIndexIdForCollection(collectionId)
@@ -1726,10 +1738,7 @@ export function FileLibraryWorkspace({
       return { controller, sync: { ...sync, signal: controller.signal } }
     }
 
-    // Incremental add: a built collection, SAME embedding model, and only new
-    // (pending) members — ingest just those into the existing collection. No
-    // full rebuild, no re-embedding of documents already present. (This closes
-    // the bug where docs added after the first build were never ingested.)
+    // With the same embedding model, only pending members need ingestion.
     if (index.serverCollectionId && sameModel && pendingEntries.length > 0) {
       const pendingAssets = pendingEntries.map((entry) => entry.asset)
       // The complete embedded set after this run = members already embedded
@@ -2087,7 +2096,7 @@ export function FileLibraryWorkspace({
     })
     setCreating(false)
   }
-  const handleNewCollection = () => dispatch({ sectionId: '', title: t.fileLibrary.newCollectionTitle, type: 'createFileLibrarySection' })
+  const handleNewCollection = (title: string) => dispatch({ sectionId: '', title, type: 'createFileLibrarySection' })
 
   // The open file: its sheet beside the list and, on demand, its large view.
   // The local record carries the text read from the file; the original comes
@@ -2373,6 +2382,13 @@ export function FileLibraryWorkspace({
             canRetryUpload={canRetryUpload}
             collections={collectionEntries}
             deletionNotice={deletionNotice}
+            uploadRefusal={(
+              <UploadRefusal
+                className="inqtrix-page-column mb-2"
+                onDismiss={() => setRefusedUpload(null)}
+                refused={refusedUpload}
+              />
+            )}
             files={levelFiles}
             groups={groupEntries}
             hint={readyUploads.length > 0 ? (
@@ -2410,7 +2426,7 @@ export function FileLibraryWorkspace({
             onLevel={setActive}
             onMoveFile={moveFile}
             onNewCollection={handleNewCollection}
-            onNewGroup={(sectionId) => dispatch({ sectionId, title: t.fileLibrary.newGroupTitle, type: 'createFileGroup' })}
+            onNewGroup={(sectionId, title) => dispatch({ sectionId, title, type: 'createFileGroup' })}
             onOpenFile={openFile}
             onRenameCollection={(sectionId, title) => dispatch({ sectionId, title, type: 'renameFileLibrarySection' })}
             onRenameFile={renameFile}
@@ -2731,7 +2747,9 @@ export function FileLibraryWorkspace({
         open={placing !== null}
         title={countLabel(placingCount.current, t.resources.placeTitleOne, t.resources.placeTitle)}
       >
-        <p className="t-body text-foreground">{t.resources.placeBody}</p>
+        <p className="t-body text-foreground">
+          {countLabel(placingCount.current, t.resources.placeBodyOne, t.resources.placeBody)}
+        </p>
         <div className="mt-3 flex flex-col gap-0.5" data-place-targets>
           {moveTargets.map((target) => (
             <Button

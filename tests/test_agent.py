@@ -732,6 +732,7 @@ class TestResearchAgentConstruction:
         assert prompt_tokens == 0
         assert completion_tokens == 0
 
+    @pytest.mark.usefixtures("standalone_provider_calls")
     def test_custom_llm_without_models_gets_configured_model_metadata(self):
         class DummyLLM(LLMProvider):
             def __init__(self):
@@ -804,6 +805,14 @@ class TestResearchAgentConstruction:
             settings,
             cancel_event,
         ):
+            from inqtrix.auth.principal import ANONYMOUS_PRINCIPAL
+            from inqtrix.harness.contracts.budget import (
+                BudgetPurpose, current_budget_guard, current_budget_purpose, current_capacity_subject,
+            )
+
+            assert current_capacity_subject() == ANONYMOUS_PRINCIPAL
+            assert current_budget_purpose() is BudgetPurpose.AGENT_TURN
+            assert current_budget_guard() is not None
             progress_queue.put(("progress", "Schritt 1"))
             return {"answer": "Hallo Welt"}
 
@@ -1058,3 +1067,25 @@ def test_metrics_carry_the_evidence_budget_cut_of_the_answer() -> None:
     clean["result_state"] = {"answer": "Die Antwort", "round": 1, "final_confidence": 8}
     untouched = ResearchResult.from_raw(clean).metrics
     assert (untouched.omitted_evidence_record_count, untouched.omitted_evidence_query_count) == (0, 0)
+
+
+def test_library_research_keeps_the_calling_runs_budget(monkeypatch):
+    import inqtrix.graph as graph
+    from inqtrix.harness.contracts.budget import (
+        BudgetPurpose, bind_budget_guard, bind_budget_purpose, current_budget_guard,
+        current_budget_purpose, current_capacity_subject,
+    )
+
+    guard, actor = object(), object()
+
+    def run(question, **kwargs):
+        assert current_budget_guard() is guard and current_capacity_subject() is actor
+        assert current_budget_purpose() is BudgetPurpose.REVIEW
+        return {"answer": "Hallo Welt"}
+
+    monkeypatch.setattr(graph, "run", run)
+    agent = ResearchAgent(AgentConfig())
+    settings = AgentSettings()
+    monkeypatch.setattr(agent, "_ensure_initialised", lambda: (None, create_default_strategies(settings), settings))
+    with bind_budget_guard(guard, subject=actor), bind_budget_purpose(BudgetPurpose.REVIEW):
+        assert agent.research("Frage").answer == "Hallo Welt"

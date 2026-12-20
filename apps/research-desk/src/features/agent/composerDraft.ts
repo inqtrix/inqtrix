@@ -1,6 +1,7 @@
 import type { JSONContent } from '@tiptap/core'
 import { useMemo, type Dispatch, type SetStateAction } from 'react'
 
+import { COMMAND_PILL_NAME } from '@/features/composer'
 import type { AgentResponseForm } from './AgentComposer'
 import type { AgentCanvasCommentDraft } from './canvas/commentQueue'
 import {
@@ -21,6 +22,8 @@ import {
  * the menus and the empty-state examples read and write.
  */
 export type AgentComposerDraft = {
+  checkpoint?: import('./budget/Checkpoint').CheckpointDraft
+  inputTarget?: import('./sessionInputs').InputTarget
   /** Selection comments queued for the next submission. */
   canvasCommentQueue: AgentCanvasCommentDraft[]
   /** The composer document, capsules included; null before the first edit. */
@@ -48,6 +51,22 @@ export function emptyAgentComposerDraft(): AgentComposerDraft {
     skillIds: [],
     sourcePolicy: { ...DEFAULT_AGENT_SOURCE_POLICY },
   }
+}
+
+/** Whether the user typed or attached something not sent yet: *question* is
+ * the draft's plain text (`agentDraftQuestion`). A reload of the page would
+ * lose it, since the draft lives only in the desk's state; the run setup
+ * alone is no such work. */
+export function hasUnsentAgentDraft(question: string, draft: AgentComposerDraft): boolean {
+  return draft.checkpoint !== undefined || question.trim() !== ''
+    || draft.pinnedCanvasArtifactId !== null
+    || Boolean(draft.doc?.content?.some((block) => block.content?.some((node) =>
+      node.type === COMMAND_PILL_NAME && (node.attrs?.pillTyped
+        || !['knowledge', 'responseForm'].includes(node.attrs?.pillKind)))))
+    || draft.canvasCommentQueue.length > 0
+    || draft.reportIds.length > 0
+    || draft.ruleIds.length > 0
+    || draft.skillIds.length > 0
 }
 
 /** A setter for ONE field of the draft with the `useState` contract: a

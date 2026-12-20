@@ -23,6 +23,7 @@ import { SectionIntro, SettingsFact, SettingsSection } from '@/components/ui/set
 import { useLocale } from '@/i18n/LocaleProvider'
 import { countLabel } from '@/i18n/plural'
 import type { TranslationDictionary } from '@/i18n/translations'
+import { formatAuditTime } from './auditParts'
 import { deriveSystemFeatureRows } from './adminModel'
 import { intlLocale } from '@/lib/time'
 
@@ -100,6 +101,7 @@ export function SystemStatusPanel({
   const features = deriveSystemFeatureRows(capabilities?.features, runtime).filter(
     (feature) => feature.key !== 'openapi',
   )
+  const latest = runtime?.capacity_events?.[0]
   const openapiOn = runtime?.api.openapi ?? capabilities?.features.openapi ?? false
   const unavailable = <RuntimeUnavailable error={runtimeError} status={runtimeStatus} />
 
@@ -137,6 +139,18 @@ export function SystemStatusPanel({
             <SettingsFact label={s.runStore}>
               <Code value={runtime.runs.store} />
             </SettingsFact>
+            {runtime.capacity_events !== undefined ? (
+              <SettingsFact label={s.capacity.label}>
+                {latest ? (
+                  <Parts>
+                    <State tone={latest.state === 'recovered' ? 'done' : 'attention'}>
+                      {s.capacity.reasons[latest.reason].title}
+                    </State>
+                    <Note>{s.capacity.states[latest.state]} · {formatAuditTime(latest.at, locale)}</Note>
+                  </Parts>
+                ) : runtime.capacity_events === null ? s.capacity.unavailable : s.capacity.empty}
+              </SettingsFact>
+            ) : null}
             <SettingsFact label={s.runQueue}>
               <Parts>
                 <Code value={runtime.runs.queue} />

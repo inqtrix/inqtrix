@@ -1091,6 +1091,17 @@ class MemoryKnowledgeStore:
             id_of=lambda d: d.id,
         )
 
+    async def citation_document_headers(
+        self, ids: set[str],
+    ) -> dict[str, tuple[KnowledgeCollection, str | None]]:
+        """Only the parent and revision are needed to authorize a saved citation."""
+        with self._lock:
+            return {
+                key: (self._collections[doc.collection_id], doc.active_revision_id)
+                for key in ids if (doc := self._documents.get(key)) is not None
+                and doc.lifecycle_status == "active" and doc.collection_id in self._collections
+            }
+
     async def get_document(self, document_id: str) -> KnowledgeDocument:
         """Return one document or raise :class:`DocumentNotFound`."""
         with self._lock:

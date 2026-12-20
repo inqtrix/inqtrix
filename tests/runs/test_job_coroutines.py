@@ -78,30 +78,34 @@ def test_embedding_callbacks_leave_the_loop() -> None:
     assert seen["batch"] != loop_thread
 
 
+@pytest.mark.usefixtures("standalone_provider_calls")
 def test_a_rate_limit_wait_reports_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_providers_embeddings import _provider, _scrambled
+
     seen: dict[str, int] = {}
-    attempts: list[int] = []
+    attempts = []
 
     class RateLimited(Exception):
         status_code = 429
 
-    def embed(texts: list[str]) -> list[list[float]]:
-        attempts.append(1)
+    def respond(model, texts):
+        attempts.append(texts)
         if len(attempts) == 1:
             raise RateLimited("slow down")
-        return [[0.0] for _ in texts]
+        return _scrambled(model, texts)
 
-    monkeypatch.setattr(embedding_batches, "_rate_limit_wait_seconds", lambda exc: 0.0)
+    monkeypatch.setattr("inqtrix.providers.base._retry_delay_seconds", lambda *_: 0.01)
+    provider, _ = _provider(respond)
 
     async def scenario() -> Any:
         return await embedding_batches.embed_in_slices(
             ["one"],
-            embed_fn=embed,
+            embed_fn=provider.embed_documents,
             on_wait=lambda number, total: seen.__setitem__("wait", threading.get_ident()),
         )
 
     _vectors, loop_thread = _on_the_loop(scenario)
-
+    assert attempts == [["one"], ["one"]]
     assert seen["wait"] != loop_thread
 
 

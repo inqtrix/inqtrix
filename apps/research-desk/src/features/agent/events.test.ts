@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEMO_OPERATION_DESCRIPTORS } from './demoOperationDescriptors'
+import { PUBLISHED_EVENT_CATALOG } from './eventCatalog.fixture'
+import { registerEventCatalog } from './presentation/eventRenderers'
 import { registerOperationDescriptors } from './presentation/operationDescriptors'
 
-import { applyAgentRunEvent, RETIRED_AGENT_EVENT_TYPES } from './events'
-import { agentRunFromSummary } from './model'
+import { applyRunEnvelope, RETIRED_AGENT_EVENT_TYPES } from './events'
+import { agentRunFromSummary, draftRevisionToRead, withAnswerDraftText } from './model'
 import type { ResearchRunEvent, ResearchRunSummary } from '@/features/researchRuns/types'
 
 function summary(overrides: Partial<ResearchRunSummary> = {}): ResearchRunSummary {
@@ -40,17 +42,17 @@ function event(
 beforeEach(() => registerOperationDescriptors(DEMO_OPERATION_DESCRIPTORS))
 afterEach(() => registerOperationDescriptors([]))
 
-describe('applyAgentRunEvent', () => {
+describe('applyRunEnvelope', () => {
   it('marks a run whose person took the partial state at the limit', () => {
     const base = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    const partial = applyAgentRunEvent(base, event(1, 'inqtrix.agent.limit.decided', { choice: 'partial', state: 'decided' }))
+    const partial = applyRunEnvelope(base, event(1, 'inqtrix.agent.limit.decided', { choice: 'partial', state: 'decided' }))
     expect(partial.partialResult).toBe(true)
-    const cancelled = applyAgentRunEvent(base, event(1, 'inqtrix.agent.limit.decided', { choice: 'cancel', state: 'decided' }))
+    const cancelled = applyRunEnvelope(base, event(1, 'inqtrix.agent.limit.decided', { choice: 'cancel', state: 'decided' }))
     expect(cancelled.partialResult).not.toBe(true)
   })
 
   it('keeps the reason a cancelled run ended with', () => {
-    const ended = applyAgentRunEvent(
+    const ended = applyRunEnvelope(
       agentRunFromSummary(summary({ mode: 'agent_kernel' })),
       event(1, 'inqtrix.run.cancelled', {
         status: 'cancelled',
@@ -64,9 +66,20 @@ describe('applyAgentRunEvent', () => {
     expect(ended.cancelReason).toBe('workflow_contract_changed')
   })
 
+  it('preserves the precise budget refusal in both streamed and stored runs', () => {
+    const error = { type: 'budget_exhausted', message: 'Price unavailable', code: 'price_unknown' }
+    const streamed = applyRunEnvelope(
+      agentRunFromSummary(summary({ mode: 'agent_kernel' })),
+      event(1, 'inqtrix.run.failed', { error }),
+    )
+    const stored = agentRunFromSummary(summary({ mode: 'agent_kernel', status: 'failed', error }))
+    expect(streamed.errorCode).toBe('price_unknown')
+    expect(stored.errorCode).toBe('price_unknown')
+  })
+
   it('retains the same typed model failure through SSE and stored run loading', () => {
     const error = { type: 'model_tool_arguments', message: 'Invalid provider arguments.' }
-    const streamed = applyAgentRunEvent(
+    const streamed = applyRunEnvelope(
       agentRunFromSummary(summary({ mode: 'agent_kernel' })),
       event(1, 'inqtrix.run.failed', { error }),
     )
@@ -77,42 +90,95 @@ describe('applyAgentRunEvent', () => {
     expect(stored.error).toBe('Invalid provider arguments.')
   })
 
-  it('advances phase and station, never backwards on a phase off the kernel line', () => {
+  it('reads a stored run\'s phase row as its one phase with its heading, by the row\'s first version', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    expect(record.station).toBe('intake')
-    // A stored mission run's own phases keep the station the run reached.
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.phase.changed', { phase: 'planning' }))
-    expect(record.phase).toBe('planning')
-    expect(record.station).toBe('intake')
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
-    expect(record.station).toBe('execution')
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.agent.phase.changed', { phase: 'done' }))
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
+    record = applyRunEnvelope(record, { ...event(2, 'inqtrix.agent.phase.changed', { phase: 'done' }), schema_version: 1 })
+
     expect(record.phase).toBe('done')
-    expect(record.station).toBe('execution')
+    expect(record.stepLog.map((entry) => [entry.kind, entry.phase])).toEqual([['phase', 'execution'], ['phase', 'done']])
+    expect(record.phases).toBeUndefined()
+  })
+
+  it('reads a phase row of the second version as where one declared phase stands', () => {
+    let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
+    const changed = (sequence: number, data: Record<string, unknown>): ResearchRunEvent => (
+      { ...event(sequence, 'inqtrix.agent.phase.changed', data), schema_version: 2 }
+    )
+    record = applyRunEnvelope(record, changed(1, { phase_id: 'research', state: 'active', count: 0, total: 1, started_at: 10 }))
+    record = applyRunEnvelope(record, changed(2, { phase_id: 'read_evidence', state: 'active', count: 0, total: 1 }))
+    record = applyRunEnvelope(record, changed(3, { phase_id: 'research', state: 'done', count: 1, total: 1, started_at: 10, finished_at: 12 }))
+
+    expect(record.phases).toEqual([
+      { phase_id: 'research', state: 'done', count: 1, total: 1, started_at: 10, finished_at: 12, openedSeq: 1 },
+      { phase_id: 'read_evidence', state: 'active', count: 0, total: 1, started_at: null, finished_at: null, openedSeq: 2 },
+    ])
+    // No heading and no run phase from a phase of the workflow.
+    expect(record.stepLog).toEqual([])
+    expect(record.phase).toBe('intake')
+  })
+
+  it('reads a phase its row ended stopped as stopped, and a research child\'s stop as its last counts', () => {
+    let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
+    record = applyRunEnvelope(record, {
+      ...event(1, 'inqtrix.agent.phase.changed', { phase_id: 'write', state: 'active', started_at: 10 }), schema_version: 2,
+    })
+    record = applyRunEnvelope(record, {
+      ...event(2, 'inqtrix.agent.phase.changed', { phase_id: 'write', state: 'stopped', started_at: 10, finished_at: 14 }),
+      schema_version: 2,
+    })
+    expect(record.phases).toEqual([
+      { phase_id: 'write', state: 'stopped', count: null, total: null, started_at: 10, finished_at: 14, openedSeq: 1 },
+    ])
+    // The child's row of its stop carries the searches of the round it stopped in.
+    const child = (sequence: number, state: string, queries: number) => event(sequence, 'inqtrix.agent.child.progress', {
+      child_run_id: 'run_child', task_id: 'call_1', event_type: 'inqtrix.agent.phase.changed',
+      phase_id: 'search', state, counts: { rounds: 0, queries },
+    })
+    record = applyRunEnvelope(record, child(3, 'active', 0))
+    record = applyRunEnvelope(record, child(4, 'stopped', 1))
+    expect(record.children.run_child?.counts).toEqual({ rounds: 0, queries: 1 })
+  })
+
+  it('takes the run\'s snapshot from the event that carries it, not from a row of its own', () => {
+    let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
+    const snapshot = { current_node: 'agent_kernel', phase: 'execution', phases: [{ phase_id: 'research', state: 'active' }] }
+    record = applyRunEnvelope(record, {
+      ...event(1, 'inqtrix.agent.phase.changed', { phase_id: 'research', state: 'active', snapshot }),
+      schema_version: 2,
+    })
+
+    expect(record.snapshot).toEqual(snapshot)
+    expect(record.phase).toBe('execution')
+    // A child's row carries the child's snapshot, never the parent's.
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.child.progress', {
+      child_run_id: 'run_child', task_id: 'call_1', snapshot: { current_node: 'search' },
+    }))
+    expect(record.snapshot).toEqual(snapshot)
   })
 
   it('ignores replayed frames (sequence gate)', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(5, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
-    const replay = applyAgentRunEvent(record, event(5, 'inqtrix.agent.phase.changed', { phase: 'intake' }))
+    record = applyRunEnvelope(record, event(5, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
+    const replay = applyRunEnvelope(record, event(5, 'inqtrix.agent.phase.changed', { phase: 'intake' }))
     expect(replay).toBe(record)
-    expect(replay.station).toBe('execution')
+    expect(replay.phase).toBe('execution')
   })
 
   it('flips stale flags on control-row signals instead of copying payloads', () => {
     let record = agentRunFromSummary(summary())
     record = { ...record, approvalsStale: false, clarificationsStale: false }
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.approval.requested', { approval_id: 'a1', kind: 'tool' }))
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.approval.requested', { approval_id: 'a1', kind: 'tool' }))
     expect(record.approvalsStale).toBe(true)
     expect(record.approvals).toEqual([])
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.clarification.requested', { clarification_id: 'c1' }))
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.clarification.requested', { clarification_id: 'c1' }))
     expect(record.clarificationsStale).toBe(true)
   })
 
   it('keeps a stored plan line, auto-approval included, as its own entry', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.plan.proposed', { plan_id: 'p1', version: 1 }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.plan.revised', { version: 2, auto_approved: true }))
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.plan.proposed', { plan_id: 'p1', version: 1 }))
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.plan.revised', { version: 2, auto_approved: true }))
     expect(record.stepLog.map((entry) => [entry.kind, entry.version, entry.autoApproved])).toEqual([
       ['plan', 1, false],
       ['plan', 2, true],
@@ -121,7 +187,7 @@ describe('applyAgentRunEvent', () => {
 
   it('reads the artifacts again on a stored patch proposal, with no line of its own', () => {
     const record = { ...agentRunFromSummary(summary()), artifactsStale: false }
-    const after = applyAgentRunEvent(record, event(1, 'inqtrix.agent.patch.proposed', { patch_id: 'p1' }))
+    const after = applyRunEnvelope(record, event(1, 'inqtrix.agent.patch.proposed', { patch_id: 'p1' }))
     expect(after.artifactsStale).toBe(true)
     expect(after.stepLog).toEqual([])
   })
@@ -144,7 +210,7 @@ describe('applyAgentRunEvent', () => {
         decidedAt: null,
       }],
     }
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.approval.decided', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.approval.decided', {
       approval_id: 'apr-tool',
       status: 'approved',
     }))
@@ -158,17 +224,17 @@ describe('applyAgentRunEvent', () => {
     // the outcome line say what their events said.
     let record = agentRunFromSummary(summary())
     const before = record.stepLog
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.task.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.task.started', {
       task_id: 't1', ordinal: 0, tool_kind: 'web_research', attempt: 1, title: 'Marktlage erfassen',
     }))
     expect(record.stepLog).not.toBe(before)
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.child.progress', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.child.progress', {
       task_id: 't1',
       child_run_id: 'run_child_1',
       snapshot: { current_node: 'search' },
     }))
     expect(record.children.run_child_1.snapshot?.current_node).toBe('search')
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.agent.task.finished', {
+    record = applyRunEnvelope(record, event(3, 'inqtrix.agent.task.finished', {
       task_id: 't1',
       title: 'Marktlage erfassen',
       status: 'completed',
@@ -187,7 +253,7 @@ describe('applyAgentRunEvent', () => {
 
   it('marks failed tasks with their error and outcome', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.task.failed', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.task.failed', {
       task_id: 't2',
       status: 'failed',
       error: 'Deadline erreicht',
@@ -199,18 +265,18 @@ describe('applyAgentRunEvent', () => {
 
   it('keeps cancellation requested on the start line until the task settles', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.task.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.task.started', {
       task_id: 't-cancel',
       attempt: 1,
     }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.task.cancel_requested', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.task.cancel_requested', {
       task_id: 't-cancel',
       status: 'cancel_requested',
     }))
     expect(record.stepLog.map((entry) => [entry.kind, entry.status])).toEqual([
       ['task_started', 'cancel_requested'],
     ])
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.agent.task.finished', {
+    record = applyRunEnvelope(record, event(3, 'inqtrix.agent.task.finished', {
       task_id: 't-cancel',
       status: 'cancelled',
     }))
@@ -219,7 +285,7 @@ describe('applyAgentRunEvent', () => {
 
   it('keeps insufficient evidence distinct from failure and completion', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.task.finished', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.task.finished', {
       task_id: 't3',
       status: 'insufficient_evidence',
       error: 'Only one source met the evidence contract.',
@@ -245,13 +311,13 @@ describe('applyAgentRunEvent', () => {
     // An unknown type adds no line and no signal; each retired type does.
     const before = agentRunFromSummary(summary())
     for (const [index, type] of [...RETIRED_AGENT_EVENT_TYPES].entries()) {
-      const after = applyAgentRunEvent({ ...before, artifactsStale: false }, event(index + 1, type, {
+      const after = applyRunEnvelope({ ...before, artifactsStale: false }, event(index + 1, type, {
         task_id: 't1', version: 1,
       }))
       const changed = after.stepLog.length > 0 || after.artifactsStale
       expect(changed || type === 'inqtrix.agent.task.cancel_requested', type).toBe(true)
     }
-    const unknown = applyAgentRunEvent({ ...before, artifactsStale: false }, event(99, 'inqtrix.agent.unheard_of', {
+    const unknown = applyRunEnvelope({ ...before, artifactsStale: false }, event(99, 'inqtrix.agent.unheard_of', {
       task_id: 't1',
     }))
     expect([unknown.stepLog, unknown.artifactsStale]).toEqual([[], false])
@@ -259,7 +325,7 @@ describe('applyAgentRunEvent', () => {
 
   it('keeps identity-only child progress in preparing state and consumes its projection', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.child.progress', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.child.progress', {
       task_id: 't1',
       child_run_id: 'run_child_1',
       snapshot: {},
@@ -296,7 +362,7 @@ describe('applyAgentRunEvent', () => {
       artifacts: { art1: cached },
       artifactsStale: false,
     }
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.artifact.updated', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.artifact.updated', {
       artifact_id: 'art1',
       revision: 3,
       updated_by: 'agent',
@@ -309,55 +375,31 @@ describe('applyAgentRunEvent', () => {
     expect(record.artifactsStale).toBe(true)
   })
 
-  it('publishes answer deltas into one Markdown artifact and detects gaps', () => {
+  it('publishes an answer whose text the artifact brings: writing from its start, fetched once it is ready', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.answer.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.answer.started', {
       artifact_id: 'art-answer',
       publication_id: 'pub-answer',
       status: 'writing',
     }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.output_text.delta', {
-      artifact_id: 'art-answer',
-      publication_id: 'pub-answer',
-      offset: 0,
-      delta: '**Preis:** ',
-    }))
-    const firstBytes = new TextEncoder().encode('**Preis:** ').byteLength
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.output_text.delta', {
-      artifact_id: 'art-answer',
-      publication_id: 'pub-answer',
-      offset: firstBytes,
-      delta: '5 €',
-    }))
-
     expect(record.artifacts['art-answer']).toMatchObject({
-      contentMarkdown: '**Preis:** 5 €',
+      contentMarkdown: '',
       publicationId: 'pub-answer',
       status: 'writing',
     })
+    expect(record.artifactsStale).toBe(false)
 
-    const gapped = applyAgentRunEvent(record, event(4, 'inqtrix.output_text.delta', {
+    const ready = applyRunEnvelope(record, event(2, 'inqtrix.answer.ready', {
       artifact_id: 'art-answer',
       publication_id: 'pub-answer',
-      offset: 999,
-      delta: 'untrusted gap',
-    }))
-    expect(gapped.artifacts['art-answer'].contentMarkdown).toBe('**Preis:** 5 €')
-    expect(gapped.artifactsStale).toBe(true)
-    // The gap is remembered on the artifact so the list refetch at settle
-    // never keeps the truncated stream as the finished answer.
-    expect(gapped.artifacts['art-answer'].publicationGap).toBe(true)
-
-    const ready = applyAgentRunEvent(gapped, event(5, 'inqtrix.answer.ready', {
-      artifact_id: 'art-answer',
-      publication_id: 'pub-answer',
+      bytes: 16,
       status: 'ready',
     }))
     expect(ready.artifacts['art-answer']).toMatchObject({
-      contentMarkdown: '**Preis:** 5 €',
       publicationNeedsReconcile: true,
       status: 'ready',
     })
+    // The finished body and its references come with the artifact's fetch.
     expect(ready.artifactsStale).toBe(true)
   })
 
@@ -366,14 +408,14 @@ describe('applyAgentRunEvent', () => {
       ...agentRunFromSummary(summary()),
       artifactsStale: false,
     }
-    const signalled = applyAgentRunEvent(record, event(
+    const signalled = applyRunEnvelope(record, event(
       1,
       'inqtrix.agent.artifact.created',
       { artifact_id: 'art-answer', kind: 'answer', revision: 1 },
     ))
     expect(signalled.artifactsStale).toBe(false)
 
-    const failed = applyAgentRunEvent(signalled, event(
+    const failed = applyRunEnvelope(signalled, event(
       2,
       'inqtrix.run.failed',
       { error: { message: 'publication failed', type: 'server_error' } },
@@ -383,11 +425,11 @@ describe('applyAgentRunEvent', () => {
 
   it('maps waiting and terminal run events onto the status', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.run.waiting', { status: 'waiting_for_approval' }))
+    record = applyRunEnvelope(record, event(1, 'inqtrix.run.waiting', { status: 'waiting_for_approval' }))
     expect(record.status).toBe('waiting_for_approval')
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.run.waiting', { status: 'waiting_for_input' }))
+    record = applyRunEnvelope(record, event(2, 'inqtrix.run.waiting', { status: 'waiting_for_input' }))
     expect(record.status).toBe('waiting_for_input')
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.run.completed', { status: 'completed' }))
+    record = applyRunEnvelope(record, event(3, 'inqtrix.run.completed', { status: 'completed' }))
     expect(record.status).toBe('completed')
     expect(record.artifactsStale).toBe(true)
     expect(record.finishedAt).toBe('2023-11-14T22:15:03.000Z')
@@ -396,21 +438,36 @@ describe('applyAgentRunEvent', () => {
 
   it('starts the run stopwatch from the live boundary when the queued summary had no start', () => {
     let record = agentRunFromSummary(summary({ started_at: null }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.run.started'))
-    record = applyAgentRunEvent(record, event(9, 'inqtrix.run.completed'))
+    record = applyRunEnvelope(record, event(1, 'inqtrix.run.started'))
+    record = applyRunEnvelope(record, event(9, 'inqtrix.run.completed'))
 
     expect(record.startedAt).toBe('2023-11-14T22:15:01.000Z')
     expect(record.elapsedSeconds).toBe(8)
   })
 
+  it('times only the latest queue interval across a resume and a summary refresh', () => {
+    const current = agentRunFromSummary(summary({ status: 'queued', queue_position: 17, timing: {
+      active_seconds: 45, waiting_seconds: 12, queued_seconds: 90, total_seconds: 147,
+      segment_count: 2, resume_count: 1, current_segment_id: 'seg2', queued_since: 1_700_000_052,
+    } }))
+    expect(current.queuedSince).toBe(1_700_000_052)
+    const working = applyRunEnvelope(current, event(1, 'inqtrix.run.resumed'))
+    expect(working.queuedSince).toBeUndefined()
+    const parked = applyRunEnvelope(working, event(2, 'inqtrix.run.waiting', { status: 'waiting_for_input' }))
+    const queued = applyRunEnvelope(parked, event(3, 'inqtrix.run.queued', { queue_position: 2, resumed: true }))
+    expect(queued.waitingSince).toBeUndefined()
+    expect(queued.queuedSince).toBe(1_700_000_103)
+    expect(queued.queuePosition).toBe(2)
+  })
+
   it('marks a resumed segment running without replacing the first start', () => {
     let record = agentRunFromSummary(summary())
     const firstStartedAt = record.startedAt
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.run.queued', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.run.queued', {
       resumed: true,
       segment_id: 'seg_agent_1_2',
     }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.run.resumed', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.run.resumed', {
       status: 'running',
       segment_id: 'seg_agent_1_2',
       segment_ordinal: 2,
@@ -426,7 +483,7 @@ describe('applyAgentRunEvent', () => {
       finished_at: 1_700_000_078,
       status: 'completed',
     }))
-    record = applyAgentRunEvent(record, event(9, 'inqtrix.run.completed'))
+    record = applyRunEnvelope(record, event(9, 'inqtrix.run.completed'))
 
     expect(record.finishedAt).toBe('2023-11-14T22:14:38.000Z')
     expect(record.elapsedSeconds).toBe(77)
@@ -434,7 +491,7 @@ describe('applyAgentRunEvent', () => {
 
   it('maps kernel tool events onto the ONE activity-step protocol', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.tool.started', {
       tool: 'web_instant',
       tool_call_id: 'call_1',
       args_preview: 'WM 2026 Spielplan',
@@ -455,7 +512,7 @@ describe('applyAgentRunEvent', () => {
     })
 
     // finished SETTLES the same row (no second line) and keeps the query.
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.tool.finished', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.tool.finished', {
       tool: 'web_instant',
       tool_call_id: 'call_1',
       status: 'success',
@@ -468,34 +525,15 @@ describe('applyAgentRunEvent', () => {
     })
   })
 
-  it('keeps one live row per read document even when two share a title', () => {
-    let record = agentRunFromSummary(summary())
-    const reading = (sequence: number, documentId: string, status: string, current: number, total: number) =>
-      event(sequence, 'inqtrix.agent.activity', {
-        kind: 'reading', operation: 'document_analysis', phase: 'execution', task_id: 't1',
-        activity_id: `t1:document-analysis:${documentId}`, detail: 'Vertrag',
-        document_id: documentId, status, current, total,
-      })
-    record = applyAgentRunEvent(record, reading(1, 'kd_1', 'started', 1, 4))
-    record = applyAgentRunEvent(record, reading(2, 'kd_2', 'started', 1, 8))
-    record = applyAgentRunEvent(record, reading(3, 'kd_1', 'completed', 4, 4))
-    const rows = record.stepLog.filter((item) => item.kind === 'activity')
-    expect(rows).toHaveLength(2)
-    expect(rows.map((row) => [row.status, row.current, row.total])).toEqual([
-      ['completed', 4, 4],
-      ['started', 1, 8],
-    ])
-  })
-
   it('settles a tool row by its call id and keeps the document it read', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.tool.started', {
       tool: 'read_canvas',
       tool_call_id: 'call_2',
       args_preview: '',
       artifact_id: 'art_1',
     }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.tool.finished', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.tool.finished', {
       tool: 'read_canvas',
       tool_call_id: 'call_2',
       status: 'error',
@@ -508,17 +546,17 @@ describe('applyAgentRunEvent', () => {
 
   it('settles the calls a stopped run had open as stopped, never as done', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.tool.started', {
       tool: 'web_instant', tool_call_id: 'call_read', args_preview: '',
     }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.tool.started', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.tool.started', {
       tool: 'read_canvas', tool_call_id: 'call_write', args_preview: '',
     }))
     // The end of the stopped run ends both: one cut off, one that may have taken effect.
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.agent.tool.finished', {
+    record = applyRunEnvelope(record, event(3, 'inqtrix.agent.tool.finished', {
       tool: 'web_instant', tool_call_id: 'call_read', status: 'cancelled',
     }))
-    record = applyAgentRunEvent(record, event(4, 'inqtrix.agent.tool.finished', {
+    record = applyRunEnvelope(record, event(4, 'inqtrix.agent.tool.finished', {
       tool: 'read_canvas', tool_call_id: 'call_write', status: 'outcome_unknown',
     }))
     const rows = record.stepLog.filter((item) => item.kind === 'activity')
@@ -530,7 +568,7 @@ describe('applyAgentRunEvent', () => {
 
   it('shows no preview for a legacy JSON args_preview without a query, never its id', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.tool.started', {
       tool: 'read_research_report',
       tool_call_id: 'call_r',
       args_preview: '{"report_id": "run_8198"}',
@@ -540,7 +578,7 @@ describe('applyAgentRunEvent', () => {
 
   it('unwraps a legacy JSON args_preview to the bare query', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.tool.started', {
       tool: 'search_project_knowledge',
       tool_call_id: 'call_3',
       args_preview: '{"query": "Compliance-Last Anbieter"}',
@@ -553,17 +591,17 @@ describe('applyAgentRunEvent', () => {
 
   it('settles a tool row across a phase flip and by bare call id', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.tool.started', {
       tool: 'web_instant',
       tool_call_id: 'call_9',
       args_preview: 'Marktlage',
     }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.phase.changed', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.phase.changed', {
       phase: 'done', previous_phase: 'execution',
     }))
     // finished after the phase flip AND with a lost tool name: the call
     // id alone must settle the SAME row.
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.agent.tool.finished', {
+    record = applyRunEnvelope(record, event(3, 'inqtrix.agent.tool.finished', {
       tool: '',
       tool_call_id: 'call_9',
       status: 'success',
@@ -583,12 +621,12 @@ describe('applyAgentRunEvent', () => {
 
   it('settles still-running tool rows at a terminal run event', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.tool.started', {
       tool: 'web_instant',
       tool_call_id: 'call_10',
       args_preview: 'Abbruch mitten im Call',
     }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.run.failed', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.run.failed', {
       error: { code: 'iteration_limit', message: 'Limit erreicht.' },
     }))
     const rows = record.stepLog.filter((item) => item.kind === 'activity')
@@ -598,12 +636,12 @@ describe('applyAgentRunEvent', () => {
 
   it.each(['write_todos', 'ask_user'])('keeps %s completions off the activity log even without a reply name', (tool) => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.tool.started', {
       tool,
       tool_call_id: 'call_4',
       args_preview: '{"todos": []}',
     }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.tool.finished', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.tool.finished', {
       tool: '', tool_call_id: 'call_4', status: 'error',
     }))
     expect(record.stepLog).toHaveLength(0)
@@ -612,7 +650,7 @@ describe('applyAgentRunEvent', () => {
 
   it('does not invent a search from an anonymous orphan completion', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.finished', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.tool.finished', {
       tool: '', tool_call_id: 'unseen_call', status: 'error',
     }))
     expect(record.stepLog).toHaveLength(0)
@@ -621,265 +659,71 @@ describe('applyAgentRunEvent', () => {
 
   it('reads structured run.failed errors with the legacy message fallback', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.run.failed', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.run.failed', {
       error: { code: 'iteration_limit', message: 'Der Lauf hat sein Schritt-Limit erreicht.' },
     }))
     expect(record.status).toBe('failed')
     expect(record.error).toBe('Der Lauf hat sein Schritt-Limit erreicht.')
 
     let legacy = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    legacy = applyAgentRunEvent(legacy, event(1, 'inqtrix.run.failed', {
+    legacy = applyRunEnvelope(legacy, event(1, 'inqtrix.run.failed', {
       message: 'Serverfehler.',
     }))
     expect(legacy.error).toBe('Serverfehler.')
   })
 
-  it('captures the live activity line', () => {
+  it('carries the findings a review sends as their own type into one review row', () => {
+    // Data only: the row's words come from the desk's texts, so the row
+    // keeps the full count when the list it shows is bounded or a half
+    // finding is dropped.
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', { kind: 'searching', probe: 'Marktlage 2026' }))
-    expect(record.activity).toMatchObject({ kind: 'searching', detail: 'Marktlage 2026' })
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.activity', {
-      detail: 'Das Memo braucht weitere Evidenz zu: Alle Anbieter mit Quelle belegt.',
-      kind: 'critic_research',
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.review.findings', {
+      findings: [
+        { target: 'chat', finding: 'Ohne Beleg.', quote: 'Der Markt wuchs um 12 %.', marked: false },
+        { target: 'art_1', finding: 'Nur am Anbietertext messbar.', quote: 'Die Quelle ist eindeutig.', marked: true },
+        { target: 'chat', finding: 'Ohne Zitat.', quote: '', marked: false },
+      ],
+      unapplied: [],
+      revision: null,
     }))
-    expect(record.activity).toMatchObject({
-      detail: 'Das Memo braucht weitere Evidenz zu: Alle Anbieter mit Quelle belegt.',
-      kind: 'critic_research',
-    })
-  })
-
-  it('carries the flagged passages of a review into the step log', () => {
-    // Measured gap: the server sent the findings and nothing on this side
-    // read them, so a review's substance never reached a reader — only
-    // the prose that says how many there were.
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      kind: 'deep_review_findings',
-      label: 'Verifikation: 2 Befunde',
+    expect(record.stepLog.map(({ activityKind, findingCount, findings, kind, unapplied }) => (
+      { activityKind, findingCount, findings, kind, unapplied }
+    ))).toEqual([{
+      activityKind: 'deep_review_findings',
+      findingCount: 3,
       findings: [
         { quote: 'Der Markt wuchs um 12 %.', finding: 'Ohne Beleg.', target: 'chat' },
-        { quote: 'Die Quelle ist eindeutig.', finding: 'Widerspruch zu [K2].', target: 'art_1' },
-        { quote: '', finding: 'Ohne Zitat.', target: 'chat' },
-        'kein Objekt',
+        { quote: 'Die Quelle ist eindeutig.', finding: 'Nur am Anbietertext messbar.', target: 'art_1' },
       ],
-    }))
-    const step = record.stepLog.at(-1)
-    // Half a finding renders as a quotation mark around nothing, so the
-    // reducer drops the incomplete rows instead of passing them on.
-    expect(step?.findings).toEqual([
-      { quote: 'Der Markt wuchs um 12 %.', finding: 'Ohne Beleg.', target: 'chat' },
-      { quote: 'Die Quelle ist eindeutig.', finding: 'Widerspruch zu [K2].', target: 'art_1' },
-    ])
+      kind: 'activity',
+      unapplied: undefined,
+    }])
   })
 
-  it('leaves an activity without findings unchanged', () => {
+  it('carries the findings a revision left standing, each with the code of why', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      kind: 'searching', probe: 'Marktlage 2026',
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.review.findings', {
+      findings: [],
+      unapplied: [
+        { target: 'chat', finding: 'Gliederung ergänzen.', reason: 'write_conflict' },
+        { target: 'chat', finding: '', reason: 'anchor_missing' },
+      ],
+      revision: 'partially_discarded',
     }))
-    expect(record.stepLog.at(-1)?.findings).toBeUndefined()
-  })
-
-  it('aggregates repeated semantic operations and projects local task progress', () => {
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      kind: 'searching',
-      probe: 'knowledge.search',
-      task_id: 'k1',
-      current: 1,
-      total: 4,
-    }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.activity', {
-      kind: 'searching',
-      operation: 'knowledge.search',
-      task_id: 'k1',
-      current: 2,
-      total: 4,
-    }))
-    expect(record.stepLog.filter((entry) => entry.kind === 'activity')).toHaveLength(1)
-    expect(record.stepLog.find((entry) => entry.kind === 'activity')).toMatchObject({
-      activityCount: 2,
-      activityOperationCode: 'knowledge.search',
-      current: 2,
-      total: 4,
-      taskId: 'k1',
-    })
-  })
-
-  it('gives every query of a multi-query task its own protocol row', () => {
-    // Regression (Verlauf = Portal): query 2..N of one task used to
-    // coalesce into row 1's counter and vanish entirely once the task
-    // settled — "search 6 of 6" was never visible as a step.
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      kind: 'searching',
-      operation: 'knowledge_search',
-      task_id: 'k1',
-      status: 'started',
-      query: 'EU AI Act Fristen',
-      current: 1,
-      total: 2,
-    }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.activity', {
-      kind: 'searching',
-      operation: 'knowledge_search',
-      task_id: 'k1',
-      status: 'completed',
-      query: 'EU AI Act Fristen',
-      current: 1,
-      total: 2,
-    }))
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.agent.activity', {
-      kind: 'searching',
-      operation: 'knowledge_search',
-      task_id: 'k1',
-      status: 'started',
-      query: 'EU AI Act Sanktionen',
-      current: 2,
-      total: 2,
-    }))
-    const rows = record.stepLog.filter((entry) => entry.kind === 'activity')
-    expect(rows).toHaveLength(2)
-    expect(rows[0]).toMatchObject({
-      detail: 'EU AI Act Fristen',
-      status: 'completed',
-    })
-    expect(rows[1]).toMatchObject({
-      detail: 'EU AI Act Sanktionen',
-      status: 'started',
-    })
-    // The settled row KEEPS its place — a later task_finished event
-    // must not remove protocol lines (append-only contract).
-    record = applyAgentRunEvent(record, event(4, 'inqtrix.agent.task.finished', {
-      task_id: 'k1',
-      status: 'completed',
-    }))
-    expect(
-      record.stepLog.filter((entry) => entry.kind === 'activity'),
-    ).toHaveLength(2)
-  })
-
-  it('keeps provider retry notices on their invocation row and settles at task end', () => {
-    // Regression: retry frames carry a changed detail text ("… Versuch
-    // 2/3 …"); keyed by detail they opened ghost rows that never
-    // settled. The bare `query` is the stable invocation identity, and
-    // the task's terminal event closes any row still open.
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      kind: 'searching',
-      operation: 'knowledge_search',
-      task_id: 'k1',
-      status: 'started',
-      query: 'EU AI Act Fristen',
-    }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.activity', {
-      kind: 'searching',
-      operation: 'knowledge_search',
-      task_id: 'k1',
-      status: 'started',
-      query: 'EU AI Act Fristen',
-      detail: 'EU AI Act Fristen · Beim Anbieter ist Versuch 2/3 fehlgeschlagen',
-      attempt: 2,
-    }))
-    let rows = record.stepLog.filter((entry) => entry.kind === 'activity')
-    expect(rows).toHaveLength(1)
-    expect(rows[0].detail).toContain('Beim Anbieter ist Versuch 2/3')
-    // Hard-terminal task: the still-open row must not stay "running".
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.agent.task.finished', {
-      task_id: 'k1',
-      status: 'completed',
-    }))
-    rows = record.stepLog.filter((entry) => entry.kind === 'activity')
-    expect(rows).toHaveLength(1)
-    expect(rows[0].status).toBe('completed')
-  })
-
-  it('keeps six parallel tasks as six distinct settled rows', () => {
-    let record = agentRunFromSummary(summary())
-    for (let index = 1; index <= 6; index += 1) {
-      record = applyAgentRunEvent(record, event(index, 'inqtrix.agent.activity', {
-        kind: 'searching',
-        operation: 'knowledge_search',
-        task_id: `t${index}`,
-        status: 'started',
-        query: `Frage ${index}`,
-      }))
-    }
-    for (let index = 1; index <= 6; index += 1) {
-      record = applyAgentRunEvent(
-        record,
-        event(6 + index, 'inqtrix.agent.task.finished', {
-          task_id: `t${index}`,
-          status: 'completed',
-        }),
-      )
-    }
-    const rows = record.stepLog.filter((entry) => entry.kind === 'activity')
-    expect(rows).toHaveLength(6)
-    expect(rows.every((row) => row.status === 'completed')).toBe(true)
-  })
-
-  it('does not double-count started and completed frames for one invocation', () => {
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      activity_id: 'op-1',
-      operation: 'web_instant',
-      task_id: 'w1',
-      status: 'started',
-      query: 'EU AI Act latest changes',
-    }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.activity', {
-      activity_id: 'op-1',
-      operation: 'web_instant',
-      task_id: 'w1',
-      status: 'completed',
-      purpose: 'Check the current regulatory state',
-      metrics: { result_count: 6 },
-      attempt: 1,
-    }))
-    const rows = record.stepLog.filter((entry) => entry.kind === 'activity')
-    expect(rows).toHaveLength(1)
-    expect(rows[0]).toMatchObject({
-      activityCount: 1,
-      attempt: 1,
-      detail: 'EU AI Act latest changes',
-      metrics: { result_count: 6 },
-      purpose: 'Check the current regulatory state',
-      status: 'completed',
-    })
-  })
-
-  it('settles a stored retry notice without a detail on the row of its invocation', () => {
-    // The completion carries neither a detail nor an id: the task's latest
-    // activity of the same operation names the invocation it settles.
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      operation: 'web_instant', task_id: 'w1', status: 'started', detail: 'Marktgröße 2026',
-    }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.activity', {
-      operation: 'web_instant', task_id: 'w1', status: 'completed',
-    }))
-    const rows = record.stepLog.filter((entry) => entry.kind === 'activity')
-    expect(rows.map((row) => [row.detail, row.status])).toEqual([['Marktgröße 2026', 'completed']])
-  })
-
-  it('uses nested activity errors instead of mislabelling the query as failure', () => {
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      activity_id: 'op-2',
-      operation: 'web_instant',
-      task_id: 'w2',
-      status: 'failed',
-      query: 'AI market size',
-      error: { code: 'search_timeout', message: 'Search provider timed out' },
-    }))
-    expect(record.activity).toMatchObject({ error: 'Search provider timed out', errorCode: 'search_timeout' })
-    expect(record.stepLog.at(-1)).toMatchObject({ detail: 'AI market size', error: 'Search provider timed out' })
+    expect(record.stepLog.map(({ activityKind, findings, kind, revisionState, unapplied }) => (
+      { activityKind, findings, kind, revisionState, unapplied }
+    ))).toEqual([{
+      activityKind: 'critic_revision_discarded',
+      findings: undefined,
+      kind: 'activity',
+      revisionState: 'partially_discarded',
+      unapplied: [{ finding: 'Gliederung ergänzen.', reason: 'write_conflict' }],
+    }])
   })
 
   it('keeps the result a stored task reported on its outcome line', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.task.finished', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.task.finished', {
       task_id: 'k1',
       status: 'completed',
       metrics: { sources: 7, queries: 3, claims: 4 },
@@ -888,87 +732,17 @@ describe('applyAgentRunEvent', () => {
     expect(record.stepLog.at(-1)?.result).toBe('Seven relevant sources support the finding.')
   })
 
-  it('marks a visible fallback on its row', () => {
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      operation: 'task.legacy_budget_ignored',
-      detail: 'Legacy task budget ignored',
-      task_id: 'w1',
-      status: 'completed',
-      fallback: true,
-    }))
-    expect(record.stepLog.at(-1)).toMatchObject({
-      detail: 'Legacy task budget ignored', fallback: true, taskId: 'w1',
-    })
-  })
-
-  it('reads an evidence limit as a note on its row, never as a fallback', () => {
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      activity_id: 'evidence-review:w1',
-      operation: 'task.evidence_partial',
-      detail: 'Teilaufgabe „Marktlage“: 3 Quellen nicht ausgewertet',
-      task_id: 'w1',
-      status: 'completed',
-      evidence_limit: true,
-    }))
-    // The counter-case: a real fallback path on an equally completed task.
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.activity', {
-      operation: 'task.legacy_budget_ignored',
-      detail: 'Legacy task budget ignored',
-      task_id: 'w2',
-      status: 'completed',
-      fallback: true,
-    }))
-    const note = record.stepLog.find((entry) => entry.activityOperationCode === 'task.evidence_partial')
-    expect([note?.evidenceLimit, note?.fallback]).toEqual([true, false])
-    const fallback = record.stepLog.find((entry) => entry.activityOperationCode === 'task.legacy_budget_ignored')
-    expect([fallback?.evidenceLimit, fallback?.fallback]).toEqual([false, true])
-  })
-
-  it('reads the fallback flag of a stored evidence-limit event as its evidence limit', () => {
-    // Events stored by earlier versions carry ``fallback: true`` on both
-    // evidence-limit codes; a reopened run shows those notes as notes.
-    const stored = [
-      { taskId: 'w1', operation: 'task.evidence_partial', detail: 'Teilaufgabe „Marktlage“: 3 Quellen nicht ausgewertet' },
-      { taskId: 'w2', operation: 'task.evidence_needs_review', detail: 'Teilaufgabe „Preise“: nur einfach belegt' },
-    ]
-    let record = agentRunFromSummary(summary())
-    let sequence = 0
-    for (const { taskId, operation, detail } of stored) {
-      record = applyAgentRunEvent(record, event(++sequence, 'inqtrix.agent.task.started', {
-        task_id: taskId,
-      }))
-      record = applyAgentRunEvent(record, event(++sequence, 'inqtrix.agent.activity', {
-        activity_id: `evidence-review:${taskId}`,
-        operation,
-        detail,
-        task_id: taskId,
-        status: 'completed',
-        fallback: true,
-      }))
-      record = applyAgentRunEvent(record, event(++sequence, 'inqtrix.agent.task.finished', {
-        status: 'completed',
-        task_id: taskId,
-      }))
-    }
-    for (const { operation } of stored) {
-      const row = record.stepLog.find((entry) => entry.activityOperationCode === operation)
-      expect(row?.evidenceLimit).toBe(true)
-      expect(row?.fallback).toBe(false)
-    }
-  })
 
   it('keeps a retried child running on a queued projection, with the earlier error', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.child.progress', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.child.progress', {
       task_id: 't1',
       child_run_id: 'child-1',
       run_status: 'failed',
       attempt: 1,
       error: { code: 'timeout', message: 'First attempt timed out' },
     }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.child.progress', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.child.progress', {
       task_id: 't1',
       child_run_id: 'child-1',
       run_status: 'queued',
@@ -982,46 +756,54 @@ describe('applyAgentRunEvent', () => {
     })
   })
 
-  it('preserves an unknown stable operation code for technical detail', () => {
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      operation: 'vendor.custom.lookup',
-      task_id: 'x1',
-      status: 'started',
-    }))
-    expect(record.activity).toMatchObject({
-      label: undefined,
-      operationCode: 'vendor.custom.lookup',
-    })
+  it('keeps a child asked to stop apart until its end arrives, from the request in the parent log', () => {
+    const progress = (sequence: number, runStatus: string, childEvent: string) =>
+      event(sequence, 'inqtrix.agent.child.progress', {
+        task_id: 'call_batch:0',
+        child_run_id: 'child-1',
+        run_status: runStatus,
+        event_type: childEvent,
+      })
+    let record = applyRunEnvelope(agentRunFromSummary(summary()), progress(1, 'running', 'inqtrix.run.started'))
+    expect(record.children['child-1'].cancelRequested).toBeUndefined()
+
+    record = applyRunEnvelope(record, progress(2, 'running', 'inqtrix.run.cancel_requested'))
+    expect(record.children['child-1']).toMatchObject({ cancelRequested: true, runStatus: 'running' })
+    // A step the child still reports keeps the request.
+    record = applyRunEnvelope(record, progress(3, 'running', 'inqtrix.node.finished'))
+    expect(record.children['child-1'].cancelRequested).toBe(true)
+    record = applyRunEnvelope(record, progress(4, 'cancelled', 'inqtrix.run.cancelled'))
+    expect(record.children['child-1']).toMatchObject({ cancelRequested: true, runStatus: 'cancelled' })
   })
 })
 
 describe('stepLog (transcript lines)', () => {
   it('appends ordered entries for phases, activity, plan and tasks', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(1, 'inqtrix.agent.phase.changed', { phase: 'discovery' }),
     )
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
-      event(2, 'inqtrix.agent.activity', {
-        kind: 'searching',
-        probe: 'EU AI Act Anforderungen',
+      event(2, 'inqtrix.agent.tool.started', {
+        tool: 'web_instant',
+        tool_call_id: 'call_1',
+        args_preview: 'EU AI Act Anforderungen',
       }),
     )
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(3, 'inqtrix.agent.plan.proposed', {
         plan_id: 'plan_1',
         version: 1,
       }),
     )
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(4, 'inqtrix.agent.task.started', { task_id: 't1', attempt: 1 }),
     )
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(5, 'inqtrix.agent.task.failed', {
         task_id: 't1',
@@ -1045,13 +827,13 @@ describe('stepLog (transcript lines)', () => {
 
   it('appends decision markers that join with the control rows', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(1, 'inqtrix.agent.clarification.answered', {
         clarification_id: 'cl_1',
       }),
     )
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(2, 'inqtrix.agent.approval.decided', {
         approval_id: 'apr_1',
@@ -1073,7 +855,7 @@ describe('stepLog (transcript lines)', () => {
 
   it('captures narration prose from the narration event', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(1, 'inqtrix.agent.narration', {
         kind: 'discovery',
@@ -1094,7 +876,7 @@ describe('stepLog (transcript lines)', () => {
 
   it('preserves catch-up versus live provenance on transcript entries', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(1, 'inqtrix.agent.narration', {
         narration_id: 'n-discovery',
@@ -1104,7 +886,7 @@ describe('stepLog (transcript lines)', () => {
     )
     expect(record.stepLog[0].arrivedLive).toBe(false)
 
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(2, 'inqtrix.agent.narration', {
         narration_id: 'n-discovery',
@@ -1125,18 +907,18 @@ describe('stepLog (transcript lines)', () => {
     // sequence guard does not suppress it, so without id-dedup the line
     // would multiply in the transcript.
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(1, 'inqtrix.agent.narration', {
         narration_id: 'n-synthesis',
         text: 'Ich schreibe das Memo mit 3 Abschnitten.',
       }),
     )
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
-      event(2, 'inqtrix.agent.activity', { kind: 'searching', probe: 'x' }),
+      event(2, 'inqtrix.agent.tool.started', { tool: 'web_instant', tool_call_id: 'call_x', args_preview: 'x' }),
     )
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(9, 'inqtrix.agent.narration', {
         narration_id: 'n-synthesis',
@@ -1157,13 +939,54 @@ describe('stepLog (transcript lines)', () => {
     ])
   })
 
+  it('keeps a runtime line as its template, parameters, language and references, updated in place', () => {
+    // The server names a template and its data; the desk words it when it
+    // shows the line. The slot's next line replaces the template and its
+    // parameters with its own. Template lines are rows of the second version.
+    const line = (sequence: number, data: Record<string, unknown>) => ({
+      ...event(sequence, 'inqtrix.agent.narration', data), schema_version: 2,
+    })
+    let record = agentRunFromSummary(summary())
+    record = applyRunEnvelope(record, line(1, {
+      narration_id: 'kernel_deep_review', kind: 'change', text: null,
+      template_key: 'kernel_review_findings_revising', params: { count: 2, dropped: { nested: true } },
+      language: 'de', phase_id: 'review', related: [{ kind: 'phase', key: 'review' }, { kind: 'run', key: 'x' }],
+      final: false,
+    }))
+    record = applyRunEnvelope(record, line(2, {
+      narration_id: 'kernel_deep_review', kind: 'finding', text: null,
+      template_key: 'kernel_review_finished', params: {}, language: 'de', phase_id: 'review',
+      related: [{ kind: 'phase', key: 'review' }, { kind: 'entity', key: 'run_1:outcome' }], final: true,
+    }))
+
+    expect(record.stepLog).toEqual([expect.objectContaining({
+      kind: 'narration',
+      detail: 'finding',
+      narrationId: 'kernel_deep_review',
+      open: undefined,
+      text: undefined,
+      templateKey: 'kernel_review_finished',
+      params: {},
+      language: 'de',
+      related: [{ kind: 'phase', key: 'review' }, { kind: 'entity', key: 'run_1:outcome' }],
+      seq: 1,
+    })])
+    const revising = applyRunEnvelope(agentRunFromSummary(summary()), line(1, {
+      narration_id: 'kernel_deep_review', kind: 'change', template_key: 'kernel_review_findings_revising',
+      params: { count: 2, dropped: { nested: true } }, language: 'de',
+      related: [{ kind: 'phase', key: 'review' }, { kind: 'run', key: 'x' }], final: false,
+    }))
+    expect([revising.stepLog[0].params, revising.stepLog[0].related, revising.stepLog[0].open])
+      .toEqual([{ count: 2 }, [{ kind: 'phase', key: 'review' }], true])
+  })
+
   it('replays are no-ops for the log too', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(3, 'inqtrix.agent.phase.changed', { phase: 'planning' }),
     )
-    const replay = applyAgentRunEvent(
+    const replay = applyRunEnvelope(
       record,
       event(3, 'inqtrix.agent.phase.changed', { phase: 'planning' }),
     )
@@ -1175,7 +998,7 @@ describe('stepLog (transcript lines)', () => {
 describe('model_resolution events', () => {
   it('keeps only ANSWER-node resolutions on the record', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(1, 'inqtrix.node.model_resolution', {
         node: 'agent_intake',
@@ -1187,7 +1010,7 @@ describe('model_resolution events', () => {
     )
     // Assembly-line provenance never drives the chip.
     expect(record.modelResolution).toBeUndefined()
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(2, 'inqtrix.node.model_resolution', {
         node: 'agent_synthesis',
@@ -1205,7 +1028,7 @@ describe('model_resolution events', () => {
     })
     // A later answer-node resolution wins (the kernel/answer call is
     // the one the chip should describe).
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(3, 'inqtrix.node.model_resolution', {
         node: 'agent_answer',
@@ -1228,7 +1051,7 @@ describe('model_resolution events', () => {
 describe('touchedArtifacts (file chips)', () => {
   it('collects a created memo and dedupes its later update in place', () => {
     const base = agentRunFromSummary(summary())
-    const created = applyAgentRunEvent(
+    const created = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.artifact.created', {
         artifact_id: 'art_memo',
@@ -1247,7 +1070,7 @@ describe('touchedArtifacts (file chips)', () => {
       revision: 1,
     })
 
-    const withDeliverable = applyAgentRunEvent(
+    const withDeliverable = applyRunEnvelope(
       created,
       event(2, 'inqtrix.agent.artifact.created', {
         artifact_id: 'art_report',
@@ -1257,7 +1080,7 @@ describe('touchedArtifacts (file chips)', () => {
       }),
       { arrivedLive: true },
     )
-    const updated = applyAgentRunEvent(
+    const updated = applyRunEnvelope(
       withDeliverable,
       event(3, 'inqtrix.agent.artifact.updated', {
         artifact_id: 'art_memo',
@@ -1280,7 +1103,7 @@ describe('touchedArtifacts (file chips)', () => {
 
   it('never chips other kinds, kindless user PUTs, or conflict markers', () => {
     const base = agentRunFromSummary(summary())
-    let record = applyAgentRunEvent(
+    let record = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.artifact.created', {
         artifact_id: 'art_evidence',
@@ -1290,7 +1113,7 @@ describe('touchedArtifacts (file chips)', () => {
       { arrivedLive: true },
     )
     // A user PUT emits artifact.updated WITHOUT a kind field.
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(2, 'inqtrix.agent.artifact.updated', {
         artifact_id: 'art_memo',
@@ -1299,7 +1122,7 @@ describe('touchedArtifacts (file chips)', () => {
       }),
       { arrivedLive: true },
     )
-    record = applyAgentRunEvent(
+    record = applyRunEnvelope(
       record,
       event(3, 'inqtrix.agent.artifact.edit_conflict', {
         artifact_id: 'art_memo',
@@ -1315,7 +1138,7 @@ describe('touchedArtifacts (file chips)', () => {
 
   it('marks replayed chips as not live (no entrance motion)', () => {
     const base = agentRunFromSummary(summary())
-    const replayed = applyAgentRunEvent(
+    const replayed = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.artifact.created', {
         artifact_id: 'art_memo',
@@ -1329,7 +1152,7 @@ describe('touchedArtifacts (file chips)', () => {
 
   it('accumulates the server line delta and keeps from_revision sticky', () => {
     const base = agentRunFromSummary(summary())
-    const first = applyAgentRunEvent(
+    const first = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.artifact.updated', {
         artifact_id: 'art_doc',
@@ -1349,7 +1172,7 @@ describe('touchedArtifacts (file chips)', () => {
       linesRemoved: 1,
       revision: 4,
     })
-    const second = applyAgentRunEvent(
+    const second = applyRunEnvelope(
       first,
       event(2, 'inqtrix.agent.artifact.updated', {
         artifact_id: 'art_doc',
@@ -1373,7 +1196,7 @@ describe('touchedArtifacts (file chips)', () => {
 
   it('drops the sum honestly when one contributor carries no numbers', () => {
     const base = agentRunFromSummary(summary())
-    const counted = applyAgentRunEvent(
+    const counted = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.artifact.updated', {
         artifact_id: 'art_doc',
@@ -1385,7 +1208,7 @@ describe('touchedArtifacts (file chips)', () => {
       }),
       { arrivedLive: true },
     )
-    const degraded = applyAgentRunEvent(
+    const degraded = applyRunEnvelope(
       counted,
       // A row from a server that sends no line counts, or the size
       // guard: the revision advances without any numbers.
@@ -1403,7 +1226,7 @@ describe('touchedArtifacts (file chips)', () => {
 
     // A HALF payload (only one side present) is just as unsummable —
     // never a NaN, never a partial number.
-    const half = applyAgentRunEvent(
+    const half = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.artifact.updated', {
         artifact_id: 'art_half',
@@ -1419,7 +1242,7 @@ describe('touchedArtifacts (file chips)', () => {
 
   it('derives from_revision when the event carries none (revision - 1)', () => {
     const base = agentRunFromSummary(summary())
-    const legacy = applyAgentRunEvent(
+    const legacy = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.artifact.updated', {
         artifact_id: 'art_doc',
@@ -1433,7 +1256,7 @@ describe('touchedArtifacts (file chips)', () => {
 
   it('rebuilds the sent-comments record from the attached event', () => {
     const base = agentRunFromSummary(summary())
-    const attached = applyAgentRunEvent(
+    const attached = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.canvas_context.attached', {
         artifact_id: 'art_doc',
@@ -1458,7 +1281,7 @@ describe('touchedArtifacts (file chips)', () => {
   it('records the rules a run works under, with their frozen revision', () => {
     // The revision is the one thing the typed question does not show.
     const base = agentRunFromSummary(summary())
-    const attached = applyAgentRunEvent(
+    const attached = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.requirement.attached', {
         free_text_chars: 0,
@@ -1482,7 +1305,7 @@ describe('touchedArtifacts (file chips)', () => {
 
   it('keeps a role child\'s last settled step and the server\'s count', () => {
     const base = agentRunFromSummary(summary())
-    const stepped = applyAgentRunEvent(
+    const stepped = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.child.progress', {
         child_run_id: 'run_role', event_type: 'inqtrix.agent.tool.finished',
@@ -1491,7 +1314,7 @@ describe('touchedArtifacts (file chips)', () => {
     )
     expect(stepped.children.run_role).toMatchObject({ lastTool: 'read_evidence', toolCalls: 5 })
     // A later lifecycle projection carries no step and keeps the last one.
-    const later = applyAgentRunEvent(
+    const later = applyRunEnvelope(
       stepped,
       event(2, 'inqtrix.agent.child.progress', {
         child_run_id: 'run_role', event_type: 'inqtrix.agent.phase.changed',
@@ -1504,7 +1327,7 @@ describe('touchedArtifacts (file chips)', () => {
   it('keeps the title a rule was attached under, and invents none', () => {
     // The title is what the pill showed when the rule was attached; a part
     // stored before titles were kept has none, and the reader falls back.
-    const attached = applyAgentRunEvent(
+    const attached = applyRunEnvelope(
       agentRunFromSummary(summary()),
       event(1, 'inqtrix.agent.requirement.attached', {
         free_text_chars: 0,
@@ -1524,7 +1347,7 @@ describe('touchedArtifacts (file chips)', () => {
 
   it('keeps an unknown typed length and an unknown review value as they came', () => {
     const base = agentRunFromSummary(summary())
-    const attached = applyAgentRunEvent(
+    const attached = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.requirement.attached', {
         free_text_chars: null,
@@ -1542,7 +1365,7 @@ describe('touchedArtifacts (file chips)', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       const base = agentRunFromSummary(summary())
-      const attached = applyAgentRunEvent(
+      const attached = applyRunEnvelope(
         base,
         event(1, 'inqtrix.agent.requirement.attached', {
           free_text_chars: 0,
@@ -1568,7 +1391,7 @@ describe('touchedArtifacts (file chips)', () => {
   it('stays quiet when every rule part is whole', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
-      applyAgentRunEvent(
+      applyRunEnvelope(
         agentRunFromSummary(summary()),
         event(1, 'inqtrix.agent.requirement.attached', {
           free_text_chars: 0,
@@ -1585,7 +1408,7 @@ describe('touchedArtifacts (file chips)', () => {
 
   it('never chips a kind-less rename signal despite its title', () => {
     const base = agentRunFromSummary(summary())
-    const renamed = applyAgentRunEvent(
+    const renamed = applyRunEnvelope(
       base,
       event(1, 'inqtrix.agent.artifact.updated', {
         artifact_id: 'art_doc',
@@ -1608,7 +1431,7 @@ describe('answer.started announces the citation labels', () => {
     // wholesale the moment the answer settles — which reads as the
     // message being re-inserted.
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.answer.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.answer.started', {
       artifact_id: 'art-answer',
       publication_id: 'pub-answer',
       reference_labels: ['W1', 'W2', 'W3'],
@@ -1624,7 +1447,7 @@ describe('answer.started announces the citation labels', () => {
   it('stays undefined when an older server announces none', () => {
     // Degrade to unlinked citations, never invent links.
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.answer.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.answer.started', {
       artifact_id: 'art-answer',
       publication_id: 'pub-answer',
       status: 'writing',
@@ -1635,40 +1458,23 @@ describe('answer.started announces the citation labels', () => {
   })
 })
 
-describe('critic revision discard activity', () => {
-  it('lands as one step row that names what was discarded', () => {
-    let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.activity', {
-      kind: 'critic_revision_discarded',
-      label: 'Kritik-Revision verworfen',
-      detail: 'Die Ueberarbeitung hatte keine Abschnittsstruktur; das urspruengliche Memo bleibt bestehen.',
-    }))
-    expect(record.activity?.kind).toBe('critic_revision_discarded')
-    const rows = record.stepLog.filter((entry) => entry.kind === 'activity')
-    expect(rows).toHaveLength(1)
-    expect(rows[0]).toMatchObject({
-      detail: 'Die Ueberarbeitung hatte keine Abschnittsstruktur; das urspruengliche Memo bleibt bestehen.',
-    })
-  })
-})
-
 describe('phase headings fold when a segment re-enters the same phase', () => {
   const phases = (record: ReturnType<typeof agentRunFromSummary>) =>
     record.stepLog.filter((item) => item.kind === 'phase').map((item) => item.phase)
 
   it('appends one heading for execution, execution', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
     expect(phases(record)).toEqual(['execution'])
     expect(record.phase).toBe('execution')
   })
 
   it('keeps a genuine return to an earlier phase', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.phase.changed', { phase: 'synthesis' }))
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.phase.changed', { phase: 'synthesis' }))
+    record = applyRunEnvelope(record, event(3, 'inqtrix.agent.phase.changed', { phase: 'execution' }))
     expect(phases(record)).toEqual(['execution', 'synthesis', 'execution'])
   })
 })
@@ -1676,13 +1482,13 @@ describe('phase headings fold when a segment re-enters the same phase', () => {
 describe('tool rows remember the todo they served and when they started', () => {
   it('stamps todoIndex and startedAt, and keeps startedAt across the settle', () => {
     let record = agentRunFromSummary(summary())
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.agent.tool.started', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.agent.tool.started', {
       tool: 'run_deep_mission', invocation_id: 'inv_1', args_preview: 'Memo', todo_index: 1,
     }))
     const row = record.stepLog.find((item) => item.activityKey === 'tool:inv_1')
     expect(row?.todoIndex).toBe(1)
     expect(row?.startedAt).toBe(1_700_000_101)
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.tool.finished', {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.tool.finished', {
       tool: 'run_deep_mission', invocation_id: 'inv_1', status: 'success',
     }))
     const settled = record.stepLog.find((item) => item.activityKey === 'tool:inv_1')
@@ -1698,9 +1504,9 @@ describe('tool rows remember the todo they served and when they started', () => 
       event(sequence, 'inqtrix.agent.child.progress', {
         child_run_id: 'run_child', task_id: 'call_1', run_status: 'running', ...data,
       })
-    record = applyAgentRunEvent(record, progress(1, { event_type: 'inqtrix.agent.phase.changed' }))
+    record = applyRunEnvelope(record, progress(1, { event_type: 'inqtrix.agent.phase.changed' }))
     expect(record.children.run_child.startedAt).toBe(1_700_000_101)
-    record = applyAgentRunEvent(record, progress(2, { event_type: 'inqtrix.agent.tool.finished', tool: 'read_evidence', tool_calls: 1 }))
+    record = applyRunEnvelope(record, progress(2, { event_type: 'inqtrix.agent.tool.finished', tool: 'read_evidence', tool_calls: 1 }))
     expect(record.children.run_child.startedAt).toBe(1_700_000_101)
   })
 
@@ -1717,8 +1523,8 @@ describe('the outcome record', () => {
     // A redelivered segment repeats its record; the later one is the one
     // the run ended with.
     let run = agentRunFromSummary(summary())
-    run = applyAgentRunEvent(run, record(1, { summary: 'Vor der Prüfung beendet', review: 'not_run' }))
-    run = applyAgentRunEvent(run, record(2, { summary: 'Geprüft · 1 Punkt nicht geprüft' }))
+    run = applyRunEnvelope(run, record(1, { summary: 'Vor der Prüfung beendet', review: 'not_run' }))
+    run = applyRunEnvelope(run, record(2, { summary: 'Geprüft · 1 Punkt nicht geprüft' }))
     expect(run.outcome?.summary).toBe('Geprüft · 1 Punkt nicht geprüft')
   })
 
@@ -1726,21 +1532,21 @@ describe('the outcome record', () => {
     // The step log is bounded; the record is run state the recap must
     // never lose to that bound.
     let run = agentRunFromSummary(summary())
-    run = applyAgentRunEvent(run, event(1, 'inqtrix.agent.phase.changed', { phase: 'critic' }))
+    run = applyRunEnvelope(run, event(1, 'inqtrix.agent.phase.changed', { phase: 'critic' }))
     const steps = run.stepLog.length
-    run = applyAgentRunEvent(run, record(2, {}))
+    run = applyRunEnvelope(run, record(2, {}))
     expect([run.stepLog.length, run.outcome?.summary]).toEqual([steps, 'Geprüft · ohne Befund'])
   })
 
   it('does not read a record without its summary', () => {
     let run = agentRunFromSummary(summary())
-    run = applyAgentRunEvent(run, record(1, { summary: undefined }))
+    run = applyRunEnvelope(run, record(1, { summary: undefined }))
     expect(run.outcome).toBeUndefined()
   })
 
   it('reads the lines as whole lines only', () => {
     let run = agentRunFromSummary(summary())
-    run = applyAgentRunEvent(run, record(1, {
+    run = applyRunEnvelope(run, record(1, {
       lines: [
         { kind: 'not_checked', text: 'Quelle A nicht gelesen.', reasons: [] },
         { kind: 'limit', text: 'Lesegrenze erreicht.', reasons: ['extraction_limit', 7] },
@@ -1756,7 +1562,7 @@ describe('the outcome record', () => {
 
   it('reads the details and every whole mark', () => {
     let run = agentRunFromSummary(summary())
-    run = applyAgentRunEvent(run, record(1, {
+    run = applyRunEnvelope(run, record(1, {
       summary: 'Geprüft · 2 Aussagen: 1 vom Anbieter zugeschrieben, 1 nicht ausreichend belegt',
       details: 'ohne Befund · 0 von 2 zitierten Belegen nachgelesen',
       marks: [
@@ -1778,7 +1584,7 @@ describe('the outcome record', () => {
 
   it('reads a record without details or marks as having none', () => {
     let run = agentRunFromSummary(summary())
-    run = applyAgentRunEvent(run, record(1, {}))
+    run = applyRunEnvelope(run, record(1, {}))
     expect([run.outcome?.details, run.outcome?.marks]).toEqual([undefined, []])
   })
 
@@ -1788,8 +1594,8 @@ describe('the outcome record', () => {
       event(sequence, 'inqtrix.agent.child.progress', {
         child_run_id: 'run_child_1', task_id: 'call_1', run_status: 'running', ...data,
       })
-    run = applyAgentRunEvent(run, child(1, { event_type: 'inqtrix.agent.outcome', final: 'completed', review: 'completed', applied: 2, summary: 'Geprüft · 2 Befunde überarbeitet, nicht nachgeprüft' }))
-    run = applyAgentRunEvent(run, child(2, { event_type: 'inqtrix.agent.phase.changed', snapshot: { phase: 'done' } }))
+    run = applyRunEnvelope(run, child(1, { event_type: 'inqtrix.agent.outcome', final: 'completed', review: 'completed', applied: 2, summary: 'Geprüft · 2 Befunde überarbeitet, nicht nachgeprüft' }))
+    run = applyRunEnvelope(run, child(2, { event_type: 'inqtrix.agent.phase.changed', snapshot: { phase: 'done' } }))
     expect(run.children.run_child_1?.outcome).toEqual({
       final: 'completed', review: 'completed', applied: 2,
       summary: 'Geprüft · 2 Befunde überarbeitet, nicht nachgeprüft',
@@ -1800,29 +1606,107 @@ describe('the outcome record', () => {
 describe('run clock inputs', () => {
   it('records the server time of the newest event, a child\'s included', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.run.started'))
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.agent.child.progress', {
+    record = applyRunEnvelope(record, event(1, 'inqtrix.run.started'))
+    record = applyRunEnvelope(record, event(2, 'inqtrix.agent.child.progress', {
       child_run_id: 'run_child', task_id: 'call_a', run_status: 'running',
     }))
     expect(record.lastProgressAt).toBe(1_700_000_102)
     // A replayed frame is a no-op and moves nothing back.
-    expect(applyAgentRunEvent(record, event(1, 'inqtrix.run.started')).lastProgressAt)
+    expect(applyRunEnvelope(record, event(1, 'inqtrix.run.started')).lastProgressAt)
       .toBe(1_700_000_102)
   })
 
   it('measures the clock offset from live arrivals only, keeping the smallest', () => {
     let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
     // History replay carries no arrival time: no offset from it.
-    record = applyAgentRunEvent(record, event(1, 'inqtrix.run.started'), { arrivedLive: false })
+    record = applyRunEnvelope(record, event(1, 'inqtrix.run.started'), { arrivedLive: false })
     expect(record.clockOffsetSeconds).toBeUndefined()
     // A client clock 30 s ahead; the second frame arrived faster.
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.run.resumed'), {
+    record = applyRunEnvelope(record, event(2, 'inqtrix.run.resumed'), {
       arrivedLive: true, receivedAt: 1_700_000_102 + 31.5,
     })
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.run.resumed'), {
+    record = applyRunEnvelope(record, event(3, 'inqtrix.run.resumed'), {
       arrivedLive: true, receivedAt: 1_700_000_103 + 30.2,
     })
     expect(record.clockOffsetSeconds).toBeCloseTo(30.2)
+  })
+
+  it('counts each wait for the person from the row that parks the run to the first row after it', () => {
+    let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
+    record = applyRunEnvelope(record, event(1, 'inqtrix.run.started'))
+    record = applyRunEnvelope(record, event(2, 'inqtrix.run.waiting', { status: 'waiting_for_approval' }))
+    expect([record.waitingSince, record.waitedSeconds]).toEqual([1_700_000_102, undefined])
+    // A row that leaves the run waiting moves nothing.
+    record = applyRunEnvelope(record, event(5, 'inqtrix.agent.approval.requested', { approval_id: 'apr_1' }))
+    record = applyRunEnvelope(record, event(9, 'inqtrix.run.queued', { status: 'queued' }))
+    expect([record.waitingSince, record.waitedSeconds]).toEqual([undefined, 7])
+    // A wait for the children is the work of the run, never the person's.
+    record = applyRunEnvelope(record, event(10, 'inqtrix.run.waiting', { status: 'waiting_for_children' }))
+    record = applyRunEnvelope(record, event(20, 'inqtrix.run.waiting', { status: 'waiting_for_input' }))
+    record = applyRunEnvelope(record, event(23, 'inqtrix.run.cancelled', {}))
+    expect([record.waitingSince, record.waitedSeconds]).toEqual([undefined, 10])
+  })
+
+  it('counts only the time a child decision blocks all remaining work', () => {
+    let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
+    const child = (seq: number, id: string, status: string) => {
+      record = applyRunEnvelope(record, event(seq, 'inqtrix.agent.child.progress', {
+        child_run_id: id, path: [id], task_id: id, run_status: status,
+      }))
+    }
+    record = applyRunEnvelope(record, event(1, 'inqtrix.run.started'))
+    child(2, 'a', 'running')
+    child(3, 'b', 'running')
+    record = applyRunEnvelope(record, event(4, 'inqtrix.run.waiting', { status: 'waiting_for_children' }))
+    child(5, 'a', 'waiting_for_input')
+    expect(record.waitingSince).toBeUndefined()
+    child(7, 'b', 'waiting_for_approval')
+    expect(record.waitingSince).toBe(1_700_000_107)
+    child(9, 'a', 'running')
+    child(14, 'a', 'completed')
+    child(17, 'b', 'queued')
+    child(21, 'b', 'completed')
+    expect([record.waitingSince, record.waitedSeconds]).toEqual([undefined, 5])
+  })
+
+  it('takes the own time of a live text frame and of a progress frame, never their arrival', () => {
+    let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
+    record = applyRunEnvelope(record, event(1, 'inqtrix.run.started'))
+    const frame = (type: string, data: Record<string, unknown>) => (
+      { type, run_id: 'run_agent_1', segment_id: 'seg_1', attempt: 1, data } as unknown as ResearchRunEvent
+    )
+    record = applyRunEnvelope(record, frame('inqtrix.answer.delta', {
+      message: { message_id: 'msg_1', attempt: 1 }, ordinal: 0, offset: 0, delta: 'Text', received_at: 1_700_000_140,
+    }), { arrivedLive: true, receivedAt: 1_700_000_400 })
+    expect(record.lastProgressAt).toBe(1_700_000_140)
+    record = applyRunEnvelope(record, frame('inqtrix.operation.progress', {
+      scope: 'run', scope_id: 'model_turn', seq: 1, stage: 'thinking',
+      liveness: { provider_calls: 1, retries: 0, last_attempt_at: 1_700_000_150 },
+    }), { arrivedLive: true, receivedAt: 1_700_000_400 })
+    expect(record.lastProgressAt).toBe(1_700_000_150)
+    // A frame without a time of its own, and an older one, move nothing back.
+    record = applyRunEnvelope(record, frame('inqtrix.operation.progress', {
+      scope: 'run', scope_id: 'model_turn', seq: 2, stage: 'thinking',
+    }), { arrivedLive: true, receivedAt: 1_700_000_400 })
+    record = applyRunEnvelope(record, frame('inqtrix.answer.delta', {
+      message: { message_id: 'msg_1', attempt: 1 }, ordinal: 1, offset: 4, delta: ' mehr', received_at: 1_700_000_120,
+    }))
+    expect(record.lastProgressAt).toBe(1_700_000_150)
+  })
+
+  it('keeps the phase a child runs, as its change of a phase names it', () => {
+    const child = (sequence: number, data: Record<string, unknown>) => event(sequence, 'inqtrix.agent.child.progress', {
+      child_run_id: 'run_child', task_id: 'call_d', event_type: 'inqtrix.agent.phase.changed', ...data,
+    })
+    let record = agentRunFromSummary(summary({ mode: 'agent_kernel' }))
+    record = applyRunEnvelope(record, child(1, { phase_id: 'search', state: 'active' }))
+    expect(record.children.run_child?.phase).toBe('search')
+    // The end of another phase leaves it; its own end clears it.
+    record = applyRunEnvelope(record, child(2, { phase_id: 'plan', state: 'done' }))
+    expect(record.children.run_child?.phase).toBe('search')
+    record = applyRunEnvelope(record, child(3, { phase_id: 'search', state: 'done', counts: { queries: 6 } }))
+    expect(record.children.run_child?.phase).toBeUndefined()
+    expect(record.children.run_child?.counts).toEqual({ queries: 6 })
   })
 })
 
@@ -1837,7 +1721,7 @@ describe('the answer draft', () => {
   it('keeps the draft on the run, not as an answer artifact', () => {
     // The artifact list reconcile replaces artifact rows from the server;
     // a draft held there would be discarded before the review ends.
-    const record = applyAgentRunEvent(agentRunFromSummary(summary()), draft())
+    const record = applyRunEnvelope(agentRunFromSummary(summary()), draft())
     expect([record.answerDraft, record.artifactOrder]).toEqual([
       {
         artifactId: 'art-answer',
@@ -1850,32 +1734,159 @@ describe('the answer draft', () => {
     ])
   })
 
-  it('keeps the draft while the reviewed answer starts, streams and is ready', () => {
-    let record = applyAgentRunEvent(agentRunFromSummary(summary()), draft())
-    record = applyAgentRunEvent(record, event(2, 'inqtrix.answer.started', {
+  it('keeps the draft while the reviewed answer starts and is ready', () => {
+    let record = applyRunEnvelope(agentRunFromSummary(summary()), draft())
+    record = applyRunEnvelope(record, event(2, 'inqtrix.answer.started', {
       artifact_id: 'art-answer', publication_id: 'pub-answer', status: 'writing',
     }))
-    record = applyAgentRunEvent(record, event(3, 'inqtrix.output_text.delta', {
-      artifact_id: 'art-answer', publication_id: 'pub-answer', offset: 0,
-      delta: '## Lage\n\nErster Stand [W1].',
-    }))
-    record = applyAgentRunEvent(record, event(4, 'inqtrix.answer.ready', {
+    record = applyRunEnvelope(record, event(3, 'inqtrix.answer.ready', {
       artifact_id: 'art-answer', publication_id: 'pub-answer', bytes: 28, status: 'ready',
     }))
     expect([
       record.answerDraft?.markdown,
-      record.artifacts['art-answer']?.contentMarkdown,
-    ]).toEqual(['Erster Stand [W1].', '## Lage\n\nErster Stand [W1].'])
+      record.artifacts['art-answer']?.status,
+    ]).toEqual(['Erster Stand [W1].', 'ready'])
   })
 
   it('takes a repeated draft of the run as the newer one', () => {
-    let record = applyAgentRunEvent(agentRunFromSummary(summary()), draft())
-    record = applyAgentRunEvent(record, { ...draft('Neuer Stand [W1].'), sequence: 2 })
+    let record = applyRunEnvelope(agentRunFromSummary(summary()), draft())
+    record = applyRunEnvelope(record, { ...draft('Neuer Stand [W1].'), sequence: 2 })
     expect(record.answerDraft?.markdown).toBe('Neuer Stand [W1].')
   })
 
   it('ignores a draft without its text', () => {
-    const record = applyAgentRunEvent(agentRunFromSummary(summary()), draft(''))
+    const record = applyRunEnvelope(agentRunFromSummary(summary()), draft(''))
     expect(record.answerDraft).toBeUndefined()
   })
+
+  it('reads a draft of the second version from the revision it names, and one of the first from its event', () => {
+    // The second version carries no text: the draft is a revision of the
+    // answer artifact, and the run hook reads that revision.
+    const second = {
+      ...event(1, 'inqtrix.answer.draft', {
+        artifact_id: 'art-answer', draft_id: 'drf-answer', revision: 1, reference_labels: ['W1'],
+      }),
+      schema_version: 2,
+    }
+    let record = applyRunEnvelope(agentRunFromSummary(summary()), second)
+    expect([record.answerDraft, draftRevisionToRead(record)]).toEqual([undefined, {
+      artifactId: 'art-answer', createdAt: 1_700_000_101, draftId: 'drf-answer', referenceLabels: ['W1'], revision: 1,
+    }])
+    record = withAnswerDraftText(record, 1, 'Erster Stand [W1].')
+    expect([record.answerDraft, draftRevisionToRead(record)]).toEqual([{
+      artifactId: 'art-answer', createdAt: 1_700_000_101, draftId: 'drf-answer',
+      markdown: 'Erster Stand [W1].', referenceLabels: ['W1'], revision: 1,
+    }, undefined])
+    // A text read for an older revision than the run now names stays out.
+    expect(withAnswerDraftText(record, 0, 'Älter.').answerDraft?.markdown).toBe('Erster Stand [W1].')
+    // A stored run of the first version keeps its text in the event.
+    expect(applyRunEnvelope(agentRunFromSummary(summary()), draft()).answerDraft?.markdown)
+      .toBe('Erster Stand [W1].')
+  })
+})
+
+describe('a stored run of the retired types', () => {
+  // The catalog the server publishes keeps every retired type, with how a
+  // stored row of it shows.
+  beforeEach(() => registerEventCatalog(PUBLISHED_EVENT_CATALOG))
+  afterEach(() => {
+    registerEventCatalog(undefined)
+    vi.restoreAllMocks()
+  })
+
+  it('replays its activity rows, its research nodes, its snapshots and its mission rows, none of them unknown', () => {
+    const stored = [
+      event(1, 'inqtrix.run.snapshot', { snapshot: { current_node: 'agent_kernel', phase: 'execution' } }),
+      event(2, 'inqtrix.agent.activity', {
+        activity_id: 'model-turn', kind: 'working', scope: 'run', phase: 'execution',
+        operation: 'agent.model.turn', status: 'started',
+      }),
+      event(3, 'inqtrix.agent.activity', {
+        activity_id: 'model-turn', kind: 'working', scope: 'run', phase: 'execution',
+        operation: 'agent.model.turn', status: 'completed',
+      }),
+      event(4, 'inqtrix.agent.activity', {
+        kind: 'deep_review_waived', scope: 'run', phase: 'execution', verify: 'labels',
+        label: 'Verifikation: in der Stufe „schnell“ nicht vorgesehen', detail: '',
+      }),
+      event(5, 'inqtrix.agent.activity', {
+        kind: 'memory_unavailable', label: 'Memory nicht verfügbar',
+        detail: 'Memory-Kandidaten konnten nicht erzeugt werden.',
+      }),
+      event(6, 'inqtrix.node.started', { node: 'plan', snapshot: { current_node: 'plan' } }),
+      event(7, 'inqtrix.node.finished', { node: 'plan', snapshot: { current_node: 'plan' } }),
+      event(8, 'inqtrix.node.failed', { node: 'search', snapshot: { current_node: 'search' } }),
+      event(9, 'inqtrix.agent.plan.proposed', { plan_id: 'plan_1', version: 1 }),
+      event(10, 'inqtrix.agent.task.started', { task_id: 't1', title: 'Marktlage' }),
+      event(11, 'inqtrix.agent.task.finished', { task_id: 't1', status: 'completed' }),
+      event(12, 'inqtrix.agent.activity', {
+        kind: 'deep_review_findings', label: 'Verifikation: 1 Befund', detail: '',
+        findings: [{ quote: 'Der Markt wuchs um 12 %.', finding: 'Ohne Beleg.', target: 'chat' }],
+      }),
+    ]
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const record = stored.reduce((current, item) => applyRunEnvelope(current, item), agentRunFromSummary(summary()))
+
+    expect([record.unknownEvents, record.lastSequence]).toEqual([undefined, 12])
+    expect(console.warn).not.toHaveBeenCalled()
+    // An activity row shows as the catalog presents it: its label and its
+    // detail; the rows of one activity id stay one row.
+    expect(record.stepLog.map((entry) => [entry.kind, entry.labelKey ?? '', entry.detail ?? ''])).toEqual([
+      ['presented', 'agent.timeline.storedActivity', ''],
+      ['presented', 'agent.timeline.storedActivity', 'Verifikation: in der Stufe „schnell“ nicht vorgesehen'],
+      [
+        'presented', 'agent.timeline.storedActivity',
+        'Memory nicht verfügbar · Memory-Kandidaten konnten nicht erzeugt werden.',
+      ],
+      ['plan', '', ''],
+      ['task_started', '', ''],
+      ['task_finished', '', ''],
+      // A stored review's findings row shows its label; the passages it
+      // quoted stay out of the row.
+      ['presented', 'agent.timeline.storedActivity', 'Verifikation: 1 Befund'],
+    ])
+    expect(JSON.stringify(record.stepLog)).not.toContain('Der Markt wuchs um 12 %.')
+    // The snapshot a research node's row carried is the run's, as of any type.
+    expect(record.snapshot?.current_node).toBe('search')
+  })
+})
+
+describe('the version of a narration row', () => {
+  it('reads a row of the first version as its prose, also where it names a template', () => {
+    const record = applyRunEnvelope(agentRunFromSummary(summary()), event(1, 'inqtrix.agent.narration', {
+      narration_id: 'n-1', kind: 'finding', text: 'Der Bericht ist fertig.', template_key: 'kernel_review_finished',
+    }))
+    expect(record.stepLog[0]).toMatchObject({ text: 'Der Bericht ist fertig.', templateKey: undefined })
+  })
+
+  it('reads a runtime row of the second version as its template only, and a model row as its prose', () => {
+    const second = (sequence: number, data: Record<string, unknown>) => ({
+      ...event(sequence, 'inqtrix.agent.narration', data), schema_version: 2,
+    })
+    let record = applyRunEnvelope(agentRunFromSummary(summary()), second(1, {
+      narration_id: 'kernel_deep_review', kind: 'finding', text: 'Nicht von hier.', template_key: 'kernel_review_finished',
+      params: {}, language: 'de',
+    }))
+    record = applyRunEnvelope(record, second(2, {
+      narration_id: 'n-intent', kind: 'intent', text: 'Ich suche zuerst die Fristen.', language: 'de',
+    }))
+    expect(record.stepLog.map((entry) => [entry.text, entry.templateKey])).toEqual([
+      [undefined, 'kernel_review_finished'],
+      ['Ich suche zuerst die Fristen.', undefined],
+    ])
+  })
+})
+
+
+it('keeps the last account through a workflow snapshot and separates child spending', () => {
+  const meter = (used: number) => ({ meters: { model_calls: { limit: 10, committed: used } }, cost_known: false })
+  let record = agentRunFromSummary(summary())
+  record = applyRunEnvelope(record, event(1, 'inqtrix.budget.updated', meter(4)))
+  record = applyRunEnvelope(record, event(2, 'inqtrix.run.snapshot', { snapshot: { phase: 'write' } }))
+  record = applyRunEnvelope(record, event(3, 'inqtrix.agent.child.progress', {
+    child_run_id: 'kid', task_id: 'task', event_type: 'inqtrix.budget.updated', ...meter(2),
+  }))
+  expect(record.snapshot?.budget).toMatchObject(meter(4))
+  expect(record.children.kid.snapshot?.budget).toMatchObject(meter(2))
+  expect(record.stepLog).toHaveLength(0)
 })

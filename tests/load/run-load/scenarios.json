@@ -2,7 +2,8 @@
   "notes": [
     "Every stage size, duration, rate, share and think time in this file is an assumption of the capacity model, not a measured value. Change it here; the engine reads it from nowhere else.",
     "Rates are runs per active user and hour. In the closed loop they only set the relative weight of each scenario; the number of active root runs comes from the stage. Direct chats are the one open stream that really runs at its rate.",
-    "A stage is 'tabs' signed-in users with an open page, of whom at most 'roots' have a root run active at the same time."
+    "A stage is 'tabs' open pages of 'tabs' / 'tabs_per_user' signed-in users, of whom at most 'roots' have a root run active at the same time.",
+    "The load picture of a stage: 'viewers_per_run' streams follow each active root run (default 1, its driver's), 'tabs_per_user' pages share one browser session (default 1), 'bundled' gives each user one bundled stream for all its pages (default false), and 'revocation_probe' times how soon a revocation ends a stream (default false)."
   ],
   "seed": 73021,
   "stages": {
@@ -40,6 +41,34 @@
       "plateau_seconds": 900,
       "decay_max_seconds": 600
     },
+    "l1-live": {
+      "source": "assumption",
+      "tabs": 300,
+      "roots": 50,
+      "collection_users": 12,
+      "rest_seconds": 60,
+      "idle_seconds": 120,
+      "ramp_seconds": 300,
+      "plateau_seconds": 900,
+      "decay_max_seconds": 600,
+      "viewers_per_run": 3,
+      "tabs_per_user": 3,
+      "bundled": true,
+      "revocation_probe": true
+    },
+    "fairness": {
+      "source": "assumption",
+      "tabs": 300,
+      "blocks_per_draw": 10,
+      "collection_users": 1,
+      "rest_seconds": 30,
+      "idle_seconds": 30,
+      "ramp_seconds": 400,
+      "plateau_seconds": 400,
+      "decay_max_seconds": 600,
+      "blocks": 80,
+      "provider": { "places": 60, "wave_after": 60, "wave_seconds": 10 }
+    },
     "l2": {
       "source": "assumption",
       "tabs": 600,
@@ -56,8 +85,8 @@
     "note": "The axes a stage describes its load by. 'recorded' comes from real runs through the stand-in, 'assumption' is a number of the capacity model. The report carries this next to the measured values.",
     "children_and_depth": { "source": "recorded", "measured_in": "runs.database, slots" },
     "parked_share_and_resume_rate": { "source": "assumption", "measured_in": "think, client counters gates_*" },
-    "stream_rate": { "source": "not_built", "measured_in": "nothing yet: the stand-in answers in one piece" },
-    "run_viewers_and_tabs": { "source": "assumption", "measured_in": "stages: one tab per account, one run stream per active root" },
+    "stream_rate": { "source": "recorded", "measured_in": "the stand-in streams its Responses turns; client counters answer_frames, answer_bytes, answer_live_gaps, answer_degraded per run stream, phases answer_forwarding per API process" },
+    "run_viewers_and_tabs": { "source": "assumption", "measured_in": "stages: viewers_per_run run streams per active root, tabs_per_user pages per account, with bundled one bundled stream per account; phases live_reads, api_threads_per_process, bundled_streams_per_account_max" },
     "document_and_checkpoint_sizes": { "source": "recorded", "measured_in": "the provisioned corpus, phases checkpoint_bytes_max" },
     "provider_latency": { "source": "recorded", "measured_in": "stack.stand_in.latency_scale, the stand-in's calibrated profile" }
   },

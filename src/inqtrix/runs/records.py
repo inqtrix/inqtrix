@@ -9,24 +9,25 @@ from __future__ import annotations
 import logging
 import uuid
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from queue import Queue
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from inqtrix.auth.principal import Principal
 from inqtrix.runs.shared import (
     TERMINAL_RUN_STATUS_VALUES,
     answer_artifact_id,
+    run_segment_id,
     answer_publication_id,
 )
-from inqtrix.text import iter_bounded_chunks
 from inqtrix.harness.contracts.events import (
     ANSWER_INTERRUPTED_EVENT,
     ANSWER_READY_EVENT,
     ANSWER_STARTED_EVENT,
+    PendingEvent,
 )
-from inqtrix.harness.contracts.segments import CancelSignal
+from inqtrix.harness.contracts.segments import CancelSignal, ProgressRoute, SegmentClosing
 
 if TYPE_CHECKING:
     from inqtrix.runs.memory_store import RunStore
@@ -35,11 +36,6 @@ log = logging.getLogger(__name__)
 
 RunWork = Callable[["RunHandle"], Awaitable[None]]
 """A run body: the store's dispatch awaits it on the process loop."""
-
-#: Largest ``inqtrix.output_text.delta`` of a published answer, in UTF-8
-#: bytes. A finished answer of 65 KB becomes about 33 durable events instead
-#: of one per word; the reader still gets contiguous offsets.
-ANSWER_DELTA_MAX_BYTES = 2048
 
 
 class RunStatus(StrEnum):
@@ -76,13 +72,8 @@ TERMINAL_RUN_STATUSES = frozenset(
     RunStatus(value) for value in TERMINAL_RUN_STATUS_VALUES
 )
 
-WAITING_RUN_STATUSES = frozenset(
-    {
-        RunStatus.WAITING_FOR_APPROVAL,
-        RunStatus.WAITING_FOR_INPUT,
-        RunStatus.WAITING_FOR_CHILDREN,
-    }
-)
+HUMAN_WAIT_STATUSES = frozenset({RunStatus.WAITING_FOR_APPROVAL, RunStatus.WAITING_FOR_INPUT})
+WAITING_RUN_STATUSES = HUMAN_WAIT_STATUSES | {RunStatus.WAITING_FOR_CHILDREN}
 
 
 class RunQueueFull(RuntimeError):
@@ -95,8 +86,8 @@ class RunPerUserLimit(RunQueueFull):
     Subclass of :class:`RunQueueFull` so every existing 429 path keeps
     working; the router distinguishes it to tell the caller THEIR cap
     was hit (retry after own runs finish), not the shared queue.
-    Counted statuses are QUEUED+RUNNING — a parked (waiting) run holds
-    no execution slot and must not eat its owner's fairness budget.
+    Only queued and running roots count. A parked run and children
+    hold no personal slot.
     """
 
 
@@ -228,7 +219,14 @@ class RunRecord:
     # The attempt markers of the run's calls that are not idempotent, captured outside the
     # bounded replay ring like the trace id: a resumed segment counts them.
     attempt_markers: list[dict[str, Any]] = field(default_factory=list, repr=False)
-    subscribers: list[Queue] = field(default_factory=list, repr=False)
+
+    def occupies_user_slot(self, actor: uuid.UUID) -> bool:
+        """Admission counts queued roots too. Dispatch only competes with executing roots."""
+        return (
+            self.execution_actor_user_id == actor
+            and self.parent_run_id is None
+            and self.status in (RunStatus.RUNNING, RunStatus.QUEUED)
+        )
 
     @property
     def work_profile(self) -> str | None:
@@ -249,19 +247,55 @@ class RunRecord:
         """
         return self.status is RunStatus.RUNNING and self.cancel_event.is_set()
 
+    def begin_segment(self, *, reason: str) -> None:
+        """Advance the segment identity while the owning store holds its lock."""
+        self.segment_count += 1
+        self.current_segment_id = run_segment_id(self.run_id, self.segment_count)
+        self.current_segment_reason = reason
 
-@dataclass(frozen=True)
-class RunSubscription:
-    """Live event subscription with buffered replay."""
+    def close_active_interval(self, now: float) -> None:
+        """End the active interval under the run store lock."""
+        if self.active_started_at is not None:
+            self.active_seconds += max(0.0, now - self.active_started_at)
+            self.active_started_at = None
 
-    run_id: str
-    queue: Queue
-    replay: list[dict[str, Any]]
-    store: "RunStore"
+    def close_waiting_interval(self, now: float) -> None:
+        """End the waiting interval under the run store lock."""
+        if self.waiting_since is not None:
+            from inqtrix.observability.otel import record_run_wait
+            from inqtrix.observability.propagation import TELEMETRY_FIELD
 
-    def close(self) -> None:
-        """Detach the subscriber queue from the run store."""
-        self.store.unsubscribe(self.run_id, self.queue)
+            record_run_wait(self.run_id, self.status.value, self.waiting_since, now, self.request_payload.get(TELEMETRY_FIELD))
+            self.waiting_seconds += max(0.0, now - self.waiting_since)
+            self.waiting_since = None
+
+    def close_queued_interval(self, now: float) -> None:
+        """End the queued interval under the run store lock."""
+        if self.queued_since is not None:
+            self.queued_seconds += max(0.0, now - self.queued_since)
+            self.queued_since = None
+
+    def close_current_interval(self, now: float) -> None:
+        """End the current interval under the run store lock."""
+        if self.status is RunStatus.RUNNING:
+            self.close_active_interval(now)
+        elif self.status in WAITING_RUN_STATUSES:
+            self.close_waiting_interval(now)
+        elif self.status is RunStatus.QUEUED:
+            self.close_queued_interval(now)
+
+    def progress_route(self, records: Mapping[str, RunRecord], tenant_id: str) -> ProgressRoute:
+        """Where this run's progress goes, its lineage read from *records* under the lock of its dispatch.
+
+        *tenant_id* is the tenant its viewers watch it under; the ancestors run from the parent up to
+        the root.
+        """
+        ancestors: list[str] = []
+        parent = records.get(self.parent_run_id or "")
+        while parent is not None:
+            ancestors.append(parent.run_id)
+            parent = records.get(parent.parent_run_id or "")
+        return ProgressRoute(tenant_id, tuple(ancestors), self.incognito)
 
 
 class RunHandle:
@@ -279,6 +313,8 @@ class RunHandle:
         *,
         segment_id: str | None = None,
         segment_attempt: int = 0,
+        progress_route: ProgressRoute | None = None,
+        previous_budget: dict[str, Any] | None = None,
     ) -> None:
         self._store = store
         self.run_id = run_id
@@ -289,6 +325,10 @@ class RunHandle:
         self.segment_attempt = segment_attempt
         """The attempt of that segment: the claim attempt of a durable run, the
         segment's count in the memory store."""
+        self.progress_route = progress_route
+        """Where the segment's progress goes, as the claim read it from the run; ``None``
+        for a handle made outside a dispatch."""
+        self.previous_budget = previous_budget
         self.parked = False
         """This execution parked its run via :meth:`wait` — the worker
         loop reads it to skip the auto-complete safety net and to
@@ -299,6 +339,32 @@ class RunHandle:
         """Whether this execution's terminal write landed. ``False`` before one, and
         where the store refused it because another attempt holds the run: then
         the segment's end leaves the run's thread to that attempt."""
+        self.closing: SegmentClosing | None = None
+        """What the segment's body leaves for its end, set where the dispatch binds the segment;
+        its ``events`` is the segment's event emitter."""
+
+    def _emitter(self) -> Any:
+        """The segment's emitter while it runs, and a failed one also after the segment ended.
+
+        ``None`` outside a segment and after one that ended well: then the store writes directly.
+        A failed or superseded stream stays in charge, so every later emit and transition raises
+        and no terminal write follows it, also not the worker's after the segment.
+        """
+        emitter = self.closing.events if self.closing is not None else None
+        if emitter is None or (emitter.closed and not emitter.unusable):
+            return None
+        return emitter
+
+    async def _flush_events(self) -> None:
+        """Write the segment's queued events before the run ends or parks.
+
+        Raises:
+            EmitterUnusable: The segment's stream failed or a newer attempt owns the run; nothing follows.
+        """
+        emitter = self._emitter()
+        if emitter is not None:
+            await emitter.flush()
+            emitter.check_usable()
 
     def emit(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
         """Emit one structured event for this run.
@@ -312,11 +378,34 @@ class RunHandle:
         viewer cannot be taken back. The read path re-authorizes every
         SSE frame independently, which is what actually stops delivery.
         """
+        emitter = self._emitter()
+        if emitter is not None:
+            emitter.emit(event_type, payload or {})
+            return
         self._store.emit(self.run_id, event_type, payload or {})
 
     async def aemit(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
         """:meth:`emit` for the segment on the process loop."""
+        emitter = self._emitter()
+        if emitter is not None:
+            emitter.emit(event_type, payload or {})
+            return
         await self._store.aemit(self.run_id, event_type, payload or {})
+
+    async def _aemit_stored(self, event_type: str, payload: dict[str, Any]) -> int | None:
+        """Write one event straight into the run's log, after what the segment still queues, under this handle's fence
+        (:attr:`publication_fence_attempt`, as its own emits are fenced).
+
+        Returns:
+            The run's newest sequence once the event is stored; ``None`` where the log dropped it, because the run had
+            ended or another attempt holds it.
+        """
+        await self._flush_events()
+        stored: list[int] = []
+        await self._store.aflush_events(
+            self.run_id, [PendingEvent(event_type, payload)], self.publication_fence_attempt, landed=stored.append
+        )
+        return stored[-1] if stored else None
 
     async def effective_principal(self, fallback: Principal | None) -> Principal | None:
         """Return the actor persisted for this execution segment."""
@@ -346,62 +435,58 @@ class RunHandle:
         answer: str,
         *,
         reference_labels: "list[str] | None" = None,
+        send_text: Callable[[int], Awaitable[None]] | None = None,
         before_ready: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
-        """Publish final Markdown through one explicit answer lifecycle.
+        """Publish a finished answer through one explicit lifecycle: ``answer.started``, then ``answer.ready``.
 
-        The answer is finished before it is published, so it goes out in
-        a few byte-bounded deltas (:data:`ANSWER_DELTA_MAX_BYTES`), not one
-        per word: every delta is a durable event with its own sequence
-        allocation and execution-path check, and a word-by-word publication
-        wrote thousands of them while the reader watched a complete answer
-        appear over seconds. The deltas are ONE logical publication: the
-        caller brackets this call with the final-publication safepoint, so a
-        per-chunk check would re-assert the same fact for every delta after
-        the answer is already produced.
+        The run's log keeps this bracket and no row of the answer's text: the run's result holds the text whole, an
+        agent's answer artifact too, and a reader of the run's stream gets it as transient frames of the run's live
+        answer stream. ``answer.ready`` names the answer's UTF-8 size. The publication is ONE boundary: the caller
+        brackets this call with the final-publication safepoint.
 
-        ``before_ready`` is the central answer publisher's commit hook.  It
-        runs after the last delta and before ``answer.ready``; an exception
-        emits ``answer.interrupted`` with the final byte offset and propagates
-        so the run cannot claim a successful publication.
+        ``send_text`` sends the answer's text as such frames, between the two events, and gets the sequence of the
+        stored ``answer.started``, which its frames follow. A run without model turns sends its answer here; an
+        agent's answer went out while its model wrote it. The start then goes straight into the run's log, after
+        what the segment still queues; a start the log dropped (the run had ended, or another attempt holds it)
+        sends no text.
+
+        ``before_ready`` is the central answer publisher's commit hook. It runs after the text and before
+        ``answer.ready``; an exception emits ``answer.interrupted`` with the UTF-8 bytes of the text the
+        publication handed its live stream so far and the stage it stopped in, and propagates so the run cannot
+        claim a successful publication.
         """
         artifact_id = answer_artifact_id(self.run_id)
         publication_id = answer_publication_id(self.run_id)
-        await self.aemit(
-            ANSWER_STARTED_EVENT,
-            {
-                "artifact_id": artifact_id,
-                "publication_id": publication_id,
-                "status": "writing",
-                # The labels the finished answer cites. They are known
-                # here — the model turn and the citation validation are
-                # both done before publication starts — and a surface
-                # that has them can render citations from the FIRST
-                # delta. Without them the streamed text carries plain
-                # `[W1]` and the whole body is rewritten the moment the
-                # answer settles, which reads as the message being
-                # re-inserted.
-                **(
-                    {"reference_labels": list(reference_labels)}
-                    if reference_labels
-                    else {}
-                ),
-            },
-        )
+        started = {
+            "artifact_id": artifact_id,
+            "publication_id": publication_id,
+            "status": "writing",
+            # The labels the finished answer cites. They are known
+            # here — the model turn and the citation validation are
+            # both done before publication starts — and a surface
+            # that has them renders the answer's citations linked
+            # from the start, instead of rewriting the whole body
+            # the moment the references land, which reads as the
+            # message being re-inserted.
+            **(
+                {"reference_labels": list(reference_labels)}
+                if reference_labels
+                else {}
+            ),
+        }
+        size = len((answer or "").encode("utf-8"))
+        follows: int | None = None
+        if send_text is None:
+            await self.aemit(ANSWER_STARTED_EVENT, started)
+        else:
+            follows = await self._aemit_stored(ANSWER_STARTED_EVENT, started)
         offset = 0
         stage = "streaming"
         try:
-            for chunk in iter_bounded_chunks(answer or "", ANSWER_DELTA_MAX_BYTES):
-                await self.aemit(
-                    "inqtrix.output_text.delta",
-                    {
-                        "artifact_id": artifact_id,
-                        "publication_id": publication_id,
-                        "offset": offset,
-                        "delta": chunk,
-                    },
-                )
-                offset += len(chunk.encode("utf-8"))
+            if send_text is not None and follows is not None:
+                await send_text(follows)
+                offset = size
             if before_ready is not None:
                 stage = "finalizing"
                 await before_ready()
@@ -411,7 +496,7 @@ class RunHandle:
                 {
                     "artifact_id": artifact_id,
                     "publication_id": publication_id,
-                    "bytes": offset,
+                    "bytes": size,
                     "status": "ready",
                 },
             )
@@ -432,37 +517,41 @@ class RunHandle:
         self, result: dict[str, Any], snapshot: dict[str, Any] | None = None
     ) -> None:
         """Mark the run completed and store its short-lived result payload."""
-        landed = await self._store.acomplete(self.run_id, result, snapshot=snapshot)
+        await self._flush_events()
+        landed = await self._store.acomplete(
+            self.run_id, result, snapshot=snapshot, full_answer=self.closing is not None and self.closing.full_answer,
+        )
         self.terminal_landed = landed is not False
 
-    async def fail(self, message: str, *, error_type: str = "server_error") -> None:
+    async def fail(self, message: str, *, error_type: str = "server_error", meter: str | None = None, detail_code: str = "") -> None:
         """Mark the run failed."""
-        landed = await self._store.afail(self.run_id, message, error_type=error_type)
+        await self._flush_events()
+        landed = await self._store.afail(
+            self.run_id, message, error_type=error_type, meter=meter, detail_code=detail_code,
+        )
         self.terminal_landed = landed is not False
 
     async def cancel(self, reason: str = "cancelled") -> None:
         """Mark the run cancelled after the worker observed the cancel event."""
         if self.terminal_landed:
-            # The store already ended the run (a park that a standing stop turned into a cancel).
+            # A landed terminal write is final.
             return
+        await self._flush_events()
         landed = await self._store.amark_cancelled(self.run_id, reason=reason)
         self.terminal_landed = landed is not False
 
     async def wait(self, status: "RunStatus | str") -> None:
         """Park the run in a waiting status (agent interrupt observed).
 
-        The executing closure returns right after calling this; the
-        store keeps the closure for :meth:`RunStore.resume_run`. When a
-        cancel request is already pending, the run is cancelled instead
-        of parked (the closure still returns normally) — a cancelled
-        assignment must not sit in a waiting status until its TTL.
+        A successful wait retains the closure for :meth:`RunStore.resume_run`.
+        A pending stop raises AgentCancelled so the segment
+        can settle its usage before writing the terminal event.
         """
+        await self._flush_events()
         parked = await self._store.amark_waiting(self.run_id, status=status)
         if not parked:
-            # A stop stood: the store cancelled the run instead of parking it.
-            from inqtrix.exceptions import AgentCancelled
+            from inqtrix.harness.contracts.errors import AgentCancelled
 
-            self.terminal_landed = True
             raise AgentCancelled("Run cancelled.")
         self.parked = True
         self.waiting_for = str(getattr(status, "value", status))

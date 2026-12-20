@@ -19,10 +19,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from inqtrix.auth.principal import Principal, UserContext
 from inqtrix.harness.contracts.results import RunRequest
 from inqtrix.knowledge.stores.ports import CollectionNotFound
-from inqtrix.quota.models import QuotaDimension, consumed_tokens
+from inqtrix.observability.capacity import capacity_monitor
+from inqtrix.quota.models import QuotaDimension
 from inqtrix.server.routers import (
     quota_admission,
-    quota_record,
     stack_error_response,
 )
 from inqtrix.server.streaming import disconnect_watch, guarded_stream
@@ -171,6 +171,7 @@ def build_router(container: "AppContainer") -> APIRouter:
 
         sem = container.semaphore_factory()
         if sem.locked():
+            capacity_monitor().record("chat_full", limit=settings.server.max_concurrent)
             return JSONResponse(
                 status_code=429,
                 content={"error": {
@@ -179,6 +180,7 @@ def build_router(container: "AppContainer") -> APIRouter:
                 }},
             )
 
+        capacity_monitor().record("chat_full", recovered=True, limit=settings.server.max_concurrent)
         if stream:
             workflow = container.registry.workflow(resolved.mode)
             if not workflow.supports_chat_completions:
@@ -253,23 +255,9 @@ def build_router(container: "AppContainer") -> APIRouter:
                 cancel_event=cancel_event,
                 incognito=incognito,
                 ui_language=ui_language,
+                quota_service=quota_service,
             )
-        # Book real token spend on success and on a typed returned terminal
-        # failure.  Ordinary pre-execution error envelopes carry no usage;
-        # ChatService attaches a private usage projection only when an
-        # algorithm actually consumed tokens before failing closed.
-        usage_payload = (
-            response
-            if isinstance(response, dict)
-            else getattr(response, "inqtrix_usage", None)
-        )
-        if isinstance(usage_payload, dict):
-            await quota_record(
-                quota_service,
-                principal,
-                QuotaDimension.LLM_TOKENS,
-                consumed_tokens(usage_payload.get("usage", usage_payload)),
-            )
+        usage_payload = response if isinstance(response, dict) else getattr(response, "inqtrix_usage", None)
         from inqtrix.services.audit_service import audit_chat_completed
 
         await audit_chat_completed(

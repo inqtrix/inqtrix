@@ -26,6 +26,9 @@ from inqtrix.providers.embeddings import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("standalone_provider_calls")
+
+
 def _vector_for(text: str) -> list[float]:
     """Deterministic per-text vector so any misalignment is visible."""
     digest = hashlib.sha256(text.encode("utf-8")).digest()
@@ -37,7 +40,7 @@ class _FakeEmbeddingsAPI:
         self._responder = responder
         self.calls: list[dict] = []
 
-    def create(self, *, model: str, input: list[str]):  # noqa: A002 - SDK name
+    async def create(self, *, model: str, input: list[str], timeout: float):  # noqa: A002 - SDK name
         self.calls.append({"model": model, "input": list(input)})
         return self._responder(model, list(input))
 
@@ -45,12 +48,6 @@ class _FakeEmbeddingsAPI:
 class _FakeClient:
     def __init__(self, responder) -> None:
         self.embeddings = _FakeEmbeddingsAPI(responder)
-        self.options: list[dict] = []
-
-    def with_options(self, **options):
-        """The SDK's per-call options; the fake records them and answers as itself."""
-        self.options.append(options)
-        return self
 
 
 def _provider(responder) -> tuple[_OpenAISDKEmbeddings, _FakeClient]:
@@ -134,8 +131,10 @@ def test_default_model_is_used_when_none_is_named() -> None:
 # ---------------------------------------------------------------- #
 
 
-def test_duck_typed_429_stays_rate_limited_through_the_wrapper() -> None:
+def test_duck_typed_429_stays_rate_limited_through_the_wrapper(monkeypatch) -> None:
     """``raise … from`` must keep the SDK failure reachable for typing."""
+
+    monkeypatch.setattr("inqtrix.providers.base._retry_delay_seconds", lambda *_: 3600)
 
     class _RateLimitError(Exception):
         status_code = 429
@@ -166,6 +165,7 @@ def test_real_sdk_rate_limit_error_keeps_retry_after_readable() -> None:
         raise error
 
     provider, _ = _provider(_raise)
+    provider._timeout = 5
 
     with pytest.raises(EmbeddingProviderError) as excinfo:
         provider.embed_documents(["a"])
@@ -182,8 +182,10 @@ def test_a_query_embedding_has_its_own_short_deadline_and_one_retry() -> None:
     import httpx
 
     from inqtrix.constants import QUERY_EMBEDDING_TIMEOUT
+    from inqtrix.providers.attempts import bind_attempt_observer
+    from tests.providers._stream_contract import AttemptRecorder
     from inqtrix.providers.embeddings import OpenAICompatibleEmbeddings
-    from tests.providers._sdk_transport import sdk_client
+    from tests.providers._sdk_transport import sdk_async_client
 
     deadlines: list[float] = []
     answers = iter([503, 200, 503])
@@ -199,11 +201,52 @@ def test_a_query_embedding_has_its_own_short_deadline_and_one_retry() -> None:
         })
 
     embeddings = OpenAICompatibleEmbeddings(api_key="k", base_url="http://gateway.test/v1", timeout=600)
-    embeddings._client = embeddings._client.with_options(http_client=sdk_client(gateway))
+    embeddings._client = embeddings._client.with_options(http_client=sdk_async_client(gateway))
 
-    assert embeddings.embed_query("Frage") == [0.1, 0.2]
-    assert deadlines == [QUERY_EMBEDDING_TIMEOUT, QUERY_EMBEDDING_TIMEOUT]
+    seen = AttemptRecorder()
+    with bind_attempt_observer(seen):
+        assert embeddings.embed_query("Frage") == [0.1, 0.2]
+        assert deadlines == [QUERY_EMBEDDING_TIMEOUT, QUERY_EMBEDDING_TIMEOUT]
 
-    with pytest.raises(EmbeddingProviderError):
-        embeddings.embed_documents(["Abschnitt"])
+        with pytest.raises(EmbeddingProviderError):
+            embeddings.embed_documents(["Abschnitt"])
     assert deadlines[2:] == [600]
+    assert seen.statuses == ["failed", "ok", "failed"]
+    assert seen.outcomes[0].retry["max_attempts"] == 2
+    assert [entry.usage.input_tokens for entry in seen.outcomes] == [None, 1, None]
+
+
+@pytest.mark.parametrize(("query", "parent_limit", "expected"), [(False, 3, 1), (True, 3, 2), (True, 1, 1)])
+def test_embedding_retries_obey_both_the_operation_and_parent_limits(monkeypatch, query, parent_limit, expected):
+    from inqtrix.providers import base
+    from inqtrix.providers.base import ProviderAttemptBudget, provider_attempt_scope
+
+    monkeypatch.setattr(base, "_retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
+
+    class Unavailable(Exception):
+        status_code = 503
+
+    def refuse(model, texts):
+        raise Unavailable()
+
+    provider, client = _provider(refuse)
+    budget = ProviderAttemptBudget(max_attempts=parent_limit)
+    with provider_attempt_scope(budget), pytest.raises(EmbeddingProviderError):
+        if query:
+            provider.embed_query("question")
+        else:
+            provider.embed_documents(["document"])
+    assert len(client.embeddings.calls) == budget.used == expected
+
+
+def test_usage_is_counted_even_if_the_embedding_batch_is_incomplete(monkeypatch):
+    from inqtrix.observability.content import ContentCapturePolicy
+    from inqtrix.providers.tracing import instrument_embeddings
+
+    rows = []
+    monkeypatch.setattr("inqtrix.providers.tracing._usage_sink", lambda **row: rows.append(row))
+    provider, _ = _provider(lambda *_: SimpleNamespace(data=[], usage=SimpleNamespace(prompt_tokens=37)))
+    wrapped = instrument_embeddings(provider, policy=ContentCapturePolicy(configured_capture=False, max_attr_bytes=32768))
+    with pytest.raises(EmbeddingProviderError, match="count mismatch"):
+        wrapped.embed_query("question")
+    assert [row["input_tokens"] for row in rows] == [37]

@@ -94,10 +94,22 @@ function headFacts(part: Locator, selectors: { body: string; head: string }): Pr
 }
 
 const SHEET = { body: '.inqtrix-sheet-body', head: '.inqtrix-sheet-head' }
-const MAIN = { body: '.inqtrix-window-body', head: '.inqtrix-sheet-beside .inqtrix-window-head' }
 
 const main = (page: Page) => adminWindow(page).locator('.inqtrix-window-main')
 const sheet = (page: Page) => page.locator('[data-sheet]')
+
+/** The switch and the introduction share the content edge. The words
+ * inside a segment start farther in by the segment's own padding. */
+async function auditHeadFacts(page: Page) {
+  const panel = main(page)
+  const facts = await headFacts(panel, { body: '[data-admin-audit]', head: '.inqtrix-sheet-beside .inqtrix-window-head' })
+  const edge = await panel.evaluate((root) => {
+    const control = root.querySelector('.inqtrix-window-body [data-segmented]')!
+    return control.getBoundingClientRect().left - root.getBoundingClientRect().left
+  })
+  expect(Math.round(edge * 2) / 2).toBe(facts.inset)
+  return facts
+}
 
 /** Opens the run behind an entry of the audit trail: a sheet in the window
  * whose head holds its title alone. */
@@ -113,7 +125,7 @@ test('a sheet in a window keeps the inset of the window, beside the list and ove
   // Beside the list: both parts begin as far from their own start, in the
   // head and below it.
   await openRun(page)
-  const beside = { main: await headFacts(main(page), MAIN), sheet: await headFacts(sheet(page), SHEET) }
+  const beside = { main: await auditHeadFacts(page), sheet: await headFacts(sheet(page), SHEET) }
   expect(beside.main.title.start).toBe(24)
   expect(beside.sheet.title.start).toBe(beside.main.title.start)
   expect(beside.sheet.inset).toBe(beside.main.inset)
@@ -135,7 +147,7 @@ test('a sheet in a window keeps the inset of the window, beside the list and ove
   await page.setViewportSize({ height: 1024, width: 768 })
   await openAdmin(page, 'Protokoll')
   await settingsAtRest(page)
-  const section = await headFacts(main(page), MAIN)
+  const section = await auditHeadFacts(page)
   await closeSettings(page)
   await openRun(page)
   const over = await headFacts(sheet(page), SHEET)
@@ -148,7 +160,7 @@ test('on a phone the way back stands at one spot: in a section of a window, in a
   await page.setViewportSize({ height: 844, width: 390 })
   await openAdmin(page, 'Protokoll')
   await settingsAtRest(page)
-  const section = await headFacts(main(page), MAIN)
+  const section = await auditHeadFacts(page)
   expect(section.back).toBe('8 26x26')
   expect(section.title.start).toBe(38)
   await closeSettings(page)

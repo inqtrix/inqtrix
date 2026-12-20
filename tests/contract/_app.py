@@ -65,6 +65,31 @@ def make_contract_client(
     return TestClient(app)
 
 
+def metered_llm(llm):
+    """Wrap a scripted model when the test enters below the app factory."""
+    from inqtrix.observability.content import ContentCapturePolicy
+    from inqtrix.providers.tracing import instrument_llm
+
+    return instrument_llm(
+        llm, provider_name="test", policy=ContentCapturePolicy(configured_capture=False, max_attr_bytes=32768),
+    )
+
+
+def record_model_attempt(prompt_tokens: int = 11, completion_tokens: int = 7, *, purpose: str = "answer") -> None:
+    """A graph double reports spend at the same boundary as a model adapter."""
+    from inqtrix import aio
+    from inqtrix.observability.context import bind_purpose
+    from inqtrix.providers.attempts import AttemptInfo, AttemptUsage, provider_attempt
+
+    async def call():
+        info = AttemptInfo(purpose, "local", "m", "complete", 1, 1, completion_tokens)
+        async with provider_attempt(info, label="test", deadline=time.monotonic() + 10) as attempt:
+            attempt.usage = AttemptUsage(prompt_tokens, completion_tokens)
+
+    with bind_purpose(purpose):
+        aio.call_from_thread(call())
+
+
 def minimal_agent_result(
     answer: str = "Antwort mit Quelle [1].",
     *,
@@ -110,13 +135,16 @@ def wait_for_run_status(
     status: str,
     *,
     timeout: float = 2.0,
+    current_node: str | None = None,
 ) -> dict[str, Any]:
-    """Poll the run summary until *status* is reached or fail loudly."""
+    """Wait for the status and, when specified, its persisted workflow snapshot."""
     deadline = time.time() + timeout
     summary: dict[str, Any] = {}
     while time.time() < deadline:
         summary = client.get(f"/v1/runs/{run_id}").json()
-        if summary.get("status") == status:
+        if summary.get("status") == status and (
+            current_node is None or (summary.get("snapshot") or {}).get("current_node") == current_node
+        ):
             return summary
         time.sleep(0.01)
     raise AssertionError(

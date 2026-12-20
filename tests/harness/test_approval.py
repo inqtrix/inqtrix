@@ -11,7 +11,7 @@ import dataclasses
 
 import pytest
 
-from inqtrix.harness import AUTONOMY_MODES, PluginRegistry, always_gated_tools, requires_gate
+from inqtrix.harness import AUTONOMY_MODES, PluginRegistry, always_gated_tools, read_only_tools, requires_gate
 from inqtrix.harness.contracts.operations import ApprovalRule, GateMode, GateState, ToolCallView
 
 GATED_IN_STRICT = ApprovalRule(strict=GateMode.GATE, balanced=GateMode.FREE, autonomous=GateMode.FREE)
@@ -90,7 +90,16 @@ def test_the_tools_gated_in_every_mode_are_read_from_the_catalog():
     built.freeze()
 
     assert always_gated_tools(built) == frozenset()
-    assert always_gated_tools(declared_catalog(built)) == frozenset({"propose_editor_patch"})
+    assert always_gated_tools(declared_catalog(built)) == frozenset()
+
+
+def test_the_reading_tools_a_run_grant_frees_together_are_the_catalogs_reading_operations():
+    from tests._catalog import declared_catalog
+
+    reading = read_only_tools(declared_catalog())
+    assert {"web_instant", "search_project_knowledge", "run_web_research", "delegate_batch", "load_skill"} <= reading
+    assert not reading & {"write_canvas", "propose_editor_patch"}
+    assert read_only_tools(None) == frozenset()
 
 
 def test_a_rules_signature_names_its_conditions_by_module_and_name():

@@ -543,9 +543,8 @@ streaming run when the client disconnects (browser tab closed,
 "Stop" pressed and SSE connection torn down). Detection
 runs in a dedicated background watcher task that blocks on
 `await request.receive()` and acts on the first `http.disconnect`
-ASGI message. Polling `request.is_disconnected()` was insufficient:
-a live test in 2026-04 showed a deep run completing despite a short
-`curl --max-time` abort under the polling implementation.
+ASGI message. The watcher can signal cancellation even while the
+research graph is between streamed updates.
 
 The cancel takes effect at LangGraph node boundaries — a probe at
 the entry of `classify`, `plan`, `search`, `evaluate` and `answer`

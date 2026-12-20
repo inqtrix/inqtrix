@@ -181,8 +181,6 @@ def fake_child_graph(question: str, **kwargs: Any) -> dict[str, Any]:
 def make_client(
     monkeypatch: pytest.MonkeyPatch,
     llm: ScriptedToolLLM,
-    *,
-    max_iterations: int | None = None,
 ) -> TestClient:
     monkeypatch.setattr(
         web_research_module, "run_web_graph", fake_child_graph
@@ -198,10 +196,6 @@ def make_client(
         INQTRIX_AGENT_ALLOW_VOLATILE=True,
         INQTRIX_AGENT_KERNEL_ENABLED=True,
     )
-    if max_iterations is not None:
-        platform_kwargs["INQTRIX_AGENT_KERNEL_MAX_ITERATIONS"] = (
-            max_iterations
-        )
     settings.agent_platform = AgentPlatformSettings(**platform_kwargs)
     container = register_routes(
         router,
@@ -256,7 +250,7 @@ def test_no_child_inherits_the_result_requirement(monkeypatch, tool_name, argume
         response = client.post("/v1/runs", json={
             "question": "Erstelle das Briefing.",
             "mode": "agent_kernel", "autonomy": "autonomous",
-            "agent_overrides": {"agent_tier": "tief"},
+            "agent_overrides": {"tier": "tief"},
             "report_rule_ids": [rule.id],
             "report_guidance": "Fuer den Vorstand.",
             "tool_directives": ["web_research"],
@@ -293,7 +287,7 @@ def test_research_child_keeps_own_model_settings(monkeypatch, batched):
             "question": "Recherche bitte.", "mode": "agent_kernel",
             "autonomy": "autonomous", "tool_directives": ["web_research"],
             "agent_overrides": {
-                "agent_tier": "tief", "model": "chosen-model",
+                "tier": "tief", "model": "chosen-model",
                 "model_tier": "fast", "effort": "none",
             },
         })
@@ -306,6 +300,62 @@ def test_research_child_keeps_own_model_settings(monkeypatch, batched):
         assert children[0]["mode"] == "research"
         assert children[0]["status"] == "completed"
         assert all(not children[0]["agent_overrides"].get(key) for key in ("model", "model_tier", "effort"))
+
+
+def test_a_research_child_stopped_inside_a_round_hands_the_parent_that_rounds_searches(monkeypatch):
+    """The parent's figures of a research child are the counts of its projected phase rows.
+
+    The child runs the research graph itself, each node passing the state on; its search runs one query, and
+    then the run stops. The phase it stopped in ends ``stopped`` with that query counted, never ``failed``.
+    """
+    from inqtrix import graph as graph_module
+    from inqtrix import nodes as nodes_module
+    from inqtrix.harness.contracts.errors import AgentCancelled
+    from inqtrix.harness.contracts.events import CHILD_PROGRESS_EVENT, PHASE_CHANGED_EVENT
+
+    def passing(state: Any, **_: Any) -> Any:
+        return state
+
+    def stopped_searching(state: Any, **_: Any) -> Any:
+        state["queries"] = [*state["queries"], "Marktlage 2026"]
+        state["query_records"] = [*state["query_records"], {"query": "Marktlage 2026"}]
+        raise AgentCancelled("Run stopped.")
+
+    llm = ScriptedToolLLM(
+        [
+            _tool_turn("call_research1", "run_web_research", {"question": "Marktlage Klimaanlagen 2026"}),
+            _text_turn("Die Recherche wurde gestoppt."),
+        ]
+    )
+    client = make_client(monkeypatch, llm)
+    monkeypatch.setattr(web_research_module, "run_web_graph", graph_module.run)
+    for name in ("classify", "plan", "evaluate", "answer"):
+        monkeypatch.setattr(nodes_module, name, passing)
+    monkeypatch.setattr(nodes_module, "search", stopped_searching)
+    with client:
+        response = client.post(
+            "/v1/runs",
+            json={
+                "question": "Analysiere die Marktlage.",
+                "mode": "agent_kernel",
+                "autonomy": "autonomous",
+                "session_id": "sess-child-stopped",
+                "tool_directives": ["web_research"],
+            },
+        )
+        assert response.status_code == 202, response.text
+        run_id = response.json()["run_id"]
+        wait_status(client, run_id, {"completed", "failed"})
+        events = client.get(f"/v1/runs/{run_id}/events", params={"format": "json"}).json()["data"]
+
+    rows = [
+        item["data"]
+        for item in events
+        if item["type"] == CHILD_PROGRESS_EVENT and item["data"].get("event_type") == PHASE_CHANGED_EVENT
+    ]
+    assert rows, "no phase row of the child reached the parent"
+    assert (rows[-1]["phase_id"], rows[-1]["state"], rows[-1]["counts"]["queries"]) == ("search", "stopped", 1)
+    assert "failed" not in [row["state"] for row in rows]
 
 
 def test_run_web_research_parks_and_returns_child_report(monkeypatch):
@@ -345,7 +395,7 @@ def test_run_web_research_parks_and_returns_child_report(monkeypatch):
         assert child["workspace_id"] == "ws_kernel_contract"
         assert child["origin_key"] == "call_research1"
         assert child["status"] == "completed"
-        assert child["agent_overrides"]["report_profile"] == "compact"
+        assert child["agent_overrides"]["report_profile"] == "schnell"
         replay = client.get(
             f"/v1/runs/{run_id}/events?format=json"
         ).json()["data"]
@@ -362,20 +412,28 @@ def test_run_web_research_parks_and_returns_child_report(monkeypatch):
         assert {event["child_run_id"] for event in projected} == {
             child["run_id"]
         }
-        # The parent's transcript names what the child brought back — one
-        # derived line (assignment: report head), like a mission task.
+        # The parent's transcript names the child that came back: one line
+        # by its template, with the assignment's title and whether the child
+        # read its evidence in full, about the call that started it. The
+        # report is the child's prose and stays out of the line. The run has
+        # no Stufe, so its next line says it leaves its review out.
         lines = [
             event["data"]
             for event in replay
             if event["type"] == "inqtrix.agent.narration"
         ]
-        assert [line["narration_id"] for line in lines] == [
-            f"n-child-{child['run_id']}"
-        ]
-        assert lines[0]["text"].startswith(
-            "Marktlage Klimaanlagen 2026: Kindbericht zu: Marktlage"
-        )
-        assert lines[0]["kind"] == "task"
+        assert [line["template_key"] for line in lines] == ["kernel_child_finished", "kernel_review_waived"]
+        assert lines[:1] == [{
+            "narration_id": f"n-child-{child['run_id']}",
+            "kind": "finding",
+            "text": None,
+            "template_key": "kernel_child_finished",
+            "params": {"title": "Marktlage Klimaanlagen 2026", "coverage": "complete"},
+            "language": "de",
+            "phase_id": None,
+            "related": [{"kind": "invocation", "key": "call_research1"}],
+            "final": True,
+        }]
 
         result = client.get(f"/v1/runs/{run_id}/result").json()
         assert result["answer"] == "Antwort auf Basis des Kindberichts."
@@ -709,6 +767,7 @@ def test_a_follow_up_assignment_is_written_from_the_first_report(monkeypatch):
             "/v1/runs",
             json={
                 "question": "Erst die Marktlage, dann die Preise der genannten Anbieter.",
+                "agent_overrides": {"tier": "gruendlich"},
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "tool_directives": ["web_research"],
@@ -828,6 +887,7 @@ def test_delegate_batch_submits_all_before_single_park(monkeypatch):
             "/v1/runs",
             json={
                 "question": "Analysiere beide Straenge.",
+                "agent_overrides": {"tier": "gruendlich"},
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "session_id": "sess-batch",
@@ -841,6 +901,14 @@ def test_delegate_batch_submits_all_before_single_park(monkeypatch):
         children = client.get(f"/v1/runs/{run_id}/children").json()["data"]
         assert len(children) == 2
         by_origin = {child["origin_key"]: child for child in children}
+        from inqtrix.harness.contracts.budget import BudgetMeter
+
+        accounts = client.container.run_store.budget_accounts
+        first_child = accounts[by_origin["call_batch1:0"]["run_id"]]
+        assert first_child.limits.limits[BudgetMeter.MODEL_CALLS] == 18
+        assert all(accounts[child["run_id"]].folded for child in children)
+        assert all(accounts[child["run_id"]].last_settlement is not None for child in children)
+        assert accounts[run_id].children_started == 2 and accounts[run_id].children_active == 0
         assert set(by_origin) == {"call_batch1:0", "call_batch1:1"}
         # (Autonomy inheritance is a submit-side contract shared with the
         # single-child tools; the summary does not expose the field.)
@@ -890,15 +958,7 @@ def _batch_with_preparation_turns() -> list[ChatTurn]:
 
 
 def test_delegate_batch_two_children_plus_synthesis_completes(monkeypatch):
-    """The default recursion ceiling permits a prepared two-child batch.
-
-    A batch run whose segment holds preparation turns plus the fan-out
-    must complete under the DEFAULT iteration ceiling. One tool turn
-    costs 8 super-steps and the answer turn 9 (both pinned in
-    ``test_supersteps_per_tool_turn_is_pinned``), so this 4-tool-turn
-    trajectory needs 41. The second half proves that a ceiling of 24
-    fails before fan-out, so the success assertion is not tautological.
-    """
+    """Prepared parallel work leaves the parent enough room for synthesis."""
     llm = ScriptedToolLLM(_batch_with_preparation_turns())
     client = make_client(monkeypatch, llm)
     with client:
@@ -906,6 +966,7 @@ def test_delegate_batch_two_children_plus_synthesis_completes(monkeypatch):
             "/v1/runs",
             json={
                 "question": "Analysiere beide Straenge gruendlich.",
+                "agent_overrides": {"tier": "gruendlich"},
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "tool_directives": ["web_research"],
@@ -930,73 +991,7 @@ def test_delegate_batch_two_children_plus_synthesis_completes(monkeypatch):
         result = client.get(f"/v1/runs/{run_id}/result").json()
         assert result["answer"] == "Synthese aus beiden Unterauftraegen."
 
-    # The same trajectory under a ceiling of 24 reaches the durable limit
-    # decision before delegate_batch dispatches. It must remain visibly
-    # paused with zero children until the user makes an explicit choice.
-    old_llm = ScriptedToolLLM(_batch_with_preparation_turns())
-    old_client = make_client(monkeypatch, old_llm, max_iterations=24)
-    with old_client:
-        run_id = old_client.post(
-            "/v1/runs",
-            json={
-                "question": "Analysiere beide Straenge gruendlich.",
-                "mode": "agent_kernel",
-                "autonomy": "autonomous",
-                "tool_directives": ["web_research"],
-            },
-        ).json()["run_id"]
-        summary = wait_status(old_client, run_id, {"waiting_for_input"})
-        assert summary["status"] == "waiting_for_input"
-        assert old_client.get(
-            f"/v1/runs/{run_id}/children"
-        ).json()["data"] == []
-
-        events = old_client.get(
-            f"/v1/runs/{run_id}/events",
-            params={"format": "json"},
-        ).json()["data"]
-        limit_events = [
-            event
-            for event in events
-            if event["type"] == "inqtrix.agent.limit.reached"
-        ]
-        assert len(limit_events) == 1
-        assert limit_events[0]["data"] == {
-            "clarification_id": limit_events[0]["data"]["clarification_id"],
-            "kind": "steps",
-            "used": 25,
-            "limit": 24,
-            "next_limit": 48,
-            # The published operator ceiling (normal == deep: 240).
-            "ceiling": 240,
-            "extendable": True,
-            "choices": ["extend", "partial", "cancel"],
-            "state": "waiting_for_input",
-        }
-
-        clarifications = old_client.get(
-            f"/v1/runs/{run_id}/clarifications"
-        ).json()["data"]
-        assert len(clarifications) == 1
-        decision = old_client.post(
-            f"/v1/runs/{run_id}/clarifications/"
-            f"{clarifications[0]['clarification_id']}",
-            json={"option_id": "partial"},
-        )
-        assert decision.status_code == 200, decision.text
-        completed = wait_status(old_client, run_id, {"completed", "failed"})
-        assert completed["status"] == "completed", completed
-        result = old_client.get(f"/v1/runs/{run_id}/result").json()
-        assert "Partial result" in result["answer"]
-        decided = [
-            event
-            for event in old_client.get(
-                f"/v1/runs/{run_id}/events",
-                params={"format": "json"},
-            ).json()["data"]
-            if event["type"] == "inqtrix.agent.limit.decided"
-        ]
-        assert [event["data"]["choice"] for event in decided] == ["partial"]
+        assert "steps" not in result["execution"]["limits"]
 
 
 def test_delegate_batch_reports_partial_failure_per_assignment(monkeypatch):
@@ -1036,6 +1031,7 @@ def test_delegate_batch_reports_partial_failure_per_assignment(monkeypatch):
             "/v1/runs",
             json={
                 "question": "Beide Straenge.",
+                "agent_overrides": {"tier": "gruendlich"},
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "tool_directives": ["web_research"],
@@ -1061,9 +1057,7 @@ def test_child_batch_guard_voids_child_next_to_ask_user():
     """
     from langchain_core.messages import AIMessage
 
-    from inqtrix.agents.kernel.middleware import (
-        KernelChildBatchGuardMiddleware,
-    )
+    from inqtrix.harness.runtime.middleware.child_batch import KernelChildBatchGuardMiddleware
 
     turn = AIMessage(
         content="",
@@ -1080,8 +1074,13 @@ def test_child_batch_guard_voids_child_next_to_ask_user():
             },
         ],
     )
-    update = run_on_configured_loop(KernelChildBatchGuardMiddleware().aafter_model(
-        {"messages": [turn]}, None
+    from langgraph.runtime import Runtime
+
+    from tests._catalog import declared_catalog
+    from tests._process_loop import test_segment
+
+    update = run_on_configured_loop(KernelChildBatchGuardMiddleware(catalog=declared_catalog()).aafter_model(
+        {"messages": [turn]}, Runtime(context=test_segment().segment_context())
     ))
     assert update is not None
     # Return shape: the AIMessage stays first, corrective answers follow.
@@ -1096,8 +1095,9 @@ def test_child_batch_guard_voids_child_next_to_ask_user():
     from types import SimpleNamespace
 
     from tests._catalog import gate_table
+    from tests.agents.gate_raster import gate_runtime
 
-    request = SimpleNamespace(tool_call=turn.tool_calls[1], state={"messages": [turn]})
+    request = SimpleNamespace(tool_call=turn.tool_calls[1], state={"messages": [turn]}, runtime=gate_runtime())
     assert gate_table("strict")["run_web_research"]["when"](request) is False
 
 
@@ -1162,13 +1162,19 @@ def test_child_batch_guard_blocks_parallel_single_child_calls(monkeypatch):
             for e in events
         )
         # The interception is VISIBLE (No Silent Fallbacks): a narration
-        # tells the user why nothing dispatched.
-        assert any(
-            e["type"] == "inqtrix.agent.narration"
-            and str(e["data"].get("narration_id", "")).startswith(
-                "batchguard_"
-            )
+        # tells the user why nothing dispatched, about the calls it answered.
+        # The run started both calls before the guard answered them, so it
+        # knows them.
+        [guarded] = [
+            e["data"]
             for e in events
+            if e["type"] == "inqtrix.agent.narration"
+            and str(e["data"].get("narration_id", "")).startswith("batchguard_")
+        ]
+        assert (guarded["kind"], guarded["template_key"], guarded["related"]) == (
+            "decision",
+            "kernel_batchguard_bundled",
+            [{"kind": "invocation", "key": call} for call in ("call_par1", "call_par2")],
         )
 
 
@@ -1252,6 +1258,7 @@ def test_delegate_batch_gates_in_balanced_with_verbatim_assignments(
             "/v1/runs",
             json={
                 "question": "Beide Straenge.",
+                "agent_overrides": {"tier": "gruendlich"},
                 "mode": "agent_kernel",
                 "autonomy": "balanced",
                 "tool_directives": ["web_research"],
@@ -1401,14 +1408,7 @@ def test_child_submissions_inherit_parent_autonomy(monkeypatch):
 
 
 def test_child_submissions_inherit_parent_stufe(monkeypatch):
-    """Children inherit the PARENT's Stufe (``agent_tier``) at submit time.
-
-    A ``tief`` kernel that handed its children only ``depth`` (mission)
-    or nothing (research) would let the request bridge blank the tier
-    against the environment default — the mission would run without any
-    tier policy and force DEEP on every research grandchild. The tier must
-    ride the child request; the bridge derives depth from it.
-    """
+    """Explicit and default tiers reach the child request and replay summary."""
     llm = ScriptedToolLLM(
         [
             _tool_turn(
@@ -1434,7 +1434,7 @@ def test_child_submissions_inherit_parent_stufe(monkeypatch):
                 "question": "Recherche bitte.",
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
-                "agent_overrides": {"agent_tier": "tief"},
+                "agent_overrides": {"tier": "tief"},
             },
         )
         assert response.status_code == 202, response.text
@@ -1442,21 +1442,17 @@ def test_child_submissions_inherit_parent_stufe(monkeypatch):
         wait_status(client, run_id, {"completed"})
         children = delegated(client.get(f"/v1/runs/{run_id}/children").json()["data"])
     assert captured, "no child submission was captured"
-    # The tier rides the request verbatim; NO depth is sent alongside it
-    # (the bridge derives depth, sending both would be a 400 on drift).
     assert captured[0]["resolved"].agent_overrides == {
-        "report_profile": "compact",
-        "agent_tier": "tief",
+        "report_profile": "deep",
+        "tier": "tief",
     }
-    # The stored child carries the resolved, consistent pair.
     assert len(children) == 1
-    assert children[0]["agent_overrides"]["agent_tier"] == "tief"
-    assert children[0]["agent_overrides"]["depth"] == "deep"
-    assert children[0]["agent_overrides"]["report_profile"] == "compact"
+    assert children[0]["agent_overrides"]["tier"] == "tief"
+    assert "depth" not in children[0]["agent_overrides"]
+    assert children[0]["agent_overrides"]["report_profile"] == "deep"
 
 
-def test_child_submissions_without_a_stufe_keep_the_depth_path(monkeypatch):
-    """A parent without a Stufe still hands ``depth`` to its children."""
+def test_child_submissions_inherit_the_default_tier(monkeypatch):
     llm = ScriptedToolLLM(
         [
             _tool_turn(
@@ -1482,7 +1478,6 @@ def test_child_submissions_without_a_stufe_keep_the_depth_path(monkeypatch):
                 "question": "Recherche bitte.",
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
-                "agent_overrides": {"depth": "deep"},
             },
         )
         assert response.status_code == 202, response.text
@@ -1490,8 +1485,8 @@ def test_child_submissions_without_a_stufe_keep_the_depth_path(monkeypatch):
         wait_status(client, run_id, {"completed"})
     assert captured, "no child submission was captured"
     assert captured[0]["resolved"].agent_overrides == {
-        "report_profile": "deep",
-        "depth": "deep",
+        "report_profile": "schnell",
+        "tier": "standard",
     }
 
 
@@ -1794,7 +1789,7 @@ def test_gruendlich_kernel_delegates_research_and_no_mission(
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "session_id": "sess-ladder",
-                "agent_overrides": {"agent_tier": "gruendlich"},
+                "agent_overrides": {"tier": "gruendlich"},
             },
         )
         assert response.status_code == 202, response.text
@@ -1805,7 +1800,7 @@ def test_gruendlich_kernel_delegates_research_and_no_mission(
         assert [(c["mode"], c["origin_key"], c["status"]) for c in children] == [
             ("research", "call_batch_research:0", "completed")
         ]
-        assert children[0]["agent_overrides"]["agent_tier"] == "gruendlich"
+        assert children[0]["agent_overrides"]["tier"] == "gruendlich"
 
         def tool_reply(call_index: int) -> str:
             replies = [
@@ -1850,7 +1845,7 @@ def test_schnell_kernel_writes_a_canvas_when_the_user_asks_for_a_file(
                 "mode": "agent_kernel",
                 "autonomy": "autonomous",
                 "session_id": "sess-schnell-file",
-                "agent_overrides": {"agent_tier": "schnell"},
+                "agent_overrides": {"tier": "schnell"},
             },
         )
         assert response.status_code == 202, response.text
@@ -1944,12 +1939,12 @@ def test_child_report_names_a_partial_evidence_coverage(monkeypatch, bulk):
         and str((e.get("payload") or e.get("data") or {}).get("narration_id", "")).startswith("n-child-")
     ]
     assert narration, "the kernel narrates every finished child"
-    texts = [str((e.get("payload") or e.get("data") or {}).get("text", "")) for e in narration]
-    # The transcript line follows the RUN's language; "Recherche bitte."
-    # carries no confident language signal, so the wording falls back to
-    # English (a detectably German question would read "teilweise
-    # ausgewertet (21 belegfähige Quellen aus 3 Suchen nicht ausgewertet)").
-    assert any("partially evaluated (21 citable sources from 3 searches not evaluated)" in t for t in texts), texts
+    lines = [e.get("payload") or e.get("data") or {} for e in narration]
+    # The transcript line names the gap by its code; the desk words it in
+    # the line's language, while the model's note above carries the counts.
+    assert [(line["template_key"], line["params"]["coverage"]) for line in lines] == [
+        ("kernel_child_finished", "partial")
+    ]
 
 
 def test_child_report_merges_only_the_references_the_child_cited(monkeypatch):
@@ -2000,3 +1995,215 @@ def test_child_report_merges_only_the_references_the_child_cited(monkeypatch):
         m for m in llm.chat_calls[1]["messages"] if m.get("role") == "tool"
     ]
     assert "example.org/examined" not in tool_replies[0]["content"]
+
+
+def _child_store() -> Any:
+    from inqtrix.runs.memory_store import RunStore
+
+    return RunStore(max_concurrent=1, max_queue_size=4, completed_ttl_seconds=30, event_buffer_size=20)
+
+
+def _submit_child(store: Any, body: Any) -> str:
+    from tests._run_bodies import on_lane
+
+    return store.submit(
+        mode="research", workflow_contract=1, question="Marktlage", stack_name="default", work=on_lane(body)
+    )["run_id"]
+
+
+def _wait_row(store: Any, run_id: str, status: str) -> None:
+    deadline = time.time() + 10
+    while store.get(run_id)["status"] != status:
+        assert time.time() < deadline, f"run {run_id} never reached {status}"
+        time.sleep(0.02)
+
+
+def _cancel_reasons(store: Any, run_id: str) -> list[str]:
+    """The reasons on the run's cancelled event: the case reads the end it names."""
+    from inqtrix.harness.contracts.events import RUN_CANCELLED_EVENT
+
+    return [event["data"]["reason"] for event in store.events_snapshot(run_id) if event["type"] == RUN_CANCELLED_EVENT]
+
+
+def _report_on(store: Any, child_id: str, *, batched: bool = False) -> str:
+    """The kernel's tool reply on the child: of ``run_web_research``, or of the one slot of ``delegate_batch``."""
+    from inqtrix.agents.control_memory import MemoryAgentControlStore
+    from inqtrix.agents.kernel.deps import KernelDeps
+    from inqtrix.agents.kernel.projections.children import delegate_text, web_research_text
+    from inqtrix.harness.builtins import DelegateOutput, DelegateSlot, WebResearchOutput
+
+    deps = KernelDeps(
+        run_id="run_parent", control=MemoryAgentControlStore(), platform=None, llm=None, model="m",
+        reasoning_effort=None, timeout=1, run_service=SimpleNamespace(run_store=store),
+    )
+    if batched:
+        slot = DelegateSlot(workflow_id="research", child_run_id=child_id)
+        text, _ = run_on_configured_loop(delegate_text(deps, DelegateOutput(slots=[slot])))
+        return text.removeprefix("## Subtask 1\n")
+    text, _ = run_on_configured_loop(web_research_text(deps, WebResearchOutput(child_run_id=child_id)))
+    return text
+
+
+def _stopped_while_running(store: Any) -> str:
+    def until_stopped(handle: Any) -> None:
+        assert handle.cancel_event.wait(timeout=10)
+        handle.cancel("client_requested_cancel")
+
+    child_id = _submit_child(store, until_stopped)
+    _wait_row(store, child_id, "running")
+    store.cancel_tree(child_id)
+    return child_id
+
+
+def _stopped_while_queued(store: Any) -> str:
+    import threading
+
+    release = threading.Event()
+    _wait_row(store, _submit_child(store, lambda handle: release.wait(10)), "running")
+    child_id = _submit_child(store, lambda handle: None)
+    try:
+        store.cancel_tree(child_id)
+    finally:
+        release.set()
+    return child_id
+
+
+def _stopped_while_waiting(store: Any) -> str:
+    from inqtrix.runs.records import RunStatus
+
+    child_id = _submit_child(store, lambda handle: handle.wait(RunStatus.WAITING_FOR_INPUT))
+    _wait_row(store, child_id, "waiting_for_input")
+    store.cancel_tree(child_id)
+    return child_id
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["run_web_research", "delegate_batch"])
+@pytest.mark.parametrize(
+    ("stop", "reason"),
+    [
+        (_stopped_while_running, "client_requested_cancel"),
+        (_stopped_while_queued, "cancelled_before_start"),
+        (_stopped_while_waiting, "cancelled_while_waiting"),
+    ],
+    ids=["running", "queued", "waiting"],
+)
+def test_a_child_the_user_stopped_is_researched_again_only_on_request(stop, reason, batched):
+    """The user stopped the child on its row (the run's own cancel, whatever state it found the child in).
+
+    The reply says so and leaves a new research to the user, as the reply of ``run_web_research`` and as the
+    slot of ``delegate_batch``: the stop is the user's answer, not a gap to close on the agent's own.
+    """
+    store = _child_store()
+    child_id = stop(store)
+    _wait_row(store, child_id, "cancelled")
+
+    assert _cancel_reasons(store, child_id) == [reason]
+    assert _report_on(store, child_id, batched=batched) == (
+        "The user stopped the subtask (research). No partial result is available. Do not research its "
+        "topic again unless the user asks for it: answer with the gap and offer to research it."
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        ("cancelled", "cancelled_by_admin"),
+        ("cancelled", "parent_cancelled"),
+        ("cancelled", "parent_failed"),
+        ("cancelled", "session_deleting"),
+        ("cancelled", "children_timeout"),
+        ("cancelled", "approval_timeout"),
+        ("cancelled", "workflow_contract_changed"),
+        ("failed", "token_budget_exceeded"),
+        ("failed", "run_timeout"),
+    ],
+)
+def test_every_other_end_of_a_child_keeps_its_reply(status, reason):
+    """An end the system made (an admin, the parent run, a deleted session, an expired wait, a changed contract,
+    the budget, the time limit) is no stop of the user: the reply keeps its words; the run's end names its reason."""
+    store = _child_store()
+
+    def end(handle: Any) -> None:
+        if status == "failed":
+            handle.fail("The child ended.", error_type=reason)
+        else:
+            handle.cancel(reason)
+
+    child_id = _submit_child(store, end)
+    _wait_row(store, child_id, status)
+
+    assert _cancel_reasons(store, child_id) == ([reason] if status == "cancelled" else [])
+    ended = "was cancelled: cancelled" if status == "cancelled" else f"failed: {reason}"
+    assert _report_on(store, child_id) == (
+        f"The subtask (research) {ended}. No partial result is available. Take the gap into account in the answer."
+    )
+
+
+def test_research_can_finish_within_the_shared_token_ceiling(monkeypatch):
+    from tests.contract._app import metered_llm, record_model_attempt
+
+    monkeypatch.setenv("INQTRIX_QUOTA_MAX_TOKENS_PER_RUN", "900000")
+    llm = ScriptedToolLLM([
+        _tool_turn("study", "run_web_research", {"question": "Marktlage?"}),
+        _text_turn("Antwort nach der Recherche."),
+    ])
+    client = make_client(monkeypatch, metered_llm(llm))
+
+    def research(question, **kwargs):
+        for _ in range(6):
+            record_model_attempt(25_000, 500, purpose="claim_extract")
+        record_model_attempt(10_000, 2_000)
+        return fake_child_graph(question, **kwargs)
+
+    monkeypatch.setattr(web_research_module, "run_web_graph", research)
+    with client:
+        response = client.post("/v1/runs", json={
+            "question": "Analysiere die Marktlage.", "mode": "agent_kernel", "autonomy": "autonomous",
+            "agent_overrides": {"tier": "gruendlich"}, "tool_directives": ["web_research"],
+        })
+        assert response.status_code == 202
+        rid = response.json()["run_id"]
+        wait_status(client, rid, {"completed"})
+        child, = client.get(f"/v1/runs/{rid}/children").json()["data"]
+        assert child["status"] == "completed", child.get("error")
+        assert child["agent_overrides"]["report_profile"] == "compact"
+        assert "Kindbericht" in str(llm.chat_calls[-1]["messages"])
+        account = client.container.run_store.budget_accounts[rid]
+        assert account.limits.run_token_ceiling == 900_000
+        assert account.measured_usage == {"prompt_tokens": 160_020, "completion_tokens": 5_010}
+
+
+def test_run_trace_and_export_count_the_child_once_after_resume(monkeypatch, recording):
+    from inqtrix.observability import semconv
+    from tests.contract._app import metered_llm, record_model_attempt
+
+    llm = ScriptedToolLLM([
+        _tool_turn("call_one", "run_web_research", {"question": "Marktlage?"}),
+        _text_turn("Antwort nach der Recherche."),
+    ])
+    client = make_client(monkeypatch, metered_llm(llm))
+
+    def research(question, **kwargs):
+        record_model_attempt(11, 7)
+        return fake_child_graph(question, **kwargs)
+
+    monkeypatch.setattr(web_research_module, "run_web_graph", research)
+    with client:
+        response = client.post("/v1/runs", json={
+            "question": "Analysiere die Marktlage.", "mode": "agent_kernel", "autonomy": "autonomous",
+            "session_id": "sess-budget", "tool_directives": ["web_research"],
+        })
+        assert response.status_code == 202
+        rid = response.json()["run_id"]
+        wait_status(client, rid, {"completed"})
+        result = client.get(f"/v1/runs/{rid}/result").json()
+        account = client.container.run_store.budget_accounts[rid]
+    assert account.children_started == 1 and account.last_settlement.llm_tokens == 15
+    assert account.measured_usage == {"prompt_tokens": 31, "completion_tokens": 17}
+    assert result["usage"] == {**account.measured_usage, "total_tokens": 48, "scope": "run"}
+    spans = [s for s in recording.get_finished_spans() if s.name == "inqtrix.run"]
+    roots = [s for s in spans if s.attributes[semconv.INQTRIX_RUN_ID] == rid]
+    assert len(roots) == 2
+    assert roots[-1].attributes["langfuse.trace.metadata.usage_prompt_tokens"] == 31
+    assert roots[-1].attributes["langfuse.trace.metadata.usage_completion_tokens"] == 17
+    assert all("langfuse.trace.metadata.usage_prompt_tokens" not in s.attributes for s in spans if s not in roots)

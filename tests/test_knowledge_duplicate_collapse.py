@@ -44,6 +44,22 @@ def make_service() -> KnowledgeService:
 
 
 @pytest.mark.asyncio
+async def test_saved_citation_uses_current_document_and_collection_visibility():
+    from unittest.mock import AsyncMock
+
+    service = make_service()
+    collection = await service.create_collection(name="Examples")
+    document = await service.add_document(collection_id=collection.id, title="Test", text="Test", metadata={})
+    ids = {document.id}
+    assert await service.citation_documents(ids, visible_to=None) == {document.id: document.active_revision_id}
+    service.bind_document_deletion(active_check=AsyncMock(return_value=True))
+    assert await service.citation_documents(ids, visible_to=None) == {}
+    service.bind_document_deletion(active_check=AsyncMock(return_value=False))
+    service.bind_collection_deletion(active_check=AsyncMock(return_value=True))
+    assert await service.citation_documents(ids, visible_to=None) == {}
+
+
+@pytest.mark.asyncio
 async def test_identical_copy_contributes_once():
     """The same content under two file names must not double its slots."""
     service = make_service()

@@ -1,4 +1,4 @@
-import type { AgentOverrides, ChatModelTier } from './types'
+import type { AgentOverrides, ChatModelTier, TierId } from './types'
 
 /**
  * The ONE picker-selection -> `agent_overrides` slice builder.
@@ -17,21 +17,14 @@ export function modelOverridesFromSelection(
   return undefined
 }
 
-/** Build the complete Agent Desk override payload for an effective depth. */
+/** The execution tier sets effort for the agent. Chat and editor have their own picker. */
 export function agentOverridesFromSelection(
-  depth: 'normal' | 'deep',
-  tier: ChatModelTier | null,
+  tier: TierId | null,
+  modelTier: ChatModelTier | null,
   model: string | null,
-  effort: string | null,
-  agentTier: 'schnell' | 'gruendlich' | 'tief' | null = null,
-): Pick<
-  AgentOverrides,
-  'agentTier' | 'depth' | 'model' | 'modelTier' | 'effort'
-> {
+): AgentOverrides {
   return {
-    // A selected Stufe REPLACES depth on the wire (the server rejects a
-    // contradictory pair and bridges tier -> depth itself).
-    ...(agentTier ? { agentTier } : { depth }),
-    ...(modelOverridesFromSelection(tier, model, effort) ?? {}),
+    ...(tier ? { tier } : {}),
+    ...modelOverridesFromSelection(modelTier, model, null),
   }
 }

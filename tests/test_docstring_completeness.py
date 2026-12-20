@@ -43,10 +43,10 @@ from inqtrix import (
     SourceMetrics,
 )
 from inqtrix.providers.base import (
-    ConfiguredLLMProvider,
     LLMProvider,
     SearchProvider,
 )
+from inqtrix.providers.gateway import ModelGateway
 from inqtrix.settings import (
     AgentSettings,
     ModelSettings,
@@ -171,10 +171,10 @@ def _public_methods(cls: type) -> list[tuple[str, Any]]:
 
 
 METHOD_AUDIT_TARGETS: list[type] = [
+    ModelGateway,
     ResearchAgent,
     LLMProvider,
     SearchProvider,
-    ConfiguredLLMProvider,
     AnthropicLLM,
     AzureOpenAILLM,
     AzureFoundryWebSearch,

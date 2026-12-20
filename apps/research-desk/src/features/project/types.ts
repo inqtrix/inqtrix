@@ -100,7 +100,6 @@ export type ProjectUiState = {
    * chat selection: agent runs have a different cost profile, so a
    * chat pick must never silently raise agent spend. */
   selectedAgentModel: string | null
-  selectedAgentEffort: string | null
   selectedAgentModelTier: ChatModelTier | null
   selectedChatThreadId: string | null
   /** Persisted selection INTENT for the Agent Desk. Sessions are
@@ -717,7 +716,8 @@ export type FileAssetRecord = {
    * so reloads and second tabs retain a truthful uploading state. */
   uploadPending?: boolean
   /** Durable server state for the original-file upload. Undefined is reserved
-   * for deliberately local assets (for example incognito attachments). */
+   * for local assets that never had a server upload (imported while none was
+   * available). */
   uploadStatus?: FileAssetUploadStatus
   /** Stable operation identity once the multipart body has been fully spooled
    * and hashed. Reservations intentionally have no operation id yet. */
@@ -1417,6 +1417,10 @@ export function applyRunEvent(
   event: ResearchRunEvent,
   options?: { arrivedLive?: boolean },
 ): ResearchRunRecord {
+  // A frame without a payload (a live gap, a stream without live text)
+  // carries its fields in the frame itself and nothing of the run's state.
+  const payload: unknown = event.data
+  if (typeof payload !== 'object' || payload === null) return record
   const snapshot = snapshotFromEvent(event) ?? record.snapshot
   const nextStatus = statusFromEvent(event) ?? record.status
   const eventRecord = eventRecordFromRunEvent(event, options?.arrivedLive ?? true)
@@ -1656,7 +1660,6 @@ function isVisibleProtocolEvent(event: ResearchRunEvent) {
     || event.type === 'inqtrix.run.started'
     || event.type === 'inqtrix.node.started'
     || event.type === 'inqtrix.node.finished'
-    || event.type === 'inqtrix.output_text.delta'
   ) {
     return false
   }

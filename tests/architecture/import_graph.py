@@ -30,10 +30,10 @@ BASE_MODULES = (
     "provider_failure_contract",
     "quote_limits",
     "search_form",
+    "source_list",
     "search_result",
     "settings",
     "text",
-    "untrusted_content",
     "urls",
     "version",
 )
@@ -87,7 +87,6 @@ COMPOSITION_MODULES = (
 )
 # The modules whose ports and records the infrastructure adapts.
 APP_PORT_MODULES = (
-    "agents.control_ports",
     "agents.memory_ports",
     "content.ports",
     "content.prompt_templates",

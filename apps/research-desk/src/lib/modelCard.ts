@@ -22,7 +22,8 @@ const EFFORT_LABELS: Record<string, string> = {
 
 /** Short display label for one reasoning-effort token (falls back to a
  * capitalised form of the raw token for any future level). */
-export function effortLevelLabel(token: string): string {
+export function effortLevelLabel(token: string, labels?: Record<string, string>): string {
+  if (labels && Object.hasOwn(labels, token)) return labels[token]
   return EFFORT_LABELS[token] ?? token.charAt(0).toUpperCase() + token.slice(1)
 }
 
@@ -32,8 +33,8 @@ export function effortLevelLabel(token: string): string {
  * selectable, model-dependent (no collapsing to fixed buckets). An empty input
  * means the model has no effort control, so the picker hides the selector.
  */
-export function reasoningLevelOptions(levels: string[]): ReasoningLevelOption[] {
-  return levels.map((token) => ({ token, label: effortLevelLabel(token) }))
+export function reasoningLevelOptions(levels: string[], labels?: Record<string, string>): ReasoningLevelOption[] {
+  return levels.map((token) => ({ token, label: effortLevelLabel(token, labels) }))
 }
 
 /** Coarse `$`..`$$$$` cost tier (by output price) plus the exact value string. */

@@ -5,7 +5,6 @@ import {
 } from 'node:child_process'
 
 import type {
-  ContainerEngine,
   PreflightCheck,
   VerificationEngine,
 } from './model.ts'
@@ -122,8 +121,10 @@ export function containerEnginePreflight(
   ]
 }
 
+/** Runs the container engine, or an operator's own call of it, such as the
+ * Compose call of the canonical stack. */
 export async function runContainerCommand(
-  engine: ContainerEngine,
+  engine: string,
   args: readonly string[],
   options: ContainerCommandOptions,
 ): Promise<ContainerCommandResult> {

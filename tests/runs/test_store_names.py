@@ -34,11 +34,15 @@ _STORES = (
 _WIRING = frozenset(
     {
         "aclose",
+        "arecover",
+        "arenew_leases",
+        "astale_running",
         "astart",
+        "asweep",
         "bind_authority_coordinator",
         "bind_authorization",
         "bind_checkpoint_cleanup",
-        "bind_session_retention",
+        "bind_agent_sessions",
         "bind_source_lifecycle_authority",
         "close",
         "document_publication_guard",
@@ -46,10 +50,12 @@ _WIRING = frozenset(
         "from_settings",
         "run_collection_mutation",
         "start",
+        "sweep",
         "unsubscribe",
     }
 )
-"""What belongs to the store itself and to its assembly, not to the jobs it holds."""
+"""What belongs to the store itself and to its assembly, not to the jobs it holds: its start, its
+close and the maintenance the process runs on its clocks."""
 
 
 def _operations(store: type) -> set[str]:

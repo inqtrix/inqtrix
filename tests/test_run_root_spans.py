@@ -28,7 +28,7 @@ from inqtrix.observability.replay import (
     replay_path,
 )
 from inqtrix import aio
-from inqtrix.exceptions import AgentCancelled
+from inqtrix.harness.contracts.errors import AgentCancelled
 from inqtrix.harness.contracts.segments import CancelSignal
 
 
@@ -268,7 +268,7 @@ def test_terminate_native_run_marks_a_stopped_run_span_cancelled(exporter_and_pr
     outcome, and a stop is no error."""
     from opentelemetry.trace import StatusCode
 
-    from inqtrix.exceptions import AgentCancelled
+    from inqtrix.harness.contracts.errors import AgentCancelled
     from inqtrix.execution_failures import terminate_native_run
 
     exporter, provider = exporter_and_provider
@@ -435,7 +435,7 @@ def test_run_root_span_carries_filterable_metadata_not_usage(
         async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        async def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str, **_kwargs) -> None:
             return
 
         async def complete(self, result, snapshot=None) -> None:
@@ -464,7 +464,7 @@ def test_run_root_span_carries_filterable_metadata_not_usage(
                 providers=SimpleNamespace(),
                 strategies=SimpleNamespace(),
                 agent_settings=SimpleNamespace(
-                    depth="deep", agent_tier="tief", report_profile="compact"
+                    tier="tief", report_profile="compact"
                 ),
                 stack_name="azure",
             ),
@@ -479,8 +479,8 @@ def test_run_root_span_carries_filterable_metadata_not_usage(
     attrs = dict(span.attributes)
     assert attrs["langfuse.trace.name"] == "run:research"
     assert attrs["langfuse.trace.metadata.mode"] == "research"
-    assert attrs["langfuse.trace.metadata.depth"] == "deep"
-    assert attrs["langfuse.trace.metadata.tier"] == "tief"
+    assert "langfuse.trace.metadata.depth" not in attrs
+    assert "langfuse.trace.metadata.tier" not in attrs
     assert attrs["langfuse.trace.metadata.profile"] == "compact"
     assert attrs["langfuse.trace.metadata.stack"] == "azure"
     assert attrs["langfuse.trace.metadata.usage_prompt_tokens"] == 1234
@@ -557,7 +557,7 @@ def test_a_run_span_carries_its_question_and_answer_under_the_content_policy(
         async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        async def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str, **_kwargs) -> None:
             return
 
         async def complete(self, result, snapshot=None) -> None:
@@ -619,7 +619,7 @@ def test_publication_and_completion_are_child_spans_of_the_run(recording):
         async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        async def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str, **_kwargs) -> None:
             return
 
         async def complete(self, result, snapshot=None) -> None:
@@ -699,7 +699,7 @@ def test_a_parked_runs_token_line_counts_what_its_name_says(
         async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        async def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str, **_kwargs) -> None:
             return
 
         async def complete(self, result, snapshot=None) -> None:
@@ -735,7 +735,7 @@ def test_a_parked_runs_token_line_counts_what_its_name_says(
                 providers=SimpleNamespace(),
                 strategies=SimpleNamespace(),
                 agent_settings=SimpleNamespace(
-                    depth="deep", agent_tier="tief", report_profile="compact"
+                    tier="tief", report_profile="compact"
                 ),
                 stack_name="azure",
             ),
@@ -811,7 +811,7 @@ def test_a_role_child_span_names_its_profile_and_publishes_nothing(
         async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        async def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str, **_kwargs) -> None:
             self.answers.append(answer)
 
         async def complete(self, result, snapshot=None) -> None:
@@ -847,7 +847,7 @@ def test_a_role_child_span_names_its_profile_and_publishes_nothing(
             resolved=SimpleNamespace(
                 providers=SimpleNamespace(),
                 strategies=SimpleNamespace(),
-                agent_settings=SimpleNamespace(depth="normal", agent_tier="", report_profile=""),
+                agent_settings=SimpleNamespace(tier="standard", report_profile=""),
                 stack_name="azure",
             ),
             runtime=SimpleNamespace(
@@ -918,7 +918,7 @@ def test_child_run_does_not_rewrite_the_trace_metadata(exporter_and_provider):
         async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        async def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str, **_kwargs) -> None:
             return
 
         async def complete(self, result, snapshot=None) -> None:
@@ -1013,7 +1013,7 @@ def test_the_exported_number_says_what_it_counts_like_the_trace_does(
         async def total_elapsed_seconds(self) -> float:
             return 1.0
 
-        async def emit_answer(self, answer: str) -> None:
+        async def emit_answer(self, answer: str, **_kwargs) -> None:
             return
 
         async def complete(self, result, snapshot=None) -> None:
@@ -1042,7 +1042,7 @@ def test_the_exported_number_says_what_it_counts_like_the_trace_does(
                 providers=SimpleNamespace(),
                 strategies=SimpleNamespace(),
                 agent_settings=SimpleNamespace(
-                    depth="deep", agent_tier="tief", report_profile="compact"
+                    tier="tief", report_profile="compact"
                 ),
                 stack_name="azure",
             ),
@@ -1148,7 +1148,7 @@ def test_a_run_span_names_the_rules_of_its_requirement_and_never_their_text(
                     providers=SimpleNamespace(),
                     strategies=SimpleNamespace(),
                     agent_settings=SimpleNamespace(
-                        depth="normal", agent_tier="", report_profile=""
+                        tier="standard", report_profile=""
                     ),
                     stack_name="azure",
                 ),
@@ -1188,3 +1188,25 @@ def test_a_run_span_names_the_rules_of_its_requirement_and_never_their_text(
     # double that predates the fields.
     plain = run()
     assert not [key for key in plain if key.startswith("inqtrix.requirement.")]
+
+
+def test_wait_time_uses_the_stored_interval_and_trace_not_the_resuming_caller(exporter_and_provider, monkeypatch):
+    from inqtrix.observability import otel
+    from inqtrix.observability.propagation import inject_traceparent
+    from inqtrix.runs.records import RunRecord, RunStatus
+    from tests._tracing_helpers import ProxyTrace
+
+    exporter, provider = exporter_and_provider
+    monkeypatch.setattr(otel, "_otel_trace", ProxyTrace(provider))
+    run = RunRecord(
+        run_id="run_wait", question="private text", stack_name="default", workspace_id=None, created_at=50,
+        work=None, mode="agent_kernel", workflow_contract=1, status=RunStatus.WAITING_FOR_INPUT, waiting_since=100,
+    )
+    with operation_span("submission", tracer_provider=provider) as submission:
+        inject_traceparent(run.request_payload)
+    with operation_span("decision", tracer_provider=provider):
+        run.close_waiting_interval(104.25)
+    (wait,) = [s for s in exporter.get_finished_spans() if s.name == "inqtrix.run.wait"]
+    assert wait.parent.span_id == submission.get_span_context().span_id
+    assert (wait.end_time - wait.start_time) / 1e9 == 4.25
+    assert wait.attributes["inqtrix.waiting_for"] == "waiting_for_input"

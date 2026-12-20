@@ -46,7 +46,7 @@ def sources():
     session_store = MemoryAgentSessionStore()
     sessions = AgentSessionsService(store=session_store, run_store=runs)
     control = MemoryAgentControlStore()
-    service = AgentSourceService(host=HOST, sessions=sessions, run_store=runs, control=control)
+    service = AgentSourceService(sessions=sessions, run_store=runs, control=control)
     scope = identity()
     context = HOST.open(principal=scope.principal, visible_to=scope, workspace_id="desk", run_id="current")
     for index, run_id in enumerate(("old", "current")):
@@ -385,7 +385,7 @@ async def test_catalogue_continuation_is_directly_callable(sources):
 def test_context_tool_explains_partial_search_before_source_data(incomplete):
     pytest.importorskip("langchain")
     from inqtrix.plugins.context.ports import ContextSearchOutput
-    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps
     from tests._catalog import bound_kernel_tools
     from inqtrix.settings import AgentPlatformSettings
 
@@ -404,17 +404,13 @@ def test_context_tool_explains_partial_search_before_source_data(incomplete):
     deps = KernelDeps(
         run_id="current", control=MemoryAgentControlStore(), platform=AgentPlatformSettings(),
         llm=None, model=None, reasoning_effort=None, timeout=1,
-        plugin_registry=answering({"context.search": search}, host=HOST), execution=ANON,
+        plugin_registry=answering({"context.search": search}), execution=ANON,
         tool_names=declared_tool_names(),
     )
-    set_kernel_deps(deps)
-    try:
-        tool = {item.name: item for item in bound_kernel_tools()}["search_context"]
-        result = tool.invoke(
-            {"type": "tool_call", "name": "search_context", "id": "call_context", "args": {"query": "Budget"}}
-        ).content
-    finally:
-        set_kernel_deps(None)
+    tool = {item.name: item for item in bound_kernel_tools(deps)}["search_context"]
+    result = tool.invoke(
+        {"type": "tool_call", "name": "search_context", "id": "call_context", "args": {"query": "Budget"}}
+    ).content
     # Assert on the adapter-owned preamble, not text the source could echo.
     preamble = result.split('<untrusted_content source="conversation-source">', 1)[0]
     assert preamble.startswith("This search is incomplete.") is incomplete
@@ -448,7 +444,7 @@ def test_context_tool_explains_partial_search_before_source_data(incomplete):
 )
 def test_a_refused_context_call_names_its_code(error, text):
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps
     from tests._catalog import bound_kernel_tools
     from inqtrix.settings import AgentPlatformSettings
 
@@ -458,17 +454,13 @@ def test_a_refused_context_call_names_its_code(error, text):
     deps = KernelDeps(
         run_id="current", control=MemoryAgentControlStore(), platform=AgentPlatformSettings(),
         llm=None, model=None, reasoning_effort=None, timeout=1,
-        plugin_registry=answering({"context.search": search}, host=HOST), execution=ANON,
+        plugin_registry=answering({"context.search": search}), execution=ANON,
         tool_names=declared_tool_names(),
     )
-    set_kernel_deps(deps)
-    try:
-        tool = {item.name: item for item in bound_kernel_tools()}["search_context"]
-        result = tool.invoke(
-            {"type": "tool_call", "name": "search_context", "id": "call_context", "args": {"query": "Budget"}}
-        ).content
-    finally:
-        set_kernel_deps(None)
+    tool = {item.name: item for item in bound_kernel_tools(deps)}["search_context"]
+    result = tool.invoke(
+        {"type": "tool_call", "name": "search_context", "id": "call_context", "args": {"query": "Budget"}}
+    ).content
 
     assert result == text
 
@@ -477,24 +469,20 @@ def test_a_context_tool_without_its_operation_reads_as_not_set_up():
     """A conversation tool is generated like every other: it names a missing
     operation as not set up on this server, in the one failure form."""
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.deps import KernelDeps, set_kernel_deps
+    from inqtrix.agents.kernel.deps import KernelDeps
     from tests._catalog import bound_kernel_tools
     from inqtrix.settings import AgentPlatformSettings
 
     deps = KernelDeps(
         run_id="current", control=MemoryAgentControlStore(), platform=AgentPlatformSettings(),
         llm=None, model=None, reasoning_effort=None, timeout=1,
-        plugin_registry=answering({}, host=HOST), execution=ANON,
+        plugin_registry=answering({}), execution=ANON,
         tool_names=declared_tool_names(),
     )
-    set_kernel_deps(deps)
-    try:
-        tool = {item.name: item for item in bound_kernel_tools()}["search_context"]
-        result = tool.invoke(
-            {"type": "tool_call", "name": "search_context", "id": "call_context", "args": {"query": "Budget"}}
-        ).content
-    finally:
-        set_kernel_deps(None)
+    tool = {item.name: item for item in bound_kernel_tools(deps)}["search_context"]
+    result = tool.invoke(
+        {"type": "tool_call", "name": "search_context", "id": "call_context", "args": {"query": "Budget"}}
+    ).content
 
     assert result == "Tool unavailable: context.search is not set up on this server. Name the gap in the answer."
 
@@ -843,7 +831,7 @@ async def test_a_plain_archive_of_another_run_is_bound_by_that_runs_rules(source
 
 
 def test_receipts_bind_rule_revisions_and_refuse_conflicting_ones():
-    from inqtrix.agents.context_sources import merge_source_receipts
+    from inqtrix.harness.contracts.sources import merge_source_receipts
 
     # Control: receipts without rules keep the shape they always had.
     assert "rule_revisions" not in merge_source_receipts([{"owner_origin_run_ids": ["old"]}])
@@ -894,22 +882,21 @@ def _context_deps(handlers):
     return KernelDeps(
         run_id="current", control=MemoryAgentControlStore(), platform=AgentPlatformSettings(),
         llm=None, model=None, reasoning_effort=None, timeout=1,
-        plugin_registry=answering(handlers, host=HOST), execution=ANON,
+        plugin_registry=answering(handlers), execution=ANON,
         tool_names=declared_tool_names(),
     )
 
 
-def _call(tool_name, args):
+def _call(deps, tool_name, args):
     from tests._catalog import bound_kernel_tools
 
-    tool = {item.name: item for item in bound_kernel_tools()}[tool_name]
+    tool = {item.name: item for item in bound_kernel_tools(deps)}[tool_name]
     return tool.invoke({"type": "tool_call", "name": tool_name, "id": f"call_{tool_name}", "args": args})
 
 
 def test_a_role_cannot_read_a_conversation_source_its_handover_did_not_release():
     """The target is checked before the operation runs: a role re-reads only what its parent reached."""
     pytest.importorskip("langchain")
-    from inqtrix.agents.kernel.deps import set_kernel_deps
     from inqtrix.agents.work_profiles import resolve_work_profile
 
     calls = []
@@ -921,11 +908,7 @@ def test_a_role_cannot_read_a_conversation_source_its_handover_did_not_release()
     deps = _context_deps({"context.read": read})
     deps.work_profile = resolve_work_profile("review")
     deps.released_sources = frozenset({("conversation_source", "src_released")})
-    set_kernel_deps(deps)
-    try:
-        message = _call("read_context", {"source_id": "src_other"})
-    finally:
-        set_kernel_deps(None)
+    message = _call(deps, "read_context", {"source_id": "src_other"})
 
     assert message.status == "error"
     assert message.content.startswith("Tool blocked:")
@@ -935,9 +918,8 @@ def test_a_role_cannot_read_a_conversation_source_its_handover_did_not_release()
 def test_a_context_search_hands_its_receipt_to_the_answer_and_the_run():
     """The receipt the source service granted travels with the tool message and stays with the run."""
     pytest.importorskip("langchain")
-    from inqtrix.agents.context_sources import SOURCE_RECEIPT
+    from inqtrix.harness.contracts.sources import SOURCE_RECEIPT
     from inqtrix.plugins.context.ports import ContextSearchOutput
-    from inqtrix.agents.kernel.deps import set_kernel_deps
 
     receipt = {"owner_origin_run_ids": ["run_old"]}
 
@@ -950,12 +932,38 @@ def test_a_context_search_hands_its_receipt_to_the_answer_and_the_run():
         return result
 
     deps = _context_deps({"context.search": search})
-    set_kernel_deps(deps)
-    try:
-        message = _call("search_context", {"query": "Budget"})
-    finally:
-        set_kernel_deps(None)
+    message = _call(deps, "search_context", {"query": "Budget"})
 
     assert message.status == "success"
     assert message.artifact[SOURCE_RECEIPT] == receipt
     assert deps.source_receipt()["owner_origin_run_ids"] == ["run_old"]
+
+
+@pytest.mark.asyncio
+async def test_a_card_names_a_conversation_source_by_the_title_its_listing_shows(sources):
+    s = await saved(sources)
+    s.runs._records["old"].question = "See https://example.com/?api_key=private-title-value"
+    listed = await s.service.search(ContextSearchInput(), s.context)
+
+    titles = await s.service.source_titles(s.context)
+
+    assert {source.source_id: source.title for source in listed.sources}.items() <= titles.items()
+    assert "private-title-value" not in str(titles)
+
+
+@pytest.mark.asyncio
+async def test_a_card_names_an_editor_document_by_its_title_under_the_actors_sight(sources):
+    asked = []
+
+    class Editor:
+        async def get_document_facts(self, document_id, *, visible_to):
+            asked.append((document_id, visible_to))
+            return SimpleNamespace(title="Rahmenvertrag")
+
+    s = sources
+    s.service.editor = Editor()
+
+    assert await s.service.editor_title(s.context, "ed_contract") == "Rahmenvertrag"
+    assert asked == [("ed_contract", s.context.host.visible_to(s.context))]
+    s.service.editor = None
+    assert await s.service.editor_title(s.context, "ed_contract") == ""

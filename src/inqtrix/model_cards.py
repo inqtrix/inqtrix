@@ -99,24 +99,23 @@ class ClaudeRules(BaseModel, frozen=True):
 class OpenAIRules(BaseModel, frozen=True):
     """What an OpenAI model accepts in a request.
 
-    The Azure adapter reads ``api``; the model routing reads
-    ``prose_verbosity`` and names it in the resolution of a writing node. The
-    picker never shows these rules.
+    A card that carries these rules runs on the Responses API: GPT-6 and GPT-5.6
+    refuse function tools while they reason over Chat Completions, the Pro models
+    offer no Chat Completions at all, and every other OpenAI model takes the same
+    path, so that each carries its reasoning from one tool call to the next. The
+    Azure adapter sends every call of such a model through the Responses API; a
+    model without these rules runs on Chat Completions, which takes no ``max``
+    effort. The model routing reads ``prose_verbosity`` and names it in the
+    resolution of a writing node. The picker never shows these rules.
     Source: the OpenAI model pages and the Azure reasoning guide.
     """
 
-    api: Literal["chat_completions", "responses"] = "chat_completions"
-    """The OpenAI API that carries this model's calls. ``responses`` for a model that
-    refuses function tools while it reasons over Chat Completions (GPT-6, GPT-5.6)
-    or offers no Chat Completions at all (the Pro models); the
-    adapters then send every call through the Responses API. ``chat_completions``,
-    the proven path, for every other model; it takes no ``max`` effort."""
     prose_verbosity: Literal["low", "medium", "high"] | None = None
     """The ``verbosity`` a call that writes prose for a reader sends for this model
-    (``text.verbosity`` on the Responses API, ``verbosity`` on Chat Completions).
-    ``None`` sends no field, so the API applies its own default (``medium``). A level
-    stands only on a card whose model was measured with it; which call sites write
-    prose is decided by :func:`inqtrix.model_routing.prose_verbosity`."""
+    (``text.verbosity`` on the Responses API). ``None`` sends no field, so the API
+    applies its own default (``medium``). A level stands only on a card whose model
+    was measured with it; which call sites write prose is decided by
+    :func:`inqtrix.model_routing.prose_verbosity`."""
 
 
 class ModelCard(BaseModel):
@@ -602,7 +601,7 @@ MODEL_CARDS: tuple[ModelCard, ...] = (
         aliases=["gpt-6-astra", "openai/gpt-6-astra"],
         source_url="https://developers.openai.com/api/docs/models/gpt-6-astra",
         last_verified="2026-11-06",
-        openai=OpenAIRules(api="responses"),
+        openai=OpenAIRules(),
     ),
     ModelCard(
         id="gpt-6.1-sol",
@@ -622,7 +621,7 @@ MODEL_CARDS: tuple[ModelCard, ...] = (
         aliases=["gpt-6.1-sol", "openai/gpt-6.1-sol"],
         source_url="https://developers.openai.com/api/docs/models/gpt-6.1-sol",
         last_verified="2026-11-06",
-        openai=OpenAIRules(api="responses"),
+        openai=OpenAIRules(),
     ),
     ModelCard(
         id="gpt-6.1-terra",
@@ -642,7 +641,7 @@ MODEL_CARDS: tuple[ModelCard, ...] = (
         aliases=["gpt-6.1-terra", "openai/gpt-6.1-terra"],
         source_url="https://developers.openai.com/api/docs/models/gpt-6.1-terra",
         last_verified="2026-11-06",
-        openai=OpenAIRules(api="responses", prose_verbosity="high"),
+        openai=OpenAIRules(prose_verbosity="high"),
     ),
     ModelCard(
         id="gpt-6-luna",
@@ -662,7 +661,7 @@ MODEL_CARDS: tuple[ModelCard, ...] = (
         aliases=["gpt-6-luna", "openai/gpt-6-luna"],
         source_url="https://developers.openai.com/api/docs/models/gpt-6-luna",
         last_verified="2026-11-06",
-        openai=OpenAIRules(api="responses"),
+        openai=OpenAIRules(),
     ),
     ModelCard(
         id="gpt-6-sol",
@@ -682,7 +681,7 @@ MODEL_CARDS: tuple[ModelCard, ...] = (
         aliases=["gpt-6-sol", "openai/gpt-6-sol"],
         source_url="https://developers.openai.com/api/docs/models/gpt-6-sol",
         last_verified="2026-11-06",
-        openai=OpenAIRules(api="responses"),
+        openai=OpenAIRules(),
     ),
     ModelCard(
         id="gpt-5.6-sol",
@@ -702,7 +701,7 @@ MODEL_CARDS: tuple[ModelCard, ...] = (
         aliases=["gpt-5.6-sol", "openai/gpt-5.6-sol"],
         source_url="https://developers.openai.com/api/docs/models/gpt-5.6-sol",
         last_verified="2026-08-31",
-        openai=OpenAIRules(api="responses"),
+        openai=OpenAIRules(),
     ),
     ModelCard(
         id="gpt-5.6-terra",
@@ -722,7 +721,7 @@ MODEL_CARDS: tuple[ModelCard, ...] = (
         aliases=["gpt-5.6-terra", "openai/gpt-5.6-terra"],
         source_url="https://developers.openai.com/api/docs/models/gpt-5.6-terra",
         last_verified="2026-08-31",
-        openai=OpenAIRules(api="responses"),
+        openai=OpenAIRules(),
     ),
     ModelCard(
         id="gpt-5.6-luna",
@@ -742,7 +741,7 @@ MODEL_CARDS: tuple[ModelCard, ...] = (
         aliases=["gpt-5.6-luna", "openai/gpt-5.6-luna"],
         source_url="https://developers.openai.com/api/docs/models/gpt-5.6-luna",
         last_verified="2026-08-31",
-        openai=OpenAIRules(api="responses"),
+        openai=OpenAIRules(),
     ),
     ModelCard(
         id="gpt-5.5-pro",
@@ -761,7 +760,7 @@ MODEL_CARDS: tuple[ModelCard, ...] = (
         aliases=["gpt-5.5-pro", "openai/gpt-5.5-pro"],
         source_url="https://developers.openai.com/api/docs/models/gpt-5.5-pro",
         last_verified="2026-06-08",
-        openai=OpenAIRules(api="responses"),
+        openai=OpenAIRules(),
     ),
     ModelCard(
         id="gpt-5.5",
@@ -800,7 +799,7 @@ MODEL_CARDS: tuple[ModelCard, ...] = (
         aliases=["gpt-5.4-pro", "openai/gpt-5.4-pro"],
         source_url="https://developers.openai.com/api/docs/models/gpt-5.4-pro",
         last_verified="2026-06-08",
-        openai=OpenAIRules(api="responses"),
+        openai=OpenAIRules(),
     ),
     ModelCard(
         id="gpt-5.4",
